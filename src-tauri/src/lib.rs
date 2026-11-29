@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use tauri::menu::{IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+use tauri_plugin_autostart::ManagerExt as AutostartManagerExt;
 use tauri_plugin_updater::UpdaterExt;
 use tokio::sync::Mutex;
 
@@ -144,6 +145,7 @@ pub struct SettingsPatch {
     pub show_tray_balance: Option<bool>,
     pub bypass_system_proxy: Option<bool>,
     pub telemetry_enabled: Option<bool>,
+    pub auto_launch_at_login: Option<bool>,
     pub ui_density: Option<config::UiDensity>,
     pub theme_pref: Option<config::ThemePref>,
     pub mcp: Option<McpToolsConfig>,
@@ -898,6 +900,9 @@ pub fn apply_settings_patch_for_paths(
     if let Some(telemetry_on) = input.telemetry_enabled {
         state.telemetry_enabled = telemetry_on;
     }
+    if let Some(auto_launch) = input.auto_launch_at_login {
+        state.auto_launch_at_login = auto_launch;
+    }
     if let Some(density) = input.ui_density {
         state.ui_density = density;
     }
@@ -1005,10 +1010,25 @@ pub fn apply_settings_patch_for_paths(
     Ok(state)
 }
 
+fn apply_auto_launch_registration(app: &AppHandle, enabled: bool) -> Result<(), String> {
+    let manager = app.autolaunch();
+    let result = if enabled {
+        manager.enable()
+    } else {
+        manager.disable()
+    };
+    result.map_err(|e| format!("更新开机自动启动注册失败: {e}"))
+}
+
 #[tauri::command]
 async fn save_settings(app: AppHandle, input: SettingsPatch) -> Result<SwitchState, String> {
     let paths = AppPaths::detect()?;
     let theme_changed = input.theme_pref.is_some();
+    // Apply the OS-level autostart registration first so a failing platform
+    // operation aborts the whole save without persisting a divergent preference.
+    if let Some(desired) = input.auto_launch_at_login {
+        apply_auto_launch_registration(&app, desired)?;
+    }
     let state = apply_settings_patch_for_paths(&paths, input)?;
     if theme_changed {
         if let Some(win) = app.get_webview_window("main") {
@@ -3149,8 +3169,25 @@ pub fn run() {
         .manage(edgeone::EdgeOneOpLock::default())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
         .setup(|app| {
             let paths = AppPaths::detect().map_err(std::io::Error::other)?;
+            {
+                // Reconcile the OS-level autostart registration with the persisted
+                // preference on every GUI startup (default-on for first-time users,
+                // self-healing if the registration drifted or the app was reinstalled).
+                let desired = read_switch_state(&paths).auto_launch_at_login;
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let manager = handle.autolaunch();
+                    if manager.is_enabled().unwrap_or(false) != desired {
+                        let _ = apply_auto_launch_registration(&handle, desired);
+                    }
+                });
+            }
             #[cfg(target_os = "macos")]
             let tray_icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?;
             #[cfg(not(target_os = "macos"))]
@@ -3516,6 +3553,50 @@ mod tests {
         let (src_gh_only, urls_gh_only) = choose_self_update_endpoints(None, Some((2, 0, 3)));
         assert_eq!(src_gh_only, "github");
         assert_eq!(urls_gh_only[0], SELF_UPDATE_GITHUB_ENDPOINT);
+    }
+
+    #[test]
+    fn auto_launch_at_login_defaults_on_and_persists_through_settings_patch() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+
+        // First run: no state file yet -> default-on.
+        assert!(read_switch_state(&paths).auto_launch_at_login);
+
+        // Toggling off persists the preference across reloads.
+        let saved_off = apply_settings_patch_for_paths(
+            &paths,
+            SettingsPatch {
+                auto_launch_at_login: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!saved_off.auto_launch_at_login);
+        assert!(!read_switch_state(&paths).auto_launch_at_login);
+
+        // Toggling back on persists as well.
+        let saved_on = apply_settings_patch_for_paths(
+            &paths,
+            SettingsPatch {
+                auto_launch_at_login: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(saved_on.auto_launch_at_login);
+        assert!(read_switch_state(&paths).auto_launch_at_login);
+
+        // Patches that do not mention autostart never clobber the preference.
+        let untouched = apply_settings_patch_for_paths(
+            &paths,
+            SettingsPatch {
+                telemetry_enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(untouched.auto_launch_at_login);
     }
 
     #[test]
