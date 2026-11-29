@@ -476,6 +476,7 @@ impl DesktopAppAdapter for AntigravityAdapter {
                 sync_macos_apple_languages(paths, AGY_MACOS_BUNDLE_ID, state.prefer_chinese_ui);
                 Ok(())
             }
+            AppMode::Fusion => Err("融合模式仅适用于 Codex".to_string()),
         }
     }
 

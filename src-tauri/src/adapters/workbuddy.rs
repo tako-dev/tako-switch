@@ -434,6 +434,8 @@ impl WorkBuddyAdapter {
                 }
                 WorkBuddyDefaultModelSyncOutcome::Applied
             }
+            // Fusion is Codex-only. Do not write WorkBuddy's model store.
+            AppMode::Fusion => WorkBuddyDefaultModelSyncOutcome::Applied,
         }
     }
 
@@ -1408,6 +1410,7 @@ impl DesktopAppAdapter for WorkBuddyAdapter {
                 let _ = stop_gateway_service_if_unused(paths);
                 Ok(())
             }
+            AppMode::Fusion => Err("融合模式仅适用于 Codex".to_string()),
         }
     }
 

@@ -514,11 +514,14 @@ fn mode_label_for(app_id: AppId, mode: AppMode) -> &'static str {
         return match mode {
             AppMode::Official => "独立",
             AppMode::Tako => "同步",
+            // Fusion is Codex-only; DSH Tako has no fusion posture.
+            AppMode::Fusion => "独立",
         };
     }
     match mode {
         AppMode::Official => "官方",
         AppMode::Tako => "Tako",
+        AppMode::Fusion => "融合",
     }
 }
 
@@ -629,6 +632,7 @@ fn parse_tray_mode_id(id: &str) -> Option<(AppId, AppMode)> {
     let mode = match parts.next()? {
         "official" => AppMode::Official,
         "tako" => AppMode::Tako,
+        "fusion" => AppMode::Fusion,
         _ => return None,
     };
     Some((app_id, mode))
@@ -2477,12 +2481,29 @@ async fn ensure_default_tako_mode_before_launch(
     if !is_official {
         return Ok(false);
     }
+    // Codex three-mode dynamic default (read-only probe): officially logged-in
+    // users (or users whose official login is recoverable from the backup) get
+    // fusion; everyone else gets full Tako. Unknown/keyring postures keep the
+    // legacy Tako default but never overwrite a user-owned login.
+    let codex_target = if app_id == AppId::Codex {
+        match adapters::codex::CodexAdapter::probe_login_state(paths)
+            .recommended_mode
+            .as_str()
+        {
+            "fusion" => AppMode::Fusion,
+            _ => AppMode::Tako,
+        }
+    } else {
+        AppMode::Tako
+    };
     if app_id == AppId::Claude {
         let _ = crate::agy_proxy::refresh_claude_catalog_cache(paths).await;
     } else if app_id == AppId::WorkBuddy {
         let _ = crate::agy_proxy::refresh_workbuddy_catalog_cache(paths).await;
+    } else if app_id == AppId::Codex && codex_target == AppMode::Fusion {
+        let _ = crate::agy_proxy::refresh_codex_fusion_catalog(paths).await;
     }
-    get_adapter(app_id).apply_mode(paths, AppMode::Tako)?;
+    get_adapter(app_id).apply_mode(paths, codex_target)?;
     Ok(true)
 }
 
@@ -2504,10 +2525,16 @@ async fn set_app_mode(
             let _ = crate::agy_proxy::refresh_workbuddy_catalog_cache(&paths).await;
         }
     }
+    if mode == AppMode::Fusion && app_id == AppId::Codex {
+        // Best-effort: a failed refresh leaves the seed catalog in place and
+        // must not block the mode switch itself.
+        let _ = crate::agy_proxy::refresh_codex_fusion_catalog(&paths).await;
+    }
     let adapter = get_adapter(app_id);
     let mode_str = match mode {
         AppMode::Tako => "tako",
         AppMode::Official => "official",
+        AppMode::Fusion => "fusion",
     };
     if let Err(err) = adapter.apply_mode(&paths, mode) {
         telemetry::track_event(
@@ -2701,6 +2728,39 @@ fn cancel_app_install(guard: tauri::State<'_, InstallGuard>, app_id: AppId) {
             flag.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
+}
+
+/// Read-only probe of the Codex login posture (official OAuth / hijacked key /
+/// recoverable backup / keyring uncertainty). Drives the three-mode default
+/// and the recovery UI; never writes any file.
+#[tauri::command]
+fn codex_login_probe() -> Result<adapters::codex::CodexLoginProbe, String> {
+    let paths = AppPaths::detect()?;
+    Ok(adapters::codex::CodexAdapter::probe_login_state(&paths))
+}
+
+/// Rebuild the merged fusion model catalog file (official rows + tako- prefixed
+/// rows). Codex only reads the catalog at process start, so `needs_restart` is
+/// always true after a successful rewrite.
+#[tauri::command]
+async fn codex_refresh_fusion_catalog() -> Result<adapters::codex::CodexCatalogRefresh, String> {
+    let paths = AppPaths::detect()?;
+    let model_count = crate::agy_proxy::refresh_codex_fusion_catalog(&paths).await?;
+    Ok(adapters::codex::CodexCatalogRefresh {
+        model_count,
+        needs_restart: true,
+    })
+}
+
+/// Affected-user recovery: restore the stashed official auth.json and switch to
+/// fusion. Refuses while Codex is running so the client cannot rewrite config
+/// mid-flight, and never overwrites a live user-owned login.
+#[tauri::command]
+fn codex_recover_official_auth(app: AppHandle) -> Result<AppSnapshot, String> {
+    let paths = AppPaths::detect()?;
+    adapters::codex::CodexAdapter::recover_official_auth_into_fusion(&paths)?;
+    refresh_tray(&app, &paths);
+    Ok(snapshot_app(&paths, AppId::Codex))
 }
 
 #[tauri::command]
@@ -3249,6 +3309,7 @@ pub fn run() {
                                 let mode_str = match mode {
                                     AppMode::Tako => "tako",
                                     AppMode::Official => "official",
+                                    AppMode::Fusion => "fusion",
                                 };
                                 telemetry::track_event(
                                     &paths,
@@ -3445,6 +3506,9 @@ pub fn run() {
             restore_antigravity_ui,
             open_macos_app_management_settings,
             run_elevated_ui_patch_worker,
+            codex_login_probe,
+            codex_refresh_fusion_catalog,
+            codex_recover_official_auth,
             set_app_mode,
             restart_app,
             close_app,

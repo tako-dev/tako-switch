@@ -90,6 +90,7 @@ impl AppId {
 pub enum AppMode {
     Official,
     Tako,
+    Fusion,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,7 +1,25 @@
 import { invoke } from "@tauri-apps/api/core";
 
 export type AppId = "dsh-tako" | "codex" | "claude" | "antigravity" | "workbuddy";
-export type AppMode = "official" | "tako";
+export type AppMode = "official" | "tako" | "fusion";
+
+/** Read-only Codex login posture. UI for recovery ships after the designer sketch. */
+export interface CodexLoginProbe {
+  liveKind: string;
+  backupKind: string;
+  officialActive: boolean;
+  recoverable: boolean;
+  uncertainKeyring: boolean;
+  recommendedMode: "fusion" | "tako" | "uncertain";
+  livePath: string;
+  backupPath: string;
+}
+
+/** Fusion catalog rewrite. Codex reads the file only at startup. */
+export interface CodexCatalogRefresh {
+  modelCount: number;
+  needsRestart: boolean;
+}
 export type UiDensity = "compact" | "comfortable";
 export type ThemePref = "system" | "light" | "dark";
 
@@ -887,6 +905,10 @@ export const api = {
   cancelAppInstall: (appId: AppId) =>
     invoke<void>("cancel_app_install", { appId }),
   ensureLocalGateway: () => invoke<boolean>("ensure_local_gateway"),
+  codexLoginProbe: () => invoke<CodexLoginProbe>("codex_login_probe"),
+  codexRefreshFusionCatalog: () =>
+    invoke<CodexCatalogRefresh>("codex_refresh_fusion_catalog"),
+  codexRecoverOfficialAuth: () => invoke<AppSnapshot>("codex_recover_official_auth"),
   checkSelfUpdateSmart: () => invoke<SelfUpdateCheckResult>("check_self_update_smart"),
   installSelfUpdate: () => invoke<void>("install_self_update"),
   runMcpLiveDemo: (input: LiveDemoRequest) =>

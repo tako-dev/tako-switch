@@ -68,6 +68,7 @@ fn mode_str(mode: AppMode) -> &'static str {
     match mode {
         AppMode::Tako => "tako",
         AppMode::Official => "official",
+        AppMode::Fusion => "fusion",
     }
 }
 

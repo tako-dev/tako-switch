@@ -782,6 +782,8 @@ impl DesktopAppAdapter for ClaudeAdapter {
         match mode {
             AppMode::Tako => Self::has_managed_tako_mcp(paths),
             AppMode::Official => has_tako_mcp_server(&Self::mcp_1p_path(paths)),
+            // Fusion is Codex-only. Never treat it as a Claude Tako posture.
+            AppMode::Fusion => false,
         }
     }
 
@@ -992,6 +994,7 @@ impl DesktopAppAdapter for ClaudeAdapter {
                 Self::sync_claude_chinese_locale(paths, state.prefer_chinese_ui)?;
                 Ok(())
             }
+            AppMode::Fusion => Err("融合模式仅适用于 Codex".to_string()),
         }
     }
 

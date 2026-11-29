@@ -79,7 +79,7 @@ interface OverviewPanelProps {
   onOpenChangelog: () => void;
 }
 
-const MODE_OPTIONS: { id: AppMode; label: string }[] = [
+const MODE_OPTIONS: { id: "official" | "tako"; label: string }[] = [
   { id: "official", label: "官方" },
   { id: "tako", label: "Tako" },
 ];
