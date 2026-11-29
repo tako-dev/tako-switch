@@ -115,7 +115,7 @@ python3 -m unittest -v scripts/test_mirror_to_r2.py
 python3 -m unittest -v scripts/test_sync_release_cdn.py
 python3 -m unittest -v scripts/test_extract_release_notes.py
 python3 scripts/extract_release_notes.py --changelog CHANGELOG.md --check-package-json package.json
-python3 -c 'import json; d=json.load(open("manifest/manifest.json")); assert set(d["apps"])=={"dsh-tako","codex","claude","antigravity"}'
+python3 -c 'import json; d=json.load(open("manifest/manifest.json")); assert set(d["apps"])=={"dsh-tako","codex","claude","antigravity","workbuddy"}'
 
 # 4. 超级 MCP 内联剧场与安全门禁校验
 python3 scripts/verify_client_mcp_ui.py --self-test && python3 scripts/verify_client_mcp_ui.py
