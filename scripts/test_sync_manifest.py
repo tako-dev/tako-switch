@@ -1,3 +1,5 @@
+import json
+import re
 import unittest
 from pathlib import Path
 import importlib.util
@@ -131,6 +133,37 @@ sha512: akGKBoAWOxZmddrQyvSHDxmnCtaaLnz7jaBTDg+8g8vG/lytBldvIkHRPxXA+WWsm6Xq2FP+
         self.assertEqual(win["installType"], "exe")
         self.assertEqual(win["silentArgs"], ["/S"])
         self.assertIn("WorkBuddy-win32-x64-user-5.11.3", win["url"])
+
+
+class ManifestKeysetConsistencyTests(unittest.TestCase):
+    """Regression: the manifest apps keyset is asserted in several places
+    (CI workflow, CLAUDE.md/AGENTS.md local gate) and produced by
+    sync-manifest.py. They must never drift apart — a stale copy previously
+    made the documented local gate fail on a valid manifest."""
+
+    REPO_ROOT = Path(__file__).resolve().parent.parent
+
+    def _extract_keyset_literal(self, text: str) -> set:
+        match = re.search(r'set\(d\["apps"\]\)\s*==\s*\{([^}]*)\}', text)
+        if not match:
+            match = re.search(r'set\(data\["apps"\]\.keys\(\)\)\s*==\s*\{([^}]*)\}', text)
+        self.assertIsNotNone(match, "keyset assertion literal not found")
+        return set(re.findall(r'"([a-z0-9-]+)"', match.group(1)))
+
+    def test_manifest_keyset_consistent_across_gates(self) -> None:
+        manifest = json.loads((self.REPO_ROOT / "manifest" / "manifest.json").read_text(encoding="utf-8"))
+        actual = set(manifest["apps"].keys())
+
+        ci = (self.REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertEqual(self._extract_keyset_literal(ci), actual, "ci.yml keyset assertion drifted")
+
+        for doc in ("CLAUDE.md", "AGENTS.md"):
+            text = (self.REPO_ROOT / doc).read_text(encoding="utf-8")
+            self.assertEqual(self._extract_keyset_literal(text), actual, f"{doc} keyset gate drifted")
+
+        sync_src = (self.REPO_ROOT / "scripts" / "sync-manifest.py").read_text(encoding="utf-8")
+        for key in actual:
+            self.assertIn(f'"{key}": {{', sync_src, f"sync-manifest.py does not produce '{key}'")
 
 
 if __name__ == "__main__":

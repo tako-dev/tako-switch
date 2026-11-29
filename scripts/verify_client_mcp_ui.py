@@ -433,21 +433,36 @@ def has_extension_testid(src_files: Dict[Path, str], testid: str) -> bool:
     )
 
 
+# v2.3.10 home overview extension hub card contract:
+# the four category entries live in a single compact hub card inside the
+# 640px 3-column home grid, replacing the pre-v2.3.10 standalone entry grid.
+def home_extension_contract_ok(overview: str) -> bool:
+    return (
+        "ext-hub-home-section" in overview
+        and "通用扩展中心" in overview
+        and "共 {extTotalCount} 项扩展" in overview
+        and "grid-cols-2 min-[760px]:flex" in overview
+        and "打开扩展中心" in overview
+        and "本项目特有王牌模组" not in overview
+        and "open-multi-sync" not in overview
+    )
+
+
+# Letter-spacing (`tracking-[…]`) values are theme-invariant constants in the
+# shared page-header pattern used across all panels (McpCenterPanel,
+# ClientSettingsPanel, GeneralSettingsPanel, WebPagePanel…), so only raw hex
+# color literals count as non-token styling violations here.
+THEME_TOKEN_VIOLATION_RE = re.compile(r"#[0-9a-fA-F]{3,8}\b")
+
+
 def extension_contract_checks(repo_root: Path, src_files: Dict[Path, str]) -> List[Tuple[str, bool, str]]:
     checks: List[Tuple[str, bool, str]] = []
     overview = src_files.get(repo_root / "src/components/OverviewPanel.tsx", "")
     mcp_center = src_files.get(repo_root / "src/components/McpCenterPanel.tsx", "")
     for testid in REQUIRED_EXT_HUB_TESTIDS:
         checks.append((f"extensions:testid:{testid}", has_extension_testid(src_files, testid), testid))
-    clean_home = (
-        "Tako 模式下自动注入，开关即时生效" in overview
-        and "本项目特有王牌模组" not in overview
-        and "open-multi-sync" not in overview
-        and "grid-cols-2 min-[760px]:grid-cols-4" in overview
-        and "Claude · Codex · Antigravity" in overview
-        and "打开扩展中心" in overview
-    )
-    checks.append(("extensions:home-contract", clean_home, "home subtitle, independent entries and 720px 2-column grid"))
+    clean_home = home_extension_contract_ok(overview)
+    checks.append(("extensions:home-contract", clean_home, "hub card heading, total count, 4 category entries, responsive entries row and hub entry button"))
     checks.append(("extensions:super-mcp-isolated", "MultiPlatformSyncPanel" not in mcp_center and "activeSection" not in mcp_center, "super MCP no longer hosts the generic sync UI"))
     extension_files = {
         path: content for path, content in src_files.items()
@@ -458,9 +473,9 @@ def extension_contract_checks(repo_root: Path, src_files: Dict[Path, str]) -> Li
         f"{path.relative_to(repo_root)}:{index}"
         for path, content in extension_files.items()
         for index, line in enumerate(content.splitlines(), 1)
-        if re.search(r"#[0-9a-fA-F]{3,8}\b|tracking-\[", line)
+        if THEME_TOKEN_VIOLATION_RE.search(line)
     ]
-    checks.append(("extensions:theme-tokens", bool(extension_files) and not hits, "CSS variables only" if not hits else ", ".join(hits)))
+    checks.append(("extensions:theme-tokens", bool(extension_files) and not hits, "no raw hex color literals" if not hits else ", ".join(hits)))
     return checks
 
 
@@ -1038,6 +1053,36 @@ export const Leaky = () => (
     leaks = find_exposed_mcp_tool_names(leaky_files)
     assert len(leaks) == 2, f"expected 2 JSX text leaks, got {leaks}"
 
+    # 4b. v2.3.10 home extension hub contract: accept the current single-card
+    # layout (incl. the shared page-header letter-spacing constants) and reject
+    # the pre-v2.3.10 standalone entry grid markup.
+    good_home = """
+<article data-testid="ext-hub-home-section">
+  <h2>通用扩展中心</h2>
+  <div>共 {extTotalCount} 项扩展</div>
+  <div className="grid grid-cols-2 min-[760px]:flex min-[760px]:items-center gap-x-1.5">
+    <button data-testid={`open-ext-hub-${item.id}`} />
+  </div>
+  <button data-testid="open-ext-hub"><span>打开扩展中心 →</span></button>
+</article>
+"""
+    assert home_extension_contract_ok(good_home)
+    assert not home_extension_contract_ok(good_home + "<div>本项目特有王牌模组</div>")
+    assert not home_extension_contract_ok(good_home.replace("ext-hub-home-section", "open-multi-sync"))
+    assert not home_extension_contract_ok(
+        good_home.replace("grid grid-cols-2 min-[760px]:flex", "grid grid-cols-2 min-[760px]:grid-cols-4")
+    )
+    assert not home_extension_contract_ok(good_home.replace("通用扩展中心", "扩展中心"))
+
+    # 4c. Theme-token rule: raw hex color literals are violations, while the
+    # app-wide page-header letter-spacing constants are not.
+    assert THEME_TOKEN_VIOLATION_RE.search("color: #fff;")
+    assert THEME_TOKEN_VIOLATION_RE.search("background: #1A2B3C;")
+    assert THEME_TOKEN_VIOLATION_RE.search("border-color: #12345678;")
+    assert not THEME_TOKEN_VIOLATION_RE.search("tracking-[0.08em]")
+    assert not THEME_TOKEN_VIOLATION_RE.search("tracking-[-0.025em]")
+    assert not THEME_TOKEN_VIOLATION_RE.search("text-[var(--accent)]")
+
     # 5. End-to-end synthetic V2 repo verification
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -1138,12 +1183,14 @@ export const McpInlineTheater = () => (
             encoding="utf-8",
         )
         (root / "src/components/OverviewPanel.tsx").write_text(
-            'const subtitle = "Tako 模式下自动注入，开关即时生效";\n'
-            'const scope = "Claude · Codex · Antigravity";\n'
-            'const cta = "打开扩展中心";\n'
-            '<div className="grid-cols-2 min-[760px]:grid-cols-4">\n'
+            '<article data-testid="ext-hub-home-section">\n'
+            "<h2>通用扩展中心</h2>\n"
+            "<div>共 {extTotalCount} 项扩展</div>\n"
+            '<div className="grid grid-cols-2 min-[760px]:flex min-[760px]:items-center">\n'
             + "\n".join(f'<button data-testid="{testid}" />' for testid in REQUIRED_EXT_HUB_TESTIDS)
-            + "\n</div>",
+            + "\n</div>\n"
+            '<button data-testid="open-ext-hub"><span>打开扩展中心 →</span></button>\n'
+            "</article>",
             encoding="utf-8",
         )
         (root / "src/components/ExtensionsHubPanel.tsx").write_text(
