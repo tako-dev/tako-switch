@@ -83,7 +83,15 @@ Tako Switch 的所有配置均保存在用户主目录的独立子目录下，�
 
 1. **行内一键诊断**：点击客户端行内的 **「诊断」** 按钮，可自动检查客户端安装路径、配置文件写入状态、MCP 注入与本地网关监听。
 2. **检查本地网关健康度**：在终端或浏览器访问 `http://127.0.0.1:18419/__tako_proxy_health`，确认网关进程正常响应。
-3. **提交反馈**：前往 [GitHub Issues](https://github.com/tako-dev/tako-switch/issues) 时请附上系统版本、Tako Switch 版本号、目标客户端与复现步骤。**请勿在 Issue 中粘贴任何真实的 `cr_` API Key、`auth.json` 内容或个人凭据**。
+3. **卸载后自启注册项清理**：开启过「开机自动启动」后卸载应用，旧版本可能在系统中残留登录自启注册项（Windows 新版安装包已内置卸载钩子自动清理，macOS / Linux 及历史版本需手工删除）：
+   - **Windows**：用 `regedit` 删除注册表值 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 与 `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run` 下的 `Tako Switch` 值，或在管理员 PowerShell 执行：
+     ```powershell
+     Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "Tako Switch" -ErrorAction SilentlyContinue
+     Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" -Name "Tako Switch" -ErrorAction SilentlyContinue
+     ```
+   - **macOS**：删除 `~/Library/LaunchAgents/Tako Switch.plist`（可先执行 `launchctl unload ~/Library/LaunchAgents/"Tako Switch.plist"` 或直接重新登录生效）。
+   - **Linux**：删除 `~/.config/autostart/Tako Switch.desktop`。
+4. **提交反馈**：前往 [GitHub Issues](https://github.com/tako-dev/tako-switch/issues) 时请附上系统版本、Tako Switch 版本号、目标客户端与复现步骤。**请勿在 Issue 中粘贴任何真实的 `cr_` API Key、`auth.json` 内容或个人凭据**。
 
 ---
 
