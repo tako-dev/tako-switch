@@ -1,9 +1,7 @@
 use crate::adapters::{get_adapter, AppId, AppMode};
-#[cfg(not(target_os = "windows"))]
-use crate::config::write_atomic;
 use crate::config::{
-    apply_proxy_policy, effective_agy_api_key, read_main_api_key, read_switch_state, AppPaths,
-    ClientModelFilter, ModelFilterMode,
+    apply_proxy_policy, effective_agy_api_key, read_main_api_key, read_switch_state, write_atomic,
+    AppPaths, ClientModelFilter, ModelFilterMode,
 };
 use bytes::Bytes;
 use futures_util::StreamExt;

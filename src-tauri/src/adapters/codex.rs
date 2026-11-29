@@ -136,9 +136,7 @@ impl CodexAdapter {
             // Files cannot prove the login state; keep the legacy Tako-first
             // default but let the UI surface the caveat instead of guessing.
             "uncertain".to_string()
-        } else if official_active || recoverable {
-            "fusion".to_string()
-        } else if live_kind == "other_api_key" {
+        } else if official_active || recoverable || live_kind == "other_api_key" {
             "fusion".to_string()
         } else {
             "tako".to_string()
