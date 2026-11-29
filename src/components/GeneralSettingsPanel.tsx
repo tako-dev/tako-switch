@@ -902,6 +902,29 @@ export function GeneralSettingsPanel({
           </div>
           <div className="divide-y divide-[var(--border)] tako-panel-body flex-1">
             <div className="tako-setting-row flex items-center justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                  开机自动启动
+                </div>
+                <div className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug">
+                  登录系统后自动运行 Tako Switch，保持网关与托盘常驻（默认开启）。
+                </div>
+              </div>
+              <ToggleSwitch
+                checked={dashboard?.state.autoLaunchAtLogin ?? true}
+                disabled={savingSettings || !dashboard}
+                ariaLabel="开机自动启动"
+                data-testid="settings-auto-launch-at-login-toggle"
+                onChange={(next) =>
+                  void onSavePatch(
+                    { autoLaunchAtLogin: next },
+                    next ? "已开启开机自动启动" : "已关闭开机自动启动",
+                  )
+                }
+              />
+            </div>
+
+            <div className="tako-setting-row flex items-center justify-between gap-3">
               <div className="min-w-0 flex-1 text-[12.5px] font-medium text-[var(--text-primary)]">
                 界面主题
               </div>

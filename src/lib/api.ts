@@ -280,6 +280,7 @@ export interface SwitchState {
   showTrayBalance?: boolean;
   bypassSystemProxy?: boolean;
   telemetryEnabled?: boolean;
+  autoLaunchAtLogin?: boolean;
   uiDensity?: UiDensity;
   themePref?: ThemePref;
   mcp: McpToolsConfig;
@@ -525,6 +526,7 @@ export interface SettingsPatch {
   showTrayBalance?: boolean;
   bypassSystemProxy?: boolean;
   telemetryEnabled?: boolean;
+  autoLaunchAtLogin?: boolean;
   uiDensity?: UiDensity;
   themePref?: ThemePref;
   mcp?: McpToolsConfig;

@@ -562,6 +562,11 @@ pub struct SwitchState {
     pub bypass_system_proxy: bool,
     #[serde(default = "default_true")]
     pub telemetry_enabled: bool,
+    /// Launch Tako Switch automatically when the user logs in.
+    /// Default-on per product spec (Issue #17); reconciled against the OS-level
+    /// registration at every GUI startup and on every settings toggle.
+    #[serde(default = "default_true")]
+    pub auto_launch_at_login: bool,
     #[serde(default)]
     pub ui_density: UiDensity,
     #[serde(default)]
@@ -604,6 +609,7 @@ impl SwitchState {
             show_tray_balance: true,
             bypass_system_proxy: true,
             telemetry_enabled: true,
+            auto_launch_at_login: true,
             ui_density: UiDensity::Compact,
             theme_pref: ThemePref::System,
             mcp: McpToolsConfig::with_default_dir(paths),
@@ -1509,6 +1515,9 @@ mod tests {
 
         let loaded = read_switch_state(&paths);
         assert!(loaded.bypass_system_proxy);
+        // Auto launch at login must default to true even for legacy state files
+        // written before the field existed (Issue #17: default-on).
+        assert!(loaded.auto_launch_at_login);
         assert_eq!(
             loaded.model_filters.claude.mode,
             ModelFilterMode::Recommended
