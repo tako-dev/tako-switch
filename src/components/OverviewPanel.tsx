@@ -129,6 +129,27 @@ function briefClientSummary(
   return parts.join(" · ");
 }
 
+function modeOptionTooltip(appId: AppId, mode: AppMode): string {
+  if (appId === "codex") {
+    return mode === "fusion"
+      ? "保留 OpenAI 官方账号与原版模型，同时在列表里挂载 [Tako] 模型，按所选模型自动分流计费。"
+      : "免官方账号，所有模型统一走 Tako 通道。会临时收起官方登录（不删除），切回融合自动还原。";
+  }
+  if (appId === "dsh-tako") {
+    return mode === "tako"
+      ? "自动同步当前 Tako 账号凭证与网关配置到客户端。"
+      : "保持独立账号登录，不自动同步 Tako Switch 凭证。";
+  }
+  if (appId === "workbuddy") {
+    return mode === "tako"
+      ? "接入 Tako 网关，自动配置全部 Tako 模型并默认选中主力模型。"
+      : "还原为客户端官方原版配置，使用你自己的官方账号与额度。";
+  }
+  return mode === "tako"
+    ? "免官方登录直连 Tako 网关，自动配置全部 Tako 模型与超级 MCP。"
+    : "还原为客户端官方原版配置，使用你自己的官方账号与额度。";
+}
+
 export function OverviewPanel({
   dashboard,
   loading,
@@ -431,7 +452,7 @@ export function OverviewPanel({
               return (
                 <div
                   key={app.id}
-                  className={`tako-card-surface border bg-[var(--bg-card)] shadow-[var(--shadow-card)] transition-colors overflow-hidden ${
+                  className={`relative hover:z-20 focus-within:z-20 tako-card-surface border bg-[var(--bg-card)] shadow-[var(--shadow-card)] transition-colors ${
                     app.running
                       ? "border-[var(--success-border)]"
                       : "border-[var(--border)] hover:border-[var(--border-strong)]"
@@ -499,13 +520,15 @@ export function OverviewPanel({
                               ? "同步"
                               : "独立"
                             : option.label;
+                        const tooltip = modeOptionTooltip(app.id, option.id);
                         return (
                           <button
                             key={option.id}
                             type="button"
                             disabled={isBusy}
                             onClick={() => onSetMode(app, option.id)}
-                            className={`h-[var(--density-ctrl-sm-h)] rounded-[7px] text-[12px] transition cursor-pointer disabled:opacity-60 ${
+                            aria-label={`${label}：${tooltip}`}
+                            className={`relative group h-[var(--density-ctrl-sm-h)] rounded-[7px] text-[12px] transition cursor-pointer disabled:opacity-60 ${
                               active
                                 ? "bg-[var(--bg-card)] font-semibold shadow-[var(--shadow-segment)]"
                                 : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -521,7 +544,14 @@ export function OverviewPanel({
                                 : undefined
                             }
                           >
-                            {label}
+                            <span>{label}</span>
+                            <span
+                              role="tooltip"
+                              data-testid={`overview-mode-tooltip-${app.id}-${option.id}`}
+                              className="pointer-events-none absolute top-full left-1/2 -translate-x-1/2 z-30 mt-2 w-[min(230px,56vw)] whitespace-normal text-left rounded-[9px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-modal)] px-3 py-2 text-[11.5px] font-normal leading-relaxed text-[var(--text-secondary)] opacity-0 invisible transition duration-150 group-hover:opacity-100 group-hover:visible group-focus-visible:opacity-100 group-focus-visible:visible"
+                            >
+                              {tooltip}
+                            </span>
                           </button>
                         );
                       })}
