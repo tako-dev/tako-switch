@@ -137,12 +137,16 @@ class LabRunner:
             ["git", "-C", str(self.cfg.repo_root), "pull", "--ff-only"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=60,
         )
         sha_proc = subprocess.run(
             ["git", "-C", str(self.cfg.repo_root), "rev-parse", "--short", "HEAD"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
         )
         return {

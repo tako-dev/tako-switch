@@ -314,9 +314,17 @@ class LabStore:
     # --- HQ Event Outbox ---
 
     def find_recent_sent_event(self, dedupe_key: str, cooldown_sec: int) -> dict[str, Any] | None:
-        if not dedupe_key or cooldown_sec <= 0:
+        # cooldown_sec < 0 means permanent dedupe: any previously sent event with the
+        # same key suppresses re-emission (used for upstream-candidate tickets, which
+        # must be created at most once per app+version regardless of how long the
+        # acceptance takes).
+        if not dedupe_key or cooldown_sec == 0:
             return None
-        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=cooldown_sec)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        cutoff = (
+            ""
+            if cooldown_sec < 0
+            else (datetime.now(timezone.utc) - timedelta(seconds=cooldown_sec)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        )
         with self._lock, self._connect() as conn:
             row = conn.execute(
                 """
