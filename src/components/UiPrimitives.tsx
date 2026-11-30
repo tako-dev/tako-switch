@@ -36,7 +36,7 @@ export const APP_FULL_NAMES: Record<AppId, string> = {
 
 export const APP_SUBTITLES: Record<AppId, string> = {
   claude: "模型、运行模式与界面简体中文，仅影响 Claude Desktop。",
-  codex: "模型目录、官方登录保留与运行模式，仅影响 Codex。",
+  codex: "模型目录与使用方式，仅影响 Codex。官方登录由融合模式保留。",
   antigravity: "32 个自定义模型槽位、专用 Key 与界面简体中文，仅影响 Antigravity。",
   workbuddy: "国内 COS 源一键安装、Tako 自定义模型网关与 MCP 注入，仅影响 WorkBuddy。",
   "dsh-tako": "密钥同步与独立登录，仅影响 DSH Tako 原生客户端。",
@@ -121,6 +121,11 @@ export function sidebarShortStatus(app?: AppSnapshot): {
       ? { text: "同步", tone: "ok" }
       : { text: "独立", tone: "neutral" };
   }
+  if (app.id === "codex") {
+    if (app.mode === "fusion") return { text: "融合", tone: "accent" };
+    if (app.mode === "tako") return { text: "全托管", tone: "accent" };
+    return { text: "官方", tone: "neutral" };
+  }
   return app.mode === "tako"
     ? { text: "Tako", tone: "accent" }
     : { text: "官方", tone: "neutral" };
@@ -129,6 +134,11 @@ export function sidebarShortStatus(app?: AppSnapshot): {
 export function clientModeLabel(app: AppSnapshot): string {
   if (app.id === "dsh-tako") {
     return app.mode === "tako" ? "密钥已同步" : "独立登录";
+  }
+  if (app.id === "codex") {
+    if (app.mode === "fusion") return "融合";
+    if (app.mode === "tako") return "Tako 全托管";
+    return "官方";
   }
   return app.mode === "tako" ? "Tako 已接管" : "官方原版";
 }

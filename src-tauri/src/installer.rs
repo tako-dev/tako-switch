@@ -615,6 +615,12 @@ fn resolve_post_install_target_mode(
         }
     };
     if has_credentials {
+        if app_id == AppId::Codex {
+            let probe = crate::adapters::codex::CodexAdapter::probe_login_state(paths);
+            if probe.recommended_mode == "fusion" {
+                return AppMode::Fusion;
+            }
+        }
         AppMode::Tako
     } else {
         AppMode::Official
@@ -1438,6 +1444,18 @@ mod tests {
             resolve_post_install_target_mode(&paths, AppId::Codex, AppMode::Official, false),
             AppMode::Tako
         );
+        // Official ChatGPT login present -> fresh install defaults to Fusion
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        fs::write(
+            paths.codex_dir.join("auth.json"),
+            r#"{"auth_mode":"chatgpt","tokens":{"access_token":"kept"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_post_install_target_mode(&paths, AppId::Codex, AppMode::Official, false),
+            AppMode::Fusion
+        );
+        fs::remove_file(paths.codex_dir.join("auth.json")).unwrap();
         assert_eq!(
             resolve_post_install_target_mode(&paths, AppId::Claude, AppMode::Official, false),
             AppMode::Tako

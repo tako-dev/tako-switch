@@ -1,9 +1,12 @@
 import { useEffect, useState } from "react";
 import {
+  AlertTriangle,
   CheckCircle2,
   ChevronDown,
+  Copy,
   Download,
   ExternalLink,
+  Info,
   Loader2,
   Power,
   RefreshCw,
@@ -17,6 +20,7 @@ import {
   type AppSnapshot,
   type AppUpdateStatus,
   type ClientModelOption,
+  type CodexLoginProbe,
   type DashboardPayload,
   type InstallProgressEvent,
   type SettingsPatch,
@@ -28,7 +32,6 @@ import {
   APP_SUBTITLES,
   SegmentedControl,
   StatusPill,
-  ToggleSwitch,
   clientModeLabel,
   formatBytes,
   formatModelFilterLabel,
@@ -47,6 +50,11 @@ interface ClientSettingsPanelProps {
   needsRestart: boolean;
   savingInlineSetting: boolean;
   onSetMode: (app: AppSnapshot, mode: AppMode) => void;
+  onRecoverCodexAuth?: () => void;
+  codexAuth?: CodexLoginProbe | null;
+  codexAuthLoading?: boolean;
+  codexSwitchError?: string | null;
+  onDismissCodexSwitchError?: () => void;
   onLaunchApp: (appId: AppId) => void;
   onRestartApp: (appId: AppId) => void;
   onCloseApp: (appId: AppId) => void;
@@ -138,6 +146,11 @@ export function ClientSettingsPanel({
   needsRestart,
   savingInlineSetting,
   onSetMode,
+  onRecoverCodexAuth,
+  codexAuth,
+  codexAuthLoading = false,
+  codexSwitchError,
+  onDismissCodexSwitchError,
   onLaunchApp,
   onRestartApp,
   onCloseApp,
@@ -150,6 +163,10 @@ export function ClientSettingsPanel({
   onSaveInlineSettings,
 }: ClientSettingsPanelProps) {
   const [diagOpen, setDiagOpen] = useState(false);
+  const [recoverDismissed, setRecoverDismissed] = useState(false);
+  const [recoverOpen, setRecoverOpen] = useState(false);
+  const [officialOpen, setOfficialOpen] = useState(false);
+  const [emptyHintDismissed, setEmptyHintDismissed] = useState(false);
   const [claudeAdvancedOpen, setClaudeAdvancedOpen] = useState(false);
   const [agyKeyDraft, setAgyKeyDraft] = useState(dashboard.state.agyApiKey ?? "");
   const [claudeSubtitleDraft, setClaudeSubtitleDraft] = useState(
@@ -161,6 +178,10 @@ export function ClientSettingsPanel({
   useEffect(() => {
     setDiagOpen(false);
     setClaudeAdvancedOpen(false);
+    setRecoverDismissed(false);
+    setRecoverOpen(false);
+    setOfficialOpen(false);
+    setEmptyHintDismissed(false);
   }, [app.id]);
 
   useEffect(() => {
@@ -197,11 +218,19 @@ export function ClientSettingsPanel({
   }, [dashboard.state.gatewayDisplaySubtitle]);
 
   const isDsh = app.id === "dsh-tako";
+  const isCodex = app.id === "codex";
   const pendingAutoTako =
+    Boolean(dashboard.account.loggedIn) &&
+    app.mode === "official" &&
+    !isCodex &&
+    !(dashboard.state.explicitOfficialApps ?? []).includes(app.id);
+  const codexPendingFusion =
+    isCodex &&
     Boolean(dashboard.account.loggedIn) &&
     app.mode === "official" &&
     !(dashboard.state.explicitOfficialApps ?? []).includes(app.id);
   const displayMode: AppMode = pendingAutoTako ? "tako" : app.mode;
+  const codexDisplayMode: AppMode = codexPendingFusion ? "fusion" : app.mode;
   const modelFilter =
     app.id === "claude"
       ? dashboard.state.modelFilters?.claude
@@ -212,6 +241,19 @@ export function ClientSettingsPanel({
           : app.id === "workbuddy"
             ? dashboard.state.modelFilters?.workbuddy
             : undefined;
+
+  const codexOfficial =
+    Boolean(codexAuth) &&
+    (codexAuth?.officialActive ?? codexAuth?.uncertainKeyring ?? false);
+  const codexRecoverable = Boolean(codexAuth?.recoverable) && !recoverDismissed;
+  const codexNoBackup =
+    Boolean(codexAuth) &&
+    !codexAuthLoading &&
+    !codexOfficial &&
+    !codexAuth?.recoverable &&
+    !emptyHintDismissed;
+  const codexTakoCount = modelFilter?.enabledIds.length ?? 0;
+  const codexCatalogEmpty = isCodex && codexDisplayMode === "fusion" && codexTakoCount === 0;
 
   const modeOptions: { id: "official" | "tako"; label: string }[] = isDsh
     ? [
@@ -234,7 +276,11 @@ export function ClientSettingsPanel({
     : app.id === "claude"
       ? "Tako 接管时免 Claude 官方登录，官方对话与个人数据保持隔离。"
       : app.id === "codex"
-        ? "Tako 接管时自动配置本地网关；可按需保留官方 ChatGPT 登录。"
+        ? codexDisplayMode === "fusion"
+          ? "官方账号保留，官方模型和 tako- 模型在同一个列表里同时可用。"
+          : codexDisplayMode === "tako"
+            ? "开箱即用，不需要官方账号。会临时收起官方登录，切回融合时自动还原。"
+            : "已切回官方。只用 ChatGPT 账号，Codex 里不再出现 tako- 模型。"
         : app.id === "antigravity"
           ? "模型按你的选择过滤后映射到 32 个自定义槽位，自动同步本地网关。"
           : app.id === "workbuddy"
@@ -319,6 +365,110 @@ export function ClientSettingsPanel({
         </div>
       </div>
 
+      {isCodex && codexAuthLoading && (
+        <CodexNotice
+          tone="info"
+          title="正在只读检查 Codex 登录状态"
+          body="不写任何文件。检查完成前不能切换使用方式。"
+        />
+      )}
+      {isCodex && codexSwitchError && (
+        <CodexNotice
+          tone="danger"
+          title={`切换没有完成，仍是「${clientModeLabel(app)}」`}
+          body={codexSwitchError}
+          actions={
+            <>
+              <button
+                type="button"
+                onClick={() => void navigator.clipboard.writeText(codexSwitchError)}
+                className="h-7 px-2.5 rounded-[7px] text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <Copy className="h-3 w-3 inline mr-1" />
+                复制诊断信息
+              </button>
+              <button
+                type="button"
+                onClick={onDismissCodexSwitchError}
+                className="h-7 px-2.5 rounded-[7px] border border-[var(--border)] bg-[var(--bg-card)] text-[12px] font-medium cursor-pointer"
+              >
+                知道了
+              </button>
+            </>
+          }
+        />
+      )}
+      {isCodex && needsRestart && !codexSwitchError && (
+        <CodexNotice
+          tone="warn"
+          title={`已切到${clientModeLabel(app)}，重开 Codex 后生效`}
+          body="Codex 只在启动时读取模型列表。请彻底退出再打开：桌面版按 ⌘Q（Windows 在托盘图标右键「退出」），只关窗口不算。"
+          actions={
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => (app.running ? onRestartApp(app.id) : onLaunchApp(app.id))}
+              className="h-7 px-2.5 rounded-[7px] bg-[var(--text-primary)] text-white text-[12px] font-semibold cursor-pointer disabled:opacity-50"
+            >
+              {app.running ? "退出并重开 Codex" : "打开 Codex"}
+            </button>
+          }
+        />
+      )}
+      {isCodex && codexRecoverable && (
+        <CodexNotice
+          tone="info"
+          title="你的官方 ChatGPT 账号可以找回"
+          body="旧版 Tako Switch 曾把 Codex 登录换成 Tako。原来的官方登录还完整保存在备份里，找回后官方账号和官方历史会重新出现，Tako 模型照常可用。"
+          actions={
+            <>
+              <button
+                type="button"
+                onClick={() => setRecoverDismissed(true)}
+                className="h-7 px-2.5 rounded-[7px] text-[12px] font-medium text-[var(--text-secondary)] cursor-pointer"
+              >
+                暂不
+              </button>
+              <button
+                type="button"
+                onClick={() => setRecoverOpen(true)}
+                className="h-7 px-2.5 rounded-[7px] bg-[var(--accent)] text-white text-[12px] font-semibold cursor-pointer"
+              >
+                找回官方账号
+              </button>
+            </>
+          }
+        />
+      )}
+      {isCodex && codexNoBackup && (
+        <CodexNotice
+          tone="warn"
+          title="备份里没有可用的官方登录"
+          body="旧版接管 Codex 时官方登录已不在本机，所以这次没法自动找回。可以在高级诊断里切回官方后，在 Codex 里重新登录。官方历史会话文件都还在。"
+          actions={
+            <>
+              <button
+                type="button"
+                onClick={() => setEmptyHintDismissed(true)}
+                className="h-7 px-2.5 rounded-[7px] text-[12px] font-medium text-[var(--text-secondary)] cursor-pointer"
+              >
+                知道了
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDiagOpen(true);
+                  setOfficialOpen(true);
+                }}
+                className="h-7 px-2.5 rounded-[7px] border border-[var(--border)] bg-[var(--bg-card)] text-[12px] font-medium cursor-pointer"
+              >
+                如何切回官方
+              </button>
+            </>
+          }
+        />
+      )}
+
       {/* 3-Card Status Strip */}
       <div className="grid grid-cols-3 tako-list-stack">
         <div className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] tako-panel-head">
@@ -344,7 +494,7 @@ export function ClientSettingsPanel({
           <div className="text-[11px] text-[var(--text-muted)]">运行模式</div>
           <div
             className={`mt-1.5 text-[14px] font-semibold truncate ${
-              app.mode === "tako" ? "text-[var(--success)]" : "text-[var(--text-primary)]"
+              app.mode === "official" ? "text-[var(--text-primary)]" : "text-[var(--success)]"
             }`}
           >
             {clientModeLabel(app)}
@@ -517,24 +667,34 @@ export function ClientSettingsPanel({
 
         <div className="divide-y divide-[var(--border)] tako-panel-body">
           {/* Mode Row */}
-          <div className="tako-setting-row flex flex-wrap items-center justify-between gap-4">
-            <div className="min-w-0 flex-1">
-              <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                运行模式
-              </div>
-              <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5 leading-snug">
-                {modeHelp}
-              </p>
-            </div>
-            <SegmentedControl
-              options={modeOptions}
-              value={displayMode === "fusion" ? "fusion-pending-ui" : displayMode}
-              disabled={isBusy}
-              onChange={(next) => {
-                if (next === "official" || next === "tako") onSetMode(app, next);
-              }}
+          {isCodex ? (
+            <CodexModeCards
+              mode={codexDisplayMode}
+              busy={isBusy}
+              loading={codexAuthLoading}
+              official={codexOfficial}
+              onSelect={(next) => onSetMode(app, next)}
             />
-          </div>
+          ) : (
+            <div className="tako-setting-row flex flex-wrap items-center justify-between gap-4">
+              <div className="min-w-0 flex-1">
+                <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                  运行模式
+                </div>
+                <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5 leading-snug">
+                  {modeHelp}
+                </p>
+              </div>
+              <SegmentedControl
+                options={modeOptions}
+                value={displayMode === "fusion" ? "fusion-pending-ui" : displayMode}
+                disabled={isBusy}
+                onChange={(next) => {
+                  if (next === "official" || next === "tako") onSetMode(app, next);
+                }}
+              />
+            </div>
+          )}
 
           {/* Model Selection Row (non-DSH clients) */}
           {!isDsh && (
@@ -544,7 +704,13 @@ export function ClientSettingsPanel({
                   可用模型列表
                 </div>
                 <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5 leading-snug">
-                  {app.mode === "tako"
+                  {isCodex
+                    ? codexDisplayMode === "tako"
+                      ? "Codex 里只显示 Tako 模型。选 tako- 模型走 Tako 余额。"
+                      : codexCatalogEmpty
+                        ? "还没有选中任何 Tako 模型，Codex 里只会看到官方模型。"
+                        : "官方模型和 tako- 模型会出现在同一个选择器。选官方模型走 ChatGPT 账号，选 tako- 模型走 Tako 余额。"
+                    : app.mode === "tako"
                     ? app.id === "antigravity"
                       ? "从全量目录精简勾选，确保主力模型优先占满 32 个槽位。"
                       : app.id === "workbuddy"
@@ -635,45 +801,21 @@ export function ClientSettingsPanel({
             );
           })()}
 
-          {/* Codex-only: Preserve Official ChatGPT Login + Chinese Reply Status */}
-          {app.id === "codex" && (
-            <>
-              <div className="tako-setting-row flex items-center justify-between gap-4">
-                <div className="min-w-0 flex-1">
-                  <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                    保留官方 ChatGPT 登录
-                  </div>
-                  <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5 leading-snug">
-                    开启后切至 Tako 模式不覆盖官方登录态，适合需使用远程操控与官方插件的用户。
-                  </p>
+          {/* Codex-only: Chinese Reply Status */}
+          {isCodex && (
+            <div className="tako-setting-row flex items-center justify-between gap-4">
+              <div className="min-w-0 flex-1">
+                <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                  简体中文回复规则
                 </div>
-                <ToggleSwitch
-                  checked={Boolean(dashboard.state.codexPreserveOfficialAuth)}
-                  disabled={savingInlineSetting}
-                  ariaLabel="保留官方 ChatGPT 登录"
-                  onChange={(next) =>
-                    void onSaveInlineSettings(
-                      { codexPreserveOfficialAuth: next },
-                      next ? "已开启保留 Codex 官方登录" : "已关闭保留 Codex 官方登录",
-                    )
-                  }
-                />
+                <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5 leading-snug">
+                  通过配置文件写入默认简体中文回复偏好，不修改 Codex 应用本体。
+                </p>
               </div>
-
-              <div className="tako-setting-row flex items-center justify-between gap-4">
-                <div className="min-w-0 flex-1">
-                  <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                    简体中文回复规则
-                  </div>
-                  <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5 leading-snug">
-                    通过配置文件写入默认简体中文回复偏好，不修改 Codex 应用本体。
-                  </p>
-                </div>
-                <StatusPill tone={app.chineseConfigured ? "ok" : "neutral"}>
-                  {app.chineseConfigured ? "已配置" : "未配置"}
-                </StatusPill>
-              </div>
-            </>
+              <StatusPill tone={app.chineseConfigured ? "ok" : "neutral"}>
+                {app.chineseConfigured ? "已配置" : "未配置"}
+              </StatusPill>
+            </div>
           )}
 
           {/* Antigravity-only: Dedicated Agy Key & 32-slot note */}
@@ -930,6 +1072,15 @@ export function ClientSettingsPanel({
 
             {diagOpen && (
               <div className="rounded-[10px] bg-[var(--bg-subtle)]/75 border border-[var(--border)] px-3.5 py-2.5 text-[11.5px] flex flex-col gap-1.5 selectable">
+                {isCodex && (
+                  <button
+                    type="button"
+                    onClick={() => setOfficialOpen(true)}
+                    className="self-start h-7 px-2.5 rounded-[7px] border border-[var(--border)] bg-[var(--bg-card)] text-[12px] font-medium text-[var(--text-primary)] cursor-pointer"
+                  >
+                    切回官方（无损回退）…
+                  </button>
+                )}
                 {app.diagnostic.issues.length > 0 && (
                   <ul className="space-y-1 text-[var(--warning)]">
                     {app.diagnostic.issues.map((issue, idx) => (
@@ -953,6 +1104,221 @@ export function ClientSettingsPanel({
           </div>
         </div>
       </section>
+
+      {isCodex && recoverOpen && (
+        <CodexConfirm
+          title="找回官方 ChatGPT 账号"
+          body="会把备份里的官方登录写回 Codex，然后进入融合模式。当前文件会先另存一份。"
+          steps={[
+            "先退出 Codex。Codex 开着会改写配置。",
+            "写回 ~/.codex/auth.json，不覆盖一份已经是官方登录的文件。",
+            "切到融合：官方历史重新出现，Tako 模型同时可用。",
+          ]}
+          confirmLabel={app.running ? "退出 Codex 并找回" : "找回并进入融合"}
+          busy={isBusy}
+          onCancel={() => setRecoverOpen(false)}
+          onConfirm={() => {
+            setRecoverOpen(false);
+            onRecoverCodexAuth?.();
+          }}
+        />
+      )}
+      {isCodex && officialOpen && (
+        <CodexConfirm
+          title="切回官方 Codex？"
+          body="会把 Codex 的供应商恢复到 Tako 接管前，只用你的 ChatGPT 账号，Codex 里不再出现 tako- 模型。现在的官方登录如果有效，不会被备份覆盖。"
+          steps={["需要先退出 Codex。", "随时可以再切回融合或 Tako 全托管。"]}
+          confirmLabel={app.running ? "退出 Codex 并切回官方" : "切回官方"}
+          busy={isBusy}
+          onCancel={() => setOfficialOpen(false)}
+          onConfirm={() => {
+            setOfficialOpen(false);
+            onSetMode(app, "official");
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function CodexModeCards({
+  mode,
+  busy,
+  loading,
+  official,
+  onSelect,
+}: {
+  mode: AppMode;
+  busy: boolean;
+  loading: boolean;
+  official: boolean;
+  onSelect: (mode: "fusion" | "tako") => void;
+}) {
+  const cards: {
+    id: "fusion" | "tako";
+    title: string;
+    body: string;
+    hint: string;
+    recommended: boolean;
+  }[] = [
+    {
+      id: "fusion",
+      title: "融合",
+      body: "官方账号保留，官方模型和 Tako 模型（tako- 开头）在 Codex 的同一个模型列表里同时可用。",
+      hint: official
+        ? "官方 5 小时额度用完时，可以切到 Tako 全托管继续用。"
+        : "登录官方后，官方模型会自动出现在同一个列表里。",
+      recommended: official,
+    },
+    {
+      id: "tako",
+      title: "Tako 全托管",
+      body: "开箱即用，不需要官方账号，模型全部走 Tako。",
+      hint: "会临时收起官方登录（不删除）；切回融合时自动还原。",
+      recommended: !official,
+    },
+  ];
+  return (
+    <div className="tako-setting-row flex flex-col gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="text-[13px] font-medium text-[var(--text-primary)]">使用方式</div>
+        <span className="text-[11.5px] text-[var(--text-muted)]">
+          {loading
+            ? "正在检查登录…"
+            : official
+              ? "检测到官方 ChatGPT 登录"
+              : "未检测到官方登录"}
+        </span>
+      </div>
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+        {cards.map((card) => {
+          const active = mode === card.id;
+          return (
+            <button
+              key={card.id}
+              type="button"
+              disabled={busy || loading}
+              onClick={() => onSelect(card.id)}
+              className={`text-left rounded-[10px] border px-3.5 py-3 transition cursor-pointer disabled:cursor-not-allowed ${
+                loading ? "opacity-45" : "disabled:opacity-60"
+              } ${
+                active
+                  ? "border-[var(--accent)] bg-[var(--accent-soft)]/45"
+                  : "border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)]"
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                <span
+                  className={`h-3.5 w-3.5 rounded-full border ${
+                    active
+                      ? "border-[var(--accent)] bg-[var(--accent)] shadow-[inset_0_0_0_3px_var(--bg-card)]"
+                      : "border-[var(--border-strong)]"
+                  }`}
+                />
+                <span className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+                  {card.title}
+                </span>
+                {card.recommended && <StatusPill tone="accent">推荐</StatusPill>}
+              </div>
+              <p className="text-[12px] text-[var(--text-secondary)] mt-2 leading-snug">{card.body}</p>
+              <p className="text-[11.5px] text-[var(--text-muted)] mt-2 pt-2 border-t border-dashed border-[var(--border)]">
+                {card.hint}
+              </p>
+            </button>
+          );
+        })}
+      </div>
+      <p className="text-[11.5px] text-[var(--text-muted)]">
+        切换前需退出 Codex。只改 config.toml 的供应商指向本地网关 127.0.0.1:18419，不改会话记录。
+      </p>
+    </div>
+  );
+}
+
+function CodexNotice({
+  tone,
+  title,
+  body,
+  actions,
+}: {
+  tone: "info" | "warn" | "danger";
+  title: string;
+  body: string;
+  actions?: React.ReactNode;
+}) {
+  const toneClass =
+    tone === "danger"
+      ? "border-[var(--danger)]/30 bg-[var(--danger-soft)]"
+      : tone === "warn"
+        ? "border-[var(--warning-border)] bg-[var(--warning-soft)]"
+        : "border-[var(--accent-border)] bg-[var(--accent-soft)]";
+  const Icon = tone === "info" ? Info : AlertTriangle;
+  const iconClass =
+    tone === "danger"
+      ? "text-[var(--danger)]"
+      : tone === "warn"
+        ? "text-[var(--warning)]"
+        : "text-[var(--accent)]";
+  return (
+    <div className={`rounded-[12px] border px-3.5 py-3 flex flex-wrap items-start gap-3 ${toneClass}`}>
+      <Icon className={`h-4 w-4 mt-0.5 shrink-0 ${iconClass}`} />
+      <div className="min-w-0 flex-1">
+        <div className="text-[13px] font-semibold text-[var(--text-primary)]">{title}</div>
+        <p className="text-[12px] text-[var(--text-secondary)] mt-0.5 leading-snug">{body}</p>
+      </div>
+      {actions && <div className="flex items-center gap-1.5 shrink-0">{actions}</div>}
+    </div>
+  );
+}
+
+function CodexConfirm({
+  title,
+  body,
+  steps,
+  confirmLabel,
+  busy,
+  onCancel,
+  onConfirm,
+}: {
+  title: string;
+  body: string;
+  steps: string[];
+  confirmLabel: string;
+  busy: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  return (
+    <div className="fixed inset-0 z-50 modal-backdrop flex items-center justify-center p-4" onClick={onCancel}>
+      <div
+        className="w-full max-w-[440px] rounded-[14px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-modal)] p-5"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <h3 className="text-[16px] font-semibold text-[var(--text-primary)]">{title}</h3>
+        <p className="text-[12.5px] text-[var(--text-secondary)] mt-2 leading-relaxed">{body}</p>
+        <ol className="mt-3 space-y-1.5 text-[12.5px] text-[var(--text-secondary)] list-decimal pl-4">
+          {steps.map((step) => (
+            <li key={step}>{step}</li>
+          ))}
+        </ol>
+        <div className="mt-4 flex justify-end gap-2">
+          <button
+            type="button"
+            onClick={onCancel}
+            className="h-8 px-3 rounded-[8px] text-[12.5px] font-medium text-[var(--text-secondary)] cursor-pointer"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onConfirm}
+            className="h-8 px-3 rounded-[8px] bg-[var(--text-primary)] text-white text-[12.5px] font-semibold cursor-pointer disabled:opacity-50"
+          >
+            {confirmLabel}
+          </button>
+        </div>
+      </div>
     </div>
   );
 }

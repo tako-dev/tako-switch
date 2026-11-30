@@ -291,7 +291,6 @@ export interface SwitchState {
   manifestUrl: string;
   fallbackManifestUrl: string;
   autoCheckUpdates: boolean;
-  codexPreserveOfficialAuth?: boolean;
   gatewayDisplayName?: string;
   gatewayDisplaySubtitle?: string;
   preferChineseUi?: boolean;
@@ -537,7 +536,6 @@ export interface SettingsPatch {
   manifestUrl?: string;
   fallbackManifestUrl?: string;
   autoCheckUpdates?: boolean;
-  codexPreserveOfficialAuth?: boolean;
   gatewayDisplayName?: string;
   gatewayDisplaySubtitle?: string;
   preferChineseUi?: boolean;

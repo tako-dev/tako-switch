@@ -11,6 +11,7 @@ import {
   type AppMode,
   type AppSnapshot,
   type AppUpdateStatus,
+  type CodexLoginProbe,
   type DashboardPayload,
   type EdgeOneSiteRecord,
   type EdgeOneStatus,
@@ -74,6 +75,135 @@ interface SelfUpdateProgress {
 const SELF_UPDATE_INTERVAL_MS = 30 * 60 * 1000;
 const FOCUS_RECHECK_THRESHOLD_MS = 10 * 60 * 1000;
 
+function isBrowserPreview(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    !("__TAURI_INTERNALS__" in window) &&
+    new URLSearchParams(window.location.search).has("preview")
+  );
+}
+
+function browserPreviewAuth(params: URLSearchParams): CodexLoginProbe {
+  const state = params.get("state") ?? "fusion";
+  const base = {
+    livePath: "~/.codex/auth.json",
+    backupPath: "~/.codex/auth.json.tako-switch.bak",
+  };
+  if (state === "recover") {
+    return {
+      ...base,
+      liveKind: "tako_key_only",
+      backupKind: "oauth_chatgpt",
+      officialActive: false,
+      recoverable: true,
+      uncertainKeyring: false,
+      recommendedMode: "fusion",
+    };
+  }
+  if (state === "tako" || state === "recover-none" || state === "empty-login") {
+    return {
+      ...base,
+      liveKind: "none",
+      backupKind: "missing_or_empty",
+      officialActive: false,
+      recoverable: false,
+      uncertainKeyring: false,
+      recommendedMode: "tako",
+    };
+  }
+  return {
+    ...base,
+    liveKind: "oauth_chatgpt",
+    backupKind: "missing_or_empty",
+    officialActive: true,
+    recoverable: false,
+    uncertainKeyring: false,
+    recommendedMode: "fusion",
+  };
+}
+
+function browserPreviewDashboard(): DashboardPayload {
+  const app = (
+    id: AppId,
+    name: string,
+    mode: AppMode,
+  ): AppSnapshot => ({
+    id,
+    name,
+    mode,
+    mcpEnabled: mode !== "official",
+    hasBackup: true,
+    running: false,
+    install: {
+      installed: true,
+      version: id === "codex" ? "0.141.0" : "1.0.0",
+      installPath: id === "codex" ? "~/.codex" : null,
+      installKind: "app_bundle",
+    },
+    diagnostic: { ok: true, issues: [], notes: ["浏览器预览，未读取本机配置"] },
+    chineseConfigured: true,
+    uiPatch: {
+      status: "not_applicable",
+      patchVersion: null,
+      hasValidBackup: false,
+      targetAsarPath: null,
+      note: null,
+    },
+  });
+  return {
+    account: {
+      loggedIn: true,
+      baseUrl: "https://example.invalid",
+      maskedKey: "cr_***",
+      userName: "shiroha",
+      planName: "Pro",
+      walletRemain: null,
+      walletUsed: null,
+      walletRemainUsd: 128.4,
+      walletUsedUsd: null,
+      quota: null,
+      error: null,
+    },
+    state: {
+      baseUrl: "https://example.invalid",
+      manifestUrl: "",
+      fallbackManifestUrl: "",
+      autoCheckUpdates: false,
+      preferChineseUi: true,
+      mcp: {
+        image: true,
+        video: true,
+        audio: true,
+        search: true,
+        consult: true,
+        outputDir: "",
+        consultModel: "",
+      },
+      modelFilters: {
+        claude: { mode: "recommended", enabledIds: [] },
+        codex: {
+          mode: "custom",
+          enabledIds: ["tako-claude-opus-5-5", "tako-gpt-5.5", "tako-deepseek-v4-pro"],
+        },
+        antigravity: { mode: "recommended", enabledIds: [] },
+      },
+      explicitOfficialApps: [],
+    },
+    apps: [
+      app("claude", "Claude Desktop", "tako"),
+      app("codex", "Codex", "fusion"),
+      app("antigravity", "Antigravity", "tako"),
+      app("workbuddy", "WorkBuddy", "official"),
+      app("dsh-tako", "DSH Tako", "tako"),
+    ],
+    cachedManifest: null,
+    localGatewayHealthy: true,
+    localGatewayUrl: "http://127.0.0.1:18419",
+    appVersion: "preview",
+    os: "macos",
+  };
+}
+
 function loadInitialTheme(): ThemePref {
   try {
     const saved = localStorage.getItem("tako-switch-theme");
@@ -102,6 +232,9 @@ export default function App() {
     Partial<Record<AppId, InstallProgressEvent>>
   >({});
   const [needsRestart, setNeedsRestart] = useState<Partial<Record<AppId, boolean>>>({});
+  const [codexAuth, setCodexAuth] = useState<CodexLoginProbe | null>(null);
+  const [codexAuthLoading, setCodexAuthLoading] = useState(false);
+  const [codexSwitchError, setCodexSwitchError] = useState<string | null>(null);
   const [modelModalApp, setModelModalApp] = useState<AppId | null>(null);
 
   const [loading, setLoading] = useState(true);
@@ -347,7 +480,24 @@ export default function App() {
     };
   }, [refreshEdgeOneSites, refreshEdgeOneStatus]);
 
+  const refreshCodexAuth = useCallback(async () => {
+    setCodexAuthLoading(true);
+    try {
+      setCodexAuth(await api.codexLoginProbe());
+    } catch {
+      setCodexAuth(null);
+    } finally {
+      setCodexAuthLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
+    if (activeRoute !== "codex" || isBrowserPreview()) return;
+    void refreshCodexAuth();
+  }, [activeRoute, refreshCodexAuth]);
+
+  useEffect(() => {
+    if (isBrowserPreview()) return;
     let cancelled = false;
     void api.getExtensionsSummary().then((summary) => {
       if (!cancelled) setExtensionsSummary(summary);
@@ -417,6 +567,34 @@ export default function App() {
       setErrorMsg(null);
       return data;
     } catch (err) {
+      if (isBrowserPreview()) {
+        const params = new URLSearchParams(window.location.search);
+        const preview = browserPreviewDashboard();
+        const state = params.get("state") ?? "fusion";
+        preview.apps = preview.apps.map((item) => {
+          if (item.id !== "codex") return item;
+          if (state === "tako" || state === "recover" || state === "recover-none") {
+            return { ...item, mode: "tako", running: state === "recover" };
+          }
+          if (state === "official") return { ...item, mode: "official" };
+          return { ...item, mode: "fusion" };
+        });
+        if (params.get("models") === "0" && preview.state.modelFilters?.codex) {
+          preview.state.modelFilters.codex.enabledIds = [];
+        }
+        setDashboard(preview);
+        setCodexAuth(browserPreviewAuth(params));
+        setCodexAuthLoading(params.get("loading") === "1");
+        setNeedsRestart((prev) => ({ ...prev, codex: params.get("restart") === "1" }));
+        if (params.get("error") === "1") {
+          setCodexSwitchError(
+            "写入 ~/.codex/config.toml 失败（EACCES）。已全部回滚，没有写一半；官方登录和历史都没动。",
+          );
+        }
+        setActiveRoute("codex");
+        setErrorMsg(null);
+        return preview;
+      }
       setErrorMsg(String(err));
       return null;
     } finally {
@@ -914,6 +1092,7 @@ export default function App() {
     if ((app.mode === mode && !pendingAutoTako) || busyApp === app.id) return;
     setBusyApp(app.id);
     setErrorMsg(null);
+    if (app.id === "codex") setCodexSwitchError(null);
     try {
       const updated = await api.setAppMode(app.id, mode, false);
       const gwOk =
@@ -946,7 +1125,35 @@ export default function App() {
         showTransientNote(`${APP_DISPLAY_NAMES[app.id]} 模式已切换`);
       }
     } catch (err) {
-      setErrorMsg(String(err));
+      const message = String(err);
+      if (app.id === "codex") {
+        setCodexSwitchError(message);
+      } else {
+        setErrorMsg(message);
+      }
+    } finally {
+      setBusyApp(null);
+    }
+  };
+
+  const handleRecoverCodexAuth = async () => {
+    setBusyApp("codex");
+    setCodexSwitchError(null);
+    try {
+      const updated = await api.codexRecoverOfficialAuth();
+      setDashboard((prev) =>
+        prev
+          ? {
+              ...prev,
+              apps: prev.apps.map((item) => (item.id === "codex" ? updated : item)),
+            }
+          : prev,
+      );
+      setNeedsRestart((prev) => ({ ...prev, codex: true }));
+      await refreshCodexAuth();
+      showTransientNote("已找回官方账号，并切到融合模式");
+    } catch (err) {
+      setCodexSwitchError(String(err));
     } finally {
       setBusyApp(null);
     }
@@ -1760,6 +1967,11 @@ export default function App() {
             needsRestart={Boolean(needsRestart[selectedClientApp.id])}
             savingInlineSetting={savingSettings}
             onSetMode={(app, mode) => void handleSetMode(app, mode)}
+            onRecoverCodexAuth={() => void handleRecoverCodexAuth()}
+            codexAuth={selectedClientApp.id === "codex" ? codexAuth : null}
+            codexAuthLoading={selectedClientApp.id === "codex" && codexAuthLoading}
+            codexSwitchError={selectedClientApp.id === "codex" ? codexSwitchError : null}
+            onDismissCodexSwitchError={() => setCodexSwitchError(null)}
             onLaunchApp={(id) => void handleLaunchApp(id)}
             onRestartApp={(id) => void handleRestartApp(id)}
             onCloseApp={(id) => void handleCloseApp(id)}
