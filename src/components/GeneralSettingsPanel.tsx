@@ -1000,6 +1000,32 @@ export function GeneralSettingsPanel({
             <div className="tako-setting-row flex items-center justify-between gap-3">
               <div className="min-w-0 flex-1">
                 <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                  反重力进展反馈
+                  <span className="ml-1.5 text-[10.5px] font-normal text-[var(--text-muted)]">
+                    Antigravity progress updates
+                  </span>
+                </div>
+                <div className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug">
+                  默认开启。简体中文回复，动手前先说明计划；仅在新发现、换方向、卡住或连续 4–5
+                  步时简短同步，不覆盖你已有的规则。
+                </div>
+              </div>
+              <ToggleSwitch
+                checked={dashboard?.state.agyFeedbackPreset ?? true}
+                disabled={savingSettings || !dashboard}
+                ariaLabel="反重力进展反馈 Antigravity progress updates"
+                onChange={(next) =>
+                  void onSavePatch(
+                    { agyFeedbackPreset: next },
+                    next ? "已开启反重力进展反馈预设" : "已关闭反重力进展反馈预设",
+                  )
+                }
+              />
+            </div>
+
+            <div className="tako-setting-row flex items-center justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
                   匿名使用诊断与故障上报
                 </div>
                 <div className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug">

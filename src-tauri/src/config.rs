@@ -556,6 +556,10 @@ pub struct SwitchState {
     pub gateway_display_subtitle: String,
     #[serde(default = "default_true")]
     pub prefer_chinese_ui: bool,
+    /// Antigravity progress-feedback preset (`~/.gemini/GEMINI.md` managed block).
+    /// Default-on: the client otherwise works through a task without reporting back.
+    #[serde(default = "default_true")]
+    pub agy_feedback_preset: bool,
     #[serde(default = "default_true")]
     pub show_tray_balance: bool,
     #[serde(default = "default_true")]
@@ -606,6 +610,7 @@ impl SwitchState {
             gateway_display_name: DEFAULT_GATEWAY_DISPLAY_NAME.to_string(),
             gateway_display_subtitle: DEFAULT_GATEWAY_DISPLAY_SUBTITLE.to_string(),
             prefer_chinese_ui: true,
+            agy_feedback_preset: true,
             show_tray_balance: true,
             bypass_system_proxy: true,
             telemetry_enabled: true,

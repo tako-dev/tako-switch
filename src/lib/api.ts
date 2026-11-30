@@ -294,6 +294,7 @@ export interface SwitchState {
   gatewayDisplayName?: string;
   gatewayDisplaySubtitle?: string;
   preferChineseUi?: boolean;
+  agyFeedbackPreset?: boolean;
   showTrayBalance?: boolean;
   bypassSystemProxy?: boolean;
   telemetryEnabled?: boolean;
@@ -539,6 +540,7 @@ export interface SettingsPatch {
   gatewayDisplayName?: string;
   gatewayDisplaySubtitle?: string;
   preferChineseUi?: boolean;
+  agyFeedbackPreset?: boolean;
   showTrayBalance?: boolean;
   bypassSystemProxy?: boolean;
   telemetryEnabled?: boolean;
