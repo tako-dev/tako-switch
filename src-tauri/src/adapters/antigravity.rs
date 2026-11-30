@@ -1,7 +1,8 @@
 use crate::adapters::{
-    has_edgeone_mcp_server, has_tako_mcp_server, merge_tako_mcp_server,
-    read_json_object_or_empty, remove_legacy_edgeone_mcp_server, sync_managed_chinese_markdown,
-    AppId, AppMode, DesktopAppAdapter, DiagnosticResult, InstallInfo,
+    has_edgeone_mcp_server, has_managed_marker_block, has_tako_mcp_server, merge_tako_mcp_server,
+    read_json_object_or_empty, remove_legacy_edgeone_mcp_server, sync_managed_agy_feedback_markdown,
+    sync_managed_chinese_markdown, TAKO_AGY_FEEDBACK_BLOCK_END, TAKO_AGY_FEEDBACK_BLOCK_START, AppId,
+    AppMode, DesktopAppAdapter, DiagnosticResult, InstallInfo,
 };
 use crate::agy_proxy::{
     ensure_gateway_service, is_proxy_healthy, stop_gateway_service_if_unused, LOCAL_GATEWAY_PORT,
@@ -40,6 +41,16 @@ const STALE_AGY_ENV_KEYS: &[&str] = &[
 const AGY_CHINESE_AGENTS_BODY: &str = "\
 - 默认使用简体中文回复用户，思考摘要、任务清单、实现计划与验收说明等产物默认使用简体中文（除非用户明确指定其他语言）。\n\
 - 代码标识符、文件路径、命令行命令与配置键名保持原样，不擅自翻译专有名词。";
+
+/// Progress-feedback preset shared with `tako-dev/cli` (same marker block).
+/// Kept free of other-product names: naming them in a rule file trips Google's
+/// false 429 filter on the Antigravity upstream.
+const AGY_FEEDBACK_PRESET_BODY: &str = "\
+- 默认使用简体中文回复。\n\
+- 动手前先用一两句话说明接下来要做什么。\n\
+- 不要逐步汇报。仅在有新发现、需要换方向、卡住或报错，或连续执行了 4 到 5 步时，用一两句话同步当前进展。";
+
+const AGY_FEEDBACK_BACKUP_NAME: &str = "GEMINI.md";
 
 pub struct AntigravityAdapter;
 
@@ -96,6 +107,33 @@ impl AntigravityAdapter {
 
     pub fn gemini_agents_md_path(paths: &AppPaths) -> PathBuf {
         paths.home.join(".gemini").join("AGENTS.md")
+    }
+
+    /// Global rule file Antigravity loads for every workspace
+    /// (`~/.gemini/GEMINI.md`, confirmed in the agy binary's rule discovery).
+    /// Distinct from `AGENTS.md`, which the prompts hub treats as the user's
+    /// own prompt document.
+    pub fn gemini_md_path(paths: &AppPaths) -> PathBuf {
+        paths.home.join(".gemini").join("GEMINI.md")
+    }
+
+    pub fn is_feedback_preset_configured(paths: &AppPaths) -> bool {
+        has_managed_marker_block(
+            &Self::gemini_md_path(paths),
+            TAKO_AGY_FEEDBACK_BLOCK_START,
+            TAKO_AGY_FEEDBACK_BLOCK_END,
+        )
+    }
+
+    pub fn sync_feedback_preset(paths: &AppPaths, enable: bool) -> Result<(), String> {
+        sync_managed_agy_feedback_markdown(
+            paths,
+            "antigravity",
+            AGY_FEEDBACK_BACKUP_NAME,
+            &Self::gemini_md_path(paths),
+            enable,
+            AGY_FEEDBACK_PRESET_BODY,
+        )
     }
 
     pub fn is_chinese_configured(paths: &AppPaths) -> bool {
@@ -449,6 +487,7 @@ impl DesktopAppAdapter for AntigravityAdapter {
                     false,
                     "",
                 )?;
+                Self::sync_feedback_preset(paths, false)?;
                 #[cfg(target_os = "macos")]
                 sync_macos_apple_languages(paths, AGY_MACOS_BUNDLE_ID, false);
                 stop_gateway_service_if_unused(paths)
@@ -472,6 +511,7 @@ impl DesktopAppAdapter for AntigravityAdapter {
                     state.prefer_chinese_ui,
                     AGY_CHINESE_AGENTS_BODY,
                 )?;
+                Self::sync_feedback_preset(paths, state.agy_feedback_preset)?;
                 #[cfg(target_os = "macos")]
                 sync_macos_apple_languages(paths, AGY_MACOS_BUNDLE_ID, state.prefer_chinese_ui);
                 Ok(())
@@ -548,9 +588,24 @@ impl DesktopAppAdapter for AntigravityAdapter {
             if read_switch_state(paths).prefer_chinese_ui || Self::is_chinese_configured(paths) {
                 notes.push("中文增强: 已启用 (~/.gemini/AGENTS.md 简体中文规则)".to_string());
             }
+            if read_switch_state(paths).agy_feedback_preset || Self::is_feedback_preset_configured(paths)
+            {
+                notes.push(
+                    "进展反馈预设: 已启用 (~/.gemini/GEMINI.md 简体中文回复与关键节点同步)"
+                        .to_string(),
+                );
+            }
             notes.push("提示: 新建 Antigravity 网关环境变量需完整退出并重启应用后生效".to_string());
-        } else if Self::is_chinese_configured(paths) {
-            notes.push("中文增强: 已启用 (~/.gemini/AGENTS.md 简体中文规则)".to_string());
+        } else {
+            if Self::is_chinese_configured(paths) {
+                notes.push("中文增强: 已启用 (~/.gemini/AGENTS.md 简体中文规则)".to_string());
+            }
+            if Self::is_feedback_preset_configured(paths) {
+                notes.push(
+                    "进展反馈预设: 已启用 (~/.gemini/GEMINI.md 简体中文回复与关键节点同步)"
+                        .to_string(),
+                );
+            }
         }
         let ui_patch = super::antigravity_i18n::inspect_antigravity_ui_patch(paths);
         match ui_patch.status {
@@ -1141,6 +1196,114 @@ mod tests {
 
         adapter.apply_mode(&paths, AppMode::Official).unwrap();
         assert!(!agents_path.exists());
+    }
+
+    #[test]
+    fn antigravity_feedback_preset_is_idempotent_and_preserves_user_rules() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_main_key"), Some("1"), Some("oauth")).unwrap();
+        let adapter = AntigravityAdapter;
+        let gemini_path = AntigravityAdapter::gemini_md_path(&paths);
+        let user_rules = "# My Rules\n- Keep answers short.\n";
+        fs::create_dir_all(gemini_path.parent().unwrap()).unwrap();
+        fs::write(&gemini_path, user_rules).unwrap();
+
+        // First Tako apply appends exactly one preset block after the user's rules.
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        let first = fs::read_to_string(&gemini_path).unwrap();
+        assert!(first.starts_with(user_rules));
+        assert!(first.contains(TAKO_AGY_FEEDBACK_BLOCK_START));
+        assert!(first.contains(TAKO_AGY_FEEDBACK_BLOCK_END));
+        assert!(first.contains("默认使用简体中文回复"));
+        assert!(first.contains("动手前先用一两句话说明接下来要做什么"));
+        assert!(first.contains("连续执行了 4 到 5 步"));
+        assert_eq!(first.matches(TAKO_AGY_FEEDBACK_BLOCK_START).count(), 1);
+        assert!(adapter
+            .diagnose(&paths)
+            .notes
+            .iter()
+            .any(|n| n.contains("进展反馈预设: 已启用")));
+
+        // Re-applying rewrites the same block in place.
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        assert_eq!(fs::read_to_string(&gemini_path).unwrap(), first);
+
+        // A block an older run left in the middle is updated where it stands.
+        let legacy = format!(
+            "# Top\n\n{TAKO_AGY_FEEDBACK_BLOCK_START}\nold preset\n{TAKO_AGY_FEEDBACK_BLOCK_END}\n\n# Bottom\n"
+        );
+        fs::write(&gemini_path, &legacy).unwrap();
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        let updated = fs::read_to_string(&gemini_path).unwrap();
+        assert!(updated.starts_with("# Top\n\n"));
+        assert!(updated.contains("# Bottom\n"));
+        assert!(!updated.contains("old preset"));
+        assert_eq!(updated.matches(TAKO_AGY_FEEDBACK_BLOCK_START).count(), 1);
+        assert_eq!(updated.matches("# Top").count(), 1);
+        assert_eq!(updated.matches("# Bottom").count(), 1);
+
+        // Turning the preset off removes only the marker block.
+        let mut state = read_switch_state(&paths);
+        state.agy_feedback_preset = false;
+        save_switch_state(&paths, &state).unwrap();
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        assert_eq!(fs::read_to_string(&gemini_path).unwrap(), "# Top\n\n# Bottom\n");
+        assert!(!adapter
+            .diagnose(&paths)
+            .notes
+            .iter()
+            .any(|n| n.contains("进展反馈预设: 已启用")));
+
+        // Turning it back on, then leaving Tako mode, restores the user's file.
+        state.agy_feedback_preset = true;
+        save_switch_state(&paths, &state).unwrap();
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        assert!(fs::read_to_string(&gemini_path)
+            .unwrap()
+            .contains(TAKO_AGY_FEEDBACK_BLOCK_START));
+        adapter.apply_mode(&paths, AppMode::Official).unwrap();
+        assert_eq!(fs::read_to_string(&gemini_path).unwrap(), "# Top\n\n# Bottom\n");
+    }
+
+    #[test]
+    fn antigravity_feedback_preset_defaults_on_and_removes_file_it_created() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_main_key"), Some("1"), Some("oauth")).unwrap();
+        let adapter = AntigravityAdapter;
+        let gemini_path = AntigravityAdapter::gemini_md_path(&paths);
+        assert!(!gemini_path.exists());
+        assert!(read_switch_state(&paths).agy_feedback_preset);
+
+        // A state.json written before this setting existed still defaults to on.
+        fs::write(
+            paths.state_path(),
+            r#"{"baseUrl":"https://example.invalid","manifestUrl":"https://example.invalid/m.json","fallbackManifestUrl":"https://example.invalid/f.json"}"#,
+        )
+        .unwrap();
+        assert!(read_switch_state(&paths).agy_feedback_preset);
+
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        let created = fs::read_to_string(&gemini_path).unwrap();
+        assert!(created.starts_with(TAKO_AGY_FEEDBACK_BLOCK_START));
+        assert!(created.trim_end().ends_with(TAKO_AGY_FEEDBACK_BLOCK_END));
+
+        let mut state = read_switch_state(&paths);
+        state.agy_feedback_preset = false;
+        save_switch_state(&paths, &state).unwrap();
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        assert!(
+            !gemini_path.exists(),
+            "a GEMINI.md that only held the preset must be removed when the preset is off"
+        );
+
+        state.agy_feedback_preset = true;
+        save_switch_state(&paths, &state).unwrap();
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        assert!(gemini_path.exists());
+        adapter.apply_mode(&paths, AppMode::Official).unwrap();
+        assert!(!gemini_path.exists());
     }
 
     #[test]

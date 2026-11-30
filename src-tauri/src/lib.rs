@@ -142,6 +142,7 @@ pub struct SettingsPatch {
     pub gateway_display_name: Option<String>,
     pub gateway_display_subtitle: Option<String>,
     pub prefer_chinese_ui: Option<bool>,
+    pub agy_feedback_preset: Option<bool>,
     pub show_tray_balance: Option<bool>,
     pub bypass_system_proxy: Option<bool>,
     pub telemetry_enabled: Option<bool>,
@@ -846,6 +847,7 @@ pub fn apply_settings_patch_for_paths(
     let prev_name = state.normalized_gateway_name();
     let prev_subtitle = state.normalized_gateway_subtitle();
     let prev_zh = state.prefer_chinese_ui;
+    let prev_agy_feedback = state.agy_feedback_preset;
     let prev_mcp_flags = (
         state.mcp.image,
         state.mcp.video,
@@ -902,6 +904,9 @@ pub fn apply_settings_patch_for_paths(
     }
     if let Some(prefer_zh) = input.prefer_chinese_ui {
         state.prefer_chinese_ui = prefer_zh;
+    }
+    if let Some(agy_feedback) = input.agy_feedback_preset {
+        state.agy_feedback_preset = agy_feedback;
     }
     if let Some(show_tray) = input.show_tray_balance {
         state.show_tray_balance = show_tray;
@@ -990,6 +995,7 @@ pub fn apply_settings_patch_for_paths(
         || prev_name != state.normalized_gateway_name()
         || prev_subtitle != state.normalized_gateway_subtitle()
         || prev_zh != state.prefer_chinese_ui
+        || prev_agy_feedback != state.agy_feedback_preset
         || edgeone_mcp_changed;
     let codex_auth_mode_changed = prev_codex_preserve != state.codex_preserve_official_auth;
     let workbuddy_default_changed = prev_workbuddy_default_model != state.workbuddy_default_model;
