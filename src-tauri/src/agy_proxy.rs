@@ -5217,21 +5217,87 @@ pub fn map_codex_official_path(path_and_query: &str) -> String {
     format!("{mapped}{query}")
 }
 
+/// Display prefix stamped on the `display_name` of Tako-provided fusion rows
+/// so users can tell Tako-routed entries apart from official ones in the
+/// Codex model picker (routing never looks at the display name, only the
+/// `tako-` slug prefix).
+pub const TAKO_DISPLAY_PREFIX: &str = "[Tako] ";
+
+fn strip_tako_display_prefix(name: &str) -> &str {
+    name.strip_prefix(TAKO_DISPLAY_PREFIX).unwrap_or(name)
+}
+
+fn ensure_tako_display_prefix(obj: &mut Map<String, Value>) {
+    let existing = obj
+        .get("display_name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let base = strip_tako_display_prefix(&existing);
+    let prefixed = if base.is_empty() {
+        TAKO_DISPLAY_PREFIX.trim_end().to_string()
+    } else {
+        format!("{TAKO_DISPLAY_PREFIX}{base}")
+    };
+    obj.insert("display_name".to_string(), Value::String(prefixed));
+}
+
+/// Rows served by `build_codex_models_catalog` always carry our synthesized
+/// one-line instructions template, which never appears in genuine official
+/// rows. Any unprefixed cache row matching it is a ghost of a model the
+/// client cached while running in full-Tako mode (where `/codex/models` is
+/// served unprefixed); in fusion such a slug would be mis-routed to the
+/// official upstream and fail, so it must not enter the official section.
+fn is_tako_template_row(row: &Value) -> bool {
+    row.get("base_instructions").and_then(Value::as_str) == Some(DEFAULT_CODEX_BASE_INSTRUCTIONS)
+}
+
 /// Merge the official catalog rows (from Codex's own `models_cache.json`,
 /// captured while logged in officially) with the Tako catalog rows produced
 /// by `build_codex_models_catalog`. Official rows come first; Tako rows are
-/// re-slugged with the `tako-` prefix. Every row is pinned to the classic
-/// v1 sub-agent protocol so cross-provider tasks never hit the encrypted
-/// v2 path. `tako_rows` may be `None` (Tako upstream unreachable): official
-/// rows still ship so the picker is never empty.
+/// re-slugged with the `tako-` prefix and their `display_name` is stamped
+/// with `[Tako] `. Every row is pinned to the classic v1 sub-agent protocol
+/// so cross-provider tasks never hit the encrypted v2 path.
+///
+/// Dedup invariants: `models_cache.json` is written by the Codex client and
+/// — in fusion mode — caches a copy of our own merged catalog, so feeding it
+/// back wholesale duplicates every `tako-` row on the next refresh. Cache
+/// rows already carrying the `tako-` prefix are therefore treated as our own
+/// artifacts: they never enter the official section, and are only used as a
+/// fallback when no fresh upstream merge is supplied. Unprefixed rows
+/// bearing our template fingerprint (cached during full-Tako mode) are
+/// dropped entirely: in fusion they would route to the official upstream
+/// and fail. The merged output never contains two rows with the same slug,
+/// no matter how often it is regenerated. `tako_rows` may be `None` (Tako
+/// upstream unreachable): official rows still ship so the picker is never
+/// empty.
 pub fn build_fusion_merged_catalog(paths: &AppPaths, tako_catalog: Option<&Value>) -> Value {
     let mut rows: Vec<Value> = Vec::new();
+    let mut seen_slugs: HashSet<String> = HashSet::new();
+    let mut cached_tako_rows: Vec<Value> = Vec::new();
 
     let cache_path = paths.codex_dir.join("models_cache.json");
     if let Ok(bytes) = fs::read(&cache_path) {
         if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
             if let Some(models) = val.get("models").and_then(Value::as_array) {
                 for row in models {
+                    let slug = row
+                        .get("slug")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    if slug.starts_with(TAKO_MODEL_PREFIX) {
+                        cached_tako_rows.push(row.clone());
+                        continue;
+                    }
+                    if is_tako_template_row(row) {
+                        continue;
+                    }
+                    if slug.is_empty() || !seen_slugs.insert(slug) {
+                        continue;
+                    }
                     rows.push(row.clone());
                 }
             }
@@ -5245,14 +5311,46 @@ pub fn build_fusion_merged_catalog(paths: &AppPaths, tako_catalog: Option<&Value
                     Some(o) => o,
                     None => continue,
                 };
-                if let Some(slug) = obj.get("slug").and_then(Value::as_str) {
-                    obj.insert(
-                        "slug".to_string(),
-                        Value::String(format!("{TAKO_MODEL_PREFIX}{slug}")),
-                    );
+                let base_slug = obj
+                    .get("slug")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .trim_start_matches(TAKO_MODEL_PREFIX)
+                    .to_string();
+                if base_slug.is_empty() {
+                    continue;
                 }
+                let slug = format!("{TAKO_MODEL_PREFIX}{base_slug}");
+                if !seen_slugs.insert(slug.to_ascii_lowercase()) {
+                    continue;
+                }
+                obj.insert("slug".to_string(), Value::String(slug));
+                ensure_tako_display_prefix(&mut obj);
                 rows.push(Value::Object(obj));
             }
+        }
+    } else {
+        // No fresh upstream rows: keep the previously merged Tako rows (still
+        // deduplicated and re-normalized) so a transient outage cannot empty
+        // the Tako half of the picker.
+        for row in cached_tako_rows {
+            let mut obj = match row.as_object().cloned() {
+                Some(o) => o,
+                None => continue,
+            };
+            let slug = obj
+                .get("slug")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if slug.is_empty() || !seen_slugs.insert(slug.to_ascii_lowercase()) {
+                continue;
+            }
+            obj.insert("slug".to_string(), Value::String(slug));
+            ensure_tako_display_prefix(&mut obj);
+            rows.push(Value::Object(obj));
         }
     }
 
@@ -5269,10 +5367,48 @@ pub fn build_fusion_merged_catalog(paths: &AppPaths, tako_catalog: Option<&Value
     json!({ "models": rows })
 }
 
+/// Remove rows from the client-owned `models_cache.json` that are provably
+/// Tako artifacts: slugs carrying the `tako-` fusion prefix or rows built
+/// from our synthesized template. Without this cleanup, a client that unions
+/// the cache with the fusion catalog file would keep showing artifact rows
+/// twice (or once but mis-routed to the official upstream). Genuine official
+/// rows are never touched. No-op when the file is absent, invalid or already
+/// clean; failures are swallowed so a racy client rewrite cannot break the
+/// catalog refresh.
+pub fn sanitize_codex_models_cache(paths: &AppPaths) {
+    let cache_path = paths.codex_dir.join("models_cache.json");
+    let Ok(bytes) = fs::read(&cache_path) else {
+        return;
+    };
+    let Ok(mut val) = serde_json::from_slice::<Value>(&bytes) else {
+        return;
+    };
+    let Some(models) = val.get_mut("models").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let before = models.len();
+    models.retain(|row| {
+        let slug = row
+            .get("slug")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        !slug.starts_with(TAKO_MODEL_PREFIX) && !is_tako_template_row(row)
+    });
+    if models.len() == before {
+        return;
+    }
+    if let Ok(out) = serde_json::to_vec_pretty(&val) {
+        let _ = write_atomic(&cache_path, &out, false);
+    }
+}
+
 /// Fetch the Tako model list, merge it with official cache rows and rewrite
 /// the fusion catalog file on disk. Codex only reads the file at startup, so
 /// callers should surface a restart hint after this succeeds.
 pub async fn refresh_codex_fusion_catalog(paths: &AppPaths) -> Result<usize, String> {
+    sanitize_codex_models_cache(paths);
     let state = read_switch_state(paths);
     let base_url = state.normalized_base_url();
     let api_key = read_main_api_key(paths)
@@ -7749,6 +7885,10 @@ mod tests {
         // tako rows are re-slugged with the prefix
         assert_eq!(rows[2]["slug"], "tako-claude-opus-5-5");
         assert_eq!(rows[3]["slug"], "tako-codex-auto-review");
+        // tako rows carry a [Tako] display prefix; official rows do not
+        assert_eq!(rows[0]["display_name"], "GPT-5.4");
+        assert_eq!(rows[2]["display_name"], "[Tako] Claude Opus 5.5");
+        assert_eq!(rows[3]["display_name"], "[Tako] Review");
         // every row is pinned to the classic v1 sub-agent protocol
         for row in rows {
             assert_eq!(row["multi_agent_version"], "v1");
@@ -7768,6 +7908,234 @@ mod tests {
         let paths2 = AppPaths::for_test(tmp2.path());
         let merged_empty = build_fusion_merged_catalog(&paths2, None);
         assert_eq!(merged_empty["models"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn fusion_merged_catalog_never_duplicates_when_client_caches_the_merge() {
+        // models_cache.json is written by the Codex client and, in fusion mode,
+        // caches OUR merged output. Feeding it back must never re-add the
+        // tako- rows, no matter how many refresh rounds pass.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+
+        let tako_catalog = json!({"models":[
+            {"slug":"gpt-6.2-sol","display_name":"GPT-6.2 Sol","priority":1},
+            {"slug":"gpt-6.2-astra","display_name":"GPT-6.2 Astra","priority":1},
+            {"slug":"swe-2-1","display_name":"SWE-2.1","priority":1},
+            {"slug":"claude-opus-5-5","display_name":"Claude Opus 5.5","priority":1},
+            {"slug":"claude-sonnet-5-5","display_name":"Claude Sonnet 5.5","priority":1},
+            {"slug":"deepseek-v4.1-flash","display_name":"DeepSeek V4.1 Flash","priority":1}
+        ]});
+
+        // round 1: client already cached official rows only
+        fs::write(
+            paths.codex_dir.join("models_cache.json"),
+            r#"{"models":[{"slug":"gpt-5.4","display_name":"GPT-5.4"}]}"#,
+        )
+        .unwrap();
+        let round1 = build_fusion_merged_catalog(&paths, Some(&tako_catalog));
+        assert_eq!(round1["models"].as_array().unwrap().len(), 7);
+
+        // simulate the client caching the merged catalog back, then re-merge
+        // repeatedly: the row count and slug set must be a fixed point.
+        let mut current = round1;
+        for _ in 0..3 {
+            fs::write(
+                paths.codex_dir.join("models_cache.json"),
+                serde_json::to_vec(&current).unwrap(),
+            )
+            .unwrap();
+            current = build_fusion_merged_catalog(&paths, Some(&tako_catalog));
+        }
+        let rows = current["models"].as_array().unwrap();
+        assert_eq!(rows.len(), 7, "re-merging must be idempotent");
+
+        let mut slugs: Vec<&str> = rows.iter().map(|r| r["slug"].as_str().unwrap()).collect();
+        slugs.sort_unstable();
+        slugs.dedup();
+        assert_eq!(slugs.len(), rows.len(), "no duplicate slugs");
+
+        let tako_count = rows
+            .iter()
+            .filter(|r| r["slug"].as_str().unwrap().starts_with(TAKO_MODEL_PREFIX))
+            .count();
+        assert_eq!(tako_count, 6, "each tako model appears exactly once");
+
+        // display prefixes never double up across rounds
+        for row in rows {
+            let name = row["display_name"].as_str().unwrap_or("");
+            assert!(
+                !name.contains("[Tako] [Tako]"),
+                "display prefix must not accumulate: {name}"
+            );
+            if row["slug"].as_str().unwrap().starts_with(TAKO_MODEL_PREFIX) {
+                assert!(
+                    name.starts_with(TAKO_DISPLAY_PREFIX),
+                    "tako rows always carry the display prefix: {name}"
+                );
+            } else {
+                assert!(
+                    !name.starts_with(TAKO_DISPLAY_PREFIX),
+                    "official rows never carry the display prefix: {name}"
+                );
+            }
+        }
+
+        // priorities stay contiguous after renumbering
+        let prios: Vec<i64> = rows.iter().map(|r| r["priority"].as_i64().unwrap()).collect();
+        let expect: Vec<i64> = (1..=rows.len() as i64).collect();
+        assert_eq!(prios, expect);
+    }
+
+    #[test]
+    fn fusion_merged_catalog_dedupes_shared_slugs_and_skips_prefix_in_cache() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        // the cache itself already has a duplicated official row and a stale
+        // merged artifact row
+        fs::write(
+            paths.codex_dir.join("models_cache.json"),
+            r#"{"models":[
+                {"slug":"gpt-5.4","display_name":"GPT-5.4"},
+                {"slug":"gpt-5.4","display_name":"GPT-5.4 clone"},
+                {"slug":"tako-stale-model","display_name":"[Tako] Stale"}
+            ]}"#,
+        )
+        .unwrap();
+        let tako_catalog = json!({"models":[
+            {"slug":"gpt-6.2-sol","display_name":"GPT-6.2 Sol"},
+            {"slug":"tako-gpt-6.2-sol","display_name":"GPT-6.2 Sol double-prefixed input"}
+        ]});
+        let merged = build_fusion_merged_catalog(&paths, Some(&tako_catalog));
+        let rows = merged["models"].as_array().unwrap();
+        // 1 official row (deduped) + 1 tako row (double-prefixed input deduped
+        // onto the same final slug)
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["slug"], "gpt-5.4");
+        assert_eq!(rows[0]["display_name"], "GPT-5.4");
+        assert_eq!(rows[1]["slug"], "tako-gpt-6.2-sol");
+        assert_eq!(rows[1]["display_name"], "[Tako] GPT-6.2 Sol");
+    }
+
+    #[test]
+    fn fusion_merged_catalog_drops_tako_mode_ghost_rows_from_cache() {
+        // While running in full-Tako mode the client caches the unprefixed
+        // rows of /codex/models. In fusion those slugs would be routed to the
+        // OFFICIAL upstream (no prefix) and fail, and their display names
+        // collide with the [Tako] rows — the exact duplication users saw.
+        // Rows carrying our synthesized base_instructions template are ghosts
+        // and must never enter the official section.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        let ghost = format!(
+            r#"{{"slug":"gpt-6.2-sol","display_name":"GPT-6.2 Sol","base_instructions":"{}"}}"#,
+            DEFAULT_CODEX_BASE_INSTRUCTIONS
+        );
+        fs::write(
+            paths.codex_dir.join("models_cache.json"),
+            format!(
+                r#"{{"models":[
+                {ghost},
+                {{"slug":"gpt-5.4","display_name":"GPT-5.4","base_instructions":"real official instructions"}},
+                {{"slug":"gpt-5.5","display_name":"GPT-5.5"}}
+            ]}}"#
+            ),
+        )
+        .unwrap();
+
+        let tako_catalog = json!({"models":[
+            {"slug":"gpt-6.2-sol","display_name":"GPT-6.2 Sol"}
+        ]});
+        let merged = build_fusion_merged_catalog(&paths, Some(&tako_catalog));
+        let rows = merged["models"].as_array().unwrap();
+        let slugs: Vec<&str> = rows.iter().map(|r| r["slug"].as_str().unwrap()).collect();
+        assert_eq!(slugs, vec!["gpt-5.4", "gpt-5.5", "tako-gpt-6.2-sol"]);
+        // official rows missing base_instructions entirely are untouched, and
+        // no unprefixed ghost of a Tako-only model survives
+        assert!(!slugs.contains(&"gpt-6.2-sol"));
+    }
+
+    #[test]
+    fn sanitize_codex_models_cache_removes_artifacts_and_keeps_official_rows() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        let cache_path = paths.codex_dir.join("models_cache.json");
+        let ghost = format!(
+            r#"{{"slug":"gpt-6.2-sol","display_name":"GPT-6.2 Sol","base_instructions":"{}"}}"#,
+            DEFAULT_CODEX_BASE_INSTRUCTIONS
+        );
+        fs::write(
+            &cache_path,
+            format!(
+                r#"{{"fetched_at":123,"models":[
+                {ghost},
+                {{"slug":"tako-claude-opus-5-5","display_name":"[Tako] Claude Opus 5.5"}},
+                {{"slug":"gpt-5.4","display_name":"GPT-5.4"}},
+                {{"slug":"gpt-5.5","display_name":"GPT-5.5","base_instructions":"official real ones"}}
+            ]}}"#
+            ),
+        )
+        .unwrap();
+
+        sanitize_codex_models_cache(&paths);
+        let val: Value =
+            serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+        let slugs: Vec<&str> = val["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["slug"].as_str().unwrap())
+            .collect();
+        assert_eq!(slugs, vec!["gpt-5.4", "gpt-5.5"]);
+        // non-model keys survive the rewrite
+        assert_eq!(val["fetched_at"], json!(123));
+
+        // already-clean files are left byte-identical (no rewrite)
+        let clean_bytes = fs::read(&cache_path).unwrap();
+        sanitize_codex_models_cache(&paths);
+        assert_eq!(fs::read(&cache_path).unwrap(), clean_bytes);
+
+        // missing / invalid files are no-ops, never errors
+        let tmp2 = tempfile::TempDir::new().unwrap();
+        let paths2 = AppPaths::for_test(tmp2.path());
+        sanitize_codex_models_cache(&paths2);
+        fs::create_dir_all(&paths2.codex_dir).unwrap();
+        fs::write(paths2.codex_dir.join("models_cache.json"), b"not json").unwrap();
+        sanitize_codex_models_cache(&paths2);
+        assert_eq!(
+            fs::read(paths2.codex_dir.join("models_cache.json")).unwrap(),
+            b"not json"
+        );
+    }
+
+    #[test]
+    fn fusion_merged_catalog_none_falls_back_to_cached_tako_rows() {
+        // Transient outage path: no fresh upstream rows. Cached tako- rows are
+        // preserved (deduped, prefix-normalized) instead of vanishing.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        fs::write(
+            paths.codex_dir.join("models_cache.json"),
+            r#"{"models":[
+                {"slug":"gpt-5.4","display_name":"GPT-5.4"},
+                {"slug":"tako-gpt-6.2-sol","display_name":"GPT-6.2 Sol"},
+                {"slug":"tako-claude-opus-5-5","display_name":"[Tako] Claude Opus 5.5"}
+            ]}"#,
+        )
+        .unwrap();
+        let merged = build_fusion_merged_catalog(&paths, None);
+        let rows = merged["models"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["slug"], "gpt-5.4");
+        assert_eq!(rows[1]["slug"], "tako-gpt-6.2-sol");
+        assert_eq!(rows[1]["display_name"], "[Tako] GPT-6.2 Sol");
+        assert_eq!(rows[2]["display_name"], "[Tako] Claude Opus 5.5");
+        assert_eq!(rows[2]["multi_agent_version"], "v1");
     }
 
     #[test]

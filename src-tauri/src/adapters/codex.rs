@@ -544,6 +544,7 @@ impl CodexAdapter {
     /// it. Without official cache rows this writes an empty-but-valid catalog;
     /// `refresh_codex_fusion_catalog` fills in real rows asynchronously.
     fn ensure_fusion_catalog_file(paths: &AppPaths) -> Result<(), String> {
+        crate::agy_proxy::sanitize_codex_models_cache(paths);
         let catalog_path = Self::fusion_catalog_path(paths);
         if catalog_path.exists() {
             return Ok(());
