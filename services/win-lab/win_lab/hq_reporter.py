@@ -141,12 +141,15 @@ class HqReporter:
         cooldown_sec: int | None = None,
         force: bool = False,
         template_name: str = "quick_fix",
+        permanent_dedupe: bool = False,
     ) -> dict[str, Any]:
         clean_title = scrub_text(title, max_len=140)
         clean_body = scrub_text(body, max_len=3600)
         clean_ok = scrub_text(ok_criteria, max_len=600)
         eff_dedupe = dedupe_key or source_ref or f"{event_type}:{clean_title}"
         eff_cooldown = self.cfg.hq_cooldown_sec if cooldown_sec is None else cooldown_sec
+        if permanent_dedupe:
+            eff_cooldown = -1
 
         payload: dict[str, Any] = {
             "event_type": event_type,
@@ -161,9 +164,15 @@ class HqReporter:
             "create_ticket": bool(create_ticket),
         }
 
-        if not force and create_ticket and eff_cooldown > 0:
+        if not force and create_ticket and eff_cooldown != 0:
             prev = self.store.find_recent_sent_event(eff_dedupe, eff_cooldown)
             if prev is not None:
+                dedupe_note = (
+                    f"Permanently deduped against {prev['id']} at {prev['created_at']} "
+                    "(one acceptance ticket per app+version)"
+                    if permanent_dedupe
+                    else f"Cooldown deduped ({eff_cooldown}s) against {prev['id']} at {prev['created_at']}"
+                )
                 return self.store.record_hq_event(
                     run_id=run_id,
                     event_type=event_type,
@@ -176,7 +185,7 @@ class HqReporter:
                     status="deduped",
                     http_status=0,
                     ticket_id=prev.get("ticket_id", ""),
-                    response_text=f"Cooldown deduped ({eff_cooldown}s) against {prev['id']} at {prev['created_at']}",
+                    response_text=dedupe_note,
                 )
 
         if not self.cfg.hq_url:
@@ -414,6 +423,7 @@ class HqReporter:
                 lock_key=f"tako-candidate:{app_id}",
                 dedupe_key=f"winlab.upstream_candidate:{app_id}:{up_v}",
                 cooldown_sec=self.cfg.candidate_cooldown_sec,
+                permanent_dedupe=True,
                 force=force,
             )
             emitted.append(rec)

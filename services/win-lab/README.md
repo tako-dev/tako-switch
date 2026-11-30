@@ -10,6 +10,8 @@
    - 在 `.6` 交互桌面会话中真实安装/拉起客户端，轮询进程存活与主窗口标题，采集 `Application`（Event ID 1000/1001/1026）、`AppxDeploymentServer`、`AppModel-Runtime` 与脱敏客户端启动日志尾部。
 3. **上游候选与官方 Changelog 巡检**：
    - 定时拉取上游最新版本与更新日志、标注风险关键词，**绝不自动覆写线上 `manifest.json`**。
+   - 「当前锁定版本」以 `origin/main` 的 `manifest/pinned-versions.json` 为准（探测前 `git fetch`，经 `git show` 读取，不受 `.6` 工作树热修/滞后影响），读取失败才回退工作树副本——防止人工 promote 后仍按陈旧锁定版本重复建验收单。
+   - 候选验收单（`winlab.upstream_candidate`）按 `app_id + 上游版本` 永久去重：同一候选只建一次单，不随冷却期到点重复骚扰。
 4. **运维中枢与 HQ 事件上报**：
    - 遵循 `PLUGIN-MOUNTING.md` v4 契约挂载至 `.26:8767/win-lab`（仅 EasyTier Mesh / 回环直连，拒绝公网反代透传头）。
    - Prometheus 黑盒探活 `http://172.17.66.6:18795/healthz`。

@@ -87,6 +87,53 @@ def load_pinned_versions(cfg: LabConfig) -> dict[str, Any]:
     return {"schemaVersion": 1, "apps": {}}
 
 
+def load_pinned_versions_from_origin_main(cfg: LabConfig) -> dict[str, Any] | None:
+    """Read pinned-versions.json from origin/main instead of the local working tree.
+
+    The .6 working tree is only advanced by manual deploys (and carries intentional
+    uncommitted hotfixes), so it regularly lags behind the real promote commits.
+    Upstream-candidate detection must compare against the *actual* locked versions,
+    otherwise already-accepted upstream releases keep re-firing acceptance tickets.
+    Reads via `git show` (not the filesystem), so dirty working trees cannot block
+    freshness. Returns None when the fetch or read fails — caller falls back to the
+    working tree copy.
+    """
+    repo = cfg.repo_root
+    if not (repo / ".git").exists():
+        return None
+    try:
+        fetch = subprocess.run(
+            ["git", "-C", str(repo), "fetch", "--quiet", "origin", "main"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if fetch.returncode != 0:
+            return None
+        show = subprocess.run(
+            ["git", "-C", str(repo), "show", "origin/main:manifest/pinned-versions.json"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if show.returncode != 0 or not show.stdout.strip():
+            return None
+        data = json.loads(show.stdout)
+        if not isinstance(data.get("apps"), dict):
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def load_freshest_pinned_versions(cfg: LabConfig) -> tuple[dict[str, Any], str]:
+    """Return (pinned, source) — prefer origin/main, fall back to the working tree copy."""
+    fresh = load_pinned_versions_from_origin_main(cfg)
+    if fresh is not None:
+        return fresh, "origin/main"
+    return load_pinned_versions(cfg), "working-tree"
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -1227,11 +1274,18 @@ def run_upstream_candidate_check(cfg: LabConfig) -> tuple[dict[str, Any], str]:
             os.environ["HTTP_PROXY"] = egress_proxy
             os.environ["HTTPS_PROXY"] = egress_proxy
             os.environ["NO_PROXY"] = "127.0.0.1,localhost,172.17.66.0/24,dl.lven.asia"
-        pinned = load_pinned_versions(cfg)
+        pinned, pinned_source = load_freshest_pinned_versions(cfg)
         sync_mod = mod.load_sync_manifest_module()
         upstream_manifest = sync_mod.build_manifest(mirror_base=None)
         changelogs = mod.fetch_changelogs(upstream_manifest.get("apps") or {})
-        return mod.build_check_report(pinned, upstream_manifest, changelogs)
+        report_json, report_md = mod.build_check_report(pinned, upstream_manifest, changelogs)
+        report_json["pinnedSource"] = pinned_source
+        report_md = report_md.replace(
+            "- 版本策略：",
+            f"- 锁定版本读取源：`{pinned_source}`\n- 版本策略：",
+            1,
+        )
+        return report_json, report_md
     finally:
         for k, v in prev_env.items():
             if v is None:

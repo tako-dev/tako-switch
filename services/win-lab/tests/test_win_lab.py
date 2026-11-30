@@ -546,6 +546,133 @@ class TestWinLabCore(unittest.TestCase):
             hq_srv.shutdown()
             hq_srv.server_close()
 
+    def test_load_freshest_pinned_prefers_origin_main_over_stale_worktree(self) -> None:
+        """Regression: .6 working tree can lag promote commits; upstream candidate
+        detection must compare against origin/main pinned-versions.json."""
+        if shutil.which("git") is None:
+            self.skipTest("git not available")
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            origin_dir = base / "origin.git"
+
+            def run_git(*args: str, cwd: Path | None = None) -> None:
+                subprocess.run(
+                    ["git", *args],
+                    cwd=cwd,
+                    check=True,
+                    capture_output=True,
+                    timeout=30,
+                )
+
+            def write_pinned(target_repo: Path, version: str) -> None:
+                mf_dir = target_repo / "manifest"
+                mf_dir.mkdir(parents=True, exist_ok=True)
+                payload = {
+                    "schemaVersion": 1,
+                    "apps": {
+                        "antigravity": {
+                            "version": version,
+                            "status": "approved",
+                            "platforms": {"windows-x64": {"version": version, "url": "https://example.com/a.exe"}},
+                        }
+                    },
+                }
+                (mf_dir / "pinned-versions.json").write_text(json.dumps(payload), encoding="utf-8")
+
+            run_git("init", "--bare", str(origin_dir))
+            seed = base / "seed"
+            run_git("clone", str(origin_dir), str(seed))
+            run_git("config", "user.email", "t@t", cwd=seed)
+            run_git("config", "user.name", "t", cwd=seed)
+            write_pinned(seed, "2.35.2")
+            run_git("add", "-A", cwd=seed)
+            run_git("commit", "-m", "pin 2.35.2", cwd=seed)
+            run_git("push", "origin", "HEAD:main", cwd=seed)
+
+            # Clone the consumer repo while pinned is still 2.35.2 (stale working tree).
+            consumer = base / "consumer"
+            run_git("clone", str(origin_dir), str(consumer))
+
+            # Advance origin/main to 2.36.0 — consumer working tree intentionally left stale.
+            write_pinned(seed, "2.36.0")
+            run_git("add", "-A", cwd=seed)
+            run_git("commit", "-m", "pin 2.36.0", cwd=seed)
+            run_git("push", "origin", "HEAD:main", cwd=seed)
+
+            cfg = LabConfig(
+                **{
+                    **self.cfg.__dict__,
+                    "repo_root": consumer,
+                }
+            )
+            pinned, source = gates.load_freshest_pinned_versions(cfg)
+            self.assertEqual(source, "origin/main")
+            self.assertEqual(pinned["apps"]["antigravity"]["version"], "2.36.0")
+
+    def test_load_freshest_pinned_falls_back_to_worktree_without_git(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            (repo / "manifest").mkdir(parents=True)
+            payload = {"schemaVersion": 1, "apps": {"claude": {"version": "9.9.9", "status": "approved"}}}
+            (repo / "manifest" / "pinned-versions.json").write_text(json.dumps(payload), encoding="utf-8")
+            cfg = LabConfig(**{**self.cfg.__dict__, "repo_root": repo})
+            pinned, source = gates.load_freshest_pinned_versions(cfg)
+            self.assertEqual(source, "working-tree")
+            self.assertEqual(pinned["apps"]["claude"]["version"], "9.9.9")
+
+    def test_permanent_candidate_dedupe_ignores_cooldown_window(self) -> None:
+        # A sent record from far outside any cooldown window must still suppress
+        # re-emission when permanent dedupe is requested.
+        ev = self.store.record_hq_event(
+            run_id="",
+            event_type="winlab.upstream_candidate",
+            channel="hq_v1_events",
+            dedupe_key="winlab.upstream_candidate:antigravity:2.36.0",
+            priority="P2",
+            title="上游发现新版待验收：antigravity 2.35.2 -> 2.36.0",
+            create_ticket=True,
+            payload={},
+            status="sent",
+            http_status=201,
+            ticket_id="abc12345",
+        )
+        # Backdate the record far beyond the 24h candidate cooldown.
+        with self.store._lock, self.store._connect() as conn:
+            conn.execute(
+                "UPDATE hq_events SET created_at='2020-01-01T00:00:00Z' WHERE id=?",
+                (ev["id"],),
+            )
+        # Positive cooldown: outside window -> no match (old behavior would re-ticket).
+        self.assertIsNone(self.store.find_recent_sent_event("winlab.upstream_candidate:antigravity:2.36.0", 24 * 3600))
+        # Permanent (-1): matches regardless of age.
+        prev = self.store.find_recent_sent_event("winlab.upstream_candidate:antigravity:2.36.0", -1)
+        self.assertIsNotNone(prev)
+        self.assertEqual(prev["ticket_id"], "abc12345")
+
+        sent_calls: list[tuple[str, dict]] = []
+
+        def fake_post(url: str, payload: dict, _timeout: float) -> tuple[int, str]:
+            sent_calls.append((url, payload))
+            return 201, json.dumps({"ok": True, "ticket_id": "zzzz9999"})
+
+        reporter = HqReporter(self.cfg, self.store, post_fn=fake_post)
+        report_json = {
+            "apps": {
+                "antigravity": {
+                    "hasUpstreamUpdate": True,
+                    "pinnedVersion": "2.35.2",
+                    "upstreamVersion": "2.36.0",
+                    "changelog": {"riskHints": [], "entries": []},
+                }
+            }
+        }
+        recs = reporter.report_upstream_candidates(report_json)
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]["status"], "deduped")
+        self.assertEqual(recs[0]["ticket_id"], "abc12345")
+        self.assertEqual(len(sent_calls), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
