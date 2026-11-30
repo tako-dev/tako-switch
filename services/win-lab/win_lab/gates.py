@@ -106,6 +106,7 @@ def load_pinned_versions_from_origin_main(cfg: LabConfig) -> dict[str, Any] | No
             ["git", "-C", str(repo), "fetch", "--quiet", "origin", "main"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=60,
         )
         if fetch.returncode != 0:
@@ -114,6 +115,7 @@ def load_pinned_versions_from_origin_main(cfg: LabConfig) -> dict[str, Any] | No
             ["git", "-C", str(repo), "show", "origin/main:manifest/pinned-versions.json"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=15,
         )
         if show.returncode != 0 or not show.stdout.strip():
