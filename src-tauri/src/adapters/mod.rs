@@ -200,10 +200,12 @@ pub fn read_json_object_or_empty(path: &Path) -> Result<Map<String, Value>, Stri
     }
     let raw = fs::read_to_string(path)
         .map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+    // Tolerate UTF-8 BOMs written by Windows editors (Notepad etc).
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
     if raw.trim().is_empty() {
         return Ok(Map::new());
     }
-    let val: Value = serde_json::from_str(&raw)
+    let val: Value = serde_json::from_str(raw)
         .map_err(|e| format!("解析 {} 失败: {e}", path.display()))?;
     val.as_object()
         .cloned()
