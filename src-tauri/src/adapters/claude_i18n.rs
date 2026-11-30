@@ -40,7 +40,7 @@ const CLAUDE_UI_POLISH_STYLE_TAG: &str = r#"<style id="tako-claude-code-landing-
 
 /// Bump this only when Claude Desktop's patch engine / injected script / polish CSS changes
 /// independently of `claude_zh_dict.json` (dictionary edits auto-bump via content hash).
-pub const CLAUDE_UI_PATCH_ENGINE_REV: u32 = 1;
+pub const CLAUDE_UI_PATCH_ENGINE_REV: u32 = 2;
 pub const CLAUDE_ZH_DICT_RAW: &str = include_str!("claude_zh_dict.json");
 
 const KNOWN_DYNAMIC_EN: &[(&str, &str)] = &[
@@ -845,6 +845,37 @@ fn patch_claude_code_mirror_base_url(raw: &str) -> (String, bool) {
     (out, true)
 }
 
+const CLAUDE_MOCK_KEYCHAIN_MARKER: &str = "/* tako-claude-3p-mock-keychain-v1 */";
+const CLAUDE_MOCK_KEYCHAIN_SNIPPET: &str = concat!(
+    "/* tako-claude-3p-mock-keychain-v1 */\n",
+    r#"try{if(process.platform==="darwin"){const _e=require("electron"),_fs=require("fs"),_p=require("path");const _m=_p.join(_e.app.getPath("appData"),"Claude-3p","configLibrary","_meta.json");if(_fs.existsSync(_m)&&String(JSON.parse(_fs.readFileSync(_m,"utf8")).appliedId||"").trim()){_e.app.commandLine.appendSwitch("use-mock-keychain")}}}catch{}"#,
+    "\n"
+);
+
+/// On macOS, patching `Claude.app` requires ad-hoc re-signing, which invalidates
+/// Anthropic's Developer ID ACL on the login Keychain entry `"Claude Safe Storage"`
+/// and causes a Keychain password prompt on every launch. In Tako (3P / `Claude-3p`)
+/// mode no official Anthropic login exists, so appending Electron's `use-mock-keychain`
+/// switch before `app.whenReady()` completely eliminates the prompt without affecting
+/// Official (1P) mode.
+fn patch_claude_macos_mock_keychain(raw: &str) -> (String, bool) {
+    if raw.contains(CLAUDE_MOCK_KEYCHAIN_MARKER) {
+        return (raw.to_string(), false);
+    }
+    let trimmed = raw.trim_start();
+    if let Some(after_strict) = trimmed.strip_prefix("\"use strict\";") {
+        let leading_ws_len = raw.len() - trimmed.len();
+        let mut out = String::with_capacity(raw.len() + CLAUDE_MOCK_KEYCHAIN_SNIPPET.len() + 1);
+        out.push_str(&raw[..leading_ws_len]);
+        out.push_str("\"use strict\";\n");
+        out.push_str(CLAUDE_MOCK_KEYCHAIN_SNIPPET);
+        out.push_str(after_strict);
+        (out, true)
+    } else {
+        (format!("{CLAUDE_MOCK_KEYCHAIN_SNIPPET}{raw}"), true)
+    }
+}
+
 fn parse_quoted_string_array_elements(slice: &str) -> Option<(Vec<String>, char)> {
     let trimmed = slice.trim();
     if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
@@ -1400,8 +1431,13 @@ fn patch_app_asar_in_memory(
             }
             (patched, changed)
         };
-        let (final_js, ccd_changed) = patch_claude_code_mirror_base_url(&working);
-        if intl_changed || ccd_changed {
+        let (after_ccd, ccd_changed) = patch_claude_code_mirror_base_url(&working);
+        let (final_js, keychain_changed) = if rel == ".vite/build/index.js" {
+            patch_claude_macos_mock_keychain(&after_ccd)
+        } else {
+            (after_ccd, false)
+        };
+        if intl_changed || ccd_changed || keychain_changed {
             archive.set_file(&rel, final_js.into_bytes())?;
         }
     }
@@ -2848,6 +2884,21 @@ mod tests {
         let (untouched, dq_changed) = patch_claude_code_mirror_base_url(double_quoted);
         assert!(!dq_changed);
         assert_eq!(untouched, double_quoted);
+    }
+
+    #[test]
+    fn claude_macos_mock_keychain_patch_injects_once_after_use_strict_and_is_idempotent() {
+        let sample = "\"use strict\";console.log('claude main');";
+        let (patched, changed) = patch_claude_macos_mock_keychain(sample);
+        assert!(changed);
+        assert!(patched.starts_with("\"use strict\";\n/* tako-claude-3p-mock-keychain-v1 */\n"));
+        assert!(patched.contains("use-mock-keychain"));
+        assert!(patched.contains("Claude-3p"));
+        assert!(patched.ends_with("console.log('claude main');"));
+
+        let (second, changed_again) = patch_claude_macos_mock_keychain(&patched);
+        assert!(!changed_again);
+        assert_eq!(second, patched);
     }
 
     #[test]

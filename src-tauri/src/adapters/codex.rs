@@ -829,7 +829,13 @@ impl DesktopAppAdapter for CodexAdapter {
                 // replaces the bundled catalog wholesale, so it must exist
                 // before config points at it.
                 Self::ensure_fusion_catalog_file(paths)?;
-                let catalog_path = Self::fusion_catalog_path(paths).to_string_lossy().to_string();
+                let catalog_file = Self::fusion_catalog_path(paths);
+                if let Ok(bytes) = fs::read(&catalog_file) {
+                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        crate::agy_proxy::migrate_codex_fusion_model_in_doc(&mut doc, &val);
+                    }
+                }
+                let catalog_path = catalog_file.to_string_lossy().to_string();
                 doc["model_catalog_json"] = toml_edit::value(catalog_path);
 
                 // `[features] multi_agent_v2` outranks catalog rows and causes
