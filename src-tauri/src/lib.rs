@@ -698,16 +698,24 @@ async fn sync_after_key_change(paths: &AppPaths) {
     if config::read_main_api_key(paths).is_some() {
         let claude_tako = get_adapter(AppId::Claude).read_mode(paths) == AppMode::Tako;
         let wb_tako = get_adapter(AppId::WorkBuddy).read_mode(paths) == AppMode::Tako;
-        if claude_tako && wb_tako {
-            let _ = tokio::join!(
-                agy_proxy::refresh_claude_catalog_cache(paths),
-                agy_proxy::refresh_workbuddy_catalog_cache(paths),
-            );
-        } else if claude_tako {
-            let _ = agy_proxy::refresh_claude_catalog_cache(paths).await;
-        } else if wb_tako {
-            let _ = agy_proxy::refresh_workbuddy_catalog_cache(paths).await;
-        }
+        let codex_fusion = get_adapter(AppId::Codex).read_mode(paths) == AppMode::Fusion;
+        let _ = tokio::join!(
+            async {
+                if claude_tako {
+                    let _ = agy_proxy::refresh_claude_catalog_cache(paths).await;
+                }
+            },
+            async {
+                if wb_tako {
+                    let _ = agy_proxy::refresh_workbuddy_catalog_cache(paths).await;
+                }
+            },
+            async {
+                if codex_fusion {
+                    let _ = agy_proxy::refresh_codex_fusion_catalog(paths).await;
+                }
+            },
+        );
         sync_after_account_login(paths);
     }
 }
@@ -2700,6 +2708,9 @@ async fn save_client_model_filter(
         if adapter.read_mode(&paths) == AppMode::Tako {
             adapter.apply_mode(&paths, AppMode::Tako)?;
         }
+    } else if app_id == AppId::Codex && get_adapter(app_id).read_mode(&paths) == AppMode::Fusion
+    {
+        let _ = crate::agy_proxy::refresh_codex_fusion_catalog(&paths).await;
     }
     let _ = app.emit("state-changed", ());
     Ok(state)
@@ -3345,12 +3356,17 @@ pub fn run() {
             builder.build(app)?;
             update_tray(app.handle(), &paths, false);
 
-            let any_tako = AppId::all()
+            let any_gateway = AppId::all()
                 .iter()
                 .copied()
                 .filter(|id| id.requires_local_gateway())
-                .any(|id| get_adapter(id).read_mode(&paths) == AppMode::Tako);
-            if any_tako {
+                .any(|id| {
+                    matches!(
+                        get_adapter(id).read_mode(&paths),
+                        AppMode::Tako | AppMode::Fusion
+                    )
+                });
+            if any_gateway {
                 let _ = agy_proxy::ensure_gateway_service(&paths);
             }
             sync_legacy_edgeone_mcp_for_tako_clients(&paths);
@@ -3383,6 +3399,8 @@ pub fn run() {
                         let wb_tako =
                             adapters::workbuddy::WorkBuddyAdapter.read_mode(&sync_paths)
                                 == AppMode::Tako;
+                        let codex_fusion =
+                            adapters::codex::CodexAdapter.read_mode(&sync_paths) == AppMode::Fusion;
                         if claude_tako
                             && crate::agy_proxy::refresh_claude_catalog_cache(&sync_paths)
                                 .await
@@ -3398,6 +3416,9 @@ pub fn run() {
                         {
                             let _ = adapters::workbuddy::WorkBuddyAdapter
                                 .apply_mode(&sync_paths, AppMode::Tako);
+                        }
+                        if codex_fusion {
+                            let _ = crate::agy_proxy::refresh_codex_fusion_catalog(&sync_paths).await;
                         }
                     }
                 }

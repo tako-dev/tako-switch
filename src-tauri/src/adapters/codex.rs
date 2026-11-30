@@ -544,6 +544,7 @@ impl CodexAdapter {
     /// it. Without official cache rows this writes an empty-but-valid catalog;
     /// `refresh_codex_fusion_catalog` fills in real rows asynchronously.
     fn ensure_fusion_catalog_file(paths: &AppPaths) -> Result<(), String> {
+        crate::agy_proxy::sanitize_codex_models_cache(paths);
         let catalog_path = Self::fusion_catalog_path(paths);
         if catalog_path.exists() {
             return Ok(());
@@ -828,7 +829,13 @@ impl DesktopAppAdapter for CodexAdapter {
                 // replaces the bundled catalog wholesale, so it must exist
                 // before config points at it.
                 Self::ensure_fusion_catalog_file(paths)?;
-                let catalog_path = Self::fusion_catalog_path(paths).to_string_lossy().to_string();
+                let catalog_file = Self::fusion_catalog_path(paths);
+                if let Ok(bytes) = fs::read(&catalog_file) {
+                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        crate::agy_proxy::migrate_codex_fusion_model_in_doc(&mut doc, &val);
+                    }
+                }
+                let catalog_path = catalog_file.to_string_lossy().to_string();
                 doc["model_catalog_json"] = toml_edit::value(catalog_path);
 
                 // `[features] multi_agent_v2` outranks catalog rows and causes
@@ -1568,5 +1575,92 @@ model_provider = "openai"
         adapter.apply_mode(&paths, AppMode::Official).unwrap();
         let raw = fs::read_to_string(paths.codex_dir.join("config.toml")).unwrap();
         assert!(raw.contains("user-corporate-proxy.example.com"));
+    }
+
+    /// ≤v2.3.12 default Route A with no official login: `backup_file_once` wrote
+    /// `auth.json.absent`, then the live file was replaced with the Tako key.
+    /// Switching back to official must delete that injected key, and a second
+    /// switch must stay a no-op (the marker itself is the permanent record).
+    #[test]
+    fn codex_official_removes_injected_key_when_auth_was_absent() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        fs::create_dir_all(paths.backups_dir("codex")).unwrap();
+        save_switch_auth(&paths, Some("cr_legacy_route_a"), Some("1"), Some("oauth")).unwrap();
+        let absent = paths.backups_dir("codex").join("auth.json.absent");
+        fs::write(&absent, "absent").unwrap();
+        fs::write(
+            paths.codex_dir.join("auth.json"),
+            r#"{"OPENAI_API_KEY":"cr_legacy_route_a"}"#,
+        )
+        .unwrap();
+        fs::write(
+            paths.codex_dir.join("config.toml"),
+            "model_provider = \"tako\"\n",
+        )
+        .unwrap();
+
+        CodexAdapter.apply_mode(&paths, AppMode::Official).unwrap();
+
+        assert!(
+            !paths.codex_dir.join("auth.json").exists(),
+            "injected OPENAI_API_KEY must not survive a switch back to official"
+        );
+        assert!(
+            absent.exists(),
+            "absent marker is the permanent record that no official login was backed up"
+        );
+        assert_eq!(CodexAdapter.read_mode(&paths), AppMode::Official);
+
+        CodexAdapter.apply_mode(&paths, AppMode::Official).unwrap();
+        assert!(!paths.codex_dir.join("auth.json").exists());
+        assert_eq!(CodexAdapter.read_mode(&paths), AppMode::Official);
+    }
+
+    /// A user's own API key is not the injected Tako key. The absent marker must
+    /// not authorize deleting it, and the marker itself must stay in place.
+    #[test]
+    fn codex_official_keeps_user_owned_key_even_with_absent_marker() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        fs::create_dir_all(paths.backups_dir("codex")).unwrap();
+        save_switch_auth(&paths, Some("cr_legacy_route_a"), Some("1"), Some("oauth")).unwrap();
+        let absent = paths.backups_dir("codex").join("auth.json.absent");
+        fs::write(&absent, "absent").unwrap();
+        let user_key = r#"{"OPENAI_API_KEY":"sk-user-owned"}"#;
+        fs::write(paths.codex_dir.join("auth.json"), user_key).unwrap();
+
+        CodexAdapter.apply_mode(&paths, AppMode::Official).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(paths.codex_dir.join("auth.json")).unwrap(),
+            user_key
+        );
+        assert!(absent.exists(), "user-owned key must not consume the absent marker");
+    }
+
+    /// An official OAuth login that arrived after the injection is a real login.
+    /// The absent marker must not authorize deleting it.
+    #[test]
+    fn codex_official_keeps_oauth_login_even_with_absent_marker() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        fs::create_dir_all(paths.backups_dir("codex")).unwrap();
+        save_switch_auth(&paths, Some("cr_legacy_route_a"), Some("1"), Some("oauth")).unwrap();
+        let absent = paths.backups_dir("codex").join("auth.json.absent");
+        fs::write(&absent, "absent").unwrap();
+        let oauth = r#"{"tokens":{"access":"official-arrived"},"auth_mode":"chatgpt"}"#;
+        fs::write(paths.codex_dir.join("auth.json"), oauth).unwrap();
+
+        CodexAdapter.apply_mode(&paths, AppMode::Official).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(paths.codex_dir.join("auth.json")).unwrap(),
+            oauth
+        );
+        assert!(absent.exists(), "official OAuth login must not consume the absent marker");
     }
 }

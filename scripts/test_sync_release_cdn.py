@@ -84,13 +84,13 @@ class SyncReleaseCdnTests(unittest.TestCase):
             latest = write_latest_cn(tmp, ["https://dl.lven.asia/tako-switch/releases/v9.9.9/app.dmg"])
             fake = FakeS3("mybucket")
             keys = mod.sync_release_to_bucket(fake, tag="v9.9.9", files=files, latest_cn=latest)
-            # Pointer lands before any binary so a dead cross-border PUT can never block it.
+            # Binaries land before latest.json so clients never see a pointer to 404 artifacts.
             self.assertEqual(
                 keys,
                 [
-                    "tako-switch/latest.json",
                     "tako-switch/releases/v9.9.9/SHA256SUMS.txt",
                     "tako-switch/releases/v9.9.9/app.dmg",
+                    "tako-switch/latest.json",
                 ],
             )
             by_key = {k: (cc, ct) for k, cc, ct in fake.uploaded}
@@ -110,7 +110,7 @@ class SyncReleaseCdnTests(unittest.TestCase):
             key = "tako-switch/releases/v9.9.9/app.dmg"
             fake.heads[key] = {"ContentLength": len("blob-app.dmg")}
             keys = mod.sync_release_to_bucket(fake, tag="v9.9.9", files=files, latest_cn=latest)
-            self.assertEqual(keys, ["tako-switch/latest.json", key])
+            self.assertEqual(keys, [key, "tako-switch/latest.json"])
             self.assertEqual([k for k, _, _ in fake.uploaded], ["tako-switch/latest.json"])
 
     def test_sync_release_to_bucket_optional_binary_warns(self) -> None:
@@ -126,7 +126,7 @@ class SyncReleaseCdnTests(unittest.TestCase):
             )
             self.assertEqual(
                 keys,
-                ["tako-switch/latest.json", "tako-switch/releases/v9.9.9/app2.dmg"],
+                ["tako-switch/releases/v9.9.9/app2.dmg", "tako-switch/latest.json"],
             )
 
     def test_sync_release_to_bucket_binary_failure_raises(self) -> None:
@@ -139,6 +139,8 @@ class SyncReleaseCdnTests(unittest.TestCase):
             fake.fail_on.add("tako-switch/releases/v9.9.9/app.dmg")
             with self.assertRaises(RuntimeError):
                 mod.sync_release_to_bucket(fake, tag="v9.9.9", files=files, latest_cn=latest)
+            # Pointer must not be published when a required binary fails to upload.
+            self.assertEqual(fake.uploaded, [])
 
     def test_verify_platform_urls_retries_then_succeeds(self) -> None:
         with tempfile.TemporaryDirectory() as td:

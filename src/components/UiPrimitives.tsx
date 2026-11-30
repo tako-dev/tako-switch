@@ -1,3 +1,4 @@
+import { HelpCircle } from "lucide-react";
 import type {
   AppId,
   AppSnapshot,
@@ -201,6 +202,35 @@ export function StatusPill({
       className={`inline-flex items-center gap-1.5 h-[var(--density-pill-h)] px-2.5 rounded-full text-[11px] font-semibold shrink-0 whitespace-nowrap ${toneClass}`}
     >
       {children}
+    </span>
+  );
+}
+
+export function InfoTooltip({
+  text,
+  align = "center",
+}: {
+  text: string;
+  align?: "center" | "left" | "right";
+}) {
+  const position =
+    align === "left"
+      ? "left-0"
+      : align === "right"
+        ? "right-0"
+        : "left-1/2 -translate-x-1/2";
+  return (
+    <span className="relative inline-flex group shrink-0">
+      <HelpCircle
+        aria-hidden
+        className="h-3.5 w-3.5 text-[var(--text-muted)] group-hover:text-[var(--accent)] transition"
+      />
+      <span
+        role="tooltip"
+        className={`pointer-events-none absolute top-full ${position} z-30 mt-1.5 w-[min(240px,60vw)] whitespace-pre-line rounded-[9px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-modal)] px-3 py-2 text-[11.5px] font-normal leading-relaxed text-[var(--text-secondary)] opacity-0 invisible transition duration-150 group-hover:opacity-100 group-hover:visible group-focus-within:opacity-100 group-focus-within:visible`}
+      >
+        {text}
+      </span>
     </span>
   );
 }
