@@ -99,6 +99,14 @@ function briefClientSummary(
     }
   } else if (app.id === "dsh-tako") {
     parts.push(app.mode === "tako" ? "已同步当前账号密钥" : "使用独立账号登录");
+  } else if (app.id === "codex") {
+    parts.push(
+      app.mode === "fusion"
+        ? "融合 · 官方账号与 Tako 模型同列表"
+        : app.mode === "tako"
+          ? "Tako 全托管 · 免官方登录"
+          : "官方原版直连",
+    );
   } else if (app.id === "workbuddy") {
     parts.push(
       app.mode === "tako" ? "已接入 Tako 网关 · 自动默认选中主力模型" : "官方原版直连",
@@ -400,8 +408,25 @@ export function OverviewPanel({
               const pendingAutoTako =
                 Boolean(dashboard?.account.loggedIn) &&
                 app.mode === "official" &&
+                app.id !== "codex" &&
                 !(dashboard?.state.explicitOfficialApps ?? []).includes(app.id);
-              const displayMode: AppMode = pendingAutoTako ? "tako" : app.mode;
+              const codexPendingFusion =
+                app.id === "codex" &&
+                Boolean(dashboard?.account.loggedIn) &&
+                app.mode === "official" &&
+                !(dashboard?.state.explicitOfficialApps ?? []).includes(app.id);
+              const displayMode: AppMode = pendingAutoTako
+                ? "tako"
+                : codexPendingFusion
+                  ? "fusion"
+                  : app.mode;
+              const modeChoices: { id: AppMode; label: string }[] =
+                app.id === "codex"
+                  ? [
+                      { id: "fusion", label: "融合" },
+                      { id: "tako", label: "全托管" },
+                    ]
+                  : MODE_OPTIONS;
 
               return (
                 <div
@@ -465,8 +490,8 @@ export function OverviewPanel({
                     </button>
 
                     {/* Fixed-Width Mode Switcher */}
-                    <div className="w-[116px] shrink-0 grid grid-cols-2 p-0.5 rounded-[9px] bg-[var(--bg-pill)] border border-[var(--border)]">
-                      {MODE_OPTIONS.map((option) => {
+                    <div className={`${app.id === "codex" ? "w-[132px]" : "w-[116px]"} shrink-0 grid grid-cols-2 p-0.5 rounded-[9px] bg-[var(--bg-pill)] border border-[var(--border)]`}>
+                      {modeChoices.map((option) => {
                         const active = displayMode === option.id;
                         const label =
                           app.id === "dsh-tako"
@@ -489,9 +514,9 @@ export function OverviewPanel({
                               active
                                 ? {
                                     color:
-                                      option.id === "tako"
-                                        ? "var(--accent)"
-                                        : "var(--text-primary)",
+                                      option.id === "official"
+                                        ? "var(--text-primary)"
+                                        : "var(--accent)",
                                   }
                                 : undefined
                             }
