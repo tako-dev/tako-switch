@@ -60,18 +60,10 @@ def sync_release_to_bucket(
     latest_cn: Path,
     binary_optional: bool = False,
 ) -> list[str]:
-    """latest.json goes FIRST: the mutable 2KB pointer must land even when a cross-border
-    binary PUT dies mid-run (missing objects still serve via bucket origin-pull). Binaries
-    are idempotent — an existing object with matching size is skipped. Returns keys that
-    are now present in the bucket."""
+    """Upload all release binaries FIRST, then publish latest.json last so clients
+    never see a pointer to 404 artifacts. Binaries are idempotent — an existing
+    object with matching size is skipped. Returns keys that are now present."""
     uploaded: list[str] = []
-    s3.upload_file(
-        latest_cn,
-        LATEST_JSON_KEY,
-        cache_control=LATEST_CACHE_CONTROL,
-        content_type=LATEST_CONTENT_TYPE,
-    )
-    uploaded.append(LATEST_JSON_KEY)
     for local in files:
         key = f"{RELEASES_PREFIX}/{tag}/{local.name}"
         local_size = local.stat().st_size
@@ -88,6 +80,13 @@ def sync_release_to_bucket(
             print(f"[warn] binary upload failed for {key}: {exc}", file=sys.stderr)
             continue
         uploaded.append(key)
+    s3.upload_file(
+        latest_cn,
+        LATEST_JSON_KEY,
+        cache_control=LATEST_CACHE_CONTROL,
+        content_type=LATEST_CONTENT_TYPE,
+    )
+    uploaded.append(LATEST_JSON_KEY)
     return uploaded
 
 
@@ -212,7 +211,7 @@ def main(argv: list[str] | None = None) -> int:
             tag=args.tag,
             files=files,
             latest_cn=latest_cn,
-            binary_optional=(name == "dogecloud"),
+            binary_optional=False,
         )
         for key in synced:
             print(f"  [{name}] synced {key}")
