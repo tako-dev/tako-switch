@@ -441,6 +441,7 @@ impl DesktopAppAdapter for DshTakoAdapter {
                 }
                 Ok(())
             }
+            AppMode::Fusion => Err("融合模式仅适用于 Codex".to_string()),
         }
     }
 

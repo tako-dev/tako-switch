@@ -1,9 +1,7 @@
 use crate::adapters::{get_adapter, AppId, AppMode};
-#[cfg(not(target_os = "windows"))]
-use crate::config::write_atomic;
 use crate::config::{
-    apply_proxy_policy, effective_agy_api_key, read_main_api_key, read_switch_state, AppPaths,
-    ClientModelFilter, ModelFilterMode,
+    apply_proxy_policy, effective_agy_api_key, read_main_api_key, read_switch_state, write_atomic,
+    AppPaths, ClientModelFilter, ModelFilterMode,
 };
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -44,6 +42,15 @@ pub const LOCAL_GATEWAY_PORT: u16 = AGY_PROXY_PORT;
 pub const LOCAL_GATEWAY_URL: &str = AGY_PROXY_URL;
 pub const CODEX_PROXY_BASE_URL: &str = "http://127.0.0.1:18419/codex/v1";
 pub const CODEX_PROXY_CATALOG_URL: &str = "http://127.0.0.1:18419/codex/models";
+/// Value written to Codex `config.toml` `openai_base_url` in fusion mode. The
+/// built-in OpenAI provider sends every unprefixed request here; the proxy
+/// forwards them to the real official backend verbatim.
+pub const CODEX_FUSION_PROXY_BASE_URL: &str = "http://127.0.0.1:18419/codex/v1";
+/// Real upstream behind the fusion proxy for unprefixed (official) models.
+/// Client Authorization headers are forwarded verbatim and never logged.
+pub const CODEX_OFFICIAL_UPSTREAM_BASE: &str = "https://chatgpt.com/backend-api/codex";
+/// Model slug prefix that routes a fusion request to Tako instead of OpenAI.
+pub const TAKO_MODEL_PREFIX: &str = "tako-";
 pub const CLAUDE_PROXY_BASE_URL: &str = "http://127.0.0.1:18419/claude";
 pub const WORKBUDDY_PROXY_BASE_URL: &str = "http://127.0.0.1:18419/workbuddy/v1";
 pub const CLAUDE_CODE_MIRROR_BASE_URL: &str = "https://dl.lven.asia/apps/claude-code";
@@ -79,6 +86,11 @@ type ProxyBody = BoxBody<Bytes, std::io::Error>;
 pub enum ClientKind {
     Antigravity,
     Codex,
+    /// Fusion-mode unprefixed request: forwarded to the official ChatGPT Codex
+    /// backend with client headers (incl. Authorization) passed through
+    /// verbatim. Must never receive injected Tako credentials and never fall
+    /// back to the Tako upstream.
+    CodexOfficial,
     Claude,
     WorkBuddy,
 }
@@ -4306,6 +4318,11 @@ fn build_upstream_headers(
                 }
             }
         }
+        ClientKind::CodexOfficial => {
+            // Pass-through: the client (Codex) already attached the user's own
+            // official credentials. Injecting anything here would silently
+            // re-bill their request to Tako.
+        }
         ClientKind::Codex | ClientKind::Claude | ClientKind::WorkBuddy => {
             if let Some(key) = main_key {
                 if let Ok(r_val) = reqwest::header::HeaderValue::from_str(&format!("Bearer {key}")) {
@@ -5162,6 +5179,137 @@ fn strip_route_prefix(path_and_query: &str, prefix: &str) -> String {
     }
 }
 
+/// In fusion mode, a request body whose top-level `model` carries the
+/// `tako-` prefix is routed to Tako. Returns the rewritten body with the
+/// prefix stripped, or `None` when the request belongs to OpenAI Official
+/// (no prefix, non-JSON, or no model field). Never fails: malformed bodies
+/// stay on the official route so we never silently re-bill to Tako.
+pub fn strip_tako_model_prefix(body: &[u8]) -> Option<Vec<u8>> {
+    let mut val: Value = serde_json::from_slice(body).ok()?;
+    let obj = val.as_object_mut()?;
+    let model = obj.get("model")?.as_str()?;
+    let stripped = model.strip_prefix(TAKO_MODEL_PREFIX)?;
+    if stripped.trim().is_empty() {
+        return None;
+    }
+    obj.insert(
+        "model".to_string(),
+        Value::String(stripped.to_string()),
+    );
+    serde_json::to_vec(&val).ok()
+}
+
+/// Map a local `/codex/v1/...` path onto the official backend path. The
+/// official ChatGPT Codex backend has no `/v1` segment, so it is stripped;
+/// the query string is preserved verbatim.
+pub fn map_codex_official_path(path_and_query: &str) -> String {
+    let (path, query) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p, format!("?{q}")),
+        None => (path_and_query, String::new()),
+    };
+    let mapped = if path == "/v1" {
+        "/".to_string()
+    } else if let Some(rest) = path.strip_prefix("/v1/") {
+        format!("/{rest}")
+    } else {
+        path.to_string()
+    };
+    format!("{mapped}{query}")
+}
+
+/// Merge the official catalog rows (from Codex's own `models_cache.json`,
+/// captured while logged in officially) with the Tako catalog rows produced
+/// by `build_codex_models_catalog`. Official rows come first; Tako rows are
+/// re-slugged with the `tako-` prefix. Every row is pinned to the classic
+/// v1 sub-agent protocol so cross-provider tasks never hit the encrypted
+/// v2 path. `tako_rows` may be `None` (Tako upstream unreachable): official
+/// rows still ship so the picker is never empty.
+pub fn build_fusion_merged_catalog(paths: &AppPaths, tako_catalog: Option<&Value>) -> Value {
+    let mut rows: Vec<Value> = Vec::new();
+
+    let cache_path = paths.codex_dir.join("models_cache.json");
+    if let Ok(bytes) = fs::read(&cache_path) {
+        if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+            if let Some(models) = val.get("models").and_then(Value::as_array) {
+                for row in models {
+                    rows.push(row.clone());
+                }
+            }
+        }
+    }
+
+    if let Some(catalog) = tako_catalog {
+        if let Some(models) = catalog.get("models").and_then(Value::as_array) {
+            for row in models {
+                let mut obj = match row.as_object().cloned() {
+                    Some(o) => o,
+                    None => continue,
+                };
+                if let Some(slug) = obj.get("slug").and_then(Value::as_str) {
+                    obj.insert(
+                        "slug".to_string(),
+                        Value::String(format!("{TAKO_MODEL_PREFIX}{slug}")),
+                    );
+                }
+                rows.push(Value::Object(obj));
+            }
+        }
+    }
+
+    for (idx, row) in rows.iter_mut().enumerate() {
+        if let Some(obj) = row.as_object_mut() {
+            obj.insert(
+                "multi_agent_version".to_string(),
+                Value::String("v1".to_string()),
+            );
+            obj.insert("priority".to_string(), json!(idx as i64 + 1));
+        }
+    }
+
+    json!({ "models": rows })
+}
+
+/// Fetch the Tako model list, merge it with official cache rows and rewrite
+/// the fusion catalog file on disk. Codex only reads the file at startup, so
+/// callers should surface a restart hint after this succeeds.
+pub async fn refresh_codex_fusion_catalog(paths: &AppPaths) -> Result<usize, String> {
+    let state = read_switch_state(paths);
+    let base_url = state.normalized_base_url();
+    let api_key = read_main_api_key(paths)
+        .ok_or_else(|| "未登录 Tako 账号或缺少 API Key".to_string())?;
+    let cache = shared_catalog_cache();
+
+    let (models_res, pricing_res) = tokio::join!(
+        cache.get_or_fetch_models_list(
+            false,
+            &base_url,
+            state.bypass_system_proxy,
+            &api_key,
+            false
+        ),
+        cache.get_or_fetch_pricing(&base_url, state.bypass_system_proxy, false, true)
+    );
+
+    let json_body = models_res?;
+    let pricing = pricing_res.map(|s| s.parsed).unwrap_or_default();
+    let full = build_codex_models_catalog(&json_body, &pricing, None);
+    let filtered = filter_codex_models_catalog(&full, &state.model_filters.codex);
+
+    let merged = build_fusion_merged_catalog(paths, Some(&filtered));
+    let count = merged
+        .get("models")
+        .and_then(Value::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let bytes = serde_json::to_vec_pretty(&merged).map_err(|e| e.to_string())?;
+    write_atomic(
+        &crate::adapters::codex::CodexAdapter::fusion_catalog_path(paths),
+        &bytes,
+        false,
+    )?;
+    Ok(count)
+}
+
 async fn handle_request(
     state: Arc<ProxyState>,
     downstream_tcp: Option<Arc<std::sync::Mutex<TokioTcpStream>>>,
@@ -5291,11 +5439,36 @@ async fn handle_request(
     let (client_kind, target_path_and_query, outbound_body, body_done) =
         if path == "/codex" || path.starts_with("/codex/") {
             let stripped = strip_route_prefix(&path_and_query, "/codex");
-            let (body, sig) = match passthrough_body(incoming_body).await {
-                Ok(pair) => pair,
-                Err(resp) => return Ok(resp),
-            };
-            (ClientKind::Codex, stripped, body, sig)
+            let fusion = crate::adapters::codex::CodexAdapter::is_fusion_active(&state.paths);
+            if fusion {
+                // In fusion mode every request body must be inspected for the
+                // `tako-` model prefix, so streaming passthrough is disabled:
+                // bodies here are small JSON payloads, not media streams.
+                let bytes = match collect_body(incoming_body).await {
+                    Ok(b) => b,
+                    Err(resp) => return Ok(resp),
+                };
+                match strip_tako_model_prefix(&bytes) {
+                    Some(rewritten) => (
+                        ClientKind::Codex,
+                        stripped,
+                        reqwest::Body::from(Bytes::from(rewritten)),
+                        BodyDoneSignal::new(true),
+                    ),
+                    None => (
+                        ClientKind::CodexOfficial,
+                        map_codex_official_path(&stripped),
+                        reqwest::Body::from(bytes),
+                        BodyDoneSignal::new(true),
+                    ),
+                }
+            } else {
+                let (body, sig) = match passthrough_body(incoming_body).await {
+                    Ok(pair) => pair,
+                    Err(resp) => return Ok(resp),
+                };
+                (ClientKind::Codex, stripped, body, sig)
+            }
         } else if path == "/workbuddy" || path.starts_with("/workbuddy/") {
             let stripped_path = path.strip_prefix("/workbuddy").unwrap_or(&path);
             let target_pq = strip_route_prefix(&path_and_query, "/workbuddy");
@@ -5429,7 +5602,11 @@ async fn handle_request(
             }
         };
 
-    let target_url = format!("{base_url}{target_path_and_query}");
+    let target_url = if client_kind == ClientKind::CodexOfficial {
+        format!("{CODEX_OFFICIAL_UPSTREAM_BASE}{target_path_and_query}")
+    } else {
+        format!("{base_url}{target_path_and_query}")
+    };
     let upstream_headers = build_upstream_headers(&state.paths, &incoming_headers, client_kind);
     let client = state.upstream_client(bypass_proxy);
 
@@ -5443,6 +5620,9 @@ async fn handle_request(
         res = send_fut => match res {
             Ok(r) => r,
             Err(err) => {
+                // client_kind was chosen once from the model prefix. This error
+                // path returns immediately and never re-sends to the other
+                // upstream (official failure must not be re-billed to Tako).
                 return Ok(json_error_response(
                     StatusCode::BAD_GATEWAY,
                     &format!("转发上游请求失败: {err}"),
@@ -7500,4 +7680,153 @@ mod tests {
         );
         assert_eq!(hy_free_desc, "Tako 托管模型 · 免费");
     }
+
+    #[test]
+    fn strip_tako_model_prefix_rewrites_only_prefixed_models() {
+        // prefixed -> stripped body routed to Tako
+        let body = br#"{"model":"tako-claude-opus-5-5","input":"hi","stream":true}"#;
+        let out = strip_tako_model_prefix(body).expect("prefixed must rewrite");
+        let val: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(val["model"], "claude-opus-5-5");
+        assert_eq!(val["input"], "hi");
+        assert_eq!(val["stream"], true);
+
+        // unprefixed official model -> None (stays on official route)
+        assert!(strip_tako_model_prefix(br#"{"model":"gpt-5.4","input":"hi"}"#).is_none());
+        // bare prefix with empty remainder -> None (never blank-slug upstream)
+        assert!(strip_tako_model_prefix(br#"{"model":"tako-"}"#).is_none());
+        // no model field -> None
+        assert!(strip_tako_model_prefix(br#"{"input":"hi"}"#).is_none());
+        // malformed JSON -> None (official route, never silently re-billed)
+        assert!(strip_tako_model_prefix(b"not json").is_none());
+        // empty body -> None
+        assert!(strip_tako_model_prefix(b"").is_none());
+        // array body -> None
+        assert!(strip_tako_model_prefix(b"[1,2]").is_none());
+    }
+
+    #[test]
+    fn map_codex_official_path_strips_v1_and_keeps_query() {
+        assert_eq!(map_codex_official_path("/v1/responses"), "/responses");
+        assert_eq!(
+            map_codex_official_path("/v1/responses?stream=true"),
+            "/responses?stream=true"
+        );
+        assert_eq!(map_codex_official_path("/v1"), "/");
+        assert_eq!(
+            map_codex_official_path("/v1beta/models"),
+            "/v1beta/models",
+            "only the exact /v1 prefix is stripped"
+        );
+    }
+
+    #[test]
+    fn fusion_merged_catalog_official_rows_first_prefixed_tako_rows_v1_agents() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        fs::write(
+            paths.codex_dir.join("models_cache.json"),
+            r#"{"models":[
+                {"slug":"gpt-5.4","display_name":"GPT-5.4","priority":7,"multi_agent_version":"v2"},
+                {"slug":"gpt-5.5","display_name":"GPT-5.5","priority":9}
+            ]}"#,
+        )
+        .unwrap();
+
+        let tako_catalog = json!({"models":[
+            {"slug":"claude-opus-5-5","display_name":"Claude Opus 5.5","priority":1},
+            {"slug":"codex-auto-review","display_name":"Review","priority":99}
+        ]});
+
+        let merged = build_fusion_merged_catalog(&paths, Some(&tako_catalog));
+        let rows = merged["models"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+
+        // official rows come first and keep their original slugs
+        assert_eq!(rows[0]["slug"], "gpt-5.4");
+        assert_eq!(rows[1]["slug"], "gpt-5.5");
+        // tako rows are re-slugged with the prefix
+        assert_eq!(rows[2]["slug"], "tako-claude-opus-5-5");
+        assert_eq!(rows[3]["slug"], "tako-codex-auto-review");
+        // every row is pinned to the classic v1 sub-agent protocol
+        for row in rows {
+            assert_eq!(row["multi_agent_version"], "v1");
+        }
+        // priorities are re-numbered contiguously from 1
+        let prios: Vec<i64> = rows.iter().map(|r| r["priority"].as_i64().unwrap()).collect();
+        assert_eq!(prios, vec![1, 2, 3, 4]);
+
+        // without tako rows the official rows still ship (picker never empty)
+        let merged_official_only = build_fusion_merged_catalog(&paths, None);
+        let rows2 = merged_official_only["models"].as_array().unwrap();
+        assert_eq!(rows2.len(), 2);
+        assert_eq!(rows2[0]["slug"], "gpt-5.4");
+
+        // without any cache the catalog is valid but empty
+        let tmp2 = tempfile::TempDir::new().unwrap();
+        let paths2 = AppPaths::for_test(tmp2.path());
+        let merged_empty = build_fusion_merged_catalog(&paths2, None);
+        assert_eq!(merged_empty["models"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn upstream_headers_for_codex_official_pass_authorization_through_verbatim() {
+        // CodexOfficial must copy the client Authorization header untouched
+        // and must never receive an injected Tako bearer token.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        crate::config::save_switch_auth(&paths, Some("cr_must_not_leak"), Some("1"), Some("oauth")).unwrap();
+
+        let mut incoming = hyper::HeaderMap::new();
+        incoming.insert("authorization", HeaderValue::from_static("Bearer user-official-token"));
+        incoming.insert("openai-beta", HeaderValue::from_static("responses=experimental"));
+        incoming.insert("content-length", HeaderValue::from_static("123"));
+
+        let out = build_upstream_headers(&paths, &incoming, ClientKind::CodexOfficial);
+        assert_eq!(
+            out.get("authorization").unwrap().to_str().unwrap(),
+            "Bearer user-official-token",
+            "official token forwarded verbatim"
+        );
+        assert!(
+            !out.get("authorization").unwrap().to_str().unwrap().contains("cr_must_not_leak"),
+            "tako key must never ride on official requests"
+        );
+        assert!(out.get("openai-beta").is_some(), "client beta flags pass through");
+        assert!(out.get("content-length").is_none(), "hop headers still stripped");
+
+        // contrast: plain Codex kind replaces Authorization with the Tako key
+        let out2 = build_upstream_headers(&paths, &incoming, ClientKind::Codex);
+        assert_eq!(
+            out2.get("authorization").unwrap().to_str().unwrap(),
+            "Bearer cr_must_not_leak"
+        );
+    }
+
+    #[test]
+    fn official_failure_never_falls_back_to_tako() {
+        // Unprefixed / malformed bodies stay on the official route (None).
+        // A later 5xx from chatgpt.com cannot be reclassified onto Tako.
+        assert!(strip_tako_model_prefix(br#"{"model":"gpt-5.4"}"#).is_none());
+        assert!(strip_tako_model_prefix(b"not-json").is_none());
+        // Prefixed bodies are rewritten once; the official token is not involved.
+        let rewritten = strip_tako_model_prefix(br#"{"model":"tako-claude-opus-5-5"}"#).unwrap();
+        let val: Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(val["model"], "claude-opus-5-5");
+
+        let official = format!(
+            "{CODEX_OFFICIAL_UPSTREAM_BASE}{}",
+            map_codex_official_path("/v1/responses")
+        );
+        assert_eq!(
+            official,
+            "https://chatgpt.com/backend-api/codex/responses"
+        );
+        assert!(
+            !official.contains("127.0.0.1"),
+            "official upstream is not the local Tako proxy"
+        );
+    }
+
 }

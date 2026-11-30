@@ -4,11 +4,13 @@ use crate::adapters::{
 };
 use crate::agy_proxy::{
     ensure_gateway_service, is_proxy_healthy, stop_gateway_service_if_unused,
-    CODEX_PROXY_BASE_URL, CODEX_PROXY_CATALOG_URL, LOCAL_GATEWAY_PORT, LOCAL_GATEWAY_URL,
+    CODEX_FUSION_PROXY_BASE_URL, CODEX_PROXY_BASE_URL, CODEX_PROXY_CATALOG_URL,
+    LOCAL_GATEWAY_PORT, LOCAL_GATEWAY_URL,
 };
 use crate::config::{
     backup_file_once, read_backup, read_main_api_key, read_switch_state, write_atomic, AppPaths,
 };
+use serde::Serialize;
 use serde_json::Value as JsonValue;
 use std::fs;
 use std::path::PathBuf;
@@ -21,6 +23,216 @@ use crate::adapters::{
 };
 
 pub struct CodexAdapter;
+
+pub const FUSION_CATALOG_FILE_NAME: &str = "tako-switch-model-catalog.json";
+pub const TAKO_MODEL_PREFIX: &str = "tako-";
+
+/// Read-only probe of the Codex login posture used to pick the default mode
+/// and to drive the affected-user recovery flow. Never writes any file.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexLoginProbe {
+    /// one of: oauth_chatgpt | tako_key_only | other_api_key | keyring | none
+    pub live_kind: String,
+    /// one of: oauth_chatgpt | other_api_key | missing_or_empty
+    pub backup_kind: String,
+    /// live auth.json already carries an official ChatGPT OAuth login
+    pub official_active: bool,
+    /// live file is a leftover hijacked key but the backup still holds an
+    /// official OAuth login, so the account can be recovered
+    pub recoverable: bool,
+    /// credentials store is keyring/auto so files cannot prove the login state
+    pub uncertain_keyring: bool,
+    /// "fusion" | "tako" | "uncertain"
+    pub recommended_mode: String,
+    pub live_path: String,
+    pub backup_path: String,
+}
+
+/// Result of rewriting the fusion catalog file. Codex reads the file only at
+/// startup, so a successful rewrite always requires a full client restart.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexCatalogRefresh {
+    pub model_count: usize,
+    pub needs_restart: bool,
+}
+
+fn classify_auth_json(bytes: &[u8], tako_key: Option<&str>) -> &'static str {
+    let Ok(val) = serde_json::from_slice::<JsonValue>(bytes) else {
+        return "missing_or_empty";
+    };
+    let Some(obj) = val.as_object() else {
+        return "missing_or_empty";
+    };
+    if obj.get("auth_mode").and_then(JsonValue::as_str) == Some("chatgpt") {
+        return "oauth_chatgpt";
+    }
+    let has_tokens = obj
+        .get("tokens")
+        .and_then(JsonValue::as_object)
+        .map(|t| !t.is_empty())
+        .unwrap_or(false);
+    if has_tokens {
+        return "oauth_chatgpt";
+    }
+    match obj.get("OPENAI_API_KEY").and_then(JsonValue::as_str) {
+        Some(k) if !k.trim().is_empty() => {
+            if let Some(tk) = tako_key {
+                if tk.trim() == k.trim() {
+                    return "tako_key_only";
+                }
+            }
+            "other_api_key"
+        }
+        _ => "missing_or_empty",
+    }
+}
+
+fn read_cli_auth_credentials_store(doc: &DocumentMut) -> Option<String> {
+    doc.get("cli_auth_credentials_store")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+}
+
+impl CodexAdapter {
+    /// Read-only login probe. See `CodexLoginProbe` for the state contract.
+    pub fn probe_login_state(paths: &AppPaths) -> CodexLoginProbe {
+        let auth_path = Self::auth_path(paths);
+        let backup_path = paths.backups_dir("codex").join("auth.json");
+        let tako_key = read_main_api_key(paths);
+
+        let live_kind = match fs::read(&auth_path) {
+            Ok(bytes) if !bytes.is_empty() => {
+                classify_auth_json(&bytes, tako_key.as_deref()).to_string()
+            }
+            _ => "missing_or_empty".to_string(),
+        };
+        let backup_kind = match fs::read(&backup_path) {
+            Ok(bytes) if !bytes.is_empty() => {
+                match classify_auth_json(&bytes, tako_key.as_deref()) {
+                    "oauth_chatgpt" => "oauth_chatgpt",
+                    "other_api_key" | "tako_key_only" => "other_api_key",
+                    _ => "missing_or_empty",
+                }
+            }
+            .to_string(),
+            _ => "missing_or_empty".to_string(),
+        };
+
+        let official_active = live_kind == "oauth_chatgpt";
+        let recoverable = !official_active
+            && live_kind == "tako_key_only"
+            && backup_kind == "oauth_chatgpt";
+
+        let store = Self::read_doc(paths)
+            .ok()
+            .and_then(|doc| read_cli_auth_credentials_store(&doc))
+            .unwrap_or_default();
+        let uncertain_keyring = live_kind == "missing_or_empty"
+            && matches!(store.as_str(), "keyring" | "auto");
+
+        let recommended_mode = if uncertain_keyring {
+            // Files cannot prove the login state; keep the legacy Tako-first
+            // default but let the UI surface the caveat instead of guessing.
+            "uncertain".to_string()
+        } else if official_active || recoverable || live_kind == "other_api_key" {
+            "fusion".to_string()
+        } else {
+            "tako".to_string()
+        };
+
+        CodexLoginProbe {
+            live_kind,
+            backup_kind,
+            official_active,
+            recoverable,
+            uncertain_keyring,
+            recommended_mode,
+            live_path: auth_path.to_string_lossy().to_string(),
+            backup_path: backup_path.to_string_lossy().to_string(),
+        }
+    }
+
+    pub fn fusion_catalog_path(paths: &AppPaths) -> PathBuf {
+        paths.codex_dir.join(FUSION_CATALOG_FILE_NAME)
+    }
+
+    /// True when config.toml already points the built-in OpenAI provider at the
+    /// local fusion proxy. Used as the fusion-mode marker (and as a cheap gate
+    /// in the proxy hot path).
+    pub fn is_fusion_config_doc(doc: &DocumentMut) -> bool {
+        doc.get("openai_base_url")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().starts_with(CODEX_FUSION_PROXY_BASE_URL))
+            .unwrap_or(false)
+    }
+
+    pub fn is_fusion_active(paths: &AppPaths) -> bool {
+        Self::read_doc(paths)
+            .map(|doc| Self::is_fusion_config_doc(&doc))
+            .unwrap_or(false)
+    }
+
+    /// Affected-user recovery: current auth.json is a hijacked Tako key but the
+    /// backup still has the official OAuth login. Caller must have quit Codex.
+    /// Never overwrites a live official login.
+    pub fn recover_official_auth_into_fusion(paths: &AppPaths) -> Result<(), String> {
+        if DesktopAppAdapter::is_running(&CodexAdapter, paths) {
+            return Err("请先彻底退出 Codex（⌘Q / 关闭所有窗口）再找回官方账号".to_string());
+        }
+        let probe = Self::probe_login_state(paths);
+        if probe.official_active {
+            return Err("当前已是官方登录，无需找回".to_string());
+        }
+        if !probe.recoverable {
+            return Err("备份中没有可恢复的官方登录，请切回官方模式后重新登录".to_string());
+        }
+        let Some(bytes) = read_backup(paths, "codex", "auth.json") else {
+            return Err("读取官方登录备份失败".to_string());
+        };
+        write_atomic(&Self::auth_path(paths), &bytes, true)?;
+        CodexAdapter.apply_mode(paths, AppMode::Fusion)
+    }
+
+    /// Live auth.json holds ONLY the Tako key (classic hijacked artifact).
+    /// When the user owns any other key or OAuth login, we must not touch it.
+    fn live_auth_is_hijacked_tako_key(paths: &AppPaths) -> bool {
+        let auth_path = Self::auth_path(paths);
+        let Ok(bytes) = fs::read(&auth_path) else {
+            return false;
+        };
+        classify_auth_json(&bytes, read_main_api_key(paths).as_deref()) == "tako_key_only"
+    }
+
+    /// Restore the official login backup unless the live file already carries a
+    /// user-owned login (OAuth OR their own API key). A live file reduced to the
+    /// hijacked Tako key is safe to overwrite.
+    fn restore_official_auth(paths: &AppPaths) -> Result<(), String> {
+        let auth_path = Self::auth_path(paths);
+        if auth_path.exists() {
+            if let Ok(bytes) = fs::read(&auth_path) {
+                if Self::is_oauth_auth_json(&bytes) {
+                    return Ok(());
+                }
+                let kind = classify_auth_json(&bytes, read_main_api_key(paths).as_deref());
+                if kind == "other_api_key" {
+                    // User re-logged with their own key after we took over; never overwrite.
+                    return Ok(());
+                }
+            }
+        }
+        if let Some(bytes) = read_backup(paths, "codex", "auth.json") {
+            return write_atomic(&auth_path, &bytes, true);
+        }
+        let absent_marker = paths.backups_dir("codex").join("auth.json.absent");
+        if absent_marker.exists() && auth_path.exists() {
+            fs::remove_file(&auth_path)
+                .map_err(|e| format!("移除临时 {} 失败: {e}", auth_path.display()))?;
+        }
+        Ok(())
+    }
+}
 
 #[cfg(target_os = "macos")]
 const CODEX_MACOS_BUNDLE_ID: &str = "com.openai.codex";
@@ -119,26 +331,6 @@ impl CodexAdapter {
             }
         }
         backup_file_once(paths, "codex", "auth.json", &auth_path)
-    }
-
-    fn restore_official_auth(paths: &AppPaths) -> Result<(), String> {
-        let auth_path = Self::auth_path(paths);
-        if auth_path.exists() {
-            if let Ok(bytes) = fs::read(&auth_path) {
-                if Self::is_oauth_auth_json(&bytes) {
-                    return Ok(());
-                }
-            }
-        }
-        if let Some(bytes) = read_backup(paths, "codex", "auth.json") {
-            return write_atomic(&auth_path, &bytes, true);
-        }
-        let absent_marker = paths.backups_dir("codex").join("auth.json.absent");
-        if absent_marker.exists() && auth_path.exists() {
-            fs::remove_file(&auth_path)
-                .map_err(|e| format!("移除临时 {} 失败: {e}", auth_path.display()))?;
-        }
-        Ok(())
     }
 
     fn read_doc(paths: &AppPaths) -> Result<DocumentMut, String> {
@@ -280,6 +472,88 @@ impl CodexAdapter {
             .unwrap_or(false)
     }
 
+    /// Remove fusion-only keys (`openai_base_url` pointing at our local proxy
+    /// and our `model_catalog_json` file). User-set values pointing elsewhere
+    /// are left untouched.
+    fn remove_fusion_keys(doc: &mut DocumentMut, paths: &AppPaths) {
+        if Self::is_fusion_config_doc(doc) {
+            doc.remove("openai_base_url");
+        }
+        let ours = Self::fusion_catalog_path(paths).to_string_lossy().to_string();
+        let points_at_ours = doc
+            .get("model_catalog_json")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim() == ours)
+            .unwrap_or(false);
+        if points_at_ours {
+            doc.remove("model_catalog_json");
+        }
+    }
+
+    /// `[features] multi_agent_v2 = true` outranks per-model catalog rows and
+    /// breaks cross-provider sub-agent decryption in fusion mode; drop it.
+    fn remove_features_multi_agent_v2(doc: &mut DocumentMut) {
+        let removed = doc
+            .get_mut("features")
+            .and_then(|i| i.as_table_like_mut())
+            .map(|t| t.remove("multi_agent_v2").is_some())
+            .unwrap_or(false);
+        if removed {
+            if let Some(features) = doc.get_mut("features").and_then(|i| i.as_table_like_mut()) {
+                if features.is_empty() {
+                    doc.remove("features");
+                }
+            }
+        }
+    }
+
+    fn apply_chinese_ui_state(
+        paths: &AppPaths,
+        doc: &mut DocumentMut,
+        enabled: bool,
+    ) -> Result<(), String> {
+        if enabled {
+            Self::set_desktop_locale_zh_cn(doc);
+            sync_managed_chinese_markdown(
+                paths,
+                "codex",
+                "AGENTS.md",
+                &Self::agents_md_path(paths),
+                true,
+                CODEX_CHINESE_AGENTS_BODY,
+            )?;
+            #[cfg(target_os = "macos")]
+            sync_macos_apple_languages(paths, CODEX_MACOS_BUNDLE_ID, true);
+        } else {
+            Self::restore_backup_desktop_locale(doc, paths);
+            sync_managed_chinese_markdown(
+                paths,
+                "codex",
+                "AGENTS.md",
+                &Self::agents_md_path(paths),
+                false,
+                "",
+            )?;
+            #[cfg(target_os = "macos")]
+            sync_macos_apple_languages(paths, CODEX_MACOS_BUNDLE_ID, false);
+        }
+        Ok(())
+    }
+
+    /// Make sure the merged catalog file exists before fusion config points at
+    /// it. Without official cache rows this writes an empty-but-valid catalog;
+    /// `refresh_codex_fusion_catalog` fills in real rows asynchronously.
+    fn ensure_fusion_catalog_file(paths: &AppPaths) -> Result<(), String> {
+        let catalog_path = Self::fusion_catalog_path(paths);
+        if catalog_path.exists() {
+            return Ok(());
+        }
+        let merged = crate::agy_proxy::build_fusion_merged_catalog(paths, None);
+        let bytes = serde_json::to_vec_pretty(&merged)
+            .map_err(|e| format!("序列化融合模型目录失败: {e}"))?;
+        write_atomic(&catalog_path, &bytes, false)
+    }
+
     fn remove_legacy_edgeone_mcp_server(doc: &mut DocumentMut) {
         if let Some(servers) = doc.get_mut("mcp_servers").and_then(|i| i.as_table_like_mut()) {
             servers.remove(EDGEONE_MCP_SERVER_KEY);
@@ -405,6 +679,9 @@ impl DesktopAppAdapter for CodexAdapter {
         let Ok(doc) = Self::read_doc(paths) else {
             return AppMode::Official;
         };
+        if Self::is_fusion_config_doc(&doc) {
+            return AppMode::Fusion;
+        }
         let is_tako_provider = doc.get("model_provider").and_then(|v| v.as_str()) == Some("tako")
             && doc
                 .get("model_providers")
@@ -425,6 +702,15 @@ impl DesktopAppAdapter for CodexAdapter {
     }
 
     fn apply_mode(&self, paths: &AppPaths, mode: AppMode) -> Result<(), String> {
+        // Codex rewrites config.toml while it is open. Refuse the switch so a
+        // half-written config cannot be clobbered mid-flight. Tests have no
+        // live Codex process check (is_test), and recovery already checked.
+        if !paths.is_test && self.is_running(paths) {
+            return Err(
+                "请先彻底退出 Codex（⌘Q / 关闭所有窗口）再切换模式，避免写到一半被客户端改回去"
+                    .to_string(),
+            );
+        }
         let config_path = Self::config_path(paths);
         backup_file_once(paths, "codex", "config.toml", &config_path)?;
         let mut doc = Self::read_doc(paths)?;
@@ -432,6 +718,7 @@ impl DesktopAppAdapter for CodexAdapter {
         match mode {
             AppMode::Official => {
                 Self::restore_official_auth(paths)?;
+                Self::remove_fusion_keys(&mut doc, paths);
                 Self::restore_backup_provider(&mut doc, paths);
                 Self::restore_backup_desktop_locale(&mut doc, paths);
                 Self::set_mcp_server(&mut doc, paths, false);
@@ -471,31 +758,8 @@ impl DesktopAppAdapter for CodexAdapter {
                 tako["model_catalog_url"] = toml_edit::value(CODEX_PROXY_CATALOG_URL);
                 tako["wire_api"] = toml_edit::value("responses");
 
-                if state.prefer_chinese_ui {
-                    Self::set_desktop_locale_zh_cn(&mut doc);
-                    sync_managed_chinese_markdown(
-                        paths,
-                        "codex",
-                        "AGENTS.md",
-                        &Self::agents_md_path(paths),
-                        true,
-                        CODEX_CHINESE_AGENTS_BODY,
-                    )?;
-                    #[cfg(target_os = "macos")]
-                    sync_macos_apple_languages(paths, CODEX_MACOS_BUNDLE_ID, true);
-                } else {
-                    Self::restore_backup_desktop_locale(&mut doc, paths);
-                    sync_managed_chinese_markdown(
-                        paths,
-                        "codex",
-                        "AGENTS.md",
-                        &Self::agents_md_path(paths),
-                        false,
-                        "",
-                    )?;
-                    #[cfg(target_os = "macos")]
-                    sync_macos_apple_languages(paths, CODEX_MACOS_BUNDLE_ID, false);
-                }
+                Self::remove_fusion_keys(&mut doc, paths);
+                Self::apply_chinese_ui_state(paths, &mut doc, state.prefer_chinese_ui)?;
 
                 if state.codex_preserve_official_auth {
                     Self::restore_official_auth(paths)?;
@@ -522,6 +786,60 @@ impl DesktopAppAdapter for CodexAdapter {
                 let has_secret_in_toml = !state.codex_preserve_official_auth;
                 write_atomic(&config_path, doc.to_string().as_bytes(), has_secret_in_toml)
             }
+            AppMode::Fusion => {
+                if read_main_api_key(paths).is_none() {
+                    return Err(
+                        "请先登录 Tako 账号或填入 Key，再切换到融合模式（Tako 模型需要 Tako 凭证）"
+                            .to_string(),
+                    );
+                }
+                let state = read_switch_state(paths);
+                ensure_gateway_service(paths)?;
+
+                // Fusion keeps the official login in place. The only allowed
+                // overwrite is of our own hijacked artifact: when live auth is
+                // just the Tako key and the backup still holds the official
+                // OAuth login, restore it so official models route correctly.
+                // A user-owned login (OAuth or their own API key) is never touched.
+                if Self::live_auth_is_hijacked_tako_key(paths)
+                    && read_backup(paths, "codex", "auth.json").is_some()
+                {
+                    Self::restore_official_auth(paths)?;
+                }
+
+                // Built-in OpenAI Official stays the default provider; requests
+                // are detoured through the local fusion proxy via the top-level
+                // openai_base_url override (no custom provider table).
+                doc["model_provider"] = toml_edit::value("openai");
+                doc["openai_base_url"] = toml_edit::value(CODEX_FUSION_PROXY_BASE_URL);
+
+                // The legacy custom provider table is fusion-incompatible: in
+                // fusion the proxy decides routing by model prefix.
+                if let Some(providers) =
+                    doc.get_mut("model_providers").and_then(|i| i.as_table_like_mut())
+                {
+                    providers.remove("tako");
+                    if providers.is_empty() {
+                        doc.remove("model_providers");
+                    }
+                }
+
+                // Codex reads the catalog file only at startup; the merged file
+                // replaces the bundled catalog wholesale, so it must exist
+                // before config points at it.
+                Self::ensure_fusion_catalog_file(paths)?;
+                let catalog_path = Self::fusion_catalog_path(paths).to_string_lossy().to_string();
+                doc["model_catalog_json"] = toml_edit::value(catalog_path);
+
+                // `[features] multi_agent_v2` outranks catalog rows and causes
+                // cross-provider sub-agent decryption failures in fusion mode.
+                Self::remove_features_multi_agent_v2(&mut doc);
+
+                Self::apply_chinese_ui_state(paths, &mut doc, state.prefer_chinese_ui)?;
+                Self::set_mcp_server(&mut doc, paths, true);
+                Self::remove_legacy_edgeone_mcp_server(&mut doc);
+                write_atomic(&config_path, doc.to_string().as_bytes(), false)
+            }
         }
     }
 
@@ -535,6 +853,60 @@ impl DesktopAppAdapter for CodexAdapter {
             Err(err) => issues.push(err),
             Ok(doc) => {
                 let mode = self.read_mode(paths);
+                if mode == AppMode::Fusion {
+                    notes.push("融合模式: 官方模型走原账号，tako- 前缀模型走 Tako".to_string());
+                    let catalog_path = Self::fusion_catalog_path(paths);
+                    if catalog_path.exists() {
+                        let has_official_rows = fs::read(&catalog_path)
+                            .ok()
+                            .and_then(|b| serde_json::from_slice::<JsonValue>(&b).ok())
+                            .and_then(|v| v.get("models").and_then(JsonValue::as_array).cloned())
+                            .map(|rows| {
+                                rows.iter().any(|r| {
+                                    r.get("slug")
+                                        .and_then(JsonValue::as_str)
+                                        .map(|s| !s.starts_with(TAKO_MODEL_PREFIX))
+                                        .unwrap_or(false)
+                                })
+                            })
+                            .unwrap_or(false);
+                        if has_official_rows {
+                            notes.push("融合目录: 官方行 + tako- 前缀行已就绪".to_string());
+                        } else {
+                            notes.push(
+                                "融合目录: 暂无官方模型行（首次登录官方后 Codex 会写入 models_cache，重启 Tako Switch 或重新切换融合可补齐）"
+                                    .to_string(),
+                            );
+                        }
+                    } else {
+                        issues.push(format!(
+                            "融合模型目录缺失: {}",
+                            catalog_path.display()
+                        ));
+                    }
+                    if doc
+                        .get("features")
+                        .and_then(|i| i.as_table_like())
+                        .and_then(|t| t.get("multi_agent_v2"))
+                        .is_some()
+                    {
+                        issues.push(
+                            "[features] multi_agent_v2 仍启用，跨供应商子 Agent 会解密失败，请重新切换融合模式"
+                                .to_string(),
+                        );
+                    }
+                    if !paths.is_test {
+                        if is_proxy_healthy(LOCAL_GATEWAY_PORT) {
+                            notes.push(format!(
+                                "本地统一网关: 运行中 (127.0.0.1:{LOCAL_GATEWAY_PORT})"
+                            ));
+                        } else {
+                            issues.push(format!(
+                                "本地统一网关 (127.0.0.1:{LOCAL_GATEWAY_PORT}) 未运行，请重新切换融合模式或重启 Tako Switch"
+                            ));
+                        }
+                    }
+                }
                 if mode == AppMode::Tako {
                     let tako_tbl = doc
                         .get("model_providers")
@@ -977,5 +1349,224 @@ args = ["-y", "@edgeone/makers-mcp@latest", "--region", "china"]
         assert!(servers_official.contains_key("custom"));
         assert!(!servers_official.contains_key("tako"));
         assert!(!servers_official.contains_key(EDGEONE_MCP_SERVER_KEY));
+    }
+
+    fn write_auth(paths: &AppPaths, content: &str) {
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        fs::write(paths.codex_dir.join("auth.json"), content).unwrap();
+    }
+
+    fn write_backup_auth(paths: &AppPaths, content: &str) {
+        let bdir = paths.backups_dir("codex");
+        fs::create_dir_all(&bdir).unwrap();
+        fs::write(bdir.join("auth.json"), content).unwrap();
+    }
+
+    #[test]
+    fn login_probe_classifies_all_branches() {
+        // 1. official OAuth live -> fusion
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_probe"), Some("1"), Some("oauth")).unwrap();
+        write_auth(&paths, r#"{"tokens":{"access":"x"},"auth_mode":"chatgpt"}"#);
+        let probe = CodexAdapter::probe_login_state(&paths);
+        assert!(probe.official_active);
+        assert!(!probe.recoverable);
+        assert_eq!(probe.recommended_mode, "fusion");
+        assert_eq!(probe.live_kind, "oauth_chatgpt");
+
+        // tokens-only (no auth_mode) still counts as official OAuth
+        write_auth(&paths, r#"{"tokens":{"access":"x"}}"#);
+        assert!(CodexAdapter::probe_login_state(&paths).official_active);
+
+        // 2. hijacked Tako key only + official backup -> recoverable -> fusion
+        write_auth(&paths, r#"{"OPENAI_API_KEY":"cr_probe"}"#);
+        write_backup_auth(&paths, r#"{"tokens":{"access":"official"},"auth_mode":"chatgpt"}"#);
+        let probe = CodexAdapter::probe_login_state(&paths);
+        assert_eq!(probe.live_kind, "tako_key_only");
+        assert!(!probe.official_active);
+        assert!(probe.recoverable);
+        assert_eq!(probe.recommended_mode, "fusion");
+
+        // 3. hijacked key but backup missing/empty -> not recoverable
+        fs::remove_file(paths.backups_dir("codex").join("auth.json")).unwrap();
+        let probe = CodexAdapter::probe_login_state(&paths);
+        assert!(!probe.recoverable);
+        assert_eq!(probe.recommended_mode, "tako");
+
+        // 4. user's own foreign API key -> other_api_key -> fusion recommended
+        write_auth(&paths, r#"{"OPENAI_API_KEY":"sk-user-owned-key"}"#);
+        let probe = CodexAdapter::probe_login_state(&paths);
+        assert_eq!(probe.live_kind, "other_api_key");
+        assert!(!probe.recoverable);
+        assert_eq!(probe.recommended_mode, "fusion");
+
+        // 5. nothing anywhere -> not logged in -> tako
+        fs::remove_file(paths.codex_dir.join("auth.json")).unwrap();
+        let probe = CodexAdapter::probe_login_state(&paths);
+        assert_eq!(probe.live_kind, "missing_or_empty");
+        assert_eq!(probe.recommended_mode, "tako");
+
+        // 6. keyring credential store -> uncertain, never guessed
+        fs::write(
+            paths.codex_dir.join("config.toml"),
+            r#"cli_auth_credentials_store = "keyring""#,
+        )
+        .unwrap();
+        let probe = CodexAdapter::probe_login_state(&paths);
+        assert!(probe.uncertain_keyring);
+        assert_eq!(probe.recommended_mode, "uncertain");
+
+        // keyring + file evidence present: file still wins, no uncertainty
+        write_auth(&paths, r#"{"tokens":{"access":"x"}}"#);
+        let probe = CodexAdapter::probe_login_state(&paths);
+        assert!(!probe.uncertain_keyring);
+        assert_eq!(probe.recommended_mode, "fusion");
+    }
+
+    #[test]
+    fn fusion_apply_writes_proxy_base_catalog_and_drops_multi_agent_v2() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        fs::write(
+            paths.codex_dir.join("config.toml"),
+            r#"model = "gpt-5.4"
+model_provider = "openai"
+
+[features]
+multi_agent_v2 = true
+unified_exec = true
+"#,
+        )
+        .unwrap();
+        fs::write(
+            paths.codex_dir.join("auth.json"),
+            r#"{"tokens":{"access":"official-live"}}"#,
+        )
+        .unwrap();
+        save_switch_auth(&paths, Some("cr_fusion_test"), Some("1"), Some("oauth")).unwrap();
+        let adapter = CodexAdapter;
+
+        adapter.apply_mode(&paths, AppMode::Fusion).unwrap();
+        assert_eq!(adapter.read_mode(&paths), AppMode::Fusion);
+
+        let raw = fs::read_to_string(paths.codex_dir.join("config.toml")).unwrap();
+        assert!(raw.contains("model_provider = \"openai\""));
+        assert!(raw.contains(crate::agy_proxy::CODEX_FUSION_PROXY_BASE_URL));
+        assert!(raw.contains("model_catalog_json"));
+        assert!(raw.contains("tako-switch-model-catalog.json"));
+        assert!(!raw.contains("multi_agent_v2"), "multi_agent_v2 must be dropped");
+        assert!(raw.contains("unified_exec"), "unrelated features survive");
+        assert!(!raw.contains("[model_providers.tako]"), "no custom tako provider in fusion");
+
+        // official login never touched
+        assert_eq!(
+            fs::read_to_string(paths.codex_dir.join("auth.json")).unwrap(),
+            r#"{"tokens":{"access":"official-live"}}"#
+        );
+        // seed catalog exists and is valid JSON with models array
+        let catalog_raw =
+            fs::read_to_string(CodexAdapter::fusion_catalog_path(&paths)).unwrap();
+        let catalog: serde_json::Value = serde_json::from_str(&catalog_raw).unwrap();
+        assert!(catalog.get("models").and_then(serde_json::Value::as_array).is_some());
+    }
+
+    #[test]
+    fn fusion_apply_restores_hijacked_backup_but_never_user_owned_key() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_hijack"), Some("1"), Some("oauth")).unwrap();
+        let adapter = CodexAdapter;
+
+        // hijacked live artifact + official backup -> fusion restores the backup
+        write_auth(&paths, r#"{"OPENAI_API_KEY":"cr_hijack"}"#);
+        write_backup_auth(&paths, r#"{"tokens":{"access":"recovered"},"auth_mode":"chatgpt"}"#);
+        adapter.apply_mode(&paths, AppMode::Fusion).unwrap();
+        assert_eq!(
+            fs::read_to_string(paths.codex_dir.join("auth.json")).unwrap(),
+            r#"{"tokens":{"access":"recovered"},"auth_mode":"chatgpt"}"#
+        );
+
+        // user's own foreign key is NEVER overwritten, even with a backup present
+        write_auth(&paths, r#"{"OPENAI_API_KEY":"sk-user-owned"}"#);
+        adapter.apply_mode(&paths, AppMode::Fusion).unwrap();
+        assert_eq!(
+            fs::read_to_string(paths.codex_dir.join("auth.json")).unwrap(),
+            r#"{"OPENAI_API_KEY":"sk-user-owned"}"#
+        );
+    }
+
+    #[test]
+    fn fusion_tako_official_roundtrip_cleans_keys_and_preserves_auth() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        fs::write(
+            paths.codex_dir.join("auth.json"),
+            r#"{"tokens":{"access":"official-live"}}"#,
+        )
+        .unwrap();
+        save_switch_auth(&paths, Some("cr_rt"), Some("1"), Some("oauth")).unwrap();
+        let adapter = CodexAdapter;
+
+        adapter.apply_mode(&paths, AppMode::Fusion).unwrap();
+        assert_eq!(adapter.read_mode(&paths), AppMode::Fusion);
+
+        // fusion -> tako: fusion keys removed, auth stashed per Route A
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        assert_eq!(adapter.read_mode(&paths), AppMode::Tako);
+        let raw = fs::read_to_string(paths.codex_dir.join("config.toml")).unwrap();
+        assert!(!raw.contains("openai_base_url"));
+        assert!(!raw.contains("model_catalog_json"));
+        let live_auth = fs::read_to_string(paths.codex_dir.join("auth.json")).unwrap();
+        assert!(live_auth.contains("cr_rt"), "tako mode writes hijacked artifact");
+
+        // tako -> fusion: hijacked artifact is replaced by the official backup
+        adapter.apply_mode(&paths, AppMode::Fusion).unwrap();
+        assert_eq!(
+            fs::read_to_string(paths.codex_dir.join("auth.json")).unwrap(),
+            r#"{"tokens":{"access":"official-live"}}"#
+        );
+        assert!(adapter.diagnose(&paths).ok);
+
+        // fusion -> official: fusion keys cleaned, official login intact.
+        // An empty config that was created only for the switch is removed
+        // entirely (absent marker); either way fusion keys must be gone.
+        adapter.apply_mode(&paths, AppMode::Official).unwrap();
+        assert_eq!(adapter.read_mode(&paths), AppMode::Official);
+        let config_path = paths.codex_dir.join("config.toml");
+        if config_path.exists() {
+            let raw = fs::read_to_string(&config_path).unwrap();
+            assert!(!raw.contains("openai_base_url"));
+            assert!(!raw.contains("model_catalog_json"));
+        }
+        assert_eq!(
+            fs::read_to_string(paths.codex_dir.join("auth.json")).unwrap(),
+            r#"{"tokens":{"access":"official-live"}}"#
+        );
+    }
+
+    #[test]
+    fn fusion_user_openai_base_url_elsewhere_is_not_treated_as_fusion() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        fs::write(
+            paths.codex_dir.join("config.toml"),
+            r#"openai_base_url = "https://user-corporate-proxy.example.com/v1"
+model_provider = "openai"
+"#,
+        )
+        .unwrap();
+        let adapter = CodexAdapter;
+        assert_eq!(adapter.read_mode(&paths), AppMode::Official);
+        assert!(!CodexAdapter::is_fusion_active(&paths));
+
+        // switching to Official must not remove the user's own openai_base_url
+        save_switch_auth(&paths, Some("cr_x"), Some("1"), Some("oauth")).unwrap();
+        adapter.apply_mode(&paths, AppMode::Official).unwrap();
+        let raw = fs::read_to_string(paths.codex_dir.join("config.toml")).unwrap();
+        assert!(raw.contains("user-corporate-proxy.example.com"));
     }
 }

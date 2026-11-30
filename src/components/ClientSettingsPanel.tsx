@@ -213,7 +213,7 @@ export function ClientSettingsPanel({
             ? dashboard.state.modelFilters?.workbuddy
             : undefined;
 
-  const modeOptions: { id: AppMode; label: string }[] = isDsh
+  const modeOptions: { id: "official" | "tako"; label: string }[] = isDsh
     ? [
         { id: "official", label: "独立登录" },
         { id: "tako", label: "同步密钥" },
@@ -528,9 +528,11 @@ export function ClientSettingsPanel({
             </div>
             <SegmentedControl
               options={modeOptions}
-              value={displayMode}
+              value={displayMode === "fusion" ? "fusion-pending-ui" : displayMode}
               disabled={isBusy}
-              onChange={(next) => onSetMode(app, next)}
+              onChange={(next) => {
+                if (next === "official" || next === "tako") onSetMode(app, next);
+              }}
             />
           </div>
 
