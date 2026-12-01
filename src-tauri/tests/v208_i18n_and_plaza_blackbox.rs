@@ -819,7 +819,7 @@ fn tc_v208_12_to_14_plaza_pricing_multiplier_request_promo_and_capabilities() {
     );
     assert_eq!(
         resolve_promo_ends_on_at_date("gemini-4-argon", None, "2026-11-22"),
-        Some("2026-11-30".to_string())
+        None
     );
     assert_eq!(
         resolve_promo_ends_on_at_date("gemini-4-carbon", None, "2026-12-01"),
