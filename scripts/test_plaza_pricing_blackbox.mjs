@@ -175,4 +175,27 @@ check("TC-V208-18 matchesPlazaQuickFilter 6 scenarios & boundaries", () => {
   assert.equal(matchesPlazaQuickFilter(plainModel, "image"), false);
 });
 
+// Live 2026-12-01 /api/pricing shape: no `default` group, tag `仅Claude Code`.
+// The plaza overview renders every model returned by Rust; the default quick
+// filter must not hide this on-sale Claude model.
+check("live claude-opus-5-5 pricing shape stays visible under default filters", () => {
+  const opus = makeModel({
+    id: "claude-opus-5-5",
+    displayName: "Claude Opus 5.5",
+    family: "Claude",
+    description: "1M · 最新旗舰推理与编码",
+    contextWindow: 1_000_000,
+    recommended: true,
+    visible: true,
+    capabilities: ["chat", "reason", "vision", "code"],
+    tags: ["反代", "Vision", "1M", "仅Claude Code"],
+    vendorName: "Anthropic",
+    officialMultiplier: 1.5 / 20.4,
+  });
+  assert.equal(matchesPlazaQuickFilter(opus, "all"), true);
+  assert.equal(matchesPlazaQuickFilter(opus, "code"), true);
+  assert.equal(matchesPlazaQuickFilter(opus, "long"), true);
+  assert.equal(opus.tags.includes("仅Claude Code"), true);
+});
+
 console.log(`All ${passed} Plaza pricing blackbox test groups passed.`);

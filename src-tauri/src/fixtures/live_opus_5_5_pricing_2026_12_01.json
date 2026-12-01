@@ -1,0 +1,134 @@
+{
+  "group_ratio": {
+    "mini": 1,
+    "pro-mini": 1,
+    "pro-x1": 1,
+    "pro-x2": 1,
+    "pro-x3": 1,
+    "pro-x4": 1,
+    "按量计费": 1
+  },
+  "vendors": [
+    {
+      "id": 1,
+      "name": "Anthropic",
+      "description": "Anthropic Claude。介绍以「系列」开头的是满血官方直连，性能跟官方一致；不带「系列」的是反代渠道，价格更便宜。",
+      "icon": "Claude.Color"
+    }
+  ],
+  "usable_group": {
+    "mini": "Mini",
+    "pro-mini": "Pro mini",
+    "pro-x1": "Pro x1",
+    "pro-x2": "Pro x2",
+    "pro-x3": "Pro x3",
+    "pro-x4": "Pro x4",
+    "按量计费": "默认分组"
+  },
+  "data": [
+    {
+      "model_name": "claude-opus-5-5",
+      "description": "Claude Opus 5.5。新一代 Claude 旗舰档，面向攻坚推理、编码与长程智能体。上下文 1M。",
+      "icon": "Claude.Color",
+      "tags": "反代,Vision,1M,仅Claude Code",
+      "reasoning_levels": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "vendor_id": 1,
+      "quota_type": 0,
+      "model_ratio": 2,
+      "model_price": 0,
+      "owner_by": "",
+      "completion_ratio": 5,
+      "cache_ratio": 0.05,
+      "enable_groups": [
+        "pro-mini",
+        "pro-x1",
+        "pro-x4",
+        "按量计费",
+        "pro-x2",
+        "pro-x3",
+        "mini"
+      ],
+      "supported_endpoint_types": [
+        "anthropic",
+        "openai",
+        "gemini"
+      ],
+      "group_channel_ratio_min": {
+        "default": 1.5,
+        "mini": 1.5,
+        "pro-mini": 1.5,
+        "pro-x1": 1.5,
+        "pro-x2": 1.5,
+        "pro-x3": 1.5,
+        "pro-x4": 1.5,
+        "按量计费": 1.5
+      },
+      "group_channel_ratio_max": {
+        "default": 7.5,
+        "mini": 7.5,
+        "pro-mini": 7.5,
+        "pro-x1": 7.5,
+        "pro-x2": 7.5,
+        "pro-x3": 7.5,
+        "pro-x4": 7.5,
+        "按量计费": 7.5
+      },
+      "channels": [
+        {
+          "channel_id": 1000092,
+          "channel_name": "relay-pool-a",
+          "channel_ratio": 1.5,
+          "channel_tag": "测试",
+          "realized_price_per_million": 1.4629496643402935,
+          "standard_load_price_per_million": 0.996,
+          "cache_hit_rate": 0.8002498075633995
+        },
+        {
+          "channel_id": 65,
+          "channel_name": "relay-pool-b",
+          "channel_ratio": 1.5,
+          "channel_tag": "无法验证安全性",
+          "realized_price_per_million": 2.764221066063499,
+          "standard_load_price_per_million": 0.996,
+          "cache_hit_rate": 0.63297654093588
+        },
+        {
+          "channel_id": 44,
+          "channel_name": "relay-pool-c",
+          "channel_ratio": 3.6,
+          "channel_tag": "安全",
+          "realized_price_per_million": 1.6213867016894277,
+          "standard_load_price_per_million": 2.3904,
+          "cache_hit_rate": 0.9548111906575144
+        },
+        {
+          "channel_id": 1000100,
+          "channel_name": "relay-pool-d",
+          "channel_ratio": 3.6,
+          "channel_tag": "测试",
+          "realized_price_per_million": 14.108655832103555,
+          "standard_load_price_per_million": 2.3904,
+          "cache_hit_rate": 0.04564793614584583
+        },
+        {
+          "channel_id": 1000093,
+          "channel_name": "relay-pool-e",
+          "channel_ratio": 7.5,
+          "channel_tag": "无法验证安全性",
+          "realized_price_per_million": 82.5040178236163,
+          "standard_load_price_per_million": 4.98,
+          "cache_hit_rate": 0.092367202128708
+        }
+      ],
+      "realized_price_per_million": 0.5514073507283208,
+      "realized_window_hours": 168,
+      "standard_load_price_per_million": 0.664,
+      "cache_hit_rate": 0.9282865124880435,
+      "created_time": 1790129817
+    }
+  ]
+}

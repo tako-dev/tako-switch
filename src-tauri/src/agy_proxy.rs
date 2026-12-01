@@ -956,6 +956,7 @@ fn extract_item_tags(item: &Value) -> Vec<String> {
 }
 
 pub fn infer_vendor_name(model_id: &str, item: Option<&Value>) -> Option<String> {
+    let from_id = vendor_from_model_id(model_id);
     if let Some(raw_vendor) = item
         .and_then(|v| {
             v.get("vendor_name")
@@ -968,10 +969,21 @@ pub fn infer_vendor_name(model_id: &str, item: Option<&Value>) -> Option<String>
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let norm = match raw_vendor.to_ascii_lowercase().as_str() {
+        let owner_lower = raw_vendor.to_ascii_lowercase();
+        let owner_says_google = owner_lower.contains("google") || owner_lower.contains("gemini");
+        // `/v1/models` stamps multi-endpoint Claude models with `owned_by: "google gemini"`.
+        // A recognizable model id wins over that owner string so Claude stays Anthropic.
+        if owner_says_google {
+            if let Some(id_vendor) = from_id {
+                if id_vendor != "Google" {
+                    return Some(id_vendor.to_string());
+                }
+            }
+        }
+        let norm = match owner_lower.as_str() {
             "openai" => Some("OpenAI"),
             "anthropic" | "claude" => Some("Anthropic"),
-            "google" | "gemini" | "vertex" | "vertex-ai" => Some("Google"),
+            "google" | "gemini" | "vertex" | "vertex-ai" | "google gemini" => Some("Google"),
             "deepseek" => Some("DeepSeek"),
             "xai" | "grok" => Some("xAI"),
             "moonshot" | "kimi" => Some("Moonshot"),
@@ -989,8 +1001,12 @@ pub fn infer_vendor_name(model_id: &str, item: Option<&Value>) -> Option<String>
         }
     }
 
+    from_id.map(str::to_string)
+}
+
+fn vendor_from_model_id(model_id: &str) -> Option<&'static str> {
     let lower = model_id.trim().to_ascii_lowercase();
-    let inferred = if lower.starts_with("gpt-")
+    if lower.starts_with("gpt-")
         || lower.starts_with("o1")
         || lower.starts_with("o3")
         || lower.starts_with("o4")
@@ -1022,7 +1038,8 @@ pub fn infer_vendor_name(model_id: &str, item: Option<&Value>) -> Option<String>
         Some("Xiaomi")
     } else if lower == "hy3" || lower.starts_with("hunyuan") || lower.starts_with("hy-") {
         Some("Tencent")
-    } else if lower.starts_with("qwen") || lower.starts_with("wan") || lower.starts_with("cosyvoice") {
+    } else if lower.starts_with("qwen") || lower.starts_with("wan") || lower.starts_with("cosyvoice")
+    {
         Some("Alibaba")
     } else if lower.starts_with("seed") || lower.starts_with("doubao") {
         Some("ByteDance")
@@ -1036,8 +1053,7 @@ pub fn infer_vendor_name(model_id: &str, item: Option<&Value>) -> Option<String>
         Some("Cognition / Cursor")
     } else {
         None
-    };
-    inferred.map(str::to_string)
+    }
 }
 
 fn parse_compact_token_count(token_str: &str) -> Option<u64> {
@@ -2355,19 +2371,25 @@ fn extract_endpoint_types(item: &Value) -> Vec<String> {
 }
 
 /// Gemini-family models are only exposed through Antigravity; Claude and Codex catalogs skip them.
-fn is_gemini_family(id: &str, owned_by: &str) -> bool {
-    let lower = id.trim().to_ascii_lowercase();
-    let owner = owned_by.trim().to_ascii_lowercase();
+/// Family is decided by the model id (optional `models/` prefix stripped), never by `owned_by`.
+/// Live `/v1/models` labels `claude-opus-5-5` and `claude-sonnet-5-5` as `owned_by: "google gemini"`
+/// because they also advertise a gemini endpoint; that owner string must not hide them.
+fn is_gemini_family(id: &str) -> bool {
+    let trimmed = id.trim().trim_start_matches('/');
+    let bare = trimmed
+        .strip_prefix("models/")
+        .unwrap_or(trimmed)
+        .trim();
+    let lower = bare.to_ascii_lowercase();
     lower.starts_with("gemini-")
         || lower.starts_with("gemma-")
         || lower.starts_with("imagen-")
-        || owner.contains("gemini")
-        || owner.contains("google")
+        || lower.starts_with("veo-")
 }
 
 /// Models kept out of the Claude and Codex catalogs; Antigravity keeps them.
-fn is_client_excluded_model(id: &str, owned_by: &str) -> bool {
-    is_gemini_family(id, owned_by) || id.trim().eq_ignore_ascii_case("deepseek-v4-pro")
+fn is_client_excluded_model(id: &str) -> bool {
+    is_gemini_family(id) || id.trim().eq_ignore_ascii_case("deepseek-v4-pro")
 }
 
 fn is_non_chat_or_noise_model(id: &str, eps: &[String]) -> bool {
@@ -2902,11 +2924,7 @@ pub fn build_codex_models_catalog(
             continue;
         };
         let eps = extract_endpoint_types(item);
-        let owned_by = item
-            .get("owned_by")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if is_client_excluded_model(id, owned_by) {
+        if is_client_excluded_model(id) {
             continue;
         }
         let supports_chat_or_responses = eps.iter().any(|ep| {
@@ -3342,11 +3360,7 @@ pub fn build_claude_models_catalog(upstream_models: &Value, pricing: &PricingCac
         if lower == "codex-auto-review" || lower == "tako-auto" {
             continue;
         }
-        let owned_by = item
-            .get("owned_by")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if is_client_excluded_model(id, owned_by) {
+        if is_client_excluded_model(id) {
             continue;
         }
         let eps = extract_endpoint_types(item);
@@ -8534,6 +8548,267 @@ mod tests {
             !official.contains("127.0.0.1"),
             "official upstream is not the local Tako proxy"
         );
+    }
+
+    /// Live `/api/pricing` item captured 2026-12-01. `enable_groups` has no
+    /// `default` (the live `usable_group` map renamed that bucket), and `tags`
+    /// is the comma-separated string `反代,Vision,1M,仅Claude Code`.
+    /// Channel names in the fixture are placeholders; ratios and prices match
+    /// the captured item.
+    const LIVE_OPUS_5_5_PRICING_2026_12_01: &str =
+        include_str!("fixtures/live_opus_5_5_pricing_2026_12_01.json");
+
+    fn catalog_ids(catalog: &Value, list_key: &str, id_key: &str) -> Vec<String> {
+        catalog
+            .get(list_key)
+            .and_then(Value::as_array)
+            .unwrap_or(&Vec::new())
+            .iter()
+            .filter_map(|row| row.get(id_key).and_then(Value::as_str).map(str::to_string))
+            .collect()
+    }
+
+    #[test]
+    fn live_pricing_opus_5_5_without_default_group_stays_in_plaza() {
+        let pricing_body: Value =
+            serde_json::from_str(LIVE_OPUS_5_5_PRICING_2026_12_01).expect("live fixture parses");
+        let item = &pricing_body["data"][0];
+        assert_eq!(item["model_name"], "claude-opus-5-5");
+        assert!(
+            !item["enable_groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|g| g.as_str() == Some("default")),
+            "fixture must keep the live no-default-group shape"
+        );
+        assert!(
+            item["tags"].as_str().unwrap().contains("仅Claude Code"),
+            "fixture must keep the live claude-code-only tag"
+        );
+        let channel_names: Vec<&str> = item["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|ch| ch.get("channel_name").and_then(Value::as_str))
+            .collect();
+        assert!(
+            channel_names.iter().all(|name| name.starts_with("relay-pool-")),
+            "public fixture must not name upstream suppliers, got {channel_names:?}"
+        );
+
+        let plaza = build_plaza_model_options(&pricing_body, &HashMap::new());
+        let opus = plaza
+            .models
+            .iter()
+            .find(|m| m.id == "claude-opus-5-5")
+            .expect("plaza must keep claude-opus-5-5 even without a default group");
+        assert!(opus.visible);
+        assert!(opus.recommended);
+        assert_eq!(opus.family, "Claude");
+        assert_eq!(opus.display_name, "Claude Opus 5.5");
+        assert_eq!(opus.vendor_name.as_deref(), Some("Anthropic"));
+        assert!(
+            opus.tags.iter().any(|t| t == "仅Claude Code"),
+            "claude-code-only tag must not hide the model, got {:?}",
+            opus.tags
+        );
+        assert!(plaza.recommended_ids.iter().any(|id| id == "claude-opus-5-5"));
+        assert!(
+            opus.input_usd_per_m.is_some() && opus.output_usd_per_m.is_some(),
+            "authorized groups must still produce a visible price, got in={:?} out={:?}",
+            opus.input_usd_per_m,
+            opus.output_usd_per_m
+        );
+    }
+
+    /// Live `/v1/models` returns both Claude 5.5 ids with `owned_by: "google gemini"`
+    /// because `supported_endpoint_types` includes `gemini`. Catalog membership is
+    /// the model id, and `/api/pricing` must not inject models the key's `/v1/models`
+    /// did not authorize.
+    #[test]
+    fn google_gemini_owner_keeps_claude_5_5_and_pricing_does_not_inject_catalog() {
+        let upstream = json!({
+            "data": [
+                {
+                    "id": "claude-opus-5-5",
+                    "owned_by": "google gemini",
+                    "supported_endpoint_types": ["anthropic", "openai", "gemini"]
+                },
+                {
+                    "id": "claude-sonnet-5-5",
+                    "owned_by": "google gemini",
+                    "supported_endpoint_types": ["anthropic", "openai", "gemini"]
+                },
+                {
+                    "id": "models/gemini-3.8-flash",
+                    "owned_by": "google gemini",
+                    "supported_endpoint_types": ["gemini", "openai", "anthropic"]
+                },
+                {
+                    "id": "gemini-4-neon",
+                    "owned_by": "google",
+                    "supported_endpoint_types": ["gemini", "openai"]
+                },
+                {
+                    "id": "deepseek-v4-pro",
+                    "owned_by": "deepseek",
+                    "supported_endpoint_types": ["openai", "openai-response", "anthropic"]
+                },
+                {
+                    "id": "gpt-6.2-sol",
+                    "owned_by": "openai",
+                    "supported_endpoint_types": ["openai", "openai-response", "anthropic"]
+                }
+            ]
+        });
+        let pricing_body = json!({
+            "data": [
+                {
+                    "model_name": "claude-opus-5-5",
+                    "owned_by": "google gemini",
+                    "supported_endpoint_types": ["anthropic", "openai", "gemini"]
+                },
+                {
+                    "model_name": "web_search",
+                    "owned_by": "openai",
+                    "supported_endpoint_types": ["search", "openai", "anthropic", "gemini"]
+                },
+                {
+                    "model_name": "secret-unlisted-model",
+                    "supported_endpoint_types": ["anthropic", "openai"]
+                }
+            ]
+        });
+        let pricing = parse_pricing_metadata(&pricing_body);
+        let empty = PricingCache::default();
+
+        assert_eq!(
+            infer_vendor_name(
+                "claude-opus-5-5",
+                Some(&json!({"owned_by": "google gemini"}))
+            )
+            .as_deref(),
+            Some("Anthropic")
+        );
+        assert_eq!(
+            infer_vendor_name(
+                "claude-sonnet-5-5",
+                Some(&json!({"owned_by": "google gemini"}))
+            )
+            .as_deref(),
+            Some("Anthropic")
+        );
+        assert_eq!(
+            infer_vendor_name(
+                "gemini-3.8-flash",
+                Some(&json!({"owned_by": "google gemini"}))
+            )
+            .as_deref(),
+            Some("Google")
+        );
+
+        for pricing_cache in [&pricing, &empty] {
+            let claude = build_claude_models_catalog(&upstream, pricing_cache);
+            let claude_ids = catalog_ids(&claude, "data", "id");
+            assert!(
+                claude_ids.iter().any(|id| id == "claude-opus-5-5"),
+                "claude catalog dropped opus-5-5: {claude_ids:?}"
+            );
+            assert!(
+                claude_ids.iter().any(|id| id == "claude-sonnet-5-5"),
+                "claude catalog dropped sonnet-5-5: {claude_ids:?}"
+            );
+            assert!(
+                !claude_ids.iter().any(|id| id.contains("gemini") || id.contains("gemma")),
+                "claude catalog kept a gemini-family model: {claude_ids:?}"
+            );
+            assert!(!claude_ids.iter().any(|id| id == "deepseek-v4-pro"));
+            assert!(!claude_ids.iter().any(|id| id == "web_search"));
+            assert!(!claude_ids.iter().any(|id| id == "secret-unlisted-model"));
+
+            let recommended =
+                filter_claude_models_catalog(&claude, &ClientModelFilter::default_claude());
+            let recommended_ids = catalog_ids(&recommended, "data", "id");
+            assert!(recommended_ids.iter().any(|id| id == "claude-opus-5-5"));
+            assert!(recommended_ids.iter().any(|id| id == "claude-sonnet-5-5"));
+
+            let inference =
+                build_claude_inference_models(&claude, &ClientModelFilter::default_claude());
+            let inference_names: Vec<&str> = inference
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|row| row.get("name").and_then(Value::as_str))
+                .collect();
+            assert!(inference_names.contains(&"claude-opus-5-5"), "{inference_names:?}");
+            assert!(inference_names.contains(&"claude-sonnet-5-5"), "{inference_names:?}");
+
+            let claude_options = build_claude_model_options(
+                &upstream,
+                pricing_cache,
+                &HashMap::new(),
+                &ClientModelFilter::default_claude(),
+            );
+            for id in ["claude-opus-5-5", "claude-sonnet-5-5"] {
+                let model = claude_options
+                    .models
+                    .iter()
+                    .find(|m| m.id == id)
+                    .unwrap_or_else(|| panic!("{id} missing from claude options"));
+                assert!(model.visible, "{id} not visible under default claude filter");
+                assert_eq!(model.vendor_name.as_deref(), Some("Anthropic"));
+            }
+            assert!(claude_options.models.iter().all(|m| {
+                m.id != "web_search"
+                    && m.id != "secret-unlisted-model"
+                    && !m.id.contains("gemini")
+                    && m.id != "deepseek-v4-pro"
+            }));
+
+            let codex = build_codex_models_catalog(&upstream, pricing_cache, None);
+            let codex_ids = catalog_ids(&codex, "models", "slug");
+            assert!(codex_ids.iter().any(|id| id == "claude-opus-5-5"), "{codex_ids:?}");
+            assert!(codex_ids.iter().any(|id| id == "claude-sonnet-5-5"), "{codex_ids:?}");
+            assert!(!codex_ids.iter().any(|id| id.contains("gemini")));
+            assert!(!codex_ids.iter().any(|id| id == "deepseek-v4-pro"));
+            assert!(!codex_ids.iter().any(|id| id == "web_search"));
+            assert!(!codex_ids.iter().any(|id| id == "secret-unlisted-model"));
+
+            let codex_options = build_codex_model_options(
+                &upstream,
+                pricing_cache,
+                &HashMap::new(),
+                &ClientModelFilter {
+                    mode: ModelFilterMode::All,
+                    enabled_ids: Vec::new(),
+                },
+            );
+            for id in ["claude-opus-5-5", "claude-sonnet-5-5"] {
+                assert!(
+                    codex_options.models.iter().any(|m| m.id == id && m.visible),
+                    "{id} missing from codex options: {:?}",
+                    codex_options.models.iter().map(|m| &m.id).collect::<Vec<_>>()
+                );
+            }
+            assert!(codex_options.models.iter().all(|m| {
+                m.id != "web_search" && m.id != "secret-unlisted-model" && !m.id.contains("gemini")
+            }));
+
+            let workbuddy = build_workbuddy_model_options(
+                &upstream,
+                pricing_cache,
+                &HashMap::new(),
+                &ClientModelFilter {
+                    mode: ModelFilterMode::All,
+                    enabled_ids: Vec::new(),
+                },
+            );
+            let workbuddy_ids: Vec<&str> =
+                workbuddy.models.iter().map(|m| m.id.as_str()).collect();
+            assert!(!workbuddy_ids.contains(&"web_search"), "{workbuddy_ids:?}");
+            assert!(!workbuddy_ids.contains(&"secret-unlisted-model"), "{workbuddy_ids:?}");
+        }
     }
 
     #[test]
