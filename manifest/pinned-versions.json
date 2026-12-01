@@ -9,7 +9,7 @@
     ],
     "notes": "所有桌面客户端与受控 CLI 工具（如 agy）版本由此锁文件统一管控。上线新版前须先拉取官方 changelog 分析并通过对应门禁验收（Desktop 三门禁 + Win-Lab；agy 须先通过 agy-gateway Gate 5 并扩窗），再由人工 promote 更新此文件并渲染 manifest/manifest.json 与 manifest/agy-cli/manifests/*.json。"
   },
-  "updatedAt": "2026-12-01T23:04:02Z",
+  "updatedAt": "2026-12-01T23:25:45Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DSH Tako",
@@ -138,10 +138,10 @@
     },
     "antigravity": {
       "displayName": "Google Antigravity",
-      "version": "2.36.0",
+      "version": "2.37.0",
       "status": "approved",
-      "approvedAt": "2026-11-28T02:47:43Z",
-      "changelogSummary": "2.36.0: updater yml 无 releaseNotes。macOS arm64/x64 三门禁 pass；app.asar 与 2.35.2 仅 package.json version 字段 2.35.2→2.36.0，入口 dist/main.js 与其余 1166 个文件字节相同；Windows 门禁 localization/injection pass，anomalyAudit warn 因尚无 windows 基线（新增 exe 实为首次盘点 Antigravity.exe/elevate.exe/language_server.exe），Gate4 冷启动 pass（存活 17.8s，崩溃事件 0）。",
+      "approvedAt": "2026-12-01T23:09:16Z",
+      "changelogSummary": "2.37.0: updater yml 无 releaseNotes。macOS arm64/x64 三门禁 pass（2026-12-01T22:41:20Z / 22:41:25Z）；app.asar 1167→1169，入口仍为 dist/main.js，menu.js 与 updater.js 与 2.36.0 字节相同，Electron integrity fuse 仍关闭；实质变更为新增 MCP App 视图（agy-mcp-app://）及 Windows/Linux 自定义窗口按钮改由服务端开关控制；Windows 门禁 localization/injection pass，anomalyAudit warn 仍因无 windows 基线（Antigravity.exe/elevate.exe/language_server.exe 首次盘点），Gate4 冷启动 pass（run_d4066555a4，存活 17.9s，峰值进程 6，崩溃事件 0）。",
       "gates": {
         "localization": "pass",
         "injection": "pass",
@@ -149,27 +149,27 @@
       },
       "platforms": {
         "macos-arm64": {
-          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.36.0-5596661662220288/darwin-arm/Antigravity.zip",
-          "version": "2.36.0",
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.37.0-6712985268387840/darwin-arm/Antigravity.zip",
+          "version": "2.37.0",
           "installType": "zip",
-          "sha512": "dd6cb2d78491ad08bb60c217e22f3040e61a87f14c6739eff097fa701080b4dfc512bb68e4780ceebb94fdab2e3226fdf224fadc310bdd38ca10821818e43099",
-          "size": 215731561,
+          "sha512": "ac994a26d2900b98ad62fb5242c71124473ed26736b764bf7a3806c11d9798876daf333864035d6d8b8605b5629ec04433ef66e1edee9e4d62246e4166d729ca",
+          "size": 215943970,
           "appBundleName": "Antigravity.app"
         },
         "macos-x64": {
-          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.36.0-5596661662220288/darwin-x64/Antigravity.zip",
-          "version": "2.36.0",
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.37.0-6712985268387840/darwin-x64/Antigravity.zip",
+          "version": "2.37.0",
           "installType": "zip",
-          "sha512": "a5b80f6860eb061ad0715d4e247a527da7cc4c9c2c4373aeed363caca3c51f5291a4e9ca36ce94d3b385fb9720028f827f0d1190c03de3b1e93d7f1909061ae2",
-          "size": 223689998,
+          "sha512": "979c548b85a2c9967529cda058935a1d12ab6225ddf3529d287eec0723c390155ea7c5d523e643fcbaa3f3e522f6acd75c96df5d2c8b18615c647576aa69e9d1",
+          "size": 223945177,
           "appBundleName": "Antigravity.app"
         },
         "windows-x64": {
-          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.36.0-5596661662220288/windows-x64/Antigravity-x64.exe",
-          "version": "2.36.0",
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.37.0-6712985268387840/windows-x64/Antigravity-x64.exe",
+          "version": "2.37.0",
           "installType": "exe",
-          "sha512": "335c6ed8bd2349d7b18b6ee4f23c5c70c03910c5650710a33cd5cb8e7d0f9ee9b4a53d7486b6547d5c73089176e157a09223d1f45bfa4045a8d31ad2ff21c09c",
-          "size": 171538032,
+          "sha512": "a20c4d301b79138ccc9814d7cbfa5afa5b9a83e27c9ca96a2b76495ae83553482ee1699d03bca9599d8e2ba705e5b4ba531d97883e91881d17faed6f56092461",
+          "size": 171682064,
           "silentArgs": [
             "/S"
           ]
