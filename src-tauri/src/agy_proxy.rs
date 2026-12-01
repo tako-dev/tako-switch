@@ -139,6 +139,10 @@ pub struct PricingCache {
     pub descriptions: HashMap<String, String>,
     pub has_flash_image: bool,
     pub prices: HashMap<String, ModelPricingInfo>,
+    /// Lowercased model id -> endpoint types from `/api/pricing`.
+    /// Client catalogs union these with `/v1/models` so an on-sale model is
+    /// not dropped when the models list lags the public pricing feed.
+    pub endpoint_types: HashMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1718,6 +1722,7 @@ pub fn parse_pricing_metadata(body: &Value) -> PricingCache {
         );
         let promo_ends_on = resolve_promo_ends_on(model_name, Some(item));
         let vendor_name = infer_vendor_name(model_name, Some(item));
+        let endpoint_types = extract_endpoint_types(item);
 
         cache.prices.insert(
             model_name.to_ascii_lowercase(),
@@ -1743,6 +1748,11 @@ pub fn parse_pricing_metadata(body: &Value) -> PricingCache {
                 channels,
             },
         );
+        if !endpoint_types.is_empty() {
+            cache
+                .endpoint_types
+                .insert(model_name.to_ascii_lowercase(), endpoint_types);
+        }
     }
     cache
 }
@@ -2434,6 +2444,36 @@ fn is_duplicate_alias(id: &str, all_ids: &HashSet<String>) -> bool {
     false
 }
 
+/// On-sale chat models published by `/api/pricing` but missing from `/v1/models`.
+/// `matches` decides which client catalog may surface the id. Endpoint types
+/// come from pricing when present; an empty list means "not declared", which
+/// Claude treats as Anthropic-compatible and the other catalogs reject.
+fn pricing_catalog_supplements(
+    pricing: &PricingCache,
+    already: &HashSet<String>,
+    matches: impl Fn(&str, &[String]) -> bool,
+) -> Vec<(String, Vec<String>)> {
+    let mut ids: Vec<String> = pricing
+        .prices
+        .keys()
+        .filter(|id| !already.contains(id.as_str()))
+        .cloned()
+        .collect();
+    ids.sort();
+    ids.into_iter()
+        .filter_map(|id| {
+            if id == "codex-auto-review" || id.starts_with("jev-") || id == "tako-auto" {
+                return None;
+            }
+            let eps = pricing.endpoint_types.get(&id).cloned().unwrap_or_default();
+            if is_non_chat_or_noise_model(&id, &eps) || is_duplicate_alias(&id, already) {
+                return None;
+            }
+            matches(&id, &eps).then_some((id, eps))
+        })
+        .collect()
+}
+
 pub fn pretty_model_display_name(id: &str) -> String {
     let lower = id.trim().to_ascii_lowercase();
     if lower.starts_with("claude-") {
@@ -2923,6 +2963,22 @@ pub fn build_codex_models_catalog(
         }
     }
 
+    for (id, _) in pricing_catalog_supplements(pricing, &all_ids, |id, eps| {
+        if is_client_excluded_model(id, "") {
+            return false;
+        }
+        eps.iter().any(|ep| {
+            matches!(
+                ep.as_str(),
+                "openai-response" | "openai" | "anthropic" | "gemini"
+            )
+        })
+    }) {
+        if all_ids.insert(id.clone()) {
+            candidate_ids.push(id);
+        }
+    }
+
     let mut ids: Vec<String> = candidate_ids
         .into_iter()
         .filter(|id| !is_duplicate_alias(id, &all_ids))
@@ -3356,6 +3412,17 @@ pub fn build_claude_models_catalog(upstream_models: &Value, pricing: &PricingCac
         let supports_anthropic = eps.is_empty() || eps.iter().any(|ep| ep == "anthropic");
         if supports_anthropic && all_ids.insert(id.to_string()) {
             candidate_ids.push(id.to_string());
+        }
+    }
+
+    for (id, _) in pricing_catalog_supplements(pricing, &all_ids, |id, eps| {
+        if is_client_excluded_model(id, "") {
+            return false;
+        }
+        eps.is_empty() || eps.iter().any(|ep| ep == "anthropic")
+    }) {
+        if all_ids.insert(id.clone()) {
+            candidate_ids.push(id);
         }
     }
 
@@ -3844,6 +3911,19 @@ pub fn build_workbuddy_model_options(
         }
         if all_ids.insert(id.to_string()) {
             candidate_ids.push(id.to_string());
+        }
+    }
+
+    for (id, _) in pricing_catalog_supplements(pricing, &all_ids, |_id, eps| {
+        eps.iter().any(|ep| {
+            matches!(
+                ep.as_str(),
+                "openai" | "openai-response" | "anthropic" | "gemini"
+            )
+        })
+    }) {
+        if all_ids.insert(id.clone()) {
+            candidate_ids.push(id);
         }
     }
 
@@ -7826,6 +7906,94 @@ mod tests {
         assert!(
             !official.contains("127.0.0.1"),
             "official upstream is not the local Tako proxy"
+        );
+    }
+
+    /// Live `/api/pricing` item captured 2026-12-01 12:43 CST from
+    /// `https://tako.shiroha.tech/api/pricing`. `enable_groups` has no `default`
+    /// (the live `usable_group` map renamed that bucket to `按量计费`), and
+    /// `tags` is the comma-separated string `反代,Vision,1M,仅Claude Code`.
+    const LIVE_OPUS_5_5_PRICING_2026_12_01: &str = include_str!("fixtures/live_opus_5_5_pricing_2026_12_01.json");
+
+    #[test]
+    fn live_pricing_opus_5_5_without_default_group_stays_in_plaza_and_claude_recommended() {
+        let pricing_body: Value =
+            serde_json::from_str(LIVE_OPUS_5_5_PRICING_2026_12_01).expect("live fixture parses");
+        let item = &pricing_body["data"][0];
+        assert_eq!(item["model_name"], "claude-opus-5-5");
+        assert!(
+            !item["enable_groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|g| g.as_str() == Some("default")),
+            "fixture must keep the live no-default-group shape"
+        );
+        assert!(
+            item["tags"].as_str().unwrap().contains("仅Claude Code"),
+            "fixture must keep the live claude-code-only tag"
+        );
+
+        let plaza = build_plaza_model_options(&pricing_body, &HashMap::new());
+        let opus = plaza
+            .models
+            .iter()
+            .find(|m| m.id == "claude-opus-5-5")
+            .expect("plaza must keep claude-opus-5-5 even without a default group");
+        assert!(opus.visible);
+        assert!(opus.recommended);
+        assert_eq!(opus.family, "Claude");
+        assert_eq!(opus.display_name, "Claude Opus 5.5");
+        assert!(
+            opus.tags.iter().any(|t| t == "仅Claude Code"),
+            "claude-code-only tag must not hide the model, got {:?}",
+            opus.tags
+        );
+        assert!(plaza.recommended_ids.iter().any(|id| id == "claude-opus-5-5"));
+        assert!(
+            opus.input_usd_per_m.is_some() && opus.output_usd_per_m.is_some(),
+            "authorized groups must still produce a visible price, got in={:?} out={:?}",
+            opus.input_usd_per_m,
+            opus.output_usd_per_m
+        );
+
+        let pricing = parse_pricing_metadata(&pricing_body);
+        assert!(
+            pricing
+                .endpoint_types
+                .get("claude-opus-5-5")
+                .is_some_and(|eps| eps.iter().any(|ep| ep == "anthropic")),
+            "pricing parse must keep live endpoint types for catalog supplement"
+        );
+        // `/v1/models` intentionally omits the on-sale model. Client catalogs
+        // must union `/api/pricing` or Claude Desktop's recommended list hides it.
+        let upstream = json!({
+            "data": [{
+                "id": "claude-sonnet-5-5",
+                "owned_by": "claude",
+                "supported_endpoint_types": ["anthropic"]
+            }]
+        });
+        let catalog = build_claude_models_catalog(&upstream, &pricing);
+        let recommended =
+            filter_claude_models_catalog(&catalog, &ClientModelFilter::default_claude());
+        let ids: Vec<&str> = recommended["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row.get("id").and_then(Value::as_str))
+            .collect();
+        assert!(
+            ids.contains(&"claude-opus-5-5"),
+            "Claude recommended catalog dropped opus-5-5: {ids:?}"
+        );
+        let inference =
+            build_claude_inference_models(&catalog, &ClientModelFilter::default_claude());
+        assert!(
+            inference.as_array().unwrap().iter().any(|row| {
+                row.get("name").and_then(Value::as_str) == Some("claude-opus-5-5")
+            }),
+            "Claude Desktop inferenceModels dropped opus-5-5: {inference}"
         );
     }
 
