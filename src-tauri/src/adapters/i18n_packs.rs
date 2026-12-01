@@ -466,7 +466,8 @@ mod tests {
         assert_ne!(claude_ver, APP_VERSION);
         assert_ne!(agy_ver, APP_VERSION);
         assert_ne!(claude_ver, agy_ver);
-        assert_eq!(claude_ver, LEGACY_CLAUDE_E1_BASELINE);
+        assert!(claude_ver.starts_with("2."));
+        assert_ne!(claude_ver, LEGACY_CLAUDE_E1_BASELINE);
         assert_eq!(agy_ver, LEGACY_ANTIGRAVITY_E1_BASELINE);
 
         // CRLF normalization must yield identical fingerprint across OS line endings
@@ -476,16 +477,30 @@ mod tests {
         );
 
         // Legacy installs that already shipped the identical e1 dict/engine need no repatch
-        assert!(is_ui_patch_version_current(AppId::Claude, Some("2.3.7"), claude_ver));
-        assert!(is_ui_patch_version_current(AppId::Claude, Some("2.3.10"), claude_ver));
-        assert!(!is_ui_patch_version_current(AppId::Claude, Some("2.3.6"), claude_ver));
+        // against the frozen e1 baseline, but DO require an update once engine rev bumps to 2.
+        assert!(is_ui_patch_version_current(
+            AppId::Claude,
+            Some("2.3.7"),
+            LEGACY_CLAUDE_E1_BASELINE
+        ));
+        assert!(is_ui_patch_version_current(
+            AppId::Claude,
+            Some("2.3.10"),
+            LEGACY_CLAUDE_E1_BASELINE
+        ));
+        assert!(!is_ui_patch_version_current(
+            AppId::Claude,
+            Some("2.3.6"),
+            LEGACY_CLAUDE_E1_BASELINE
+        ));
+        assert!(!is_ui_patch_version_current(AppId::Claude, Some("2.3.10"), claude_ver));
 
         assert!(is_ui_patch_version_current(AppId::Antigravity, Some("2.3.5"), agy_ver));
         assert!(is_ui_patch_version_current(AppId::Antigravity, Some("2.3.10"), agy_ver));
         assert!(!is_ui_patch_version_current(AppId::Antigravity, Some("2.3.4"), agy_ver));
 
         // Cloud pack update must invalidate legacy install without matching pack suffix
-        let claude_with_pack = format!("{claude_ver}+pack.20261128.1");
+        let claude_with_pack = format!("{LEGACY_CLAUDE_E1_BASELINE}+pack.20261128.1");
         assert!(!is_ui_patch_version_current(AppId::Claude, Some("2.3.10"), &claude_with_pack));
         assert!(is_ui_patch_version_current(
             AppId::Claude,
@@ -495,7 +510,7 @@ mod tests {
 
         // Any future dict hash or engine rev bump must invalidate both legacy and old hashes
         assert!(!is_ui_patch_version_current(AppId::Claude, Some("2.3.10"), "1.deadbeef"));
-        assert!(!is_ui_patch_version_current(AppId::Claude, Some(claude_ver), "2.ec5921fe"));
+        assert!(!is_ui_patch_version_current(AppId::Claude, Some(claude_ver), "3.ec5921fe"));
     }
 
     #[test]

@@ -200,10 +200,12 @@ pub fn read_json_object_or_empty(path: &Path) -> Result<Map<String, Value>, Stri
     }
     let raw = fs::read_to_string(path)
         .map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+    // Tolerate UTF-8 BOMs written by Windows editors (Notepad etc).
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
     if raw.trim().is_empty() {
         return Ok(Map::new());
     }
-    let val: Value = serde_json::from_str(&raw)
+    let val: Value = serde_json::from_str(raw)
         .map_err(|e| format!("解析 {} 失败: {e}", path.display()))?;
     val.as_object()
         .cloned()
@@ -479,28 +481,53 @@ pub fn detect_node_runtime() -> NodeRuntimeInfo {
 pub const TAKO_CHINESE_BLOCK_START: &str = "<!-- tako-switch:chinese-ui:start -->";
 pub const TAKO_CHINESE_BLOCK_END: &str = "<!-- tako-switch:chinese-ui:end -->";
 
+/// Shared with `tako-dev/cli` so both products update the same block in place
+/// instead of appending a second copy when they run on one machine.
+pub const TAKO_AGY_FEEDBACK_BLOCK_START: &str = "<!-- tako:agy-feedback-preset:start -->";
+pub const TAKO_AGY_FEEDBACK_BLOCK_END: &str = "<!-- tako:agy-feedback-preset:end -->";
+
+/// One managed region delimited by a start and end comment marker.
+struct ManagedMarker {
+    start: &'static str,
+    end: &'static str,
+}
+
+const CHINESE_MARKER: ManagedMarker = ManagedMarker {
+    start: TAKO_CHINESE_BLOCK_START,
+    end: TAKO_CHINESE_BLOCK_END,
+};
+
+const AGY_FEEDBACK_MARKER: ManagedMarker = ManagedMarker {
+    start: TAKO_AGY_FEEDBACK_BLOCK_START,
+    end: TAKO_AGY_FEEDBACK_BLOCK_END,
+};
+
 pub fn has_managed_chinese_block(path: &Path) -> bool {
+    has_managed_marker_block(path, TAKO_CHINESE_BLOCK_START, TAKO_CHINESE_BLOCK_END)
+}
+
+pub fn has_managed_marker_block(path: &Path, start_marker: &str, end_marker: &str) -> bool {
     let Ok(raw) = fs::read_to_string(path) else {
         return false;
     };
-    let Some(start_idx) = raw.find(TAKO_CHINESE_BLOCK_START) else {
+    let Some(start_idx) = raw.find(start_marker) else {
         return false;
     };
-    let after = start_idx + TAKO_CHINESE_BLOCK_START.len();
-    raw[after..].contains(TAKO_CHINESE_BLOCK_END)
+    let after = start_idx + start_marker.len();
+    raw[after..].contains(end_marker)
 }
 
-fn strip_managed_chinese_blocks(raw: &str) -> (String, bool) {
+fn strip_managed_marker_blocks(raw: &str, start_marker: &str, end_marker: &str) -> (String, bool) {
     let mut current = raw.to_string();
     let mut found = false;
 
-    while let Some(start_idx) = current.find(TAKO_CHINESE_BLOCK_START) {
-        let search_from = start_idx + TAKO_CHINESE_BLOCK_START.len();
-        let Some(end_rel) = current[search_from..].find(TAKO_CHINESE_BLOCK_END) else {
+    while let Some(start_idx) = current.find(start_marker) {
+        let search_from = start_idx + start_marker.len();
+        let Some(end_rel) = current[search_from..].find(end_marker) else {
             break;
         };
         found = true;
-        let end_idx = search_from + end_rel + TAKO_CHINESE_BLOCK_END.len();
+        let end_idx = search_from + end_rel + end_marker.len();
         let before_trimmed = current[..start_idx].trim_end_matches(['\r', '\n']);
         let after_trimmed = current[end_idx..].trim_start_matches(['\r', '\n']);
 
@@ -518,14 +545,23 @@ fn strip_managed_chinese_blocks(raw: &str) -> (String, bool) {
     (current, found)
 }
 
-pub fn sync_managed_chinese_markdown(
+/// Inserts, replaces in place, or removes one managed marker block.
+///
+/// User text outside the markers is kept verbatim. Repeated calls with the same
+/// body rewrite the existing block instead of appending another one, and a
+/// removal deletes the file only when this tool created it (`.absent` marker)
+/// and nothing else remains.
+fn sync_managed_marker_markdown(
     paths: &AppPaths,
     app_key: &str,
     backup_name: &str,
     target_path: &Path,
     enable: bool,
     body: &str,
+    marker: ManagedMarker,
 ) -> Result<(), String> {
+    let start_marker = marker.start;
+    let end_marker = marker.end;
     if !enable && !target_path.exists() {
         return Ok(());
     }
@@ -540,19 +576,16 @@ pub fn sync_managed_chinese_markdown(
     };
 
     if enable {
-        let block = format!(
-            "{TAKO_CHINESE_BLOCK_START}\n{}\n{TAKO_CHINESE_BLOCK_END}",
-            body.trim()
-        );
-        let next = if let Some(start_idx) = existing.find(TAKO_CHINESE_BLOCK_START) {
-            let search_from = start_idx + TAKO_CHINESE_BLOCK_START.len();
-            if let Some(end_rel) = existing[search_from..].find(TAKO_CHINESE_BLOCK_END) {
-                let end_idx = search_from + end_rel + TAKO_CHINESE_BLOCK_END.len();
+        let block = format!("{start_marker}\n{}\n{end_marker}", body.trim());
+        let next = if let Some(start_idx) = existing.find(start_marker) {
+            let search_from = start_idx + start_marker.len();
+            if let Some(end_rel) = existing[search_from..].find(end_marker) {
+                let end_idx = search_from + end_rel + end_marker.len();
                 let mut replaced = String::with_capacity(existing.len() + block.len());
                 replaced.push_str(&existing[..start_idx]);
                 replaced.push_str(&block);
                 replaced.push_str(&existing[end_idx..]);
-                if replaced.ends_with(TAKO_CHINESE_BLOCK_END) {
+                if replaced.ends_with(end_marker) {
                     replaced.push('\n');
                 }
                 replaced
@@ -576,7 +609,7 @@ pub fn sync_managed_chinese_markdown(
         };
         write_atomic(target_path, next.as_bytes(), false)
     } else {
-        let (stripped, found) = strip_managed_chinese_blocks(&existing);
+        let (stripped, found) = strip_managed_marker_blocks(&existing, start_marker, end_marker);
         if !found {
             return Ok(());
         }
@@ -593,6 +626,44 @@ pub fn sync_managed_chinese_markdown(
             write_atomic(target_path, stripped.as_bytes(), false)
         }
     }
+}
+
+pub fn sync_managed_chinese_markdown(
+    paths: &AppPaths,
+    app_key: &str,
+    backup_name: &str,
+    target_path: &Path,
+    enable: bool,
+    body: &str,
+) -> Result<(), String> {
+    sync_managed_marker_markdown(
+        paths,
+        app_key,
+        backup_name,
+        target_path,
+        enable,
+        body,
+        CHINESE_MARKER,
+    )
+}
+
+pub fn sync_managed_agy_feedback_markdown(
+    paths: &AppPaths,
+    app_key: &str,
+    backup_name: &str,
+    target_path: &Path,
+    enable: bool,
+    body: &str,
+) -> Result<(), String> {
+    sync_managed_marker_markdown(
+        paths,
+        app_key,
+        backup_name,
+        target_path,
+        enable,
+        body,
+        AGY_FEEDBACK_MARKER,
+    )
 }
 
 #[cfg(target_os = "macos")]

@@ -556,6 +556,10 @@ pub struct SwitchState {
     pub gateway_display_subtitle: String,
     #[serde(default = "default_true")]
     pub prefer_chinese_ui: bool,
+    /// Antigravity progress-feedback preset (`~/.gemini/GEMINI.md` managed block).
+    /// Default-on: the client otherwise works through a task without reporting back.
+    #[serde(default = "default_true")]
+    pub agy_feedback_preset: bool,
     #[serde(default = "default_true")]
     pub show_tray_balance: bool,
     #[serde(default = "default_true")]
@@ -606,6 +610,7 @@ impl SwitchState {
             gateway_display_name: DEFAULT_GATEWAY_DISPLAY_NAME.to_string(),
             gateway_display_subtitle: DEFAULT_GATEWAY_DISPLAY_SUBTITLE.to_string(),
             prefer_chinese_ui: true,
+            agy_feedback_preset: true,
             show_tray_balance: true,
             bypass_system_proxy: true,
             telemetry_enabled: true,
@@ -695,7 +700,100 @@ pub fn apply_proxy_policy(
     }
 }
 
+fn atomic_write_lock() -> std::sync::MutexGuard<'static, ()> {
+    static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(windows)]
+fn move_file_replace(from: &Path, to: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    let from_w: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to_w: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: both pointers are valid NUL-terminated UTF-16 buffers that outlive the call.
+    let ok = unsafe {
+        MoveFileExW(
+            from_w.as_ptr(),
+            to_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "MoveFileExW {} -> {} 失败: {}",
+            from.display(),
+            to.display(),
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// Replace `to` with `from` atomically: same-volume rename with brief retries for
+/// transient Windows antivirus/indexer locks, `MoveFileExW` overwrite semantics on
+/// Windows (std `fs::rename` refuses to clobber there).
+fn replace_file_atomic(from: &Path, to: &Path) -> Result<(), String> {
+    let mut last_err: Option<String> = None;
+    for attempt in 0..4 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(20 * attempt as u64));
+        }
+        #[cfg(windows)]
+        let result = move_file_replace(from, to).err();
+        #[cfg(not(windows))]
+        let result = fs::rename(from, to).err().map(|e| e.to_string());
+        match result {
+            None => return Ok(()),
+            Some(err) => last_err = Some(err),
+        }
+    }
+    // Windows last-resort fallback for exotic filesystems where MoveFileExW refuses
+    // an existing destination: brief non-atomic window, better than failing outright.
+    #[cfg(windows)]
+    if to.exists() {
+        let _ = fs::remove_file(to);
+        if let Err(err) = fs::rename(from, to) {
+            let _ = fs::remove_file(from);
+            return Err(format!("原子替换 {} 失败: {err}", to.display()));
+        }
+        return Ok(());
+    }
+    let _ = fs::remove_file(from);
+    Err(format!(
+        "原子替换 {} 失败: {}",
+        to.display(),
+        last_err.unwrap_or_else(|| "未知错误".to_string())
+    ))
+}
+
+/// Filename-safe UTC timestamp slug like `20251130T151049Z` (no external date crate).
+pub fn utc_timestamp_slug() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (hour, min, sec) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    // civil-from-days (Howard Hinnant's algorithm)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}{m:02}{d:02}T{hour:02}{min:02}{sec:02}Z")
+}
+
 pub fn write_atomic(path: &Path, content: &[u8], secret_mode: bool) -> Result<(), String> {
+    let _guard = atomic_write_lock();
     let parent = path
         .parent()
         .ok_or_else(|| format!("路径缺少父目录: {}", path.display()))?;
@@ -709,33 +807,32 @@ pub fn write_atomic(path: &Path, content: &[u8], secret_mode: bool) -> Result<()
         .unwrap_or("config");
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{}", std::process::id(), nonce));
 
-    fs::write(&tmp_path, content)
-        .map_err(|e| format!("写入临时文件 {} 失败: {e}", tmp_path.display()))?;
+    let write_res = (|| -> Result<(), String> {
+        let mut file = fs::File::create(&tmp_path)
+            .map_err(|e| format!("写入临时文件 {} 失败: {e}", tmp_path.display()))?;
+        file.write_all(content)
+            .map_err(|e| format!("写入临时文件 {} 失败: {e}", tmp_path.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("落盘临时文件 {} 失败: {e}", tmp_path.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
 
     #[cfg(unix)]
     if secret_mode {
         let perms = fs::Permissions::from_mode(0o600);
-        fs::set_permissions(&tmp_path, perms)
-            .map_err(|e| format!("设置权限 {} 失败: {e}", tmp_path.display()))?;
+        if let Err(e) = fs::set_permissions(&tmp_path, perms) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("设置权限 {} 失败: {e}", tmp_path.display()));
+        }
     }
     #[cfg(not(unix))]
     let _ = secret_mode;
 
-    // On Windows fs::rename fails if destination exists when using some filesystems; std handles replace cleanly on modern Rust, fallback remove+rename if needed.
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        #[cfg(windows)]
-        {
-            if path.exists() {
-                let _ = fs::remove_file(path);
-                if fs::rename(&tmp_path, path).is_ok() {
-                    return Ok(());
-                }
-            }
-        }
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("原子替换 {} 失败: {err}", path.display()));
-    }
-    Ok(())
+    replace_file_atomic(&tmp_path, path)
 }
 
 pub fn copy_file_atomic(
@@ -768,6 +865,10 @@ pub fn copy_file_atomic(
         writer
             .flush()
             .map_err(|e| format!("刷新临时文件 {} 失败: {e}", tmp_path.display()))?;
+        writer
+            .get_ref()
+            .sync_all()
+            .map_err(|e| format!("落盘临时文件 {} 失败: {e}", tmp_path.display()))?;
         Ok(())
     })();
     if let Err(err) = copy_res {
@@ -786,20 +887,7 @@ pub fn copy_file_atomic(
     #[cfg(not(unix))]
     let _ = secret_mode;
 
-    if let Err(err) = fs::rename(&tmp_path, dst_path) {
-        #[cfg(windows)]
-        {
-            if dst_path.exists() {
-                let _ = fs::remove_file(dst_path);
-                if fs::rename(&tmp_path, dst_path).is_ok() {
-                    return Ok(());
-                }
-            }
-        }
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("原子替换 {} 失败: {err}", dst_path.display()));
-    }
-    Ok(())
+    replace_file_atomic(&tmp_path, dst_path)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

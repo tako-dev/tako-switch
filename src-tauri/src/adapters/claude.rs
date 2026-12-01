@@ -607,10 +607,97 @@ impl ClaudeAdapter {
         Ok(true)
     }
 
+    /// Rebuild `_meta.json` entries from the UUID profile JSONs still present in
+    /// `configLibrary/`, so a corrupted meta file recovers as much state as possible.
+    fn rebuild_meta_3p_entries(meta_path: &Path) -> Vec<Value> {
+        let mut entries = Vec::new();
+        let Some(dir) = meta_path.parent() else {
+            return entries;
+        };
+        let Ok(rd) = fs::read_dir(dir) else {
+            return entries;
+        };
+        let mut files: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension().and_then(|s| s.to_str()) == Some("json")
+                    && p.file_name().and_then(|s| s.to_str()) != Some("_meta.json")
+                    && p.file_stem().and_then(|s| s.to_str()).is_some_and(Self::is_valid_uuid)
+            })
+            .collect();
+        files.sort();
+        for file in files {
+            let Some(id) = file.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let prof = read_json_object_or_empty(&file).unwrap_or_default();
+            let mut entry = serde_json::json!({
+                "id": id,
+                "name": prof
+                    .get("deploymentDisplayName")
+                    .and_then(Value::as_str)
+                    .unwrap_or(id),
+                "provider": prof
+                    .get("inferenceProvider")
+                    .and_then(Value::as_str)
+                    .unwrap_or("gateway"),
+            });
+            if id == TAKO_CLAUDE_3P_UUID {
+                entry["note"] = Value::String("Managed by Tako Switch".to_string());
+            }
+            entries.push(entry);
+        }
+        entries
+    }
+
+    /// Read `configLibrary/_meta.json` with self-healing: a blank (0-byte / whitespace-only)
+    /// or unparsable file is first preserved as `_meta.json.corrupt.<timestamp>`, then the
+    /// meta is rebuilt from the surviving profile files (or a default clean empty object)
+    /// and written back atomically, so users never hit a fatal red error for a torn write.
+    fn read_meta_3p_self_healing(paths: &AppPaths) -> Result<Map<String, Value>, String> {
+        let meta_path = Self::meta_3p_path(paths);
+        if !meta_path.exists() {
+            return Ok(Map::new());
+        }
+        match read_json_object_or_empty(&meta_path) {
+            Ok(meta) if !meta.is_empty() => return Ok(meta),
+            Ok(_) => eprintln!(
+                "[tako-switch] Claude-3p _meta.json 为空或仅空白，自动备份重建"
+            ),
+            Err(parse_err) => eprintln!(
+                "[tako-switch] Claude-3p _meta.json 损坏，自动备份重建: {parse_err}"
+            ),
+        }
+        let backup = meta_path.with_file_name(format!(
+            "_meta.json.corrupt.{}",
+            crate::config::utc_timestamp_slug()
+        ));
+        if let Err(e) = fs::rename(&meta_path, &backup) {
+            return Err(format!(
+                "备份损坏的 {} 失败: {e}",
+                meta_path.display()
+            ));
+        }
+        let mut meta = Map::new();
+        let entries = Self::rebuild_meta_3p_entries(&meta_path);
+        if !entries.is_empty() {
+            meta.insert("entries".to_string(), Value::Array(entries));
+        }
+        let bytes = serde_json::to_vec_pretty(&Value::Object(meta.clone()))
+            .map_err(|e| format!("序列化 Claude 3p _meta.json 失败: {e}"))?;
+        write_atomic(&meta_path, &bytes, false)?;
+        eprintln!(
+            "[tako-switch] Claude-3p _meta.json 已重建（原文件备份为 {}）",
+            backup.display()
+        );
+        Ok(meta)
+    }
+
     fn deactivate_3p(paths: &AppPaths) -> Result<(), String> {
         let meta_path = Self::meta_3p_path(paths);
         if meta_path.exists() {
-            let mut meta = read_json_object_or_empty(&meta_path)?;
+            let mut meta = Self::read_meta_3p_self_healing(paths)?;
             let mut changed = false;
             if meta.get("appliedId").and_then(Value::as_str) == Some(TAKO_CLAUDE_3P_UUID) {
                 let restored_applied = read_backup(paths, "claude", "3p_meta.json")
@@ -767,8 +854,7 @@ impl DesktopAppAdapter for ClaudeAdapter {
     }
 
     fn read_mode(&self, paths: &AppPaths) -> AppMode {
-        let meta_path = Self::meta_3p_path(paths);
-        if let Ok(meta) = read_json_object_or_empty(&meta_path) {
+        if let Ok(meta) = Self::read_meta_3p_self_healing(paths) {
             if meta.get("appliedId").and_then(Value::as_str) == Some(TAKO_CLAUDE_3P_UUID)
                 && Self::profile_3p_path(paths).exists()
             {
@@ -953,11 +1039,7 @@ impl DesktopAppAdapter for ClaudeAdapter {
                     .map_err(|e| format!("序列化 Claude 3p profile 失败: {e}"))?;
                 write_atomic(&Self::profile_3p_path(paths), &prof_bytes, true)?;
 
-                let mut meta = if meta_3p.exists() {
-                    read_json_object_or_empty(&meta_3p)?
-                } else {
-                    Map::new()
-                };
+                let mut meta = Self::read_meta_3p_self_healing(paths)?;
                 meta.insert(
                     "appliedId".to_string(),
                     Value::String(TAKO_CLAUDE_3P_UUID.to_string()),
@@ -1655,6 +1737,155 @@ mod tests {
         adapter.apply_mode(&paths, AppMode::Official).unwrap();
         assert!(!ClaudeAdapter::ensure_tako_profile_up_to_date(&paths).unwrap());
         assert_eq!(adapter.read_mode(&paths), AppMode::Official);
+    }
+
+    #[test]
+    fn claude_3p_meta_heals_zero_byte_file_and_rebuilds_entries() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let lib_dir = paths.claude_3p_dir.join("configLibrary");
+        fs::create_dir_all(&lib_dir).unwrap();
+        // A surviving profile so rebuild can recover its entry.
+        fs::write(
+            lib_dir.join(format!("{TAKO_CLAUDE_3P_UUID}.json")),
+            r#"{"inferenceProvider":"gateway","deploymentDisplayName":"Tako"}"#,
+        )
+        .unwrap();
+        let meta_path = ClaudeAdapter::meta_3p_path(&paths);
+        fs::write(&meta_path, b"").unwrap();
+
+        let meta = ClaudeAdapter::read_meta_3p_self_healing(&paths).unwrap();
+        let entries = meta.get("entries").and_then(Value::as_array).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].get("id").and_then(Value::as_str), Some(TAKO_CLAUDE_3P_UUID));
+        assert_eq!(entries[0].get("name").and_then(Value::as_str), Some("Tako"));
+
+        // Corrupt original is preserved, not destroyed.
+        let corrupt_backups: Vec<_> = fs::read_dir(&lib_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("_meta.json.corrupt.")
+            })
+            .collect();
+        assert_eq!(corrupt_backups.len(), 1);
+        assert_eq!(fs::read(corrupt_backups[0].path()).unwrap().len(), 0);
+
+        // Rebuilt file is valid JSON on disk and reading again is a no-op (no second backup).
+        let on_disk = fs::read_to_string(&meta_path).unwrap();
+        serde_json::from_str::<Value>(&on_disk).unwrap();
+        let again = ClaudeAdapter::read_meta_3p_self_healing(&paths).unwrap();
+        assert_eq!(again, meta);
+        let backups_after: Vec<_> = fs::read_dir(&lib_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("_meta.json.corrupt.")
+            })
+            .collect();
+        assert_eq!(backups_after.len(), 1);
+    }
+
+    #[test]
+    fn claude_3p_meta_heals_corrupt_json_and_never_fatal() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let lib_dir = paths.claude_3p_dir.join("configLibrary");
+        fs::create_dir_all(&lib_dir).unwrap();
+        let meta_path = ClaudeAdapter::meta_3p_path(&paths);
+        // Torn write: truncated mid-object.
+        fs::write(&meta_path, br#"{"appliedId":"7a405017"#).unwrap();
+
+        let adapter = ClaudeAdapter;
+        assert_eq!(adapter.read_mode(&paths), AppMode::Official);
+        let rebuilt = fs::read_to_string(&meta_path).unwrap();
+        serde_json::from_str::<Value>(&rebuilt).unwrap();
+        let corrupt_backups: Vec<_> = fs::read_dir(&lib_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("_meta.json.corrupt.")
+            })
+            .collect();
+        assert_eq!(corrupt_backups.len(), 1);
+        assert_eq!(
+            fs::read_to_string(corrupt_backups[0].path()).unwrap(),
+            r#"{"appliedId":"7a405017"#
+        );
+
+        // Whitespace-only file also heals.
+        fs::write(&meta_path, "   \n\t  ").unwrap();
+        let meta = ClaudeAdapter::read_meta_3p_self_healing(&paths).unwrap();
+        assert!(meta.get("entries").is_none());
+    }
+
+    #[test]
+    fn claude_3p_meta_tolerates_utf8_bom() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let lib_dir = paths.claude_3p_dir.join("configLibrary");
+        fs::create_dir_all(&lib_dir).unwrap();
+        let meta_path = ClaudeAdapter::meta_3p_path(&paths);
+        let mut bom_json = "\u{feff}".to_string();
+        bom_json.push_str(r#"{"appliedId":"other-id","entries":[]}"#);
+        fs::write(&meta_path, bom_json.as_bytes()).unwrap();
+
+        let meta = ClaudeAdapter::read_meta_3p_self_healing(&paths).unwrap();
+        assert_eq!(meta.get("appliedId").and_then(Value::as_str), Some("other-id"));
+
+        // BOM-only file is blank content -> self-heals.
+        fs::write(&meta_path, "\u{feff}").unwrap();
+        let healed = ClaudeAdapter::read_meta_3p_self_healing(&paths).unwrap();
+        assert!(healed.get("appliedId").is_none());
+    }
+
+    #[test]
+    fn write_atomic_overwrites_existing_file_repeatedly() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let lib_dir = paths.claude_3p_dir.join("configLibrary");
+        fs::create_dir_all(&lib_dir).unwrap();
+        let meta_path = ClaudeAdapter::meta_3p_path(&paths);
+        for round in 0..3u8 {
+            let payload = format!(r#"{{"round":{round},"entries":[]}}"#);
+            write_atomic(&meta_path, payload.as_bytes(), false).unwrap();
+            let on_disk = fs::read_to_string(&meta_path).unwrap();
+            let val: Value = serde_json::from_str(&on_disk).unwrap();
+            assert_eq!(val.get("round").and_then(Value::as_u64), Some(round as u64));
+        }
+        // No stray temp files are left behind.
+        let leftovers: Vec<_> = fs::read_dir(&lib_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn claude_3p_meta_apply_mode_survives_corrupt_meta() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_claude_secret"), Some("2"), Some("oauth")).unwrap();
+        let lib_dir = paths.claude_3p_dir.join("configLibrary");
+        fs::create_dir_all(&lib_dir).unwrap();
+        let meta_path = ClaudeAdapter::meta_3p_path(&paths);
+        fs::write(&meta_path, b"not json at all {{{").unwrap();
+
+        let adapter = ClaudeAdapter;
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        assert_eq!(adapter.read_mode(&paths), AppMode::Tako);
+        let meta = read_json_object_or_empty(&meta_path).unwrap();
+        assert_eq!(
+            meta.get("appliedId").and_then(Value::as_str),
+            Some(TAKO_CLAUDE_3P_UUID)
+        );
     }
 
     #[test]

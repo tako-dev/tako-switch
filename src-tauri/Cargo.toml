@@ -1,6 +1,6 @@
 [package]
 name = "tako-switch"
-version = "2.3.13"
+version = "2.3.17"
 description = "Ultra-simple Tako desktop app configurator & built-in Tako Super MCP host"
 authors = ["shiroha <shir0ha@qq.com>"]
 edition = "2021"
@@ -17,6 +17,7 @@ tauri-build = { version = "2", features = [] }
 base64 = "0.22"
 bytes = "1"
 dirs = "6"
+flate2 = "1"
 futures-util = "0.3"
 hex = "0.4"
 http-body-util = "0.1"
@@ -25,6 +26,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream", "gzip"] }
 rusty-leveldb = "4.0"
+ruzstd = "0.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"

@@ -30,6 +30,7 @@ import { AppBrandIcon } from "./BrandIcons";
 import {
   APP_DISPLAY_NAMES,
   APP_SUBTITLES,
+  InfoTooltip,
   SegmentedControl,
   StatusPill,
   clientModeLabel,
@@ -277,10 +278,10 @@ export function ClientSettingsPanel({
       ? "Tako 接管时免 Claude 官方登录，官方对话与个人数据保持隔离。"
       : app.id === "codex"
         ? codexDisplayMode === "fusion"
-          ? "官方账号保留，官方模型和 tako- 模型在同一个列表里同时可用。"
+          ? "官方账号保留，官方模型和 [Tako] 前缀模型在同一个列表里同时可用。"
           : codexDisplayMode === "tako"
             ? "开箱即用，不需要官方账号。会临时收起官方登录，切回融合时自动还原。"
-            : "已切回官方。只用 ChatGPT 账号，Codex 里不再出现 tako- 模型。"
+            : "已切回官方。只用 ChatGPT 账号，Codex 里不再出现 Tako 模型。"
         : app.id === "antigravity"
           ? "模型按你的选择过滤后映射到 32 个自定义槽位，自动同步本地网关。"
           : app.id === "workbuddy"
@@ -709,7 +710,7 @@ export function ClientSettingsPanel({
                       ? "Codex 里只显示 Tako 模型。选 tako- 模型走 Tako 余额。"
                       : codexCatalogEmpty
                         ? "还没有选中任何 Tako 模型，Codex 里只会看到官方模型。"
-                        : "官方模型和 tako- 模型会出现在同一个选择器。选官方模型走 ChatGPT 账号，选 tako- 模型走 Tako 余额。"
+                        : "官方模型和 [Tako] 前缀模型会出现在同一个选择器。选官方模型走 ChatGPT 账号，选 [Tako] 模型走 Tako 余额。"
                     : app.mode === "tako"
                     ? app.id === "antigravity"
                       ? "从全量目录精简勾选，确保主力模型优先占满 32 个槽位。"
@@ -1126,7 +1127,7 @@ export function ClientSettingsPanel({
       {isCodex && officialOpen && (
         <CodexConfirm
           title="切回官方 Codex？"
-          body="会把 Codex 的供应商恢复到 Tako 接管前，只用你的 ChatGPT 账号，Codex 里不再出现 tako- 模型。现在的官方登录如果有效，不会被备份覆盖。"
+          body="会把 Codex 的供应商恢复到 Tako 接管前，只用你的 ChatGPT 账号，Codex 里不再出现 [Tako] 前缀模型。现在的官方登录如果有效，不会被备份覆盖。"
           steps={["需要先退出 Codex。", "随时可以再切回融合或 Tako 全托管。"]}
           confirmLabel={app.running ? "退出 Codex 并切回官方" : "切回官方"}
           busy={isBusy}
@@ -1159,15 +1160,18 @@ function CodexModeCards({
     title: string;
     body: string;
     hint: string;
+    tooltip: string;
     recommended: boolean;
   }[] = [
     {
       id: "fusion",
       title: "融合",
-      body: "官方账号保留，官方模型和 Tako 模型（tako- 开头）在 Codex 的同一个模型列表里同时可用。",
+      body: "官方账号保留，官方模型和 [Tako] 前缀模型在 Codex 的同一个模型列表里同时可用。",
       hint: official
         ? "官方 5 小时额度用完时，可以切到 Tako 全托管继续用。"
         : "登录官方后，官方模型会自动出现在同一个列表里。",
+      tooltip:
+        "保留 OpenAI 官方登录与原生模型，额外把 [Tako] 前缀的第三方模型挂到同一个下拉菜单，按前缀自动分流：选官方模型扣官方额度，选 [Tako] 模型扣 Tako 余额。官方 5 小时额度耗尽后可切到 Tako 接管继续用。",
       recommended: official,
     },
     {
@@ -1175,6 +1179,8 @@ function CodexModeCards({
       title: "Tako 全托管",
       body: "开箱即用，不需要官方账号，模型全部走 Tako。",
       hint: "会临时收起官方登录（不删除）；切回融合时自动还原。",
+      tooltip:
+        "所有模型统一走 Tako 通道，不依赖 OpenAI 官方登录态与额度：官方额度用尽时仍可正常使用。官方登录会被临时收起（不删除），切回融合时自动还原。",
       recommended: !official,
     },
   ];
@@ -1217,6 +1223,15 @@ function CodexModeCards({
                 />
                 <span className="text-[13.5px] font-semibold text-[var(--text-primary)]">
                   {card.title}
+                </span>
+                <span
+                  onClick={(event) => event.stopPropagation()}
+                  data-testid={`codex-mode-tooltip-${card.id}`}
+                >
+                  <InfoTooltip
+                    text={card.tooltip}
+                    align={card.id === "tako" ? "right" : "left"}
+                  />
                 </span>
                 {card.recommended && <StatusPill tone="accent">推荐</StatusPill>}
               </div>

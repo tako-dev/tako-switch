@@ -232,50 +232,22 @@ jobs:
     name: Publish Release, Checksums & Latest-Only Prune
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    if: ${{ always() && (inputs.resync_tag != '' || needs.build.result == 'success') }}
+    timeout-minutes: 20
+    concurrency:
+      group: tako-switch-release-publish
+      cancel-in-progress: false
+    if: ${{ inputs.resync_tag == '' && needs.build.result == 'success' }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
       - uses: actions/download-artifact@v4
-        if: ${{ inputs.resync_tag == '' }}
         with:
           path: collected
           pattern: assets-*
 
-      - name: Download binaries from existing GitHub Release (CDN resync repair)
-        if: ${{ inputs.resync_tag != '' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RESYNC_TAG: ${{ inputs.resync_tag }}
-        run: |
-          set -euo pipefail
-          tag="$RESYNC_TAG"
-          mkdir -p release-files
-          gh release download "$tag" -R "$GITHUB_REPOSITORY" --dir release-files --clobber
-          python3 - <<'PY'
-          import json, os
-          tag = os.environ["RESYNC_TAG"]
-          gh_base = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{tag}"
-          cn_base = f"https://dl.lven.asia/tako-switch/releases/{tag}"
-          data = json.load(open("release-files/latest.json", encoding="utf-8"))
-          if data.get("version") != tag.lstrip("v"):
-              raise SystemExit(f"latest.json version {data.get('version')} does not match tag {tag}; refusing to resync")
-          for plat in (data.get("platforms") or {}).values():
-              url = str(plat.get("url") or "")
-              if not url.startswith(gh_base + "/"):
-                  raise SystemExit(f"unexpected upstream platform url {url}; refusing to rewrite")
-              plat["url"] = cn_base + url[len(gh_base):]
-          json.dump(data, open("latest-cn.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-          PY
-          echo "=== resync payload ==="
-          ls -la release-files
-          cat latest-cn.json
-
       - name: Generate latest.json, SHA256SUMS.txt, publish Release & prune old v2 releases
-        if: ${{ inputs.resync_tag == '' }}
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_INPUT: ${{ inputs.tag }}
@@ -295,8 +267,6 @@ jobs:
           repo = os.environ["GITHUB_REPOSITORY"]
           gh_base = f"https://github.com/{repo}/releases/download/{tag}"
           platforms_gh = {}
-          platforms_cn = {}
-          cn_base = f"https://dl.lven.asia/tako-switch/releases/{tag}"
 
           for meta_path in sorted(glob.glob("collected/*/platform-meta.json")):
               folder = os.path.dirname(meta_path)
@@ -311,22 +281,12 @@ jobs:
                   "signature": sig,
                   "url": f"{gh_base}/{asset}",
               }
-              platforms_cn[meta["updaterKey"]] = {
-                  "signature": sig,
-                  "url": f"{cn_base}/{asset}",
-              }
 
           notes = open("release-notes.md", encoding="utf-8").read().strip() or f"Tako Switch {tag}"
           now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
           json.dump(
               {"version": version, "notes": notes, "pub_date": now, "platforms": platforms_gh},
               open("release-files/latest.json", "w", encoding="utf-8"),
-              ensure_ascii=False,
-              indent=2,
-          )
-          json.dump(
-              {"version": version, "notes": notes, "pub_date": now, "platforms": platforms_cn},
-              open("latest-cn.json", "w", encoding="utf-8"),
               ensure_ascii=False,
               indent=2,
           )
@@ -358,6 +318,48 @@ jobs:
             esac
           done
 
+  sync-cdn:
+    name: Sync China CDN (R2 + DogeCloud OSS -> dl.lven.asia)
+    needs: [publish]
+    runs-on: ${{ vars.CDN_SYNC_RUNNER || 'tako-cdn-sync' }}
+    timeout-minutes: 20
+    concurrency:
+      group: tako-switch-cdn-sync
+      cancel-in-progress: false
+    if: ${{ always() && (inputs.resync_tag != '' || needs.publish.result == 'success') }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download release binaries from GitHub Release & build latest-cn.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_INPUT: ${{ inputs.tag }}
+          RESYNC_TAG: ${{ inputs.resync_tag }}
+        run: |
+          set -euo pipefail
+          tag="${RESYNC_TAG:-${TAG_INPUT:-$GITHUB_REF_NAME}}"
+          rm -rf release-files latest-cn.json
+          mkdir -p release-files
+          gh release download "$tag" -R "$GITHUB_REPOSITORY" --dir release-files --clobber
+          SYNC_TAG="$tag" python3 - <<'PY'
+          import json, os
+          tag = os.environ["SYNC_TAG"]
+          gh_base = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{tag}"
+          cn_base = f"https://dl.lven.asia/tako-switch/releases/{tag}"
+          data = json.load(open("release-files/latest.json", encoding="utf-8"))
+          if data.get("version") != tag.lstrip("v"):
+              raise SystemExit(f"latest.json version {data.get('version')} does not match tag {tag}; refusing to sync")
+          for plat in (data.get("platforms") or {}).values():
+              url = str(plat.get("url") or "")
+              if not url.startswith(gh_base + "/"):
+                  raise SystemExit(f"unexpected upstream platform url {url}; refusing to rewrite")
+              plat["url"] = cn_base + url[len(gh_base):]
+          json.dump(data, open("latest-cn.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+          PY
+          echo "=== sync payload ($tag) ==="
+          ls -la release-files
+          cat latest-cn.json
+
       - name: Sync release binaries & latest.json to China CDN origins (R2 + DogeCloud OSS -> dl.lven.asia)
         env:
           TAG_INPUT: ${{ inputs.tag }}
@@ -375,8 +377,8 @@ jobs:
         run: |
           set -euo pipefail
           tag="${RESYNC_TAG:-${TAG_INPUT:-$GITHUB_REF_NAME}}"
-          extra=(--verify)
-          if [ -n "$RESYNC_TAG" ]; then
-            extra+=(--require r2 --require doge)
-          fi
-          python3 scripts/sync-release-cdn.py --tag "$tag" "${extra[@]}"
+          python3 scripts/sync-release-cdn.py --tag "$tag" --require r2 --require doge --verify
+
+      - name: Clean temporary release artifacts on self-hosted runner
+        if: always()
+        run: rm -rf release-files latest-cn.json

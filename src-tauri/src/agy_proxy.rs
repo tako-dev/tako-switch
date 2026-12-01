@@ -35,7 +35,7 @@ pub const AGY_PROXY_URL: &str = "http://127.0.0.1:18419";
 pub const AGY_PROXY_HEALTH_PATH: &str = "/__tako_proxy_health";
 /// Bump whenever the local gateway adds wire-level behavior (e.g. model alias decoding,
 /// live model picker pricing descriptions) that older running daemon processes cannot serve safely.
-pub const GATEWAY_PROTOCOL_REV: u32 = 4;
+pub const GATEWAY_PROTOCOL_REV: u32 = 5;
 const GATEWAY_CAPABILITY_CLAUDE_WIRE_ALIAS: &str = "claude_wire_alias";
 
 pub const LOCAL_GATEWAY_PORT: u16 = AGY_PROXY_PORT;
@@ -5279,6 +5279,49 @@ pub fn strip_tako_model_prefix(body: &[u8]) -> Option<Vec<u8>> {
     serde_json::to_vec(&val).ok()
 }
 
+/// Decompresses a `zstd` or `gzip` request body (as sent by modern Codex
+/// clients with `enable_request_compression`) so fusion routing can inspect
+/// and rewrite `"model"`. Returns `None` if decompression fails.
+fn decode_request_body_for_inspection<'a>(
+    headers: &hyper::HeaderMap,
+    body: &'a [u8],
+) -> Option<std::borrow::Cow<'a, [u8]>> {
+    use std::io::Read;
+
+    let encoding = headers
+        .get(hyper::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase());
+    match encoding.as_deref() {
+        None | Some("") | Some("identity") => Some(std::borrow::Cow::Borrowed(body)),
+        Some("zstd") => {
+            let mut decoder = ruzstd::StreamingDecoder::new(body).ok()?;
+            let mut out = Vec::new();
+            decoder.read_to_end(&mut out).ok()?;
+            Some(std::borrow::Cow::Owned(out))
+        }
+        Some("gzip") | Some("x-gzip") => {
+            let mut decoder = flate2::read::GzDecoder::new(body);
+            let mut out = Vec::new();
+            decoder.read_to_end(&mut out).ok()?;
+            Some(std::borrow::Cow::Owned(out))
+        }
+        _ => None,
+    }
+}
+
+/// Inspects a fusion-mode Codex request body (decompressing `zstd`/`gzip` when
+/// `Content-Encoding` is set) and strips the `tako-` prefix if present.
+/// Always returns uncompressed JSON bytes when rewritten, so callers MUST strip
+/// `Content-Encoding` on the outbound upstream request.
+pub fn strip_tako_model_prefix_for_request(
+    headers: &hyper::HeaderMap,
+    body: &[u8],
+) -> Option<Vec<u8>> {
+    let decoded = decode_request_body_for_inspection(headers, body)?;
+    strip_tako_model_prefix(decoded.as_ref())
+}
+
 /// Map a local `/codex/v1/...` path onto the official backend path. The
 /// official ChatGPT Codex backend has no `/v1` segment, so it is stripped;
 /// the query string is preserved verbatim.
@@ -5297,23 +5340,161 @@ pub fn map_codex_official_path(path_and_query: &str) -> String {
     format!("{mapped}{query}")
 }
 
+/// Display prefix stamped on the `display_name` of Tako-provided fusion rows
+/// so users can tell Tako-routed entries apart from official ones in the
+/// Codex model picker (routing never looks at the display name, only the
+/// `tako-` slug prefix).
+pub const TAKO_DISPLAY_PREFIX: &str = "[Tako] ";
+
+fn strip_tako_display_prefix(name: &str) -> &str {
+    name.strip_prefix(TAKO_DISPLAY_PREFIX).unwrap_or(name)
+}
+
+fn ensure_tako_display_prefix(obj: &mut Map<String, Value>) {
+    let existing = obj
+        .get("display_name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let base = strip_tako_display_prefix(&existing);
+    let prefixed = if base.is_empty() {
+        TAKO_DISPLAY_PREFIX.trim_end().to_string()
+    } else {
+        format!("{TAKO_DISPLAY_PREFIX}{base}")
+    };
+    obj.insert("display_name".to_string(), Value::String(prefixed));
+}
+
+/// Rows served by `build_codex_models_catalog` always carry our synthesized
+/// one-line instructions template, which never appears in genuine official
+/// rows. However, the Codex client may strip or omit `base_instructions` when
+/// writing `models_cache.json` on disk (observed in production caches), while
+/// preserving our localized ` · <tier>` price-tier description suffix. Any
+/// unprefixed cache row matching either fingerprint is a ghost of a model the
+/// client cached while running in full-Tako mode (where `/codex/models` is
+/// served unprefixed); in fusion such a slug would be mis-routed to the
+/// official upstream and fail, so it must not enter the official section.
+fn is_tako_price_tier_description(desc: &str) -> bool {
+    const TIER_SUFFIXES: [&str; 4] = [" · 免费", " · 便宜", " · 适中", " · 贵"];
+    let trimmed = desc.trim();
+    TIER_SUFFIXES.iter().any(|suffix| trimmed.ends_with(suffix))
+}
+
+fn is_tako_template_row(row: &Value) -> bool {
+    if row.get("base_instructions").and_then(Value::as_str) == Some(DEFAULT_CODEX_BASE_INSTRUCTIONS)
+    {
+        return true;
+    }
+    row.get("description")
+        .and_then(Value::as_str)
+        .is_some_and(is_tako_price_tier_description)
+}
+
 /// Merge the official catalog rows (from Codex's own `models_cache.json`,
 /// captured while logged in officially) with the Tako catalog rows produced
 /// by `build_codex_models_catalog`. Official rows come first; Tako rows are
-/// re-slugged with the `tako-` prefix. Every row is pinned to the classic
-/// v1 sub-agent protocol so cross-provider tasks never hit the encrypted
-/// v2 path. `tako_rows` may be `None` (Tako upstream unreachable): official
-/// rows still ship so the picker is never empty.
+/// re-slugged with the `tako-` prefix and their `display_name` is stamped
+/// with `[Tako] `. Every row is pinned to the classic v1 sub-agent protocol
+/// so cross-provider tasks never hit the encrypted v2 path.
+///
+/// Dedup invariants: `models_cache.json` is written by the Codex client and
+/// — in fusion mode — caches a copy of our own merged catalog, so feeding it
+/// back wholesale duplicates every `tako-` row on the next refresh. Cache
+/// rows already carrying the `tako-` prefix are therefore treated as our own
+/// artifacts: they never enter the official section, and are only used as a
+/// fallback when no fresh upstream merge is supplied. Unprefixed rows
+/// bearing our template fingerprint (cached during full-Tako mode) are
+/// dropped entirely: in fusion they would route to the official upstream
+/// and fail. The merged output never contains two rows with the same slug,
+/// no matter how often it is regenerated. `tako_rows` may be `None` (Tako
+/// upstream unreachable): official rows still ship so the picker is never
+/// empty.
 pub fn build_fusion_merged_catalog(paths: &AppPaths, tako_catalog: Option<&Value>) -> Value {
+    build_fusion_merged_catalog_with_official(paths, None, tako_catalog)
+}
+
+fn collect_official_rows_from_value(
+    val: &Value,
+    rows: &mut Vec<Value>,
+    seen_slugs: &mut HashSet<String>,
+    cached_tako_rows: &mut Vec<Value>,
+    collect_cached_tako: bool,
+) {
+    let Some(models) = val.get("models").and_then(Value::as_array) else {
+        return;
+    };
+    for row in models {
+        let slug = row
+            .get("slug")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if slug.starts_with(TAKO_MODEL_PREFIX) {
+            if collect_cached_tako {
+                cached_tako_rows.push(row.clone());
+            }
+            continue;
+        }
+        if is_tako_template_row(row) {
+            continue;
+        }
+        if slug.is_empty() || !seen_slugs.insert(slug) {
+            continue;
+        }
+        rows.push(row.clone());
+    }
+}
+
+pub fn build_fusion_merged_catalog_with_official(
+    paths: &AppPaths,
+    official_catalog: Option<&Value>,
+    tako_catalog: Option<&Value>,
+) -> Value {
     let mut rows: Vec<Value> = Vec::new();
+    let mut seen_slugs: HashSet<String> = HashSet::new();
+    let mut cached_tako_rows: Vec<Value> = Vec::new();
+
+    if let Some(official) = official_catalog {
+        collect_official_rows_from_value(
+            official,
+            &mut rows,
+            &mut seen_slugs,
+            &mut cached_tako_rows,
+            false,
+        );
+    }
 
     let cache_path = paths.codex_dir.join("models_cache.json");
     if let Ok(bytes) = fs::read(&cache_path) {
         if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
-            if let Some(models) = val.get("models").and_then(Value::as_array) {
-                for row in models {
-                    rows.push(row.clone());
-                }
+            collect_official_rows_from_value(
+                &val,
+                &mut rows,
+                &mut seen_slugs,
+                &mut cached_tako_rows,
+                true,
+            );
+        }
+    }
+
+    // If neither live official fetch nor models_cache.json yielded any official
+    // rows (e.g. transient network/401 error after models_cache.json was
+    // sanitized), preserve existing official rows from the current merged
+    // catalog on disk so official models never vanish unexpectedly.
+    if rows.is_empty() {
+        let existing_catalog_path =
+            crate::adapters::codex::CodexAdapter::fusion_catalog_path(paths);
+        if let Ok(bytes) = fs::read(&existing_catalog_path) {
+            if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                collect_official_rows_from_value(
+                    &val,
+                    &mut rows,
+                    &mut seen_slugs,
+                    &mut cached_tako_rows,
+                    false,
+                );
             }
         }
     }
@@ -5325,14 +5506,46 @@ pub fn build_fusion_merged_catalog(paths: &AppPaths, tako_catalog: Option<&Value
                     Some(o) => o,
                     None => continue,
                 };
-                if let Some(slug) = obj.get("slug").and_then(Value::as_str) {
-                    obj.insert(
-                        "slug".to_string(),
-                        Value::String(format!("{TAKO_MODEL_PREFIX}{slug}")),
-                    );
+                let base_slug = obj
+                    .get("slug")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .trim_start_matches(TAKO_MODEL_PREFIX)
+                    .to_string();
+                if base_slug.is_empty() {
+                    continue;
                 }
+                let slug = format!("{TAKO_MODEL_PREFIX}{base_slug}");
+                if !seen_slugs.insert(slug.to_ascii_lowercase()) {
+                    continue;
+                }
+                obj.insert("slug".to_string(), Value::String(slug));
+                ensure_tako_display_prefix(&mut obj);
                 rows.push(Value::Object(obj));
             }
+        }
+    } else {
+        // No fresh upstream rows: keep the previously merged Tako rows (still
+        // deduplicated and re-normalized) so a transient outage cannot empty
+        // the Tako half of the picker.
+        for row in cached_tako_rows {
+            let mut obj = match row.as_object().cloned() {
+                Some(o) => o,
+                None => continue,
+            };
+            let slug = obj
+                .get("slug")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if slug.is_empty() || !seen_slugs.insert(slug.to_ascii_lowercase()) {
+                continue;
+            }
+            obj.insert("slug".to_string(), Value::String(slug));
+            ensure_tako_display_prefix(&mut obj);
+            rows.push(Value::Object(obj));
         }
     }
 
@@ -5342,6 +5555,9 @@ pub fn build_fusion_merged_catalog(paths: &AppPaths, tako_catalog: Option<&Value
                 "multi_agent_version".to_string(),
                 Value::String("v1".to_string()),
             );
+            // Local proxy serves HTTP SSE only; disable WebSocket preference on
+            // official rows too so Codex does not attempt ws://127.0.0.1:18419.
+            obj.insert("prefer_websockets".to_string(), Value::Bool(false));
             obj.insert("priority".to_string(), json!(idx as i64 + 1));
         }
     }
@@ -5349,17 +5565,190 @@ pub fn build_fusion_merged_catalog(paths: &AppPaths, tako_catalog: Option<&Value
     json!({ "models": rows })
 }
 
-/// Fetch the Tako model list, merge it with official cache rows and rewrite
-/// the fusion catalog file on disk. Codex only reads the file at startup, so
-/// callers should surface a restart hint after this succeeds.
+/// Remove rows from the client-owned `models_cache.json` that are provably
+/// Tako artifacts: slugs carrying the `tako-` fusion prefix or rows built
+/// from our synthesized template. Without this cleanup, a client that unions
+/// the cache with the fusion catalog file would keep showing artifact rows
+/// twice (or once but mis-routed to the official upstream). Genuine official
+/// rows are never touched. No-op when the file is absent, invalid or already
+/// clean; failures are swallowed so a racy client rewrite cannot break the
+/// catalog refresh.
+pub fn sanitize_codex_models_cache(paths: &AppPaths) {
+    let cache_path = paths.codex_dir.join("models_cache.json");
+    let Ok(bytes) = fs::read(&cache_path) else {
+        return;
+    };
+    let Ok(mut val) = serde_json::from_slice::<Value>(&bytes) else {
+        return;
+    };
+    let Some(models) = val.get_mut("models").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let before = models.len();
+    models.retain(|row| {
+        let slug = row
+            .get("slug")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        !slug.starts_with(TAKO_MODEL_PREFIX) && !is_tako_template_row(row)
+    });
+    if models.len() == before {
+        return;
+    }
+    if let Ok(out) = serde_json::to_vec_pretty(&val) {
+        let _ = write_atomic(&cache_path, &out, false);
+    }
+}
+
+fn read_codex_chatgpt_auth(paths: &AppPaths) -> Option<(String, Option<String>)> {
+    let parse_auth = |bytes: &[u8]| -> Option<(String, Option<String>)> {
+        let val: Value = serde_json::from_slice(bytes).ok()?;
+        if val.get("auth_mode").and_then(Value::as_str) != Some("chatgpt") {
+            return None;
+        }
+        let tokens = val.get("tokens")?.as_object()?;
+        let access_token = tokens
+            .get("access_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let account_id = tokens
+            .get("account_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Some((access_token, account_id))
+    };
+
+    let live_path = paths.codex_dir.join("auth.json");
+    if let Ok(bytes) = fs::read(&live_path) {
+        if let Some(auth) = parse_auth(&bytes) {
+            return Some(auth);
+        }
+    }
+    if let Some(backup) = crate::config::read_backup(paths, "codex", "auth.json") {
+        if let Some(auth) = parse_auth(&backup) {
+            return Some(auth);
+        }
+    }
+    None
+}
+
+async fn fetch_codex_official_models(
+    paths: &AppPaths,
+    bypass_system_proxy: bool,
+) -> Option<Value> {
+    if paths.is_test {
+        return None;
+    }
+    let (access_token, account_id) = read_codex_chatgpt_auth(paths)?;
+    let client = shared_metadata_client(bypass_system_proxy).ok()?;
+    let url = format!("{CODEX_OFFICIAL_UPSTREAM_BASE}/models?client_version=1.0.0");
+    let mut req = client
+        .get(&url)
+        .timeout(Duration::from_secs(10))
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {access_token}"))
+        .header(reqwest::header::USER_AGENT, "codex_cli_rs/1.0.0")
+        .header(reqwest::header::ACCEPT, "application/json");
+    if let Some(acct) = account_id {
+        req = req.header("ChatGPT-Account-Id", acct);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val: Value = resp.json().await.ok()?;
+    let has_models = val
+        .get("models")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    if has_models {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn migrate_codex_fusion_model_in_doc(
+    doc: &mut toml_edit::DocumentMut,
+    merged_catalog: &Value,
+) -> bool {
+    let Some(current_model) = doc
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return false;
+    };
+    if current_model
+        .to_ascii_lowercase()
+        .starts_with(TAKO_MODEL_PREFIX)
+    {
+        return false;
+    }
+    let Some(models) = merged_catalog.get("models").and_then(Value::as_array) else {
+        return false;
+    };
+    let current_lower = current_model.to_ascii_lowercase();
+    let exists_verbatim = models.iter().any(|r| {
+        r.get("slug")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().to_ascii_lowercase() == current_lower)
+    });
+    if exists_verbatim {
+        return false;
+    }
+    let prefixed = format!("{TAKO_MODEL_PREFIX}{current_model}");
+    let prefixed_lower = prefixed.to_ascii_lowercase();
+    let exists_prefixed = models.iter().any(|r| {
+        r.get("slug")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().to_ascii_lowercase() == prefixed_lower)
+    });
+    if exists_prefixed {
+        doc["model"] = toml_edit::value(prefixed);
+        return true;
+    }
+    false
+}
+
+fn migrate_codex_fusion_active_model(paths: &AppPaths, merged_catalog: &Value) {
+    if !crate::adapters::codex::CodexAdapter::is_fusion_active(paths) {
+        return;
+    }
+    if !paths.is_test && get_adapter(AppId::Codex).is_running(paths) {
+        return;
+    }
+    let config_path = paths.codex_dir.join("config.toml");
+    let Ok(raw) = fs::read_to_string(&config_path) else {
+        return;
+    };
+    let Ok(mut doc) = raw.parse::<toml_edit::DocumentMut>() else {
+        return;
+    };
+    if migrate_codex_fusion_model_in_doc(&mut doc, merged_catalog) {
+        let _ = write_atomic(&config_path, doc.to_string().as_bytes(), false);
+    }
+}
+
+/// Fetch the Tako model list (and official ChatGPT models when logged in),
+/// merge them and rewrite the fusion catalog file on disk. Codex only reads
+/// the file at startup, so callers should surface a restart hint after this succeeds.
 pub async fn refresh_codex_fusion_catalog(paths: &AppPaths) -> Result<usize, String> {
+    sanitize_codex_models_cache(paths);
     let state = read_switch_state(paths);
     let base_url = state.normalized_base_url();
     let api_key = read_main_api_key(paths)
         .ok_or_else(|| "未登录 Tako 账号或缺少 API Key".to_string())?;
     let cache = shared_catalog_cache();
 
-    let (models_res, pricing_res) = tokio::join!(
+    let (models_res, pricing_res, official_catalog) = tokio::join!(
         cache.get_or_fetch_models_list(
             false,
             &base_url,
@@ -5367,7 +5756,8 @@ pub async fn refresh_codex_fusion_catalog(paths: &AppPaths) -> Result<usize, Str
             &api_key,
             false
         ),
-        cache.get_or_fetch_pricing(&base_url, state.bypass_system_proxy, false, true)
+        cache.get_or_fetch_pricing(&base_url, state.bypass_system_proxy, false, true),
+        fetch_codex_official_models(paths, state.bypass_system_proxy)
     );
 
     let json_body = models_res?;
@@ -5375,7 +5765,11 @@ pub async fn refresh_codex_fusion_catalog(paths: &AppPaths) -> Result<usize, Str
     let full = build_codex_models_catalog(&json_body, &pricing, None);
     let filtered = filter_codex_models_catalog(&full, &state.model_filters.codex);
 
-    let merged = build_fusion_merged_catalog(paths, Some(&filtered));
+    let merged = build_fusion_merged_catalog_with_official(
+        paths,
+        official_catalog.as_ref(),
+        Some(&filtered),
+    );
     let count = merged
         .get("models")
         .and_then(Value::as_array)
@@ -5387,6 +5781,7 @@ pub async fn refresh_codex_fusion_catalog(paths: &AppPaths) -> Result<usize, Str
         &bytes,
         false,
     )?;
+    migrate_codex_fusion_active_model(paths, &merged);
     Ok(count)
 }
 
@@ -5477,6 +5872,25 @@ async fn handle_request(
         return Ok(handle_claude_models(state, req.headers()).await);
     }
 
+    let is_ws_upgrade = req
+        .headers()
+        .get(hyper::header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    if is_ws_upgrade {
+        return Ok(Response::builder()
+            .status(StatusCode::UPGRADE_REQUIRED)
+            .header("content-type", "application/json")
+            .header("upgrade", "HTTP/1.1")
+            .body(full_body(
+                br#"{"error":{"message":"Tako Switch gateway only supports HTTP SSE, not WebSocket upgrades"}}"#
+                    .to_vec(),
+            ))
+            .unwrap_or_else(|_| {
+                json_error_response(StatusCode::UPGRADE_REQUIRED, "不支持 WebSocket 升级")
+            }));
+    }
+
     let method = match Method::from_bytes(req.method().as_str().as_bytes()) {
         Ok(m) => m,
         Err(_) => {
@@ -5516,25 +5930,31 @@ async fn handle_request(
         }
     };
 
+    let mut strip_content_encoding = false;
     let (client_kind, target_path_and_query, outbound_body, body_done) =
         if path == "/codex" || path.starts_with("/codex/") {
             let stripped = strip_route_prefix(&path_and_query, "/codex");
             let fusion = crate::adapters::codex::CodexAdapter::is_fusion_active(&state.paths);
             if fusion {
                 // In fusion mode every request body must be inspected for the
-                // `tako-` model prefix, so streaming passthrough is disabled:
-                // bodies here are small JSON payloads, not media streams.
+                // `tako-` model prefix (decompressing zstd/gzip when needed),
+                // so streaming passthrough is disabled.
                 let bytes = match collect_body(incoming_body).await {
                     Ok(b) => b,
                     Err(resp) => return Ok(resp),
                 };
-                match strip_tako_model_prefix(&bytes) {
-                    Some(rewritten) => (
-                        ClientKind::Codex,
-                        stripped,
-                        reqwest::Body::from(Bytes::from(rewritten)),
-                        BodyDoneSignal::new(true),
-                    ),
+                match strip_tako_model_prefix_for_request(&incoming_headers, &bytes) {
+                    Some(rewritten) => {
+                        // Rewritten body is uncompressed JSON; drop any client
+                        // `Content-Encoding: zstd/gzip` header before forwarding.
+                        strip_content_encoding = true;
+                        (
+                            ClientKind::Codex,
+                            stripped,
+                            reqwest::Body::from(Bytes::from(rewritten)),
+                            BodyDoneSignal::new(true),
+                        )
+                    }
                     None => (
                         ClientKind::CodexOfficial,
                         map_codex_official_path(&stripped),
@@ -5687,7 +6107,11 @@ async fn handle_request(
     } else {
         format!("{base_url}{target_path_and_query}")
     };
-    let upstream_headers = build_upstream_headers(&state.paths, &incoming_headers, client_kind);
+    let mut upstream_headers =
+        build_upstream_headers(&state.paths, &incoming_headers, client_kind);
+    if strip_content_encoding {
+        upstream_headers.remove(reqwest::header::CONTENT_ENCODING);
+    }
     let client = state.upstream_client(bypass_proxy);
 
     let send_fut = client
@@ -6143,12 +6567,17 @@ pub fn ensure_gateway_service(paths: &AppPaths) -> Result<(), String> {
 
 /// Stops the local gateway daemon only when all gateway-backed desktop apps have returned to Official mode.
 pub fn stop_gateway_service_if_unused(paths: &AppPaths) -> Result<(), String> {
-    let any_tako = AppId::all()
+    let any_gateway = AppId::all()
         .iter()
         .copied()
         .filter(|id| id.requires_local_gateway())
-        .any(|id| get_adapter(id).read_mode(paths) == AppMode::Tako);
-    if any_tako {
+        .any(|id| {
+            matches!(
+                get_adapter(id).read_mode(paths),
+                AppMode::Tako | AppMode::Fusion
+            )
+        });
+    if any_gateway {
         return Ok(());
     }
 
@@ -7829,6 +8258,10 @@ mod tests {
         // tako rows are re-slugged with the prefix
         assert_eq!(rows[2]["slug"], "tako-claude-opus-5-5");
         assert_eq!(rows[3]["slug"], "tako-codex-auto-review");
+        // tako rows carry a [Tako] display prefix; official rows do not
+        assert_eq!(rows[0]["display_name"], "GPT-5.4");
+        assert_eq!(rows[2]["display_name"], "[Tako] Claude Opus 5.5");
+        assert_eq!(rows[3]["display_name"], "[Tako] Review");
         // every row is pinned to the classic v1 sub-agent protocol
         for row in rows {
             assert_eq!(row["multi_agent_version"], "v1");
@@ -7848,6 +8281,280 @@ mod tests {
         let paths2 = AppPaths::for_test(tmp2.path());
         let merged_empty = build_fusion_merged_catalog(&paths2, None);
         assert_eq!(merged_empty["models"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn fusion_merged_catalog_never_duplicates_when_client_caches_the_merge() {
+        // models_cache.json is written by the Codex client and, in fusion mode,
+        // caches OUR merged output. Feeding it back must never re-add the
+        // tako- rows, no matter how many refresh rounds pass.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+
+        let tako_catalog = json!({"models":[
+            {"slug":"gpt-6.2-sol","display_name":"GPT-6.2 Sol","priority":1},
+            {"slug":"gpt-6.2-astra","display_name":"GPT-6.2 Astra","priority":1},
+            {"slug":"swe-2-1","display_name":"SWE-2.1","priority":1},
+            {"slug":"claude-opus-5-5","display_name":"Claude Opus 5.5","priority":1},
+            {"slug":"claude-sonnet-5-5","display_name":"Claude Sonnet 5.5","priority":1},
+            {"slug":"deepseek-v4.1-flash","display_name":"DeepSeek V4.1 Flash","priority":1}
+        ]});
+
+        // round 1: client already cached official rows only
+        fs::write(
+            paths.codex_dir.join("models_cache.json"),
+            r#"{"models":[{"slug":"gpt-5.4","display_name":"GPT-5.4"}]}"#,
+        )
+        .unwrap();
+        let round1 = build_fusion_merged_catalog(&paths, Some(&tako_catalog));
+        assert_eq!(round1["models"].as_array().unwrap().len(), 7);
+
+        // simulate the client caching the merged catalog back, then re-merge
+        // repeatedly: the row count and slug set must be a fixed point.
+        let mut current = round1;
+        for _ in 0..3 {
+            fs::write(
+                paths.codex_dir.join("models_cache.json"),
+                serde_json::to_vec(&current).unwrap(),
+            )
+            .unwrap();
+            current = build_fusion_merged_catalog(&paths, Some(&tako_catalog));
+        }
+        let rows = current["models"].as_array().unwrap();
+        assert_eq!(rows.len(), 7, "re-merging must be idempotent");
+
+        let mut slugs: Vec<&str> = rows.iter().map(|r| r["slug"].as_str().unwrap()).collect();
+        slugs.sort_unstable();
+        slugs.dedup();
+        assert_eq!(slugs.len(), rows.len(), "no duplicate slugs");
+
+        let tako_count = rows
+            .iter()
+            .filter(|r| r["slug"].as_str().unwrap().starts_with(TAKO_MODEL_PREFIX))
+            .count();
+        assert_eq!(tako_count, 6, "each tako model appears exactly once");
+
+        // display prefixes never double up across rounds
+        for row in rows {
+            let name = row["display_name"].as_str().unwrap_or("");
+            assert!(
+                !name.contains("[Tako] [Tako]"),
+                "display prefix must not accumulate: {name}"
+            );
+            if row["slug"].as_str().unwrap().starts_with(TAKO_MODEL_PREFIX) {
+                assert!(
+                    name.starts_with(TAKO_DISPLAY_PREFIX),
+                    "tako rows always carry the display prefix: {name}"
+                );
+            } else {
+                assert!(
+                    !name.starts_with(TAKO_DISPLAY_PREFIX),
+                    "official rows never carry the display prefix: {name}"
+                );
+            }
+        }
+
+        // priorities stay contiguous after renumbering
+        let prios: Vec<i64> = rows.iter().map(|r| r["priority"].as_i64().unwrap()).collect();
+        let expect: Vec<i64> = (1..=rows.len() as i64).collect();
+        assert_eq!(prios, expect);
+    }
+
+    #[test]
+    fn fusion_merged_catalog_dedupes_shared_slugs_and_skips_prefix_in_cache() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        // the cache itself already has a duplicated official row and a stale
+        // merged artifact row
+        fs::write(
+            paths.codex_dir.join("models_cache.json"),
+            r#"{"models":[
+                {"slug":"gpt-5.4","display_name":"GPT-5.4"},
+                {"slug":"gpt-5.4","display_name":"GPT-5.4 clone"},
+                {"slug":"tako-stale-model","display_name":"[Tako] Stale"}
+            ]}"#,
+        )
+        .unwrap();
+        let tako_catalog = json!({"models":[
+            {"slug":"gpt-6.2-sol","display_name":"GPT-6.2 Sol"},
+            {"slug":"tako-gpt-6.2-sol","display_name":"GPT-6.2 Sol double-prefixed input"}
+        ]});
+        let merged = build_fusion_merged_catalog(&paths, Some(&tako_catalog));
+        let rows = merged["models"].as_array().unwrap();
+        // 1 official row (deduped) + 1 tako row (double-prefixed input deduped
+        // onto the same final slug)
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["slug"], "gpt-5.4");
+        assert_eq!(rows[0]["display_name"], "GPT-5.4");
+        assert_eq!(rows[1]["slug"], "tako-gpt-6.2-sol");
+        assert_eq!(rows[1]["display_name"], "[Tako] GPT-6.2 Sol");
+    }
+
+    #[test]
+    fn fusion_merged_catalog_drops_tako_mode_ghost_rows_from_cache() {
+        // While running in full-Tako mode the client caches the unprefixed
+        // rows of /codex/models. In fusion those slugs would be routed to the
+        // OFFICIAL upstream (no prefix) and fail, and their display names
+        // collide with the [Tako] rows — the exact duplication users saw.
+        // Rows carrying our synthesized base_instructions template are ghosts
+        // and must never enter the official section.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        let ghost = format!(
+            r#"{{"slug":"gpt-6.2-sol","display_name":"GPT-6.2 Sol","base_instructions":"{}"}}"#,
+            DEFAULT_CODEX_BASE_INSTRUCTIONS
+        );
+        fs::write(
+            paths.codex_dir.join("models_cache.json"),
+            format!(
+                r#"{{"models":[
+                {ghost},
+                {{"slug":"gpt-5.4","display_name":"GPT-5.4","base_instructions":"real official instructions"}},
+                {{"slug":"gpt-5.5","display_name":"GPT-5.5"}}
+            ]}}"#
+            ),
+        )
+        .unwrap();
+
+        let tako_catalog = json!({"models":[
+            {"slug":"gpt-6.2-sol","display_name":"GPT-6.2 Sol"}
+        ]});
+        let merged = build_fusion_merged_catalog(&paths, Some(&tako_catalog));
+        let rows = merged["models"].as_array().unwrap();
+        let slugs: Vec<&str> = rows.iter().map(|r| r["slug"].as_str().unwrap()).collect();
+        assert_eq!(slugs, vec!["gpt-5.4", "gpt-5.5", "tako-gpt-6.2-sol"]);
+        // official rows missing base_instructions entirely are untouched, and
+        // no unprefixed ghost of a Tako-only model survives
+        assert!(!slugs.contains(&"gpt-6.2-sol"));
+    }
+
+    #[test]
+    fn sanitize_codex_models_cache_removes_artifacts_and_keeps_official_rows() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        let cache_path = paths.codex_dir.join("models_cache.json");
+        let ghost = format!(
+            r#"{{"slug":"gpt-6.2-sol","display_name":"GPT-6.2 Sol","base_instructions":"{}"}}"#,
+            DEFAULT_CODEX_BASE_INSTRUCTIONS
+        );
+        fs::write(
+            &cache_path,
+            format!(
+                r#"{{"fetched_at":123,"models":[
+                {ghost},
+                {{"slug":"tako-claude-opus-5-5","display_name":"[Tako] Claude Opus 5.5"}},
+                {{"slug":"gpt-5.4","display_name":"GPT-5.4"}},
+                {{"slug":"gpt-5.5","display_name":"GPT-5.5","base_instructions":"official real ones"}}
+            ]}}"#
+            ),
+        )
+        .unwrap();
+
+        sanitize_codex_models_cache(&paths);
+        let val: Value =
+            serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+        let slugs: Vec<&str> = val["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["slug"].as_str().unwrap())
+            .collect();
+        assert_eq!(slugs, vec!["gpt-5.4", "gpt-5.5"]);
+        // non-model keys survive the rewrite
+        assert_eq!(val["fetched_at"], json!(123));
+
+        // already-clean files are left byte-identical (no rewrite)
+        let clean_bytes = fs::read(&cache_path).unwrap();
+        sanitize_codex_models_cache(&paths);
+        assert_eq!(fs::read(&cache_path).unwrap(), clean_bytes);
+
+        // missing / invalid files are no-ops, never errors
+        let tmp2 = tempfile::TempDir::new().unwrap();
+        let paths2 = AppPaths::for_test(tmp2.path());
+        sanitize_codex_models_cache(&paths2);
+        fs::create_dir_all(&paths2.codex_dir).unwrap();
+        fs::write(paths2.codex_dir.join("models_cache.json"), b"not json").unwrap();
+        sanitize_codex_models_cache(&paths2);
+        assert_eq!(
+            fs::read(paths2.codex_dir.join("models_cache.json")).unwrap(),
+            b"not json"
+        );
+    }
+
+    #[test]
+    fn fusion_merged_catalog_none_falls_back_to_cached_tako_rows() {
+        // Transient outage path: no fresh upstream rows. Cached tako- rows are
+        // preserved (deduped, prefix-normalized) instead of vanishing.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        fs::write(
+            paths.codex_dir.join("models_cache.json"),
+            r#"{"models":[
+                {"slug":"gpt-5.4","display_name":"GPT-5.4"},
+                {"slug":"tako-gpt-6.2-sol","display_name":"GPT-6.2 Sol"},
+                {"slug":"tako-claude-opus-5-5","display_name":"[Tako] Claude Opus 5.5"}
+            ]}"#,
+        )
+        .unwrap();
+        let merged = build_fusion_merged_catalog(&paths, None);
+        let rows = merged["models"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["slug"], "gpt-5.4");
+        assert_eq!(rows[1]["slug"], "tako-gpt-6.2-sol");
+        assert_eq!(rows[1]["display_name"], "[Tako] GPT-6.2 Sol");
+        assert_eq!(rows[2]["display_name"], "[Tako] Claude Opus 5.5");
+        assert_eq!(rows[2]["multi_agent_version"], "v1");
+    }
+
+    #[test]
+    fn fusion_drops_tako_ghost_rows_even_when_client_strips_base_instructions() {
+        // Real Codex clients omit `base_instructions` when writing
+        // `models_cache.json` on disk, while keeping Tako's localized
+        // ` · 便宜/适中/贵` description suffix. Both sanitize and merge must
+        // still drop those unprefixed ghost rows and preserve genuine official
+        // rows.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        let cache_path = paths.codex_dir.join("models_cache.json");
+        fs::write(
+            &cache_path,
+            r#"{"models":[
+                {"slug":"gpt-6.2-sol","display_name":"GPT-6.2 Sol","description":"1M · 6.2 编程与智能体主力 · 适中"},
+                {"slug":"swe-2-1","display_name":"SWE-2.1","description":"262K · 新一代专精编码智能体 · 便宜"},
+                {"slug":"gpt-5.4","display_name":"GPT-5.4","description":"Latest frontier agentic coding model."}
+            ]}"#,
+        )
+        .unwrap();
+
+        let tako_catalog = json!({"models":[
+            {"slug":"gpt-6.2-sol","display_name":"GPT-6.2 Sol"},
+            {"slug":"swe-2-1","display_name":"SWE-2.1"}
+        ]});
+
+        let merged = build_fusion_merged_catalog(&paths, Some(&tako_catalog));
+        let rows = merged["models"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["slug"], "gpt-5.4");
+        assert_eq!(rows[1]["slug"], "tako-gpt-6.2-sol");
+        assert_eq!(rows[1]["display_name"], "[Tako] GPT-6.2 Sol");
+        assert_eq!(rows[2]["slug"], "tako-swe-2-1");
+        assert_eq!(rows[2]["display_name"], "[Tako] SWE-2.1");
+
+        sanitize_codex_models_cache(&paths);
+        let cleaned: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+        let cleaned_slugs: Vec<&str> = cleaned["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["slug"].as_str().unwrap())
+            .collect();
+        assert_eq!(cleaned_slugs, vec!["gpt-5.4"]);
     }
 
     #[test]
@@ -7913,7 +8620,8 @@ mod tests {
     /// `https://tako.shiroha.tech/api/pricing`. `enable_groups` has no `default`
     /// (the live `usable_group` map renamed that bucket to `按量计费`), and
     /// `tags` is the comma-separated string `反代,Vision,1M,仅Claude Code`.
-    const LIVE_OPUS_5_5_PRICING_2026_12_01: &str = include_str!("fixtures/live_opus_5_5_pricing_2026_12_01.json");
+    const LIVE_OPUS_5_5_PRICING_2026_12_01: &str =
+        include_str!("fixtures/live_opus_5_5_pricing_2026_12_01.json");
 
     #[test]
     fn live_pricing_opus_5_5_without_default_group_stays_in_plaza_and_claude_recommended() {
@@ -7995,6 +8703,137 @@ mod tests {
             }),
             "Claude Desktop inferenceModels dropped opus-5-5: {inference}"
         );
+    }
+
+    #[test]
+    fn fusion_merged_catalog_prefers_official_upstream_and_disables_websockets() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let official_catalog = json!({"models":[
+            {"slug":"gpt-6.2-sol","display_name":"GPT-6.2 Sol","prefer_websockets":true},
+            {"slug":"gpt-5.4","display_name":"GPT-5.4","prefer_websockets":true}
+        ]});
+        let tako_catalog = json!({"models":[
+            {"slug":"gpt-6.2-sol","display_name":"GPT-6.2 Sol"},
+            {"slug":"deepseek-v4.1-flash","display_name":"DeepSeek V4.1 Flash"}
+        ]});
+
+        let merged = build_fusion_merged_catalog_with_official(
+            &paths,
+            Some(&official_catalog),
+            Some(&tako_catalog),
+        );
+        let rows = merged["models"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0]["slug"], "gpt-6.2-sol");
+        assert_eq!(rows[1]["slug"], "gpt-5.4");
+        assert_eq!(rows[2]["slug"], "tako-gpt-6.2-sol");
+        assert_eq!(rows[2]["display_name"], "[Tako] GPT-6.2 Sol");
+        assert_eq!(rows[3]["slug"], "tako-deepseek-v4.1-flash");
+        assert_eq!(rows[3]["display_name"], "[Tako] DeepSeek V4.1 Flash");
+        for row in rows {
+            assert_eq!(row["prefer_websockets"], false);
+            assert_eq!(row["multi_agent_version"], "v1");
+        }
+    }
+
+    #[test]
+    fn migrate_codex_fusion_active_model_rewrites_tako_only_slug() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        let config_path = paths.codex_dir.join("config.toml");
+        fs::write(
+            &config_path,
+            "model = \"deepseek-v4.1-flash\"\nmodel_provider = \"openai\"\nopenai_base_url = \"http://127.0.0.1:18419/codex/v1\"\nmodel_catalog_json = \"/tmp/cat.json\"\n",
+        )
+        .unwrap();
+
+        let merged = json!({"models":[
+            {"slug":"gpt-6.2-sol"},
+            {"slug":"tako-deepseek-v4.1-flash"}
+        ]});
+        migrate_codex_fusion_active_model(&paths, &merged);
+
+        let updated = fs::read_to_string(&config_path).unwrap();
+        assert!(updated.contains("model = \"tako-deepseek-v4.1-flash\""));
+    }
+
+    #[test]
+    fn strip_tako_model_prefix_for_request_handles_zstd_and_gzip() {
+        use std::io::Write;
+
+        // Helper: build a valid RFC 8878 single-raw-block zstd frame (len <= 255).
+        let wrap_zstd_raw = |payload: &[u8]| -> Vec<u8> {
+            assert!(payload.len() <= 255);
+            let mut frame = vec![0x28, 0xB5, 0x2F, 0xFD, 0x20, payload.len() as u8];
+            let block_hdr = ((payload.len() as u32) << 3) | 1; // Last_Block=1, Raw_Block=0
+            frame.extend_from_slice(&block_hdr.to_le_bytes()[..3]);
+            frame.extend_from_slice(payload);
+            frame
+        };
+
+        // 1. zstd-compressed Tako model -> decompressed & prefix stripped
+        let zstd_tako = wrap_zstd_raw(br#"{"model":"tako-deepseek-v4.1-flash","input":"hi"}"#);
+        let mut zstd_headers = hyper::HeaderMap::new();
+        zstd_headers.insert(
+            hyper::header::CONTENT_ENCODING,
+            hyper::header::HeaderValue::from_static("zstd"),
+        );
+        let rewritten = strip_tako_model_prefix_for_request(&zstd_headers, &zstd_tako)
+            .expect("zstd tako request must rewrite");
+        let parsed: Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(parsed["model"], "deepseek-v4.1-flash");
+
+        // 2. zstd-compressed Official model -> returns None (stays on official route)
+        let zstd_official = wrap_zstd_raw(br#"{"model":"gpt-6.2-sol","input":"hi"}"#);
+        assert!(strip_tako_model_prefix_for_request(&zstd_headers, &zstd_official).is_none());
+
+        // 3. gzip-compressed Tako model -> decompressed & prefix stripped
+        let mut gz_encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz_encoder
+            .write_all(br#"{"model":"tako-claude-opus-5-5","input":"hi"}"#)
+            .unwrap();
+        let gz_tako = gz_encoder.finish().unwrap();
+        let mut gz_headers = hyper::HeaderMap::new();
+        gz_headers.insert(
+            hyper::header::CONTENT_ENCODING,
+            hyper::header::HeaderValue::from_static("gzip"),
+        );
+        let rewritten_gz = strip_tako_model_prefix_for_request(&gz_headers, &gz_tako)
+            .expect("gzip tako request must rewrite");
+        let parsed_gz: Value = serde_json::from_slice(&rewritten_gz).unwrap();
+        assert_eq!(parsed_gz["model"], "claude-opus-5-5");
+    }
+
+    #[test]
+    fn fusion_preserves_existing_official_rows_when_live_fetch_fails() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        // Existing merged catalog already has official + Tako rows; models_cache.json is empty.
+        let catalog_path = crate::adapters::codex::CodexAdapter::fusion_catalog_path(&paths);
+        fs::write(
+            &catalog_path,
+            r#"{"models":[
+                {"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol"},
+                {"slug":"tako-deepseek-v4.1-flash","display_name":"[Tako] DeepSeek V4.1 Flash"}
+            ]}"#,
+        )
+        .unwrap();
+        fs::write(paths.codex_dir.join("models_cache.json"), r#"{"models":[]}"#).unwrap();
+
+        let tako_catalog = json!({"models":[
+            {"slug":"deepseek-v4.1-flash","display_name":"DeepSeek V4.1 Flash"}
+        ]});
+        let merged =
+            build_fusion_merged_catalog_with_official(&paths, None, Some(&tako_catalog));
+        let rows = merged["models"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["slug"], "gpt-6.2-sol");
+        assert_eq!(rows[1]["slug"], "tako-deepseek-v4.1-flash");
+        assert_eq!(rows[1]["display_name"], "[Tako] DeepSeek V4.1 Flash");
     }
 
 }
