@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-01T23:04:02Z",
+  "generatedAt": "2026-12-01T23:17:09Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DSH Tako",
@@ -60,22 +60,24 @@
       "version": "18.19841.1",
       "platforms": {
         "macos-universal": {
-          "url": "https://downloads.claude.ai/releases/darwin/universal/18.19841.1/Claude-8de9990d09702d40816f7eba4cbf8cdb52d52f5b.zip",
+          "url": "https://dl.lven.asia/apps/claude/macos-universal/18.19841.1/Claude-8de9990d09702d40816f7eba4cbf8cdb52d52f5b.zip",
           "version": "18.19841.1",
           "installType": "zip",
           "appBundleName": "Claude.app",
           "size": 413966225,
-          "sha256": "dd349468cd1705cc73f34e392cb3f912e7723cc1af72786c5b77e55c4b4bd96e"
+          "sha256": "dd349468cd1705cc73f34e392cb3f912e7723cc1af72786c5b77e55c4b4bd96e",
+          "fallbackUrl": "https://downloads.claude.ai/releases/darwin/universal/18.19841.1/Claude-8de9990d09702d40816f7eba4cbf8cdb52d52f5b.zip"
         },
         "windows-x64": {
-          "url": "https://downloads.claude.ai/releases/win32/x64/18.19841.1/Claude-8de9990d09702d40816f7eba4cbf8cdb52d52f5b.exe",
+          "url": "https://dl.lven.asia/apps/claude/windows-x64/18.19841.1/Claude-8de9990d09702d40816f7eba4cbf8cdb52d52f5b.exe",
           "version": "18.19841.1",
           "installType": "exe",
           "silentArgs": [
             "--silent"
           ],
           "size": 285291168,
-          "sha256": "6d49474f17c8b6ce3ea6583ec70c5f2dfa0a4b0eaeb40d2120eecead92510ee6"
+          "sha256": "6d49474f17c8b6ce3ea6583ec70c5f2dfa0a4b0eaeb40d2120eecead92510ee6",
+          "fallbackUrl": "https://downloads.claude.ai/releases/win32/x64/18.19841.1/Claude-8de9990d09702d40816f7eba4cbf8cdb52d52f5b.exe"
         }
       }
     },
