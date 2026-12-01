@@ -155,16 +155,23 @@ export function NoteTitle({
 }
 
 function NoteSourceBadge({ source, locked }: { source: NoteSource; locked: boolean }) {
-  if (source === "manual" || locked) {
+  if (locked) {
     return (
-      <span title="手动备注，已锁定：AI 整理不会覆盖" className="inline-flex h-[17px] shrink-0 items-center gap-0.5 rounded bg-[var(--accent-soft)] px-1 text-[10px] font-semibold text-[#bdb8ff]">
+      <span title="已锁定：AI 整理不会覆盖" className="inline-flex h-[17px] shrink-0 items-center gap-0.5 rounded bg-[var(--accent-soft)] px-1 text-[10px] font-semibold text-[#bdb8ff]">
         <Lock className="h-2.5 w-2.5" />
         手动
       </span>
     );
   }
+  if (source === "manual") {
+    return (
+      <span title="手动备注，未锁定：AI 整理可以改写" className="inline-flex h-[17px] shrink-0 items-center gap-0.5 rounded bg-[var(--accent-soft)] px-1 text-[10px] font-semibold text-[#bdb8ff]">
+        手动
+      </span>
+    );
+  }
   return (
-    <span title="AI 生成，编辑保存后转为手动并锁定" className="inline-flex h-[17px] shrink-0 items-center gap-0.5 rounded bg-[var(--ai-soft)] px-1 text-[10px] font-semibold text-[var(--ai-fg)]">
+    <span title="AI 生成，未锁定。编辑保存时默认锁定，也可取消勾选" className="inline-flex h-[17px] shrink-0 items-center gap-0.5 rounded bg-[var(--ai-soft)] px-1 text-[10px] font-semibold text-[var(--ai-fg)]">
       <Sparkles className="h-2.5 w-2.5" />
       AI
     </span>
@@ -187,7 +194,8 @@ export function NoteEditPanel({
   const [note, setNote] = useState(record?.note ?? "");
   const [category, setCategory] = useState(record?.category ?? "");
   const [customCategory, setCustomCategory] = useState("");
-  const [locked, setLocked] = useState(record?.locked ?? record?.source !== "ai");
+  // 新增备注、编辑 AI 备注默认锁定；编辑已有手动备注时回显其锁定状态。
+  const [locked, setLocked] = useState(record?.source === "ai" ? true : (record?.locked ?? true));
   const [suggestion, setSuggestion] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -213,7 +221,14 @@ export function NoteEditPanel({
         rewriteAi: true,
       });
       const next = preview.proposals.find((item) => item.key === subject.key);
-      if (!next?.suggestedNote) throw new Error("没有生成可用的备注");
+      if (next?.action === "skipLocked" || !next?.suggestedNote || next.suggestedNote === record?.note) {
+        if (record?.locked) {
+          setError("这条备注已锁定，AI 不会覆盖。取消勾选「锁定此备注」后可重新生成建议。");
+        } else {
+          setError("没有生成可用的新备注");
+        }
+        return;
+      }
       setSuggestion(next.suggestedNote);
       if (next.suggestedCategory) setCategory(next.suggestedCategory);
     } catch (err) {
@@ -361,11 +376,14 @@ export function AiOrganizeDialog({
   notes,
   onClose,
   onApplied,
+  groupingSupported = true,
 }: {
   subjects: NoteSubject[];
   notes: NotesSnapshot | null;
   onClose: () => void;
   onApplied: (snapshot: NotesSnapshot, groupByCategory: boolean) => void;
+  /** MCP 视图没有按分类分组的列表，关闭后隐藏该选项并改写撤销文案。 */
+  groupingSupported?: boolean;
 }) {
   const skills = subjects.filter((item) => item.kind === "skill" && item.origin !== "system").length;
   const system = subjects.filter((item) => item.origin === "system").length;
@@ -373,7 +391,7 @@ export function AiOrganizeDialog({
   const [includeSystem, setIncludeSystem] = useState(system > 0);
   const [includeMcp, setIncludeMcp] = useState(mcp > 0);
   const [rewriteAi, setRewriteAi] = useState(false);
-  const [groupByCategory, setGroupByCategory] = useState(true);
+  const [groupByCategory, setGroupByCategory] = useState(groupingSupported);
   const [lockApplied, setLockApplied] = useState(false);
   const [preview, setPreview] = useState<OrganizePreview | null>(null);
   const [failure, setFailure] = useState<OrganizeFailure | null>(null);
@@ -398,27 +416,32 @@ export function AiOrganizeDialog({
         key: item.key,
         kind: item.kind,
         name: item.name,
-        description: item.description,
+        // 描述只作为选择器占位。后端按本地扫描重写，不采用这里的值。
+        description: "",
         origin: item.origin,
       }));
-      setPreview(await api.previewExtensionNotes({ targets, rewriteAi }));
+      const next = await api.previewExtensionNotes({ targets, rewriteAi });
+      setPreview((current) => (only && current ? mergePreview(current, next) : next));
     } catch (err) {
       const parsed = parseOrganizeFailure(err);
       setFailure(parsed);
       if (parsed.partial.length > 0) {
-        setPreview({
-          proposals: parsed.partial,
-          added: parsed.partial.filter((item) => item.action === "add").length,
-          rewritten: parsed.partial.filter((item) => item.action === "rewrite").length,
-          skippedLocked: 0,
-          unchanged: 0,
-          categories: [],
-        });
+        const partialPreview = previewFromPartial(parsed.partial);
+        setPreview((current) => (only && current ? mergePreview(current, partialPreview) : partialPreview));
       }
     } finally {
       setBusy(false);
     }
   };
+
+  const retryRemaining = () => {
+    const done = new Set((preview?.proposals ?? []).map((item) => item.key));
+    const remaining = selected.filter((item) => !done.has(item.key));
+    if (remaining.length === 0) return;
+    void runPreview(remaining);
+  };
+
+  const keepPartial = () => setFailure(null);
 
   const updateProposal = (key: string, patch: Partial<OrganizeProposal>) => {
     setPreview((current) =>
@@ -529,10 +552,12 @@ export function AiOrganizeDialog({
         <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border)] px-4 py-2.5">
           {preview && (
             <>
-              <label className="inline-flex items-center gap-1.5 text-[11.5px]">
-                <input type="checkbox" checked={groupByCategory} onChange={(event) => setGroupByCategory(event.target.checked)} />
-                应用后按分类分组展示
-              </label>
+              {groupingSupported && (
+                <label className="inline-flex items-center gap-1.5 text-[11.5px]">
+                  <input type="checkbox" checked={groupByCategory} onChange={(event) => setGroupByCategory(event.target.checked)} />
+                  应用后按分类分组展示
+                </label>
+              )}
               <label className="inline-flex items-center gap-1.5 text-[11.5px]">
                 <input type="checkbox" checked={lockApplied} onChange={(event) => setLockApplied(event.target.checked)} />
                 同时锁定这些备注
@@ -547,8 +572,13 @@ export function AiOrganizeDialog({
             </button>
           ) : (
             <>
+              {failure && preview && (
+                <button type="button" disabled={busy} onClick={keepPartial} className={EXT_BUTTON}>
+                  仅预览已生成项
+                </button>
+              )}
               {failure && (
-                <button type="button" disabled={busy} onClick={() => void runPreview()} className={EXT_BUTTON}>
+                <button type="button" disabled={busy} onClick={retryRemaining} className={EXT_BUTTON}>
                   重试剩余项
                 </button>
               )}
@@ -561,6 +591,34 @@ export function AiOrganizeDialog({
       </div>
     </div>
   );
+}
+
+function previewFromPartial(partial: OrganizeProposal[]): OrganizePreview {
+  return {
+    proposals: partial,
+    added: partial.filter((item) => item.action === "add").length,
+    rewritten: partial.filter((item) => item.action === "rewrite").length,
+    skippedLocked: partial.filter((item) => item.action === "skipLocked").length,
+    unchanged: partial.filter((item) => item.action === "unchanged").length,
+    categories: [...new Set(partial.map((item) => item.suggestedCategory).filter(Boolean))],
+  };
+}
+
+function mergePreview(current: OrganizePreview, incoming: OrganizePreview): OrganizePreview {
+  const proposals = [...current.proposals];
+  for (const item of incoming.proposals) {
+    const index = proposals.findIndex((existing) => existing.key === item.key);
+    if (index >= 0) proposals[index] = item;
+    else proposals.push(item);
+  }
+  return {
+    proposals,
+    added: proposals.filter((item) => item.action === "add").length,
+    rewritten: proposals.filter((item) => item.action === "rewrite").length,
+    skippedLocked: proposals.filter((item) => item.action === "skipLocked").length,
+    unchanged: proposals.filter((item) => item.action === "unchanged").length,
+    categories: [...new Set(proposals.map((item) => item.suggestedCategory).filter(Boolean))],
+  };
 }
 
 function Summary({ n, label }: { n: number; label: string }) {
@@ -618,11 +676,11 @@ function ProposalRow({
   );
 }
 
-export function UndoOrganizeBar({ onUndo }: { onUndo: () => Promise<void> }) {
+export function UndoOrganizeBar({ onUndo, grouped = true }: { onUndo: () => Promise<void>; grouped?: boolean }) {
   const [busy, setBusy] = useState(false);
   return (
     <div className="flex items-center gap-2 text-[11px] text-[var(--text-secondary)]">
-      <span>已应用本次 AI 整理，列表按分类分组。</span>
+      <span>{grouped ? "已应用本次 AI 整理，列表按分类分组。" : "已应用本次 AI 整理。"}</span>
       <button
         type="button"
         disabled={busy}

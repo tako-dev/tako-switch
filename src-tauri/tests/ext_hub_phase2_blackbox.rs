@@ -1314,3 +1314,34 @@ fn tc_p2_08_system_skills_are_readonly_and_shared_agents_dir_is_not_double_count
     assert!(uninstall.unwrap_err().contains("只读"));
     assert_eq!(fs::read(&builtin).unwrap(), before, "builtin file must stay untouched");
 }
+
+#[test]
+fn readonly_builtins_reject_alignment_and_shared_skills_survive_toggle_and_uninstall() {
+    let (_directory, paths) = sandbox();
+    let builtin = paths
+        .home
+        .join(".gemini")
+        .join("appdata")
+        .join("builtin")
+        .join("skills")
+        .join("plugin");
+    skill(&builtin, "plugin", "Manage Antigravity plugins");
+    let shared = paths.home.join(".agents").join("skills").join("shared-notes");
+    skill(&shared, "shared-notes", "Notes shared across clients");
+    let builtin_before = fs::read(builtin.join("SKILL.md")).unwrap();
+    let shared_before = fs::read(shared.join("SKILL.md")).unwrap();
+
+    let align = align_skill_platforms_for_paths(&paths, "plugin", ExtPlatform::all());
+    assert!(align.unwrap_err().contains("只读"), "内置技能不得被对齐写入");
+    for id in ["plugin", "shared-notes"] {
+        assert!(toggle_skill_platform_for_paths(&paths, id, ExtPlatform::Codex, true)
+            .unwrap_err()
+            .contains("只读"));
+        assert!(uninstall_skill_for_paths(&paths, id).unwrap_err().contains("只读"));
+    }
+    assert_eq!(fs::read(builtin.join("SKILL.md")).unwrap(), builtin_before);
+    assert_eq!(fs::read(shared.join("SKILL.md")).unwrap(), shared_before);
+    assert!(shared.is_dir(), "公共目录源不得被卸载删除");
+    assert!(!master(&paths, "plugin").exists());
+    assert!(!master(&paths, "shared-notes").exists());
+}

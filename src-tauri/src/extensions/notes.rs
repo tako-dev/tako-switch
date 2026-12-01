@@ -29,7 +29,7 @@ pub struct NoteRecord {
     pub note: String,
     #[serde(default)]
     pub category: String,
-    /// 手动保存默认锁定；锁定项永远不被 AI 覆盖。
+    /// 锁定项永远不被 AI 覆盖。历史 `source: manual` 且缺省该字段时，读取时视作锁定。
     #[serde(default)]
     pub locked: bool,
     #[serde(default)]
@@ -172,14 +172,35 @@ fn chrono_like_stamp() -> String {
         .unwrap_or_else(|_| "0".to_string())
 }
 
-/// 损坏或空文件降级为空库，不崩溃。
+/// 损坏或空文件降级为空库，不崩溃。历史手动备注缺省 `locked` 时视作锁定。
 fn read_notes(paths: &AppPaths) -> NotesFile {
     let path = notes_path(paths);
     match std::fs::read(&path) {
         Ok(bytes) if bytes.iter().all(|byte| byte.is_ascii_whitespace()) => NotesFile::default(),
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(migrate_legacy_locks)
+            .unwrap_or_default(),
         Err(_) => NotesFile::default(),
     }
+}
+
+/// 旧库里的手动备注没有 `locked` 字段，当时一律受保护。缺省时补成锁定；
+/// 显式的 `false` 是用户取消勾选的结果，必须原样保留。
+fn migrate_legacy_locks(mut value: Value) -> Option<NotesFile> {
+    if let Some(entries) = value.get_mut("entries").and_then(Value::as_object_mut) {
+        for record in entries.values_mut() {
+            let Some(object) = record.as_object_mut() else {
+                continue;
+            };
+            if object.contains_key("locked") {
+                continue;
+            }
+            let manual = object.get("source").and_then(Value::as_str) != Some("ai");
+            object.insert("locked".to_string(), Value::Bool(manual));
+        }
+    }
+    serde_json::from_value(value).ok()
 }
 
 fn save_notes(paths: &AppPaths, file: &NotesFile) -> Result<(), String> {
@@ -236,7 +257,8 @@ pub fn save_extension_note_for_paths(
     validate_key(key)?;
     let note = normalize_note(note)?;
     let mut file = read_notes(paths);
-    let source = if locked && source == NoteSource::Ai {
+    // 手工编辑一律记为手动来源；锁定与否完全尊重用户提交的布尔值。
+    let source = if source == NoteSource::Manual || locked {
         NoteSource::Manual
     } else {
         source
@@ -246,8 +268,8 @@ pub fn save_extension_note_for_paths(
         NoteRecord {
             note,
             category: normalize_category(category),
-            locked: locked || source == NoteSource::Manual,
-            source: if locked { NoteSource::Manual } else { source },
+            locked,
+            source,
             updated_at: now_stamp(),
         },
     );
@@ -264,27 +286,37 @@ pub fn delete_extension_note_for_paths(paths: &AppPaths, key: &str) -> Result<No
     Ok(snapshot_of(&file))
 }
 
+/// 前端 `targets` 只作为要整理的 key/kind 选择器。外发名称与描述一律取自本地扫描，
+/// 不采用前端传入的 description，避免把本机路径、MCP 命令或凭据带出。
 fn catalog_targets(paths: &AppPaths, request: &OrganizeRequest) -> Result<Vec<NoteTarget>, String> {
-    if !request.targets.is_empty() {
-        return Ok(request.targets.clone());
-    }
-    let mut targets = Vec::new();
+    let mut catalog = Vec::new();
     let skills = get_skills_hub_snapshot_for_paths(paths)?;
     for item in &skills.skills {
-        targets.push(skill_target(&item.skill.id, &item.skill.name, &item.skill.description, "user"));
+        catalog.push(skill_target(
+            &item.skill.id,
+            &item.skill.name,
+            &item.skill.description,
+            "user",
+        ));
     }
-    if request.include_system_skills {
+    let include_readonly = request.include_system_skills
+        || request
+            .targets
+            .iter()
+            .any(|target| target.kind != "mcp" && matches!(target.origin.as_str(), "system" | "shared"));
+    if include_readonly {
         for item in skills.system_skills.iter().chain(skills.shared_skills.iter()) {
-            targets.push(readonly_target(item));
+            catalog.push(readonly_target(item));
         }
     }
-    if request.include_mcp {
+    let include_mcp = request.include_mcp || request.targets.iter().any(|target| target.kind == "mcp");
+    if include_mcp {
         let mcp = super::mcp::get_mcp_hub_snapshot_for_paths(paths)?;
         for entry in mcp.entries {
             if super::mcp::is_reserved_mcp_id(&entry.id) {
                 continue;
             }
-            targets.push(NoteTarget {
+            catalog.push(NoteTarget {
                 key: format!("mcp:{}", entry.id),
                 kind: "mcp".to_string(),
                 name: if entry.name.trim().is_empty() {
@@ -292,12 +324,30 @@ fn catalog_targets(paths: &AppPaths, request: &OrganizeRequest) -> Result<Vec<No
                 } else {
                     entry.name
                 },
-                description: mcp_description(&entry.spec),
+                description: mcp_safe_description(&entry.spec),
                 origin: "user".to_string(),
             });
         }
     }
-    Ok(targets)
+    if request.targets.is_empty() {
+        return Ok(catalog);
+    }
+    let wanted: std::collections::BTreeSet<&str> = request
+        .targets
+        .iter()
+        .map(|target| target.key.as_str())
+        .collect();
+    Ok(catalog
+        .into_iter()
+        .filter(|item| wanted.contains(item.key.as_str()) && !is_reserved_target(item))
+        .collect())
+}
+
+fn is_reserved_target(target: &NoteTarget) -> bool {
+    target
+        .key
+        .strip_prefix("mcp:")
+        .is_some_and(super::mcp::is_reserved_mcp_id)
 }
 
 fn skill_target(id: &str, name: &str, description: &str, origin: &str) -> NoteTarget {
@@ -319,23 +369,22 @@ fn readonly_target(item: &ReadonlySkill) -> NoteTarget {
     skill_target(&item.skill.id, &item.skill.name, &item.skill.description, origin)
 }
 
-fn mcp_description(spec: &super::mcp::McpSpec) -> String {
-    if spec.transport == "http" {
-        spec.url.clone().unwrap_or_default()
-    } else {
-        std::iter::once(spec.command.clone().unwrap_or_default())
-            .chain(spec.args.clone())
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ")
+/// 外发描述只保留传输模式这一静态标签。命令、参数、地址、环境变量与请求头一律不发。
+fn mcp_safe_description(spec: &super::mcp::McpSpec) -> String {
+    match spec.transport.as_str() {
+        "http" => "http".to_string(),
+        _ => "stdio".to_string(),
     }
+}
+
+/// 预览跳过与落盘阻断共用同一个保护判定：锁定条目任何情况下都不被 AI 覆写。
+fn is_note_protected(record: &NoteRecord) -> bool {
+    record.locked
 }
 
 fn classify(existing: Option<&NoteRecord>, rewrite_ai: bool) -> OrganizeAction {
     match existing {
-        Some(record) if record.locked || record.source == NoteSource::Manual => {
-            OrganizeAction::SkipLocked
-        }
+        Some(record) if is_note_protected(record) => OrganizeAction::SkipLocked,
         Some(record) if record.source == NoteSource::Ai && !rewrite_ai => OrganizeAction::Unchanged,
         Some(_) => OrganizeAction::Rewrite,
         None => OrganizeAction::Add,
@@ -455,7 +504,7 @@ pub async fn preview_extension_notes_for_paths(
             .map(|target| (target.key.clone(), stub_suggestion(target)))
             .collect()
     } else {
-        match generate_with_gateway(paths, &pending).await {
+        match generate_with_gateway(paths, &pending, &file, request.rewrite_ai).await {
             Ok(generated) => generated,
             Err(failure) => return Err(failure),
         }
@@ -463,9 +512,13 @@ pub async fn preview_extension_notes_for_paths(
     Ok(build_preview(&file, &targets, request.rewrite_ai, &generated))
 }
 
+const ORGANIZE_BATCH_SIZE: usize = 40;
+
 async fn generate_with_gateway(
     paths: &AppPaths,
     pending: &[NoteTarget],
+    file: &NotesFile,
+    rewrite_ai: bool,
 ) -> Result<BTreeMap<String, (String, String)>, OrganizeFailure> {
     if pending.is_empty() {
         return Ok(BTreeMap::new());
@@ -481,17 +534,6 @@ async fn generate_with_gateway(
     let state = read_switch_state(paths);
     let model = state.mcp.consult_model.trim();
     let model = if model.is_empty() { "gpt-6.2-sol" } else { model };
-    let payload_items: Vec<Value> = pending
-        .iter()
-        .map(|target| {
-            json!({
-                "key": target.key,
-                "kind": target.kind,
-                "name": target.name,
-                "description": target.description,
-            })
-        })
-        .collect();
     let client = build_proxy_aware_client(ORGANIZE_TIMEOUT_SECS, state.bypass_system_proxy).map_err(
         |err| OrganizeFailure {
             code: "GATEWAY_TIMEOUT".to_string(),
@@ -500,6 +542,57 @@ async fn generate_with_gateway(
             partial: Vec::new(),
         },
     )?;
+    let mut generated = BTreeMap::new();
+    for batch in pending.chunks(ORGANIZE_BATCH_SIZE) {
+        match request_batch(&client, &state, model, &api_key, batch).await {
+            Ok(items) => generated.extend(items),
+            Err((mut failure, parsed)) => {
+                generated.extend(parsed);
+                failure.partial = proposals_for(&generated, pending, file, rewrite_ai);
+                return Err(failure);
+            }
+        }
+    }
+    if generated.len() != pending.len() {
+        let diagnostic = format!(
+            "只生成了 {}/{} 项，已暂存已生成部分，可重试剩余项",
+            generated.len(),
+            pending.len()
+        );
+        return Err(OrganizeFailure {
+            code: "BAD_RESPONSE".to_string(),
+            message: "AI 返回格式异常，未写入任何备注".to_string(),
+            diagnostic,
+            partial: proposals_for(&generated, pending, file, rewrite_ai),
+        });
+    }
+    Ok(generated)
+}
+
+fn batch_error(
+    code: &str,
+    message: &str,
+    diagnostic: String,
+) -> (OrganizeFailure, BTreeMap<String, (String, String)>) {
+    (
+        OrganizeFailure {
+            code: code.to_string(),
+            message: message.to_string(),
+            diagnostic,
+            partial: Vec::new(),
+        },
+        BTreeMap::new(),
+    )
+}
+
+async fn request_batch(
+    client: &reqwest::Client,
+    state: &crate::config::SwitchState,
+    model: &str,
+    api_key: &str,
+    batch: &[NoteTarget],
+) -> BatchOutcome {
+    let payload_items = gateway_items(batch);
     let response = client
         .post(format!("{}/v1/chat/completions", state.normalized_base_url()))
         .header("Authorization", format!("Bearer {api_key}"))
@@ -518,74 +611,159 @@ async fn generate_with_gateway(
         }))
         .send()
         .await
-        .map_err(|err| OrganizeFailure {
-            code: if err.is_timeout() { "GATEWAY_TIMEOUT" } else { "GATEWAY_ERROR" }.to_string(),
-            message: "AI 整理请求失败，未写入任何备注".to_string(),
-            diagnostic: err.to_string(),
-            partial: Vec::new(),
+        .map_err(|err| {
+            batch_error(
+                if err.is_timeout() { "GATEWAY_TIMEOUT" } else { "GATEWAY_ERROR" },
+                "AI 整理请求失败，未写入任何备注",
+                err.to_string(),
+            )
         })?;
     let status = response.status();
-    let body: Value = response.json().await.map_err(|err| OrganizeFailure {
-        code: "BAD_RESPONSE".to_string(),
-        message: "AI 返回无法解析，未写入任何备注".to_string(),
-        diagnostic: err.to_string(),
-        partial: Vec::new(),
+    let body: Value = response.json().await.map_err(|err| {
+        batch_error("BAD_RESPONSE", "AI 返回无法解析，未写入任何备注", err.to_string())
     })?;
     if status.as_u16() == 401 || status.as_u16() == 403 {
-        return Err(OrganizeFailure {
-            code: "NOT_LOGGED_IN".to_string(),
-            message: "登录已失效，请重新登录后再整理".to_string(),
-            diagnostic: format!("网关返回 {status}: {body}"),
-            partial: Vec::new(),
-        });
+        return Err(batch_error(
+            "NOT_LOGGED_IN",
+            "登录已失效，请重新登录后再整理",
+            format!("网关返回 {status}: {body}"),
+        ));
     }
     if status.as_u16() == 402 || status.as_u16() == 429 {
-        return Err(OrganizeFailure {
-            code: "QUOTA_EXCEEDED".to_string(),
-            message: "额度不足或请求过于频繁，未写入任何备注".to_string(),
-            diagnostic: format!("网关返回 {status}: {body}"),
-            partial: Vec::new(),
-        });
+        return Err(batch_error(
+            "QUOTA_EXCEEDED",
+            "额度不足或请求过于频繁，未写入任何备注",
+            format!("网关返回 {status}: {body}"),
+        ));
     }
     if !status.is_success() {
-        return Err(OrganizeFailure {
-            code: "GATEWAY_ERROR".to_string(),
-            message: "AI 整理失败，未写入任何备注".to_string(),
-            diagnostic: format!("网关返回 {status}: {body}"),
-            partial: Vec::new(),
-        });
+        return Err(batch_error(
+            "GATEWAY_ERROR",
+            "AI 整理失败，未写入任何备注",
+            format!("网关返回 {status}: {body}"),
+        ));
     }
     let content = body
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
-        .ok_or_else(|| OrganizeFailure {
-            code: "BAD_RESPONSE".to_string(),
-            message: "AI 返回格式异常，未写入任何备注".to_string(),
-            diagnostic: body.to_string(),
-            partial: Vec::new(),
+        .ok_or_else(|| {
+            batch_error(
+                "BAD_RESPONSE",
+                "AI 返回格式异常，未写入任何备注",
+                body.to_string(),
+            )
         })?;
-    parse_generated(pending, content).map_err(|diagnostic| OrganizeFailure {
-        code: "BAD_RESPONSE".to_string(),
-        message: "AI 返回格式异常，未写入任何备注".to_string(),
-        diagnostic,
-        partial: Vec::new(),
+    parse_generated(batch, content).map_err(|(diagnostic, generated)| {
+        (
+            OrganizeFailure {
+                code: "BAD_RESPONSE".to_string(),
+                message: "AI 返回格式异常，未写入任何备注".to_string(),
+                diagnostic,
+                partial: Vec::new(),
+            },
+            generated,
+        )
     })
 }
+
+/// 已解析的条目组装成提案返回前端，只留在失败响应里，调用方不得落盘。
+/// 测试直接检查即将发往网关的载荷，确认它只含名称与安全描述。
+pub fn gateway_payload_for_paths(
+    paths: &AppPaths,
+    request: &OrganizeRequest,
+) -> Result<Vec<Value>, String> {
+    let targets = catalog_targets(paths, request)?;
+    let file = read_notes(paths);
+    let pending: Vec<NoteTarget> = targets
+        .iter()
+        .filter(|target| {
+            matches!(
+                classify(file.entries.get(&target.key), request.rewrite_ai),
+                OrganizeAction::Add | OrganizeAction::Rewrite
+            )
+        })
+        .cloned()
+        .collect();
+    Ok(gateway_items(&pending))
+}
+
+fn gateway_items(pending: &[NoteTarget]) -> Vec<Value> {
+    pending
+        .iter()
+        .map(|target| {
+            json!({
+                "key": target.key,
+                "kind": target.kind,
+                "name": target.name,
+                "description": target.description,
+            })
+        })
+        .collect()
+}
+
+pub fn parse_generated_for_test(
+    pending: &[NoteTarget],
+    content: &str,
+) -> ParseOutcome {
+    parse_generated(pending, content)
+}
+
+pub fn proposals_from_generated_for_test(
+    paths: &AppPaths,
+    pending: &[NoteTarget],
+    generated: &BTreeMap<String, (String, String)>,
+) -> Vec<OrganizeProposal> {
+    proposals_for(generated, pending, &read_notes(paths), false)
+}
+
+fn proposals_for(
+    generated: &BTreeMap<String, (String, String)>,
+    pending: &[NoteTarget],
+    file: &NotesFile,
+    rewrite_ai: bool,
+) -> Vec<OrganizeProposal> {
+    if generated.is_empty() {
+        return Vec::new();
+    }
+    let ready: Vec<NoteTarget> = pending
+        .iter()
+        .filter(|target| generated.contains_key(&target.key))
+        .cloned()
+        .collect();
+    build_preview(file, &ready, rewrite_ai, generated).proposals
+}
+
+type GeneratedNotes = BTreeMap<String, (String, String)>;
+type ParseOutcome = Result<GeneratedNotes, (String, GeneratedNotes)>;
+type BatchOutcome = Result<GeneratedNotes, (OrganizeFailure, GeneratedNotes)>;
 
 fn parse_generated(
     pending: &[NoteTarget],
     content: &str,
-) -> Result<BTreeMap<String, (String, String)>, String> {
+) -> ParseOutcome {
     let trimmed = content.trim();
     let json_text = trimmed
         .strip_prefix("```json")
         .or_else(|| trimmed.strip_prefix("```"))
         .map(|rest| rest.trim_end_matches('`').trim())
         .unwrap_or(trimmed);
-    let start = json_text.find('[').ok_or("返回中没有 JSON 数组")?;
-    let end = json_text.rfind(']').ok_or("返回中的 JSON 数组不完整")?;
-    let items: Vec<Value> =
-        serde_json::from_str(&json_text[start..=end]).map_err(|err| format!("解析 JSON 失败: {err}"))?;
+    let start = json_text.find('[');
+    let end = json_text.rfind(']');
+    let empty = BTreeMap::new();
+    let Some(start) = start else {
+        return Err(("返回中没有 JSON 数组".to_string(), empty));
+    };
+    let Some(end) = end else {
+        return Err(("返回中的 JSON 数组不完整".to_string(), empty));
+    };
+    // `]` 出现在 `[` 之前，或切片落在非字符边界时直接返回错误，绝不切片 panic。
+    if start > end || !json_text.is_char_boundary(start) || !json_text.is_char_boundary(end + 1) {
+        return Err(("返回中的 JSON 数组不完整".to_string(), empty));
+    }
+    let items: Vec<Value> = match serde_json::from_str(&json_text[start..=end]) {
+        Ok(items) => items,
+        Err(err) => return Err((format!("解析 JSON 失败: {err}"), empty)),
+    };
     let mut generated = BTreeMap::new();
     for item in items {
         let Some(key) = item.get("key").and_then(Value::as_str) else {
@@ -601,10 +779,13 @@ fn parse_generated(
         }
     }
     if generated.len() != pending.len() {
-        return Err(format!(
-            "只生成了 {}/{} 项，已暂存已生成部分，可重试剩余项",
-            generated.len(),
-            pending.len()
+        return Err((
+            format!(
+                "只生成了 {}/{} 项，已暂存已生成部分，可重试剩余项",
+                generated.len(),
+                pending.len()
+            ),
+            generated,
         ));
     }
     Ok(generated)
@@ -623,7 +804,11 @@ pub fn apply_extension_notes_for_paths(
             continue;
         }
         validate_key(&proposal.key)?;
-        if file.entries.get(&proposal.key).is_some_and(|record| record.locked) {
+        if file
+            .entries
+            .get(&proposal.key)
+            .is_some_and(is_note_protected)
+        {
             continue;
         }
         let note = normalize_note(&proposal.suggested_note)?;

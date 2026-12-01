@@ -2494,20 +2494,22 @@ fn reject_if_readonly_skill(paths: &AppPaths, id: &str) -> Result<(), String> {
     if user_owned {
         return Ok(());
     }
-    for &platform in ExtPlatform::all() {
-        for root in system_skill_roots(paths, platform) {
-            let matched = fs::read_dir(&root).ok().is_some_and(|entries| {
-                entries.flatten().any(|entry| {
-                    entry.file_name().to_string_lossy().eq_ignore_ascii_case(id)
-                        && entry.path().join("SKILL.md").is_file()
-                })
-            });
-            if matched {
-                return Err(format!(
-                    "系统内置技能只读，不能同步或卸载: {id}（{}）",
-                    root.display()
-                ));
-            }
+    for root in ExtPlatform::all()
+        .iter()
+        .flat_map(|&platform| system_skill_roots(paths, platform))
+        .chain(std::iter::once(shared_agents_skills_dir(paths)))
+    {
+        let matched = fs::read_dir(&root).ok().is_some_and(|entries| {
+            entries.flatten().any(|entry| {
+                entry.file_name().to_string_lossy().eq_ignore_ascii_case(id)
+                    && entry.path().join("SKILL.md").is_file()
+            })
+        });
+        if matched {
+            return Err(format!(
+                "系统内置或公共目录技能只读，不能同步或卸载: {id}（{}）",
+                root.display()
+            ));
         }
     }
     Ok(())

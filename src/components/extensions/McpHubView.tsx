@@ -133,7 +133,8 @@ function mcpSubject(entry: McpEntry): NoteSubject {
     key: noteKey("mcp", entry.id),
     kind: "mcp",
     name: entry.name,
-    description: summary(entry.spec),
+    // 只传名称。命令、参数、地址与凭据由后端按本地扫描过滤，前端不再附带。
+    description: "",
     origin: "user",
   };
 }
@@ -243,7 +244,11 @@ export function McpHubView({
       (snapshot?.entries ?? []).filter(
         (entry) =>
           (filter !== "diff" || entry.hasDiff) &&
-          matchesNote(mcpSubject(entry), notes?.entries[noteKey("mcp", entry.id)], deferredQuery),
+          matchesNote(
+            { ...mcpSubject(entry), description: summary(entry.spec) },
+            notes?.entries[noteKey("mcp", entry.id)],
+            deferredQuery,
+          ),
       ),
     [snapshot, deferredQuery, filter, notes],
   );
@@ -341,7 +346,7 @@ export function McpHubView({
           >
             <div className="min-w-0 pr-2">
               <NoteTitle
-                subject={mcpSubject(entry)}
+                subject={{ ...mcpSubject(entry), description: summary(entry.spec) }}
                 record={notes?.entries[noteKey("mcp", entry.id)]}
                 query={deferredQuery}
                 onEdit={() => setEditingKey(noteKey("mcp", entry.id))}
@@ -487,6 +492,7 @@ export function McpHubView({
         <AiOrganizeDialog
           subjects={(snapshot?.entries ?? []).map(mcpSubject)}
           notes={notes}
+          groupingSupported={false}
           onClose={() => setOrganizeOpen(false)}
           onApplied={(next) => {
             setNotes(next);
@@ -497,6 +503,7 @@ export function McpHubView({
       )}
       {undoVisible && notes?.canUndo && (
         <UndoOrganizeBar
+          grouped={false}
           onUndo={async () => {
             setNotes(await api.undoExtensionNotes());
             setUndoVisible(false);

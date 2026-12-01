@@ -395,6 +395,22 @@ export function SkillsHubView({
   const visibleShared = sharedSkills.filter((item) =>
     matchesSkill(skillSubject(item.skill.id, item.skill.name, item.skill.description, "shared", item.path)),
   );
+  const shownInstalled = installed.filter(
+    (item) => originFilter === "all" || originFilter === "user" || (originFilter === "unnoted" && !noteOf("skill", item.skill.id)?.note),
+  );
+  const shownShared = visibleShared.filter(
+    (item) => originFilter === "all" || originFilter === "user" || (originFilter === "unnoted" && !noteOf("skill", item.skill.id)?.note),
+  );
+  const shownSystem = visibleSystem.filter(
+    (item) => originFilter !== "user" && (originFilter !== "unnoted" || !noteOf("skill", item.skill.id)?.note),
+  );
+  const searching = query.length > 0 || originFilter === "unnoted";
+  const ownEmpty = !searching && (originFilter === "all" || originFilter === "user") && shownInstalled.length === 0 && (shownShared.length > 0 || shownSystem.length > 0);
+  const showOwnTable = originFilter !== "system" && (shownInstalled.length > 0 || shownShared.length > 0);
+  const showEmptyState = shownInstalled.length + shownShared.length + shownSystem.length === 0 || ownEmpty;
+  const categoryGroups = groupBy === "category"
+    ? [...new Set([...shownInstalled, ...shownShared].map((item) => noteOf("skill", item.skill.id)?.category || "未分类"))]
+    : [""];
   const unnotedCount = [...userSkills, ...sharedSkills, ...systemSkills].filter(
     (item) => !noteOf("skill", item.skill.id)?.note,
   ).length;
@@ -695,21 +711,19 @@ export function SkillsHubView({
                 <button type="button" onClick={() => setGroupBy("category")} className={`cursor-pointer rounded px-2 py-1 ${groupBy === "category" ? "bg-[var(--bg-card)] font-semibold" : "text-[var(--text-secondary)]"}`}>按分类</button>
               </span>
             </div>
-            {originFilter !== "system" && (
+            {showOwnTable && (
             <div className="tako-card-surface min-w-0 overflow-hidden border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)]">
               <ExtMatrixHeader
                 columns={MATRIX_COLUMNS}
                 leadingLabel="技能名称 / 来源"
                 trailingLabel="状态 / 操作"
               />
-              {(groupBy === "category"
-                ? [...new Set([...installed, ...visibleShared].map((item) => noteOf("skill", item.skill.id)?.category || "未分类"))]
-                : [""]).map((category) => (
+              {categoryGroups.map((category) => (
                 <div key={category || "all"}>
                   {category && (
                     <div className="border-b border-[var(--border)] bg-[var(--bg-subtle)]/40 px-3 py-1.5 text-[11.5px] font-semibold text-[var(--text-secondary)]">{category}</div>
                   )}
-              {installed.filter((item) => (originFilter === "all" || originFilter === "user" || (originFilter === "unnoted" && !noteOf("skill", item.skill.id)?.note)) && (!category || (noteOf("skill", item.skill.id)?.category || "未分类") === category)).map((item) => (
+              {shownInstalled.filter((item) => !category || (noteOf("skill", item.skill.id)?.category || "未分类") === category).map((item) => (
                 <div key={item.skill.id} className="border-b border-[var(--border)] last:border-b-0">
                 <div
                   data-testid={`ext-skill-row-${item.skill.id}`}
@@ -856,7 +870,7 @@ export function SkillsHubView({
                 )}
                 </div>
               ))}
-              {visibleShared.filter((item) => (originFilter === "all" || originFilter === "user" || (originFilter === "unnoted" && !noteOf("skill", item.skill.id)?.note)) && (!category || (noteOf("skill", item.skill.id)?.category || "未分类") === category)).map((item) => {
+              {shownShared.filter((item) => !category || (noteOf("skill", item.skill.id)?.category || "未分类") === category).map((item) => {
                 const subject = skillSubject(item.skill.id, item.skill.name, item.skill.description, "shared", item.path);
                 return (
                   <div key={item.skill.id} className="border-b border-[var(--border)] last:border-b-0">
@@ -889,11 +903,11 @@ export function SkillsHubView({
               ))}
             </div>
             )}
-            {originFilter !== "user" && systemSkills.length > 0 && (
+            {shownSystem.length > 0 && (
               <SystemSkillBlock
                 open={systemOpen}
                 onToggle={() => setSystemOpen(!systemOpen)}
-                skills={visibleSystem.filter((item) => originFilter !== "unnoted" || !noteOf("skill", item.skill.id)?.note)}
+                skills={shownSystem}
                 query={query}
                 notes={notes}
                 editingKey={editingKey}
@@ -904,19 +918,33 @@ export function SkillsHubView({
                 }}
               />
             )}
-            {installed.length === 0 && (
+            {showEmptyState && (
               <div className="flex flex-col items-center gap-2 py-12 text-center">
                 <FolderInput className="h-7 w-7 text-[var(--text-muted)]" />
                 <h3 className="text-[13px] font-medium">
-                  {query ? "没有匹配的技能" : "暂无已安装技能"}
+                  {searching
+                    ? "没有匹配的技能"
+                    : ownEmpty
+                      ? "尚未安装自定义技能"
+                      : "暂无已安装技能"}
                 </h3>
-                {!query && (
+                {ownEmpty && (
+                  <p className="max-w-[420px] text-[12px] text-[var(--text-secondary)]">
+                    下方仍展示系统内置与公共目录技能。导入自己的技能后会出现在这里。
+                  </p>
+                )}
+                {!searching && (
                   <button
                     type="button"
                     onClick={openImport}
                     className="cursor-pointer text-[12px] text-[var(--accent)]"
                   >
                     导入技能
+                  </button>
+                )}
+                {searching && (
+                  <button type="button" onClick={() => setOrganizeOpen(true)} className="cursor-pointer text-[12px] text-[var(--ai-fg)]">
+                    AI 补全备注后再搜
                   </button>
                 )}
               </div>
@@ -1339,7 +1367,7 @@ function SkillStats({
   }));
   const missing = Math.max(total - notedCount, 0);
   return (
-    <div className="grid min-w-0 grid-cols-2 gap-2 min-[900px]:grid-cols-4">
+    <div className={`grid min-w-0 grid-cols-2 gap-2 ${systemSkills.length > 0 ? "min-[900px]:grid-cols-4" : "min-[900px]:grid-cols-3"}`}>
       <Stat label="已安装合计" value={`${total}`} detail={`自装 ${userCount} + 内置 ${systemSkills.length}`} />
       <Stat label="我安装的" value={`${userCount}`} detail="可同步、可卸载" accent />
       {systemSkills.length > 0 && (
@@ -1398,18 +1426,20 @@ function SystemSkillBlock({
   onEdit: (key: string) => void;
   onSaved: (snapshot: NonNullable<ReturnType<typeof useNotes>["notes"]>) => void;
 }) {
-  const sourceDir = skills[0]?.sourceDir ?? "~/.codex/skills/.system/";
+  const sourceDirs = [...new Set(skills.map((item) => item.sourceDir).filter(Boolean))];
   return (
-    <section className="overflow-hidden rounded-[12px] border border-dashed border-[var(--system-border)] bg-[var(--system-surface)] [background-image:repeating-linear-gradient(135deg,rgba(142,166,204,.04)_0_8px,transparent_8px_16px)]">
-      <button type="button" onClick={onToggle} className="flex w-full cursor-pointer items-center gap-2 px-3 py-2.5 text-left">
+    <section data-testid="ext-system-skill-block" className="overflow-hidden rounded-[12px] border border-dashed border-[var(--system-border)] bg-[var(--system-surface)] [background-image:repeating-linear-gradient(135deg,rgba(142,166,204,.04)_0_8px,transparent_8px_16px)]">
+      <button type="button" data-testid="ext-system-skill-toggle" onClick={onToggle} className="flex w-full cursor-pointer items-center gap-2 px-3 py-2.5 text-left">
         <span className="text-[12.5px] font-semibold text-[var(--system)]">系统内置只读 · {skills.length}</span>
         <span className="min-w-0 truncate text-[11px] text-[var(--text-muted)]">由客户端随版本自带 · 不可删除、不可覆盖、不参与三端同步 · 可添加中文备注</span>
         <span className="ml-auto shrink-0 text-[11px] text-[var(--system)]">{open ? "收起" : "展开"}</span>
       </button>
       {open && (
         <>
-          <div className="flex items-center gap-2 border-t border-dashed border-[var(--system-border)] px-3 py-1.5 text-[10.5px] text-[var(--text-muted)]">
-            <code className="truncate">{sourceDir}</code>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-dashed border-[var(--system-border)] px-3 py-1.5 text-[10.5px] text-[var(--text-muted)]">
+            {sourceDirs.map((dir) => (
+              <code key={dir} className="min-w-0 truncate" title={dir}>{dir}</code>
+            ))}
           </div>
           {skills.map((item) => {
             const subject = {
@@ -1422,7 +1452,7 @@ function SystemSkillBlock({
               client: item.skill.client,
             };
             return (
-              <div key={item.skill.id} className="border-t border-[var(--system-border)]/40">
+              <div key={`${item.skill.client ?? "shared"}:${item.skill.id}`} data-testid={`ext-system-skill-${item.skill.id}`} className="border-t border-[var(--system-border)]/40">
                 <div className="grid items-center px-2 py-2" style={{ gridTemplateColumns: MATRIX_COLUMNS }}>
                   <NoteTitle subject={subject} record={notes?.entries[subject.key]} query={query} onEdit={() => onEdit(subject.key)} />
                   {EXT_PLATFORMS.map((platform) => (
