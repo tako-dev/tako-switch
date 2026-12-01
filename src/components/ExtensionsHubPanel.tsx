@@ -34,6 +34,7 @@ interface ExtensionsHubPanelProps {
     tab: ExtensionTab,
     count: number,
     updatableCount?: number,
+    systemCount?: number,
   ) => void;
   onGoSuperMcp: () => void;
   onNotify?: (message: string) => void;
@@ -55,8 +56,8 @@ export function ExtensionsHubPanel({
     [onCountChange],
   );
   const countSkills = useCallback(
-    (count: number, updatableCount?: number) =>
-      onCountChange("skills", count, updatableCount),
+    (count: number, updatableCount?: number, systemCount?: number) =>
+      onCountChange("skills", count, updatableCount, systemCount),
     [onCountChange],
   );
   const countPlugins = useCallback(
@@ -128,8 +129,16 @@ export function ExtensionsHubPanel({
               <Icon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.8} />
               <span className="truncate">{label}</span>
               <span className="min-w-[16px] shrink-0 rounded bg-[var(--bg-subtle)] px-1 text-center text-[10px] text-[var(--text-muted)] tabular-nums">
-                {summary?.[count] ?? 0}
+                {id === "skills" ? (summary?.skillsCount ?? 0) : (summary?.[count] ?? 0)}
               </span>
+              {id === "skills" && (summary?.systemSkillsCount ?? 0) > 0 && (
+                <span
+                  title="系统内置只读技能，单独计数"
+                  className="min-w-[16px] shrink-0 rounded bg-[var(--system-soft)] px-1 text-center text-[10px] text-[var(--system)] tabular-nums"
+                >
+                  +{summary?.systemSkillsCount}
+                </span>
+              )}
             </button>
           ))}
         </div>

@@ -197,10 +197,36 @@ function installMock({ theme, density, native = false }) {
         Object.assign(state, payload.input);
         return structuredClone(state);
       }
-      if (
-        ["get_skills_hub_snapshot", "scan_adopt_local_skills"].includes(command)
-      )
-        return structuredClone(hub);
+      if (command === "get_extension_notes") return { entries: {}, canUndo: false };
+      if (command === "get_skills_hub_snapshot" || command === "scan_adopt_local_skills") {
+        return {
+          ...structuredClone(hub),
+          systemSkills: [
+            {
+              skill: {
+                id: "pdf",
+                name: "pdf",
+                description: "Read and fill PDF files",
+                source: "adopted",
+                origin: "system",
+                client: "codex",
+                readOnly: true,
+                repoOwner: null,
+                repoName: null,
+                repoBranch: null,
+                repoSubdir: null,
+                installedHash: "",
+                remoteHash: null,
+                updateAvailable: false,
+                enabledPlatforms: [],
+              },
+              path: "sandbox/.codex/skills/.system/pdf",
+              sourceDir: "sandbox/.codex/skills/.system",
+            },
+          ],
+          sharedSkills: [],
+        };
+      }
       if (command === "toggle_skill_platform") {
         const skill = hub.skills.find((item) => item.skill.id === payload.id);
         skill.platforms[payload.platform].enabled = payload.enabled;

@@ -617,7 +617,10 @@ export interface LiveDemoResult {
 export type ExtPlatform = "claude" | "codex" | "antigravity";
 export type SkillSyncMethod = "auto" | "symlink" | "copy";
 export type SkillLinkMode = "symlink" | "copy";
-export type SkillSource = "local" | "adopted" | "zip" | "github";
+export type SkillSource = "local" | "adopted" | "zip" | "github" | "shared";
+export type SkillOrigin = "user" | "system";
+export type NoteSource = "manual" | "ai";
+export type NoteKeyKind = "skill" | "mcp";
 
 export type PluginCliSource = "builtin" | "path";
 
@@ -703,6 +706,9 @@ export interface SkillRecord {
   remoteHash: string | null;
   updateAvailable: boolean;
   enabledPlatforms: ExtPlatform[];
+  origin?: SkillOrigin;
+  client?: ExtPlatform | null;
+  readOnly?: boolean;
 }
 
 export interface SkillTargetStatus {
@@ -725,11 +731,19 @@ export interface ManagedSkill {
   locallyModified: boolean;
 }
 
+export interface ReadonlySkill {
+  skill: SkillRecord;
+  path: string;
+  sourceDir: string;
+}
+
 export interface SkillsHubSnapshot {
   syncMethod: SkillSyncMethod;
   defaultTargets: ExtPlatform[];
   masterDir: string;
   skills: ManagedSkill[];
+  systemSkills?: ReadonlySkill[];
+  sharedSkills?: ReadonlySkill[];
   repos: SkillRepo[];
   warnings?: string[];
 }
@@ -758,6 +772,7 @@ export interface ExtensionsSummary {
   mcpCount: number;
   skillsCount: number;
   skillsUpdatableCount?: number;
+  systemSkillsCount?: number;
   pluginsCount: number;
   promptsCount: number;
 }
@@ -805,6 +820,96 @@ export interface PromptsHubSnapshot {
   platforms: Record<ExtPlatform, PromptPlatformSnapshot>;
 }
 
+export interface NotesSnapshot {
+  entries: Record<string, NoteRecord>;
+  canUndo: boolean;
+}
+
+export interface NoteRecord {
+  note: string;
+  category: string;
+  locked: boolean;
+  source: NoteSource;
+  updatedAt: string;
+}
+
+export interface SaveNoteInput {
+  key: string;
+  note: string;
+  category: string;
+  locked: boolean;
+  source: NoteSource;
+}
+
+export interface NoteTarget {
+  key: string;
+  kind: NoteKeyKind;
+  name: string;
+  description: string;
+  origin: string;
+}
+
+export interface OrganizeRequest {
+  targets?: NoteTarget[];
+  rewriteAi?: boolean;
+  includeSystemSkills?: boolean;
+  includeMcp?: boolean;
+}
+
+export type OrganizeAction = "add" | "rewrite" | "skipLocked" | "unchanged";
+
+export interface OrganizeProposal {
+  key: string;
+  kind: string;
+  name: string;
+  origin: string;
+  action: OrganizeAction;
+  currentNote: string;
+  suggestedNote: string;
+  currentCategory: string;
+  suggestedCategory: string;
+  reason: string;
+}
+
+export interface OrganizePreview {
+  proposals: OrganizeProposal[];
+  added: number;
+  rewritten: number;
+  skippedLocked: number;
+  unchanged: number;
+  categories: string[];
+}
+
+export interface OrganizeApplyRequest {
+  proposals: OrganizeProposal[];
+  lock: boolean;
+}
+
+export interface OrganizeFailure {
+  code: string;
+  message: string;
+  diagnostic: string;
+  partial: OrganizeProposal[];
+}
+
+export function parseOrganizeFailure(error: unknown): OrganizeFailure {
+  if (typeof error === "object" && error !== null && "code" in error && "message" in error) {
+    const value = error as Partial<OrganizeFailure>;
+    return {
+      code: String(value.code),
+      message: String(value.message),
+      diagnostic: typeof value.diagnostic === "string" ? value.diagnostic : String(error),
+      partial: Array.isArray(value.partial) ? value.partial : [],
+    };
+  }
+  return {
+    code: "UNKNOWN",
+    message: "AI 整理失败，未写入任何备注",
+    diagnostic: String(error),
+    partial: [],
+  };
+}
+
 export const api = {
   getSkillsHubSnapshot: () => invoke<SkillsHubSnapshot>("get_skills_hub_snapshot"),
   toggleSkillPlatform: (id: string, platform: ExtPlatform, enabled: boolean) =>
@@ -837,6 +942,22 @@ export const api = {
   ) => invoke<SkillsHubSnapshot>("install_discovered_skill", { owner, name, subdir, targets }),
   updateInstalledSkill: (id: string) =>
     invoke<SkillsHubSnapshot>("update_installed_skill", { id }),
+  getExtensionNotes: () => invoke<NotesSnapshot>("get_extension_notes"),
+  saveExtensionNote: (input: SaveNoteInput) =>
+    invoke<NotesSnapshot>("save_extension_note", {
+      key: input.key,
+      note: input.note,
+      category: input.category,
+      locked: input.locked,
+      source: input.source,
+    }),
+  deleteExtensionNote: (key: string) =>
+    invoke<NotesSnapshot>("delete_extension_note", { key }),
+  previewExtensionNotes: (request: OrganizeRequest) =>
+    invoke<OrganizePreview>("preview_extension_notes", { request }),
+  applyExtensionNotes: (request: OrganizeApplyRequest) =>
+    invoke<NotesSnapshot>("apply_extension_notes", { request }),
+  undoExtensionNotes: () => invoke<NotesSnapshot>("undo_extension_notes"),
   getDashboard: (refreshAccount: boolean) =>
     invoke<DashboardPayload>("get_dashboard", { refreshAccount }),
   getRunningStates: () =>

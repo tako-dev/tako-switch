@@ -1,8 +1,9 @@
 use super::{
     build_http_client, extension_store_path, extensions_dir, normalize_platforms,
-    platform_skills_dirs, read_json_store, read_json_store_checked, skills_ssot_dir,
-    store_lock as lock_store, validate_extension_id as validate_identifier, with_extension_paths,
-    write_json_store, ExtPlatform,
+    platform_skills_dirs, read_json_store, read_json_store_checked, shared_agents_skills_dir,
+    skills_ssot_dir, store_lock as lock_store, system_skill_roots,
+    validate_extension_id as validate_identifier, with_extension_paths, write_json_store,
+    ExtPlatform,
 };
 use crate::config::{backup_file_once, AppPaths};
 use base64::Engine;
@@ -80,6 +81,17 @@ pub enum SkillSource {
     Adopted,
     Zip,
     Github,
+    /// 跨客户端公共目录 `~/.agents/skills` 发现的技能，不收编进主副本。
+    Shared,
+}
+
+/// 技能来源：用户可操作技能，或客户端随版本自带的只读内置技能。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SkillOrigin {
+    #[default]
+    User,
+    System,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -109,6 +121,15 @@ pub struct SkillRecord {
     pub update_available: bool,
     #[serde(default)]
     pub enabled_platforms: Vec<ExtPlatform>,
+    /// `user` 为可同步/可卸载的自装技能；`system` 为客户端内置只读技能。
+    #[serde(default)]
+    pub origin: SkillOrigin,
+    /// 内置技能归属的客户端；自装技能为 `None`。
+    #[serde(default)]
+    pub client: Option<ExtPlatform>,
+    /// 只读技能禁止收编、同步与卸载。
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 fn default_targets() -> Vec<ExtPlatform> {
@@ -233,6 +254,20 @@ pub struct ManagedSkill {
     pub locally_modified: bool,
 }
 
+/// 只读枚举的技能（系统内置或公共目录），不进入主副本、不参与同步。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadonlySkill {
+    #[serde(default)]
+    pub skill: SkillRecord,
+    /// 技能目录的绝对路径（不复制到主副本）。
+    #[serde(default)]
+    pub path: String,
+    /// 展示用的来源目录（内置根目录或 `~/.agents/skills`）。
+    #[serde(default)]
+    pub source_dir: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillsHubSnapshot {
@@ -244,6 +279,12 @@ pub struct SkillsHubSnapshot {
     pub master_dir: String,
     #[serde(default)]
     pub skills: Vec<ManagedSkill>,
+    /// 客户端随版本自带的只读内置技能。
+    #[serde(default)]
+    pub system_skills: Vec<ReadonlySkill>,
+    /// `~/.agents/skills` 公共目录中、且未被主副本或单客户端目录占用的技能。
+    #[serde(default)]
+    pub shared_skills: Vec<ReadonlySkill>,
     #[serde(default)]
     pub repos: Vec<SkillRepo>,
     #[serde(default)]
@@ -660,8 +701,9 @@ fn skipped(name: &str) -> bool {
 }
 
 /// 首页轻量只读技能计数：仅读取 `skills.json` 并浅层检查各端 `SKILL.md` 目录存在性，零文件读取、零落盘拷贝。
-/// 返回 `(已发现/纳管技能总数, 已标记可更新技能数)`。
-pub fn skills_summary_counts_for_paths(paths: &AppPaths) -> (usize, usize) {
+/// 返回 `(已发现/纳管技能总数, 已标记可更新技能数, 系统内置只读技能数)`。
+/// 内置技能与公共目录技能单独计数，不与主副本或单客户端目录重复。
+pub fn skills_summary_counts_for_paths(paths: &AppPaths) -> (usize, usize, usize) {
     let mut seen = BTreeSet::new();
     let mut updatable = BTreeSet::new();
     let store: SkillsStore = read_json_store(&skills_store_path(paths));
@@ -680,24 +722,44 @@ pub fn skills_summary_counts_for_paths(paths: &AppPaths) -> (usize, usize) {
             .flat_map(|&platform| platform_skills_dirs(paths, platform)),
     );
     for root in roots {
-        let Ok(entries) = fs::read_dir(&root) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let id = entry.file_name().to_string_lossy().to_string();
-            if id.starts_with('.') || validate_identifier(&id).is_err() {
-                continue;
-            }
-            if entry.path().join("SKILL.md").is_file() {
-                seen.insert(id.to_lowercase());
-            }
+        collect_skill_ids(&root, &mut seen);
+    }
+    let mut shared_seen = BTreeSet::new();
+    collect_skill_ids(&shared_agents_skills_dir(paths), &mut shared_seen);
+    shared_seen.retain(|id| !seen.contains(id));
+    let mut system_seen = BTreeSet::new();
+    for &platform in ExtPlatform::all() {
+        for root in system_skill_roots(paths, platform) {
+            collect_skill_ids(&root, &mut system_seen);
         }
     }
-    (seen.len(), updatable.len())
+    // 已被用户目录或公共目录占用的同名技能不重复计入内置。
+    system_seen.retain(|id| !seen.contains(id) && !shared_seen.contains(id));
+    (
+        seen.len() + shared_seen.len(),
+        updatable.len(),
+        system_seen.len(),
+    )
+}
+
+fn collect_skill_ids(root: &Path, seen: &mut BTreeSet<String>) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let id = entry.file_name().to_string_lossy().to_string();
+        if id.starts_with('.') || validate_identifier(&id).is_err() {
+            continue;
+        }
+        if entry.path().join("SKILL.md").is_file() {
+            seen.insert(id.to_lowercase());
+        }
+    }
 }
 
 pub fn count_skills_for_summary_for_paths(paths: &AppPaths) -> usize {
-    skills_summary_counts_for_paths(paths).0
+    let (user, _, system) = skills_summary_counts_for_paths(paths);
+    user + system
 }
 
 fn create_anonymous_temp_file() -> Result<fs::File, String> {
@@ -2316,9 +2378,139 @@ fn snapshot(
         default_targets: store.default_targets.clone(),
         master_dir: master_skills_dir(paths).to_string_lossy().into_owned(),
         skills,
+        system_skills: enumerate_readonly_skills(paths, store, ReadonlyKind::System, &mut warnings),
+        shared_skills: enumerate_readonly_skills(paths, store, ReadonlyKind::Shared, &mut warnings),
         repos: read_repos(paths)?.repos,
         warnings,
     })
+}
+
+#[derive(Clone, Copy)]
+enum ReadonlyKind {
+    System,
+    Shared,
+}
+
+/// 只读枚举内置技能或公共目录技能：只读 frontmatter，不复制、不改源文件。
+/// 与主副本或任一客户端用户目录同名（忽略大小写）的条目不重复计入。
+fn enumerate_readonly_skills(
+    paths: &AppPaths,
+    store: &SkillsStore,
+    kind: ReadonlyKind,
+    warnings: &mut Vec<String>,
+) -> Vec<ReadonlySkill> {
+    let mut occupied = BTreeSet::new();
+    for skill in &store.skills {
+        occupied.insert(skill.id.to_lowercase());
+    }
+    for &platform in ExtPlatform::all() {
+        for root in platform_skills_dirs(paths, platform) {
+            collect_skill_ids(&root, &mut occupied);
+        }
+    }
+    if matches!(kind, ReadonlyKind::System) {
+        let mut shared = BTreeSet::new();
+        collect_skill_ids(&shared_agents_skills_dir(paths), &mut shared);
+        occupied.extend(shared);
+    }
+
+    let roots: Vec<(Option<ExtPlatform>, PathBuf)> = match kind {
+        ReadonlyKind::System => ExtPlatform::all()
+            .iter()
+            .flat_map(|&platform| {
+                system_skill_roots(paths, platform)
+                    .into_iter()
+                    .map(move |root| (Some(platform), root))
+            })
+            .collect(),
+        ReadonlyKind::Shared => vec![(None, shared_agents_skills_dir(paths))],
+    };
+
+    let mut found = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (platform, root) in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&root) else {
+            warnings.push(format!("扫描只读技能目录 {} 失败", root.display()));
+            continue;
+        };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let id = entry.file_name().to_string_lossy().to_string();
+            if id.starts_with('.') || validate_identifier(&id).is_err() {
+                continue;
+            }
+            let key = id.to_lowercase();
+            if occupied.contains(&key) || !seen.insert(key) {
+                continue;
+            }
+            let entry_path = entry.path();
+            if !entry_path.join("SKILL.md").is_file() {
+                continue;
+            }
+            let frontmatter = match scan_local_tree(&entry_path, MAX_LOCAL_SKILL_BYTES)
+                .and_then(|tree| read_frontmatter_in_tree(&tree, &id))
+            {
+                Ok(frontmatter) => frontmatter,
+                Err(err) => {
+                    warnings.push(format!("跳过只读技能 {id}：{err}"));
+                    continue;
+                }
+            };
+            let (origin, source, read_only) = match kind {
+                ReadonlyKind::System => (SkillOrigin::System, SkillSource::Adopted, true),
+                ReadonlyKind::Shared => (SkillOrigin::User, SkillSource::Shared, false),
+            };
+            found.push(ReadonlySkill {
+                skill: SkillRecord {
+                    id,
+                    name: frontmatter.name,
+                    description: frontmatter.description,
+                    source,
+                    origin,
+                    client: platform,
+                    read_only,
+                    ..Default::default()
+                },
+                path: entry_path.to_string_lossy().into_owned(),
+                source_dir: root.to_string_lossy().into_owned(),
+            });
+        }
+    }
+    found.sort_by(|a, b| a.skill.id.cmp(&b.skill.id));
+    found
+}
+
+fn reject_if_readonly_skill(paths: &AppPaths, id: &str) -> Result<(), String> {
+    let user_owned = master_skills_dir(paths).join(id).join("SKILL.md").is_file()
+        || ExtPlatform::all().iter().any(|&platform| {
+            platform_skills_dirs(paths, platform)
+                .iter()
+                .any(|root| root.join(id).join("SKILL.md").is_file())
+        });
+    if user_owned {
+        return Ok(());
+    }
+    for &platform in ExtPlatform::all() {
+        for root in system_skill_roots(paths, platform) {
+            let matched = fs::read_dir(&root).ok().is_some_and(|entries| {
+                entries.flatten().any(|entry| {
+                    entry.file_name().to_string_lossy().eq_ignore_ascii_case(id)
+                        && entry.path().join("SKILL.md").is_file()
+                })
+            });
+            if matched {
+                return Err(format!(
+                    "系统内置技能只读，不能同步或卸载: {id}（{}）",
+                    root.display()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn get_skills_hub_snapshot_for_paths(paths: &AppPaths) -> Result<SkillsHubSnapshot, String> {
@@ -2342,6 +2534,7 @@ fn align_platforms(
     targets: &[ExtPlatform],
 ) -> Result<(), String> {
     validate_identifier(id)?;
+    reject_if_readonly_skill(paths, id)?;
     let position = store
         .skills
         .iter()
@@ -2376,6 +2569,7 @@ pub fn toggle_skill_platform_for_paths(
 ) -> Result<SkillsHubSnapshot, String> {
     let _guard = lock_store()?;
     validate_identifier(id)?;
+    reject_if_readonly_skill(paths, id)?;
     let mut store = read_store(paths)?;
     let position = store
         .skills
@@ -2435,6 +2629,7 @@ pub fn align_skill_platforms_for_paths(
 pub fn uninstall_skill_for_paths(paths: &AppPaths, id: &str) -> Result<SkillsHubSnapshot, String> {
     let _guard = lock_store()?;
     validate_identifier(id)?;
+    reject_if_readonly_skill(paths, id)?;
     let mut store = read_store(paths)?;
     if !store.skills.iter().any(|skill| skill.id == id) {
         return Err(format!("未找到技能: {id}"));

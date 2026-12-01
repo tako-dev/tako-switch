@@ -1230,3 +1230,87 @@ fn tc_p2_07_chunked_zip_upload_installs_and_cleans_up_temp_files() {
         .join("extensions/.tmp-uploads")
         .exists());
 }
+
+#[test]
+fn tc_p2_08_system_skills_are_readonly_and_shared_agents_dir_is_not_double_counted() {
+    let (_directory, paths) = sandbox();
+    skill(
+        &paths.codex_dir.join("skills").join(".system").join("pdf"),
+        "pdf",
+        "Read and fill PDF files",
+    );
+    skill(
+        &paths
+            .home
+            .join(".gemini")
+            .join("appdata")
+            .join("builtin")
+            .join("skills")
+            .join("plugin"),
+        "plugin",
+        "Manage Antigravity plugins",
+    );
+    // 同名用户技能优先，内置副本不重复计数。
+    skill(
+        &target(&paths, ExtPlatform::Codex, "pdf"),
+        "pdf",
+        "User copy of pdf",
+    );
+    skill(
+        &paths.home.join(".agents").join("skills").join("shared-notes"),
+        "shared-notes",
+        "Notes shared across clients",
+    );
+    // 已被 Codex 目录占用的公共技能不重复出现。
+    skill(
+        &paths.home.join(".agents").join("skills").join("pdf"),
+        "pdf",
+        "Shared copy of an installed skill",
+    );
+
+    let summary = get_extensions_summary_for_paths(&paths).unwrap();
+    assert_eq!(summary.skills_count, 2, "user pdf + shared-notes");
+    assert_eq!(summary.system_skills_count, 1, "only the antigravity builtin");
+
+    let snapshot = get_skills_hub_snapshot_for_paths(&paths).unwrap();
+    assert!(snapshot.warnings.is_empty(), "{:?}", snapshot.warnings);
+    assert_eq!(snapshot.skills.len(), 1);
+    assert_eq!(snapshot.skills[0].skill.id, "pdf");
+    assert!(snapshot.skills[0].skill.origin == tako_switch_lib::extensions::skills::SkillOrigin::User);
+    assert_eq!(snapshot.system_skills.len(), 1);
+    assert_eq!(snapshot.system_skills[0].skill.id, "plugin");
+    assert!(snapshot.system_skills[0].skill.read_only);
+    assert_eq!(
+        snapshot.system_skills[0].skill.client,
+        Some(ExtPlatform::Antigravity)
+    );
+    assert_eq!(snapshot.shared_skills.len(), 1);
+    assert_eq!(snapshot.shared_skills[0].skill.id, "shared-notes");
+    assert_eq!(
+        snapshot.shared_skills[0].skill.source,
+        SkillSource::Shared
+    );
+    assert!(
+        !master(&paths, "plugin").exists(),
+        "builtin skills must never be copied into the master store"
+    );
+    assert!(
+        !master(&paths, "shared-notes").exists(),
+        "shared skills stay in ~/.agents/skills"
+    );
+
+    let builtin = paths
+        .home
+        .join(".gemini")
+        .join("appdata")
+        .join("builtin")
+        .join("skills")
+        .join("plugin")
+        .join("SKILL.md");
+    let before = fs::read(&builtin).unwrap();
+    let toggle = toggle_skill_platform_for_paths(&paths, "plugin", ExtPlatform::Antigravity, false);
+    assert!(toggle.unwrap_err().contains("只读"));
+    let uninstall = uninstall_skill_for_paths(&paths, "plugin");
+    assert!(uninstall.unwrap_err().contains("只读"));
+    assert_eq!(fs::read(&builtin).unwrap(), before, "builtin file must stay untouched");
+}

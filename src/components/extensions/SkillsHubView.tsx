@@ -23,6 +23,7 @@ import {
   ScanSearch,
   Settings2,
   ShieldCheck,
+  Sparkles,
   Trash2,
   Upload,
 } from "lucide-react";
@@ -31,6 +32,7 @@ import {
   type DiscoverableSkill,
   type ExtPlatform,
   type ManagedSkill,
+  type ReadonlySkill,
   type SkillRepo,
   type SkillsHubSnapshot,
   type SkillSource,
@@ -52,6 +54,19 @@ import {
   ExtSlideDrawer,
   type ExtensionActions,
 } from "./ExtensionPrimitives";
+import {
+  AiOrganizeButton,
+  AiOrganizeDialog,
+  matchesNote,
+  NoteEditPanel,
+  NoteTitle,
+  noteKey,
+  ReadonlyPathMenu,
+  UndoOrganizeBar,
+  useNotes,
+  useSystemBlockOpen,
+  type NoteSubject,
+} from "./NotesUi";
 
 const MATRIX_COLUMNS = "minmax(0, 1fr) 70px 64px 76px 92px";
 const SOURCE_LABELS: Record<SkillSource, string> = {
@@ -59,6 +74,7 @@ const SOURCE_LABELS: Record<SkillSource, string> = {
   adopted: "已收编",
   zip: "ZIP",
   github: "GitHub",
+  shared: "公共目录",
 };
 const SYNC_METHODS: { id: SkillSyncMethod; label: string }[] = [
   { id: "auto", label: "软链优先，自动回退复制" },
@@ -97,7 +113,7 @@ export function SkillsHubView({
   onNotify,
 }: {
   onActionsChange: (actions: ExtensionActions) => void;
-  onCountChange: (count: number, updatableCount?: number) => void;
+  onCountChange: (count: number, updatableCount?: number, systemCount?: number) => void;
   onNotify?: (message: string) => void;
 }) {
   const [snapshot, setSnapshot] = useState<SkillsHubSnapshot | null>(null);
@@ -126,6 +142,13 @@ export function SkillsHubView({
   const [dismissedWarningsSig, setDismissedWarningsSig] = useState<
     string | null
   >(null);
+  const { notes, setNotes } = useNotes();
+  const [editingKey, setEditingKey] = useState<string | null>(null);
+  const [originFilter, setOriginFilter] = useState<"all" | "user" | "system" | "unnoted">("all");
+  const [groupBy, setGroupBy] = useState<"origin" | "category">("origin");
+  const [organizeOpen, setOrganizeOpen] = useState(false);
+  const [systemOpen, setSystemOpen] = useSystemBlockOpen();
+  const [undoVisible, setUndoVisible] = useState(false);
 
   useEffect(() => {
     mounted.current = true;
@@ -150,7 +173,11 @@ export function SkillsHubView({
       const updatable = snapshot.skills.filter(
         (item) => item.skill.updateAvailable,
       ).length;
-      onCountChange(snapshot.skills.length, updatable);
+      onCountChange(
+        snapshot.skills.length + (snapshot.sharedSkills?.length ?? 0),
+        updatable,
+        snapshot.systemSkills?.length ?? 0,
+      );
     }
   }, [snapshot, onCountChange]);
 
@@ -337,11 +364,40 @@ export function SkillsHubView({
     });
   }, [onActionsChange, busy, loading, snapshot?.syncMethod]);
 
-  const installed = (snapshot?.skills ?? []).filter((item) =>
-    `${item.skill.name} ${item.skill.id} ${item.skill.description} ${sourceLabel(item)}`
-      .toLocaleLowerCase()
-      .includes(query),
+  const userSkills = snapshot?.skills ?? [];
+  const systemSkills = snapshot?.systemSkills ?? [];
+  const sharedSkills = snapshot?.sharedSkills ?? [];
+  const noteOf = (kind: "skill" | "mcp", id: string) => notes?.entries[noteKey(kind, id)];
+  const skillSubject = (
+    id: string,
+    name: string,
+    description: string,
+    origin: NoteSubject["origin"],
+    path?: string,
+    client?: ExtPlatform | null,
+  ): NoteSubject => ({
+    key: noteKey("skill", id),
+    kind: "skill",
+    name,
+    description,
+    origin,
+    path,
+    client,
+  });
+  const matchesSkill = (subject: NoteSubject) =>
+    matchesNote(subject, noteOf("skill", subject.key.slice(6)), query);
+  const installed = userSkills.filter((item) =>
+    matchesSkill(skillSubject(item.skill.id, item.skill.name, item.skill.description, "user", item.masterPath)),
   );
+  const visibleSystem = systemSkills.filter((item) =>
+    matchesSkill(skillSubject(item.skill.id, item.skill.name, item.skill.description, "system", item.path, item.skill.client)),
+  );
+  const visibleShared = sharedSkills.filter((item) =>
+    matchesSkill(skillSubject(item.skill.id, item.skill.name, item.skill.description, "shared", item.path)),
+  );
+  const unnotedCount = [...userSkills, ...sharedSkills, ...systemSkills].filter(
+    (item) => !noteOf("skill", item.skill.id)?.note,
+  ).length;
   const available = discovered.filter((item) =>
     `${item.name} ${item.description} ${item.repoOwner}/${item.repoName}`
       .toLocaleLowerCase()
@@ -537,11 +593,16 @@ export function SkillsHubView({
             <ExtSearchInput
               value={search}
               onChange={setSearch}
-              placeholder="搜索技能名称或来源..."
+              placeholder="搜索中文备注、英文名、描述或分类..."
               testId="ext-skills-search"
             />
+            <AiOrganizeButton disabled={busy || loading} onClick={() => setOrganizeOpen(true)} />
             <span className="ml-auto shrink-0 text-[11px] text-[var(--text-muted)] tabular-nums">
-              {tab === "installed" ? `${installed.length} 项` : `${available.length} 项可发现`}
+              {tab === "installed"
+                ? query
+                  ? `命中 ${installed.length + visibleShared.length + visibleSystem.length} 项（我安装的 ${installed.length + visibleShared.length} · 系统内置 ${visibleSystem.length}）`
+                  : `${installed.length + visibleShared.length} 项`
+                : `${available.length} 项可发现`}
             </span>
             <ExtHelpPopover label="主副本与同步策略">
               <p>
@@ -606,45 +667,68 @@ export function SkillsHubView({
           </div>
         ) : tab === "installed" ? (
           <>
+            <SkillStats
+              userCount={userSkills.length + sharedSkills.length}
+              systemSkills={systemSkills}
+              notedCount={[...userSkills, ...sharedSkills, ...systemSkills].filter((item) => noteOf("skill", item.skill.id)?.note).length}
+              total={userSkills.length + sharedSkills.length + systemSkills.length}
+              onOrganize={() => setOrganizeOpen(true)}
+            />
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              {([
+                ["all", `全部 ${userSkills.length + sharedSkills.length + systemSkills.length}`],
+                ["user", `我安装的 ${userSkills.length + sharedSkills.length}`],
+                ["system", `系统内置 ${systemSkills.length}`],
+                ["unnoted", `未备注 ${unnotedCount}`],
+              ] as const).filter(([id]) => id !== "system" || systemSkills.length > 0).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setOriginFilter(id)}
+                  className={`cursor-pointer rounded-md px-2 py-1 text-[11.5px] ${originFilter === id ? "bg-[var(--bg-card)] font-semibold shadow-[var(--shadow-segment)]" : "text-[var(--text-secondary)]"} ${id === "system" ? "text-[var(--system)]" : ""}`}
+                >
+                  {id === "system" ? `🔒 ${label}` : label}
+                </button>
+              ))}
+              <span className="ml-auto inline-flex rounded-md border border-[var(--border)] bg-[var(--bg-pill)] p-0.5 text-[11px]">
+                <button type="button" onClick={() => setGroupBy("origin")} className={`cursor-pointer rounded px-2 py-1 ${groupBy === "origin" ? "bg-[var(--bg-card)] font-semibold" : "text-[var(--text-secondary)]"}`}>按来源</button>
+                <button type="button" onClick={() => setGroupBy("category")} className={`cursor-pointer rounded px-2 py-1 ${groupBy === "category" ? "bg-[var(--bg-card)] font-semibold" : "text-[var(--text-secondary)]"}`}>按分类</button>
+              </span>
+            </div>
+            {originFilter !== "system" && (
             <div className="tako-card-surface min-w-0 overflow-hidden border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)]">
               <ExtMatrixHeader
                 columns={MATRIX_COLUMNS}
                 leadingLabel="技能名称 / 来源"
                 trailingLabel="状态 / 操作"
               />
-              {installed.map((item) => (
+              {(groupBy === "category"
+                ? [...new Set([...installed, ...visibleShared].map((item) => noteOf("skill", item.skill.id)?.category || "未分类"))]
+                : [""]).map((category) => (
+                <div key={category || "all"}>
+                  {category && (
+                    <div className="border-b border-[var(--border)] bg-[var(--bg-subtle)]/40 px-3 py-1.5 text-[11.5px] font-semibold text-[var(--text-secondary)]">{category}</div>
+                  )}
+              {installed.filter((item) => (originFilter === "all" || originFilter === "user" || (originFilter === "unnoted" && !noteOf("skill", item.skill.id)?.note)) && (!category || (noteOf("skill", item.skill.id)?.category || "未分类") === category)).map((item) => (
+                <div key={item.skill.id} className="border-b border-[var(--border)] last:border-b-0">
                 <div
-                  key={item.skill.id}
                   data-testid={`ext-skill-row-${item.skill.id}`}
-                  className="grid min-w-0 items-center border-b border-[var(--border)] last:border-b-0 px-2 py-[var(--density-row-py)] hover:bg-[var(--bg-subtle)]/35 transition-colors"
+                  className="grid min-w-0 items-center px-2 py-[var(--density-row-py)] hover:bg-[var(--bg-subtle)]/35 transition-colors"
                   style={{ gridTemplateColumns: MATRIX_COLUMNS }}
                 >
-                  <div className="min-w-0 pr-2">
-                    <div className="flex min-w-0 items-center gap-1.5">
-                      <span
-                        className="min-w-0 truncate text-[12.5px] font-semibold"
-                        title={item.skill.name}
-                      >
-                        {item.skill.name}
-                      </span>
-                      <span
-                        className="max-w-[90px] shrink-0 truncate rounded-[4px] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]"
-                        title={sourceLabel(item)}
-                      >
-                        {SOURCE_LABELS[item.skill.source]}
-                      </span>
-                    </div>
-                    <div
-                      className="mt-0.5 truncate text-[11px] text-[var(--text-muted)]"
-                      title={item.skill.description || sourceLabel(item)}
+                  <div className="flex min-w-0 items-start gap-2 pr-2">
+                    <NoteTitle
+                      subject={skillSubject(item.skill.id, item.skill.name, item.skill.description, "user", item.masterPath)}
+                      record={noteOf("skill", item.skill.id)}
+                      query={query}
+                      onEdit={() => setEditingKey(noteKey("skill", item.skill.id))}
+                    />
+                    <span
+                      className="mt-0.5 max-w-[72px] shrink-0 truncate rounded-[4px] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]"
+                      title={sourceLabel(item)}
                     >
-                      {item.skill.description || sourceLabel(item)}
-                    </div>
-                    {item.locallyModified && (
-                      <div className="mt-0.5 truncate text-[10px] text-[var(--warning)]">
-                        主副本有本地修改
-                      </div>
-                    )}
+                      {SOURCE_LABELS[item.skill.source]}
+                    </span>
                   </div>
                   {EXT_PLATFORMS.map((platform) => {
                     const status = item.platforms[platform.id];
@@ -755,8 +839,71 @@ export function SkillsHubView({
                     />
                   </div>
                 </div>
+                {item.locallyModified && (
+                  <div className="px-3 pb-1 text-[10px] text-[var(--warning)]">主副本有本地修改</div>
+                )}
+                {editingKey === noteKey("skill", item.skill.id) && (
+                  <NoteEditPanel
+                    subject={skillSubject(item.skill.id, item.skill.name, item.skill.description, "user", item.masterPath)}
+                    record={noteOf("skill", item.skill.id)}
+                    categories={Object.values(notes?.entries ?? {}).map((entry) => entry.category)}
+                    onCancel={() => setEditingKey(null)}
+                    onSaved={(next) => {
+                      setNotes(next);
+                      setEditingKey(null);
+                    }}
+                  />
+                )}
+                </div>
+              ))}
+              {visibleShared.filter((item) => (originFilter === "all" || originFilter === "user" || (originFilter === "unnoted" && !noteOf("skill", item.skill.id)?.note)) && (!category || (noteOf("skill", item.skill.id)?.category || "未分类") === category)).map((item) => {
+                const subject = skillSubject(item.skill.id, item.skill.name, item.skill.description, "shared", item.path);
+                return (
+                  <div key={item.skill.id} className="border-b border-[var(--border)] last:border-b-0">
+                    <div className="grid min-w-0 items-center px-2 py-[var(--density-row-py)]" style={{ gridTemplateColumns: MATRIX_COLUMNS }}>
+                      <div className="flex min-w-0 items-start gap-2 pr-2">
+                        <NoteTitle subject={subject} record={noteOf("skill", item.skill.id)} query={query} onEdit={() => setEditingKey(subject.key)} />
+                        <span className="mt-0.5 shrink-0 rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">公共目录</span>
+                      </div>
+                      {EXT_PLATFORMS.map((platform) => (
+                        <div key={platform.id} className="text-center text-[10.5px] text-[var(--text-muted)]">—</div>
+                      ))}
+                      <div className="flex items-center justify-end gap-1 text-[11px] text-[var(--text-muted)]">
+                        <span>不参与同步</span>
+                        <ReadonlyPathMenu path={item.path} label={item.skill.name} />
+                      </div>
+                    </div>
+                    {editingKey === subject.key && (
+                      <NoteEditPanel
+                        subject={subject}
+                        record={noteOf("skill", item.skill.id)}
+                        categories={Object.values(notes?.entries ?? {}).map((entry) => entry.category)}
+                        onCancel={() => setEditingKey(null)}
+                        onSaved={(next) => { setNotes(next); setEditingKey(null); }}
+                      />
+                    )}
+                  </div>
+                );
+              })}
+                </div>
               ))}
             </div>
+            )}
+            {originFilter !== "user" && systemSkills.length > 0 && (
+              <SystemSkillBlock
+                open={systemOpen}
+                onToggle={() => setSystemOpen(!systemOpen)}
+                skills={visibleSystem.filter((item) => originFilter !== "unnoted" || !noteOf("skill", item.skill.id)?.note)}
+                query={query}
+                notes={notes}
+                editingKey={editingKey}
+                onEdit={setEditingKey}
+                onSaved={(next) => {
+                  setNotes(next);
+                  setEditingKey(null);
+                }}
+              />
+            )}
             {installed.length === 0 && (
               <div className="flex flex-col items-center gap-2 py-12 text-center">
                 <FolderInput className="h-7 w-7 text-[var(--text-muted)]" />
@@ -1143,6 +1290,171 @@ export function SkillsHubView({
           </code>
         </ExtSlideDrawer>
       )}
+      {organizeOpen && (
+        <AiOrganizeDialog
+          subjects={[
+            ...userSkills.map((item) => skillSubject(item.skill.id, item.skill.name, item.skill.description, "user", item.masterPath)),
+            ...sharedSkills.map((item) => skillSubject(item.skill.id, item.skill.name, item.skill.description, "shared", item.path)),
+            ...systemSkills.map((item) => skillSubject(item.skill.id, item.skill.name, item.skill.description, "system", item.path, item.skill.client)),
+          ]}
+          notes={notes}
+          onClose={() => setOrganizeOpen(false)}
+          onApplied={(next, grouped) => {
+            setNotes(next);
+            if (grouped) setGroupBy("category");
+            setUndoVisible(next.canUndo);
+            setOrganizeOpen(false);
+          }}
+        />
+      )}
+      {undoVisible && notes?.canUndo && (
+        <UndoOrganizeBar
+          onUndo={async () => {
+            setNotes(await api.undoExtensionNotes());
+            setUndoVisible(false);
+            setGroupBy("origin");
+          }}
+        />
+      )}
     </>
+  );
+}
+
+function SkillStats({
+  userCount,
+  systemSkills,
+  notedCount,
+  total,
+  onOrganize,
+}: {
+  userCount: number;
+  systemSkills: ReadonlySkill[];
+  notedCount: number;
+  total: number;
+  onOrganize: () => void;
+}) {
+  const byClient = EXT_PLATFORMS.map((platform) => ({
+    ...platform,
+    count: systemSkills.filter((item) => item.skill.client === platform.id).length,
+  }));
+  const missing = Math.max(total - notedCount, 0);
+  return (
+    <div className="grid min-w-0 grid-cols-2 gap-2 min-[900px]:grid-cols-4">
+      <Stat label="已安装合计" value={`${total}`} detail={`自装 ${userCount} + 内置 ${systemSkills.length}`} />
+      <Stat label="我安装的" value={`${userCount}`} detail="可同步、可卸载" accent />
+      {systemSkills.length > 0 && (
+        <div className="rounded-[10px] border border-dashed border-[var(--system-border)] bg-[var(--system-surface)] px-3 py-2">
+          <div className="text-[11px] text-[var(--text-muted)]">系统内置</div>
+          <div className="text-[19px] font-semibold text-[var(--system)]">{systemSkills.length}</div>
+          <div className="mt-1 flex flex-wrap gap-1">
+            {byClient.map((platform) => (
+              <span key={platform.id} className={`rounded bg-[var(--bg-subtle)] px-1 text-[10px] ${platform.count === 0 ? "opacity-45" : ""}`}>
+                {platform.label} {platform.count}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+      <div className="rounded-[10px] border border-[var(--border)] bg-[var(--bg-card)] px-3 py-2">
+        <div className="text-[11px] text-[var(--text-muted)]">中文备注</div>
+        <div className="text-[19px] font-semibold">{total === 0 ? "0%" : `${Math.round((notedCount / total) * 100)}%`}</div>
+        {missing > 0 && (
+          <button type="button" onClick={onOrganize} className="mt-1 inline-flex cursor-pointer items-center gap-1 text-[11px] text-[var(--ai-fg)]">
+            <Sparkles className="h-3 w-3" />
+            AI 补全 {missing} 项
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function Stat({ label, value, detail, accent = false }: { label: string; value: string; detail: string; accent?: boolean }) {
+  return (
+    <div className={`rounded-[10px] border px-3 py-2 ${accent ? "border-[var(--accent-border)] bg-[var(--accent-soft)]/40" : "border-[var(--border)] bg-[var(--bg-card)]"}`}>
+      <div className="text-[11px] text-[var(--text-muted)]">{label}</div>
+      <div className="text-[19px] font-semibold">{value}</div>
+      <div className="text-[10.5px] text-[var(--text-muted)]">{detail}</div>
+    </div>
+  );
+}
+
+function SystemSkillBlock({
+  open,
+  onToggle,
+  skills,
+  query,
+  notes,
+  editingKey,
+  onEdit,
+  onSaved,
+}: {
+  open: boolean;
+  onToggle: () => void;
+  skills: ReadonlySkill[];
+  query: string;
+  notes: ReturnType<typeof useNotes>["notes"];
+  editingKey: string | null;
+  onEdit: (key: string) => void;
+  onSaved: (snapshot: NonNullable<ReturnType<typeof useNotes>["notes"]>) => void;
+}) {
+  const sourceDir = skills[0]?.sourceDir ?? "~/.codex/skills/.system/";
+  return (
+    <section className="overflow-hidden rounded-[12px] border border-dashed border-[var(--system-border)] bg-[var(--system-surface)] [background-image:repeating-linear-gradient(135deg,rgba(142,166,204,.04)_0_8px,transparent_8px_16px)]">
+      <button type="button" onClick={onToggle} className="flex w-full cursor-pointer items-center gap-2 px-3 py-2.5 text-left">
+        <span className="text-[12.5px] font-semibold text-[var(--system)]">系统内置只读 · {skills.length}</span>
+        <span className="min-w-0 truncate text-[11px] text-[var(--text-muted)]">由客户端随版本自带 · 不可删除、不可覆盖、不参与三端同步 · 可添加中文备注</span>
+        <span className="ml-auto shrink-0 text-[11px] text-[var(--system)]">{open ? "收起" : "展开"}</span>
+      </button>
+      {open && (
+        <>
+          <div className="flex items-center gap-2 border-t border-dashed border-[var(--system-border)] px-3 py-1.5 text-[10.5px] text-[var(--text-muted)]">
+            <code className="truncate">{sourceDir}</code>
+          </div>
+          {skills.map((item) => {
+            const subject = {
+              key: noteKey("skill", item.skill.id),
+              kind: "skill" as const,
+              name: item.skill.name,
+              description: item.skill.description,
+              origin: "system" as const,
+              path: item.path,
+              client: item.skill.client,
+            };
+            return (
+              <div key={item.skill.id} className="border-t border-[var(--system-border)]/40">
+                <div className="grid items-center px-2 py-2" style={{ gridTemplateColumns: MATRIX_COLUMNS }}>
+                  <NoteTitle subject={subject} record={notes?.entries[subject.key]} query={query} onEdit={() => onEdit(subject.key)} />
+                  {EXT_PLATFORMS.map((platform) => (
+                    <div key={platform.id} className="text-center text-[10.5px] text-[var(--text-muted)]">
+                      {item.skill.client === platform.id ? <span className="rounded border border-[var(--system-border)] bg-[var(--system-soft)] px-1 text-[var(--system)]">🔒自带</span> : "—"}
+                    </div>
+                  ))}
+                  <div className="flex items-center justify-end gap-1 text-[11px] text-[var(--system)]">
+                    <span>只读 · 不可删除</span>
+                    <button type="button" aria-label={`编辑 ${item.skill.name} 的备注`} onClick={() => onEdit(subject.key)} className="grid h-6 w-6 place-items-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)]">
+                      <Sparkles className="h-3 w-3" />
+                    </button>
+                    <ReadonlyPathMenu path={item.path} label={item.skill.name} />
+                  </div>
+                </div>
+                {editingKey === subject.key && (
+                  <NoteEditPanel
+                    subject={subject}
+                    record={notes?.entries[subject.key]}
+                    categories={Object.values(notes?.entries ?? {}).map((entry) => entry.category)}
+                    onCancel={() => onEdit("")}
+                    onSaved={(next) => {
+                      onSaved(next);
+                      onEdit("");
+                    }}
+                  />
+                )}
+              </div>
+            );
+          })}
+        </>
+      )}
+    </section>
   );
 }

@@ -197,6 +197,8 @@ function installMock({ theme, density }) {
           };
         case "get_mcp_hub_snapshot":
           return clone(mcp);
+        case "get_extension_notes":
+          return { entries: {}, canUndo: false };
         case "toggle_mcp_platform": {
           const item = mcp.entries.find((entry) => entry.id === args.id);
           item.platforms = args.enabled

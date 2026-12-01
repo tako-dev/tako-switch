@@ -17,7 +17,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 const MAX_VOICE_SAMPLE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_LIVE_DEMO_PREVIEW_BYTES: u64 = 15 * 1024 * 1024;
 
-fn build_api_client(timeout_secs: u64, bypass_system_proxy: bool) -> Result<Client, String> {
+pub fn build_proxy_aware_client(timeout_secs: u64, bypass_system_proxy: bool) -> Result<Client, String> {
     crate::config::apply_proxy_policy(
         Client::builder()
             .redirect(Policy::none())
@@ -26,6 +26,10 @@ fn build_api_client(timeout_secs: u64, bypass_system_proxy: bool) -> Result<Clie
     )
     .build()
     .map_err(|e| format!("初始化 Tako API HTTP 客户端失败: {e}"))
+}
+
+fn build_api_client(timeout_secs: u64, bypass_system_proxy: bool) -> Result<Client, String> {
+    build_proxy_aware_client(timeout_secs, bypass_system_proxy)
 }
 
 fn build_cdn_client(timeout_secs: u64) -> Result<Client, String> {

@@ -1,4 +1,5 @@
 pub mod mcp;
+pub mod notes;
 pub mod plugins;
 pub mod prompts;
 pub mod skills;
@@ -122,6 +123,41 @@ pub fn skills_dirs(paths: &AppPaths, platform: ExtPlatform) -> Vec<PathBuf> {
 
 pub fn platform_skills_dirs(paths: &AppPaths, platform: ExtPlatform) -> Vec<PathBuf> {
     skills_dirs(paths, platform)
+}
+
+/// 跨客户端公共技能目录（`~/.agents/skills`）。只做发现与展示，不作为三端同步目标。
+pub fn shared_agents_skills_dir(paths: &AppPaths) -> PathBuf {
+    paths.home.join(".agents").join("skills")
+}
+
+/// 客户端随版本自带的只读内置技能目录。
+/// 只枚举展示，不收编、不建主副本、不参与同步与卸载。
+pub fn system_skill_roots(paths: &AppPaths, platform: ExtPlatform) -> Vec<PathBuf> {
+    match platform {
+        // Codex 把内置技能放在用户技能目录下的隐藏 `.system/`（收编扫描会跳过以 `.` 开头的目录）。
+        ExtPlatform::Codex => vec![skills_dir(paths, platform).join(".system")],
+        // Claude 桌面端 / Claude Code 的内置技能目录（存在才扫描）。
+        ExtPlatform::Claude => vec![
+            paths.home.join(".claude").join("skills").join(".system"),
+            paths.claude_1p_dir.join("skills").join(".system"),
+        ],
+        // Antigravity 把内置技能放在 appdata 与 CLI 的 `builtin/skills`，与用户技能目录分离。
+        ExtPlatform::Antigravity => vec![
+            paths.home.join(".gemini").join("appdata").join("builtin").join("skills"),
+            paths
+                .home
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join("builtin")
+                .join("skills"),
+            paths
+                .home
+                .join(".gemini")
+                .join("antigravity")
+                .join("builtin")
+                .join("skills"),
+        ],
+    }
 }
 
 pub fn prompt_path(paths: &AppPaths, platform: ExtPlatform) -> PathBuf {
@@ -306,6 +342,9 @@ pub struct ExtensionsSummary {
     pub skills_count: usize,
     #[serde(default)]
     pub skills_updatable_count: usize,
+    /// 客户端随版本自带的只读内置技能数（与自装分开统计）。
+    #[serde(default)]
+    pub system_skills_count: usize,
     #[serde(default)]
     pub plugins_count: usize,
     #[serde(default)]
@@ -320,7 +359,8 @@ pub fn get_extensions_summary_for_paths(paths: &AppPaths) -> Result<ExtensionsSu
             0
         }
     };
-    let (skills_count, skills_updatable_count) = skills::skills_summary_counts_for_paths(paths);
+    let (skills_count, skills_updatable_count, system_skills_count) =
+        skills::skills_summary_counts_for_paths(paths);
     let plugins_count = plugins::count_local_installed_plugins_for_paths(paths);
     let prompts_count = match prompts::get_prompts_hub_snapshot_for_paths(paths) {
         Ok(prompts) => prompts
@@ -337,6 +377,7 @@ pub fn get_extensions_summary_for_paths(paths: &AppPaths) -> Result<ExtensionsSu
         mcp_count,
         skills_count,
         skills_updatable_count,
+        system_skills_count,
         plugins_count,
         prompts_count,
     })
