@@ -903,21 +903,6 @@ export function SkillsHubView({
               ))}
             </div>
             )}
-            {shownSystem.length > 0 && (
-              <SystemSkillBlock
-                open={systemOpen}
-                onToggle={() => setSystemOpen(!systemOpen)}
-                skills={shownSystem}
-                query={query}
-                notes={notes}
-                editingKey={editingKey}
-                onEdit={setEditingKey}
-                onSaved={(next) => {
-                  setNotes(next);
-                  setEditingKey(null);
-                }}
-              />
-            )}
             {showEmptyState && (
               <div className="flex flex-col items-center gap-2 py-12 text-center">
                 <FolderInput className="h-7 w-7 text-[var(--text-muted)]" />
@@ -930,7 +915,7 @@ export function SkillsHubView({
                 </h3>
                 {ownEmpty && (
                   <p className="max-w-[420px] text-[12px] text-[var(--text-secondary)]">
-                    下方仍展示系统内置与公共目录技能。导入自己的技能后会出现在这里。
+                    上方展示系统内置与公共目录技能。导入自己的技能后会出现在这里。
                   </p>
                 )}
                 {!searching && (
@@ -948,6 +933,21 @@ export function SkillsHubView({
                   </button>
                 )}
               </div>
+            )}
+            {shownSystem.length > 0 && (
+              <SystemSkillBlock
+                open={systemOpen}
+                onToggle={() => setSystemOpen(!systemOpen)}
+                skills={shownSystem}
+                query={query}
+                notes={notes}
+                editingKey={editingKey}
+                onEdit={setEditingKey}
+                onSaved={(next) => {
+                  setNotes(next);
+                  setEditingKey(null);
+                }}
+              />
             )}
           </>
         ) : (
@@ -1460,8 +1460,8 @@ function SystemSkillBlock({
                       {item.skill.client === platform.id ? <span className="rounded border border-[var(--system-border)] bg-[var(--system-soft)] px-1 text-[var(--system)]">🔒自带</span> : "—"}
                     </div>
                   ))}
-                  <div className="flex items-center justify-end gap-1 text-[11px] text-[var(--system)]">
-                    <span>只读 · 不可删除</span>
+                  <div className="flex items-center justify-end gap-1 whitespace-nowrap text-[11px] text-[var(--system)]">
+                    <span>只读</span>
                     <button type="button" aria-label={`编辑 ${item.skill.name} 的备注`} onClick={() => onEdit(subject.key)} className="grid h-6 w-6 place-items-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)]">
                       <Sparkles className="h-3 w-3" />
                     </button>

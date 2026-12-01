@@ -30,11 +30,11 @@ export const NOTE_LIMIT = 40;
 const SYSTEM_OPEN_KEY = "tako-switch-system-skills-open";
 
 export const CATEGORY_TONES = [
-  "text-[#93c5fd] border-[rgba(147,197,253,.28)] bg-[rgba(147,197,253,.08)]",
-  "text-[#c4b5fd] border-[rgba(196,181,253,.28)] bg-[rgba(196,181,253,.08)]",
-  "text-[#f9a8d4] border-[rgba(249,168,212,.28)] bg-[rgba(249,168,212,.08)]",
-  "text-[#67e8f9] border-[rgba(103,232,249,.28)] bg-[rgba(103,232,249,.08)]",
-  "text-[#fcd34d] border-[rgba(252,211,77,.28)] bg-[rgba(252,211,77,.08)]",
+  "text-[var(--note-tone-1)] border-[var(--note-tone-1-border)] bg-[var(--note-tone-1-soft)]",
+  "text-[var(--note-tone-2)] border-[var(--note-tone-2-border)] bg-[var(--note-tone-2-soft)]",
+  "text-[var(--note-tone-3)] border-[var(--note-tone-3-border)] bg-[var(--note-tone-3-soft)]",
+  "text-[var(--note-tone-4)] border-[var(--note-tone-4-border)] bg-[var(--note-tone-4-soft)]",
+  "text-[var(--note-tone-5)] border-[var(--note-tone-5-border)] bg-[var(--note-tone-5-soft)]",
 ];
 
 export interface NoteSubject {
@@ -157,7 +157,7 @@ export function NoteTitle({
 function NoteSourceBadge({ source, locked }: { source: NoteSource; locked: boolean }) {
   if (locked) {
     return (
-      <span title="已锁定：AI 整理不会覆盖" className="inline-flex h-[17px] shrink-0 items-center gap-0.5 rounded bg-[var(--accent-soft)] px-1 text-[10px] font-semibold text-[#bdb8ff]">
+      <span title="已锁定：AI 整理不会覆盖" className="inline-flex h-[17px] shrink-0 items-center gap-0.5 rounded bg-[var(--accent-soft)] px-1 text-[10px] font-semibold text-[var(--note-manual-fg)]">
         <Lock className="h-2.5 w-2.5" />
         手动
       </span>
@@ -165,7 +165,7 @@ function NoteSourceBadge({ source, locked }: { source: NoteSource; locked: boole
   }
   if (source === "manual") {
     return (
-      <span title="手动备注，未锁定：AI 整理可以改写" className="inline-flex h-[17px] shrink-0 items-center gap-0.5 rounded bg-[var(--accent-soft)] px-1 text-[10px] font-semibold text-[#bdb8ff]">
+      <span title="手动备注，未锁定：AI 整理可以改写" className="inline-flex h-[17px] shrink-0 items-center gap-0.5 rounded bg-[var(--accent-soft)] px-1 text-[10px] font-semibold text-[var(--note-manual-fg)]">
         手动
       </span>
     );
@@ -223,7 +223,11 @@ export function NoteEditPanel({
       const next = preview.proposals.find((item) => item.key === subject.key);
       if (next?.action === "skipLocked" || !next?.suggestedNote || next.suggestedNote === record?.note) {
         if (record?.locked) {
-          setError("这条备注已锁定，AI 不会覆盖。取消勾选「锁定此备注」后可重新生成建议。");
+          setError(
+            locked
+              ? "这条备注已锁定，AI 不会覆盖。取消勾选「锁定此备注」并保存后可重新生成建议。"
+              : "取消勾选「锁定此备注」并保存后可重新生成建议。",
+          );
         } else {
           setError("没有生成可用的新备注");
         }
@@ -363,9 +367,9 @@ export function AiOrganizeButton({ onClick, disabled }: { onClick: () => void; d
       data-testid="ext-ai-organize"
       disabled={disabled}
       onClick={onClick}
-      className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-transparent bg-[var(--bg-card)] px-2.5 text-[12px] font-semibold text-[#e9e3ff] [background:linear-gradient(var(--bg-card),var(--bg-card))_padding-box,linear-gradient(120deg,#7c6cf6,#c06cf0_55%,#f07666)_border-box] disabled:cursor-not-allowed disabled:opacity-50"
+      className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-transparent bg-[var(--bg-card)] px-2.5 text-[12px] font-semibold text-[var(--ai-fg)] [background:linear-gradient(var(--bg-card),var(--bg-card))_padding-box,var(--ai-grad)_border-box] disabled:cursor-not-allowed disabled:opacity-50"
     >
-      <Sparkles className="h-3.5 w-3.5 text-[#d8b4fe]" />
+      <Sparkles className="h-3.5 w-3.5 text-[var(--ai-fg)]" />
       AI 自动整理
     </button>
   );
@@ -471,7 +475,7 @@ export function AiOrganizeDialog({
     <div className="fixed inset-0 z-40 flex items-start justify-center bg-[var(--backdrop)] px-4 pt-16" role="dialog" aria-label="AI 自动整理">
       <div className="flex max-h-[calc(100vh-120px)] w-[860px] max-w-full flex-col overflow-hidden rounded-[14px] border border-[var(--border-strong)] bg-[var(--bg-card)] shadow-[var(--shadow-modal)]">
         <div className="flex items-start gap-2.5 border-b border-[var(--border)] px-4 py-3">
-          <span className="grid h-8 w-8 shrink-0 place-items-center rounded-[9px] bg-[linear-gradient(120deg,#7c6cf6,#c06cf0_55%,#f07666)] text-white">
+          <span className="grid h-8 w-8 shrink-0 place-items-center rounded-[9px] bg-[image:var(--ai-grad)] text-[var(--ai-on)]">
             <Sparkles className="h-4 w-4" />
           </span>
           <div>
