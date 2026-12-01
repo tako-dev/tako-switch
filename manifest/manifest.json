@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-11-28T02:47:43Z",
+  "generatedAt": "2026-12-01T23:04:02Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DSH Tako",
@@ -57,27 +57,25 @@
     },
     "claude": {
       "displayName": "Claude Desktop",
-      "version": "7.37095.0",
+      "version": "18.19841.1",
       "platforms": {
         "macos-universal": {
-          "url": "https://dl.lven.asia/apps/claude/macos-universal/7.37095.0/Claude-bc368c812ec26d3a5740519cc4d5cb69bbe43025.zip",
-          "version": "7.37095.0",
+          "url": "https://downloads.claude.ai/releases/darwin/universal/18.19841.1/Claude-8de9990d09702d40816f7eba4cbf8cdb52d52f5b.zip",
+          "version": "18.19841.1",
           "installType": "zip",
           "appBundleName": "Claude.app",
-          "size": 407313465,
-          "sha256": "800806556cacece6bdacbb9f3aef1849a9ed8d6fc2ee0eb2ed881a098d094eab",
-          "fallbackUrl": "https://downloads.claude.ai/releases/darwin/universal/7.37095.0/Claude-bc368c812ec26d3a5740519cc4d5cb69bbe43025.zip"
+          "size": 413966225,
+          "sha256": "dd349468cd1705cc73f34e392cb3f912e7723cc1af72786c5b77e55c4b4bd96e"
         },
         "windows-x64": {
-          "url": "https://dl.lven.asia/apps/claude/windows-x64/7.37095.0/Claude-bc368c812ec26d3a5740519cc4d5cb69bbe43025.exe",
-          "version": "7.37095.0",
+          "url": "https://downloads.claude.ai/releases/win32/x64/18.19841.1/Claude-8de9990d09702d40816f7eba4cbf8cdb52d52f5b.exe",
+          "version": "18.19841.1",
           "installType": "exe",
           "silentArgs": [
             "--silent"
           ],
-          "size": 281758368,
-          "sha256": "0c2921ba4c2f5bbe14a10e91770a0833305d475c6cf3eeeaaa08d4b90e5bd768",
-          "fallbackUrl": "https://downloads.claude.ai/releases/win32/x64/7.37095.0/Claude-bc368c812ec26d3a5740519cc4d5cb69bbe43025.exe"
+          "size": 285291168,
+          "sha256": "6d49474f17c8b6ce3ea6583ec70c5f2dfa0a4b0eaeb40d2120eecead92510ee6"
         }
       }
     },
