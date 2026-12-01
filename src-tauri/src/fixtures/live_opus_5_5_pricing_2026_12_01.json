@@ -80,7 +80,7 @@
       "channels": [
         {
           "channel_id": 1000092,
-          "channel_name": "Kiro反代池-0.06x",
+          "channel_name": "relay-pool-a",
           "channel_ratio": 1.5,
           "channel_tag": "测试",
           "realized_price_per_million": 1.4629496643402935,
@@ -89,7 +89,7 @@
         },
         {
           "channel_id": 65,
-          "channel_name": "RSI第三方中转-0.06x",
+          "channel_name": "relay-pool-b",
           "channel_ratio": 1.5,
           "channel_tag": "无法验证安全性",
           "realized_price_per_million": 2.764221066063499,
@@ -98,7 +98,7 @@
         },
         {
           "channel_id": 44,
-          "channel_name": "CC Max-官方订阅-0.15x",
+          "channel_name": "relay-pool-c",
           "channel_ratio": 3.6,
           "channel_tag": "安全",
           "realized_price_per_million": 1.6213867016894277,
@@ -107,7 +107,7 @@
         },
         {
           "channel_id": 1000100,
-          "channel_name": "CS-Claude-0.15x",
+          "channel_name": "relay-pool-d",
           "channel_ratio": 3.6,
           "channel_tag": "测试",
           "realized_price_per_million": 14.108655832103555,
@@ -116,7 +116,7 @@
         },
         {
           "channel_id": 1000093,
-          "channel_name": "aws-bedrock中转-0.35x",
+          "channel_name": "relay-pool-e",
           "channel_ratio": 7.5,
           "channel_tag": "无法验证安全性",
           "realized_price_per_million": 82.5040178236163,
