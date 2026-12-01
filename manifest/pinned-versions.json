@@ -9,7 +9,7 @@
     ],
     "notes": "所有桌面客户端与受控 CLI 工具（如 agy）版本由此锁文件统一管控。上线新版前须先拉取官方 changelog 分析并通过对应门禁验收（Desktop 三门禁 + Win-Lab；agy 须先通过 agy-gateway Gate 5 并扩窗），再由人工 promote 更新此文件并渲染 manifest/manifest.json 与 manifest/agy-cli/manifests/*.json。"
   },
-  "updatedAt": "2026-11-28T02:47:43Z",
+  "updatedAt": "2026-12-01T23:04:02Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DSH Tako",
@@ -82,10 +82,10 @@
     },
     "claude": {
       "displayName": "Claude Desktop",
-      "version": "7.37095.0",
+      "version": "18.19841.1",
       "status": "approved",
-      "approvedAt": "2026-11-25T03:14:43Z",
-      "changelogSummary": "Claude Desktop 7.37095.0（内嵌 Claude Code CLI 2.1.331）；已配套 Tako 本地网关 /claude-code-releases 镜像加速与 3P 禁自更新配置。",
+      "approvedAt": "2026-12-01T23:04:02Z",
+      "changelogSummary": "Claude Desktop 18.19841.1（内嵌 Claude Code CLI 2.1.334）；macOS/Windows 三门禁与 Gate 4 冷启动已过，合入后需 mirror-pinned 镜像安装包与 claude-code 伴随二进制。",
       "gates": {
         "localization": "pass",
         "injection": "pass",
@@ -93,49 +93,48 @@
       },
       "platforms": {
         "macos-universal": {
-          "url": "https://dl.lven.asia/apps/claude/macos-universal/7.37095.0/Claude-bc368c812ec26d3a5740519cc4d5cb69bbe43025.zip",
-          "version": "7.37095.0",
+          "url": "https://downloads.claude.ai/releases/darwin/universal/18.19841.1/Claude-8de9990d09702d40816f7eba4cbf8cdb52d52f5b.zip",
+          "version": "18.19841.1",
           "installType": "zip",
           "appBundleName": "Claude.app",
-          "size": 407313465,
-          "sha256": "800806556cacece6bdacbb9f3aef1849a9ed8d6fc2ee0eb2ed881a098d094eab",
-          "fallbackUrl": "https://downloads.claude.ai/releases/darwin/universal/7.37095.0/Claude-bc368c812ec26d3a5740519cc4d5cb69bbe43025.zip"
+          "size": 413966225,
+          "sha256": "dd349468cd1705cc73f34e392cb3f912e7723cc1af72786c5b77e55c4b4bd96e"
         },
         "windows-x64": {
-          "url": "https://dl.lven.asia/apps/claude/windows-x64/7.37095.0/Claude-bc368c812ec26d3a5740519cc4d5cb69bbe43025.exe",
-          "version": "7.37095.0",
+          "url": "https://downloads.claude.ai/releases/win32/x64/18.19841.1/Claude-8de9990d09702d40816f7eba4cbf8cdb52d52f5b.exe",
+          "version": "18.19841.1",
           "installType": "exe",
           "silentArgs": [
             "--silent"
           ],
-          "size": 281758368,
-          "sha256": "0c2921ba4c2f5bbe14a10e91770a0833305d475c6cf3eeeaaa08d4b90e5bd768",
-          "fallbackUrl": "https://downloads.claude.ai/releases/win32/x64/7.37095.0/Claude-bc368c812ec26d3a5740519cc4d5cb69bbe43025.exe"
+          "size": 285291168,
+          "sha256": "6d49474f17c8b6ce3ea6583ec70c5f2dfa0a4b0eaeb40d2120eecead92510ee6"
         }
       },
       "companionArtifacts": {
         "claude-code": {
-          "version": "2.1.331",
-          "notes": "Claude Desktop 7.37095.0 Code 模式内嵌要求的 Claude Code CLI 二进制；镜像至 dl.lven.asia/apps/claude-code/<version>/<platform>/<file> 供国内免翻墙秒下。",
+          "version": "2.1.334",
+          "notes": "Claude Desktop 18.19841.1 Code 模式内嵌要求的 Claude Code CLI 2.1.334。macOS 在 hostPolicy 未开启时走 <platform>/claude.app.tar.zst（bundle 校验和），Windows 走 win32-x64/claude.exe.zst。合入后须跑 mirror-pinned，把这三份伴随包镜像到 dl.lven.asia/apps/claude-code/2.1.334/。",
           "platforms": {
-            "win32-x64": {
-              "url": "https://downloads.claude.ai/claude-code-releases/2.1.331/win32-x64/claude.exe.zst",
-              "sha256": "8ceec14ae60c52df90923a0a8d7ffd93b43ed0b392866920aac8d561d45734c8",
-              "size": 146095455
-            },
             "darwin-arm64": {
-              "url": "https://downloads.claude.ai/claude-code-releases/2.1.331/darwin-arm64/claude.app.tar.zst",
-              "sha256": "5cdc5c10ac5c5038e87da4cf2511b1ca38b1697cd6298b653f1ae43de57e25d4",
-              "size": 130690599
+              "url": "https://downloads.claude.ai/claude-code-releases/2.1.334/darwin-arm64/claude.app.tar.zst",
+              "sha256": "0a42002829efd9681db696a3e064ee52098042c4734bdffc3aac7aaf390feee7",
+              "size": 136595910
             },
             "darwin-x64": {
-              "url": "https://downloads.claude.ai/claude-code-releases/2.1.331/darwin-x64/claude.app.tar.zst",
-              "sha256": "5864df22ce05cb199764549973927a0a69c2d44a35e0adf349323a1d674d4aef",
-              "size": 138813330
+              "url": "https://downloads.claude.ai/claude-code-releases/2.1.334/darwin-x64/claude.app.tar.zst",
+              "sha256": "295da1c0c7907aeb633a837fc593e78272fd4ce46175d07baefbeb70178d3388",
+              "size": 144675158
+            },
+            "win32-x64": {
+              "url": "https://downloads.claude.ai/claude-code-releases/2.1.334/win32-x64/claude.exe.zst",
+              "sha256": "1e0f0968ccce1f176eb083546454e3d9259ad0c8f24d218982a211851a0c8a21",
+              "size": 150220934
             }
           }
         }
-      }
+      },
+      "gateNotes": "macOS injection/anomalyAudit 原始结果为 warn，仅因内嵌 claude-code 2.1.331→2.1.334，已在本条目同步 companionArtifacts。Windows injection warn 是 win-lab 提取器只在 claude-code-releases 前 500 字节内找 version，18.x 清单更长所以扫不到；macOS 完整 JSON 解析确认 2.1.334，且 3P 五项契约字段均在。anomalyAudit 对照基线无新增权限、Helper 或 LoginItem。"
     },
     "antigravity": {
       "displayName": "Google Antigravity",
