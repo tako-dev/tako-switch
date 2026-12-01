@@ -804,7 +804,7 @@ pub fn resolve_promo_ends_on_at_date(
     }
     let lower = model_id.trim().to_ascii_lowercase();
     let (base, _) = split_effort_slug(&lower);
-    if matches!(base, "gemini-4-carbon" | "gemini-4-argon") && today_ymd <= GEMINI_4_PROMO_CUTOFF {
+    if matches!(base, "gemini-4-carbon") && today_ymd <= GEMINI_4_PROMO_CUTOFF {
         return Some(GEMINI_4_PROMO_CUTOFF.to_string());
     }
     None
@@ -1902,9 +1902,6 @@ pub fn is_antigravity_builtin_model(id: &str) -> bool {
             | "gemini-3.8-flash-low"
             | "gemini-3.8-flash-medium"
             | "gemini-3.8-flash-high"
-            | "gemini-4-argon-low"
-            | "gemini-4-argon-medium"
-            | "gemini-4-argon-high"
             | "gemini-4-carbon-low"
             | "gemini-4-carbon-medium"
             | "gemini-4-carbon-high"
@@ -1936,7 +1933,6 @@ fn antigravity_model_sort_key(id: &str) -> (u16, u8, String) {
         "gemini-4-neon" => 10,
         "gemini-4-hydrogen" => 11,
         "gemini-4-carbon" => 12,
-        "gemini-4-argon" => 13,
         "gemini-3.8-flash" => 14,
         "gemini-3.7-flash" => 15,
         "gemini-3.6-flash" => 16,
@@ -4724,7 +4720,7 @@ fn is_plaza_recommended(id: &str) -> bool {
         || is_recommended_model(AppId::Antigravity, id)
         || matches!(
             id.trim().to_ascii_lowercase().as_str(),
-            "gemini-4-carbon" | "gemini-4-argon"
+            "gemini-4-carbon"
         )
 }
 
