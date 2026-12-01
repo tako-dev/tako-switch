@@ -32,7 +32,7 @@ const server = await createServer({
 });
 let browser;
 
-function installMock({ theme, density, native = false }) {
+function installMock({ theme, density, native = false, emptyInstalled = false }) {
   localStorage.setItem("tako-switch-theme", theme);
   localStorage.setItem("tako-switch-density", density);
   const platforms = ["claude", "codex", "antigravity"];
@@ -93,7 +93,9 @@ function installMock({ theme, density, native = false }) {
     syncMethod: "auto",
     defaultTargets: platforms.slice(),
     masterDir: "sandbox/.tako/switch/skills",
-    skills: [
+    skills: emptyInstalled
+      ? []
+      : [
       record(
         "code-review",
         "Code review and compatibility validation with an intentionally long skill title",
@@ -197,10 +199,106 @@ function installMock({ theme, density, native = false }) {
         Object.assign(state, payload.input);
         return structuredClone(state);
       }
-      if (
-        ["get_skills_hub_snapshot", "scan_adopt_local_skills"].includes(command)
-      )
-        return structuredClone(hub);
+      if (command === "get_extension_notes") {
+        return {
+          entries: {
+            "skill:code-review": {
+              note: "代码审查：检查跨端兼容",
+              category: "开发工具",
+              locked: true,
+              source: "manual",
+              updatedAt: "1",
+            },
+          },
+          canUndo: false,
+        };
+      }
+      if (command === "save_extension_note") {
+        return {
+          entries: {
+            [payload.key]: {
+              note: payload.note,
+              category: payload.category,
+              locked: payload.locked,
+              source: payload.source,
+              updatedAt: "2",
+            },
+          },
+          canUndo: false,
+        };
+      }
+      if (command === "preview_extension_notes") {
+        const targets = payload.request?.targets ?? [];
+        return {
+          proposals: targets.map((target) => ({
+            key: target.key,
+            kind: target.kind,
+            name: target.name,
+            origin: target.origin,
+            action: "add",
+            currentNote: "",
+            suggestedNote: `${target.name} 的中文备注`,
+            currentCategory: "",
+            suggestedCategory: "开发工具",
+            reason: "新增中文备注",
+          })),
+          added: targets.length,
+          rewritten: 0,
+          skippedLocked: 0,
+          unchanged: 0,
+          categories: ["开发工具"],
+        };
+      }
+      if (command === "get_skills_hub_snapshot" || command === "scan_adopt_local_skills") {
+        return {
+          ...structuredClone(hub),
+          systemSkills: [
+            {
+              skill: {
+                id: "pdf",
+                name: "pdf",
+                description: "Read and fill PDF files",
+                source: "adopted",
+                origin: "system",
+                client: "codex",
+                readOnly: true,
+                repoOwner: null,
+                repoName: null,
+                repoBranch: null,
+                repoSubdir: null,
+                installedHash: "",
+                remoteHash: null,
+                updateAvailable: false,
+                enabledPlatforms: [],
+              },
+              path: "sandbox/.codex/skills/.system/pdf",
+              sourceDir: "sandbox/.codex/skills/.system",
+            },
+            {
+              skill: {
+                id: "plugin",
+                name: "plugin",
+                description: "Manage editor plugins",
+                source: "adopted",
+                origin: "system",
+                client: "antigravity",
+                readOnly: true,
+                repoOwner: null,
+                repoName: null,
+                repoBranch: null,
+                repoSubdir: null,
+                installedHash: "",
+                remoteHash: null,
+                updateAvailable: false,
+                enabledPlatforms: [],
+              },
+              path: "sandbox/.gemini/builtin/skills/plugin",
+              sourceDir: "sandbox/.gemini/builtin/skills",
+            },
+          ],
+          sharedSkills: [],
+        };
+      }
       if (command === "toggle_skill_platform") {
         const skill = hub.skills.find((item) => item.skill.id === payload.id);
         skill.platforms[payload.platform].enabled = payload.enabled;
@@ -422,6 +520,44 @@ if (preview) {
           assert.equal(helpBounds.height, 26);
           await verifyBounds(page, `${label}-help`);
           await page.keyboard.press("Escape");
+          await page.getByTestId("ext-system-skill-pdf").waitFor();
+          await page.getByTestId("ext-system-skill-plugin").waitFor();
+          const systemBlock = await page.getByTestId("ext-system-skill-block").innerText();
+          assert.match(systemBlock, /系统内置只读 · 2/);
+          assert.match(systemBlock, /sandbox\/\.codex\/skills\/\.system/);
+          assert.match(systemBlock, /sandbox\/\.gemini\/builtin\/skills/);
+          if (width === 820 && theme === "dark" && density === "compact") {
+            await page.getByTestId("ext-system-skill-toggle").click();
+            await page.getByTestId("ext-system-skill-pdf").waitFor({ state: "detached" });
+            await page.reload();
+            await page.getByTestId("open-ext-hub-skills").click();
+            await page.getByTestId("ext-skill-row-code-review").waitFor();
+            assert.equal(await page.getByTestId("ext-system-skill-pdf").count(), 0);
+            await page.getByTestId("ext-system-skill-toggle").click();
+            await page.getByTestId("ext-system-skill-pdf").waitFor();
+            await page.getByTestId("ext-skills-search").fill("pdf");
+            assert.equal(await page.getByText("没有匹配的技能").count(), 0);
+            assert.equal(await page.getByTestId("ext-system-skill-pdf").count(), 1);
+            await page.getByTestId("ext-skills-search").fill("");
+            await page.getByTestId("ext-skill-row-code-review").waitFor();
+            await page.getByRole("button", { name: "编辑 pdf 的备注", exact: true }).click();
+            await page.getByPlaceholder("用一句中文写下它是干嘛的").fill("读取并填写 PDF");
+            await page.getByRole("button", { name: "保存 ↵", exact: true }).click();
+            await page.getByText("读取并填写 PDF", { exact: true }).waitFor();
+            await page.getByTestId("ext-ai-organize").click();
+            await page.getByRole("dialog", { name: "AI 自动整理" }).waitFor();
+            await page.getByRole("button", { name: /生成预览/ }).click();
+            await page.getByRole("dialog").locator("input").filter({ hasNot: page.locator("[type=checkbox]") }).first().waitFor();
+            const suggestions = await page.getByRole("dialog").locator("input:not([type=checkbox])").evaluateAll((nodes) => nodes.map((node) => node.value));
+            assert.ok(suggestions.includes("pdf 的中文备注"), JSON.stringify(suggestions));
+            const organizePayload = await page.evaluate(
+              () => window.__skillsCalls.findLast((call) => call.command === "preview_extension_notes").payload,
+            );
+            const sent = organizePayload.request?.targets ?? organizePayload.targets ?? [];
+            assert.ok(sent.length > 0 && sent.every((target) => target.description === ""), "整理请求不得携带前端描述");
+            await page.getByRole("dialog").getByRole("button", { name: "关闭", exact: true }).click();
+            await page.getByRole("dialog").waitFor({ state: "detached" });
+          }
           await page.getByTestId("ext-skills-search").fill("构建");
           await page.waitForFunction(
             () =>
@@ -578,6 +714,28 @@ if (preview) {
     assert.equal(nativePayload.input.path, "sandbox/imports/native-skills.zip");
     await nativeContext.close();
     console.log("PASS native Tauri drag/drop path submission");
+    const emptyContext = await browser.newContext({ viewport: { width: 900, height: 700 } });
+    await emptyContext.addInitScript(installMock, {
+      theme: "light",
+      density: "compact",
+      emptyInstalled: true,
+    });
+    const emptyPage = await emptyContext.newPage();
+    await emptyPage.goto(`http://127.0.0.1:${address.port}`);
+    await emptyPage.getByTestId("open-ext-hub-skills").click();
+    await emptyPage.getByTestId("ext-system-skill-pdf").waitFor();
+    assert.equal(await emptyPage.getByText("暂无已安装技能").count(), 0);
+    assert.equal(await emptyPage.locator('[data-testid^="ext-skill-row-"]').count(), 0);
+    await emptyPage.getByText("尚未安装自定义技能").waitFor();
+    await emptyPage.getByRole("button", { name: "🔒 系统内置 2", exact: true }).click();
+    assert.equal(await emptyPage.getByText("尚未安装自定义技能").count(), 0);
+    assert.equal(await emptyPage.getByText("暂无已安装技能").count(), 0);
+    assert.equal(await emptyPage.getByTestId("ext-system-skill-block").count(), 1);
+    await emptyPage.getByTestId("ext-skills-search").fill("不存在的技能");
+    await emptyPage.getByText("没有匹配的技能").waitFor();
+    assert.equal(await emptyPage.getByTestId("ext-system-skill-block").count(), 0);
+    await emptyContext.close();
+    console.log("PASS empty installed state keeps builtin skills without contradictory empty copy");
     console.log(
       `Skills Hub UI: ${checks}/8 viewport/theme/density combinations passed.`,
     );

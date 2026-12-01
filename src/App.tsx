@@ -508,7 +508,7 @@ export default function App() {
   }, [activeRoute]);
 
   const handleExtensionCountChange = useCallback(
-    (tab: ExtensionTab, count: number, updatableCount?: number) => {
+    (tab: ExtensionTab, count: number, updatableCount?: number, systemCount?: number) => {
       const keys: Record<ExtensionTab, keyof ExtensionsSummary> = {
         mcp: "mcpCount",
         skills: "skillsCount",
@@ -525,6 +525,9 @@ export default function App() {
         [keys[tab]]: count,
         ...(tab === "skills" && updatableCount !== undefined
           ? { skillsUpdatableCount: updatableCount }
+          : {}),
+        ...(tab === "skills" && systemCount !== undefined
+          ? { systemSkillsCount: systemCount }
           : {}),
       }));
     },

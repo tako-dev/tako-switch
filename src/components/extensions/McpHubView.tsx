@@ -28,6 +28,17 @@ import {
 } from "../../lib/api";
 import { SegmentedControl, ToggleSwitch } from "../UiPrimitives";
 import {
+  AiOrganizeButton,
+  AiOrganizeDialog,
+  matchesNote,
+  NoteEditPanel,
+  NoteTitle,
+  noteKey,
+  UndoOrganizeBar,
+  useNotes,
+  type NoteSubject,
+} from "./NotesUi";
+import {
   EXT_BUTTON,
   EXT_DANGER_BUTTON,
   EXT_ICON_BUTTON,
@@ -117,6 +128,17 @@ function summary(spec: McpSpec): string {
     : [spec.command, ...spec.args].filter(Boolean).join(" ");
 }
 
+function mcpSubject(entry: McpEntry): NoteSubject {
+  return {
+    key: noteKey("mcp", entry.id),
+    kind: "mcp",
+    name: entry.name,
+    // 只传名称。命令、参数、地址与凭据由后端按本地扫描过滤，前端不再附带。
+    description: "",
+    origin: "user",
+  };
+}
+
 export function McpHubView({
   onActionsChange,
   onCountChange,
@@ -131,6 +153,10 @@ export function McpHubView({
   const deferredQuery = useDeferredValue(query.trim().toLowerCase());
   const [drawer, setDrawer] = useState<McpEntry | null>(null);
   const [deleteEntry, setDeleteEntry] = useState<McpEntry | null>(null);
+  const { notes, setNotes } = useNotes();
+  const [editingKey, setEditingKey] = useState<string | null>(null);
+  const [organizeOpen, setOrganizeOpen] = useState(false);
+  const [undoVisible, setUndoVisible] = useState(false);
 
   const receive = useCallback(
     (next: McpHubSnapshot) => {
@@ -218,12 +244,13 @@ export function McpHubView({
       (snapshot?.entries ?? []).filter(
         (entry) =>
           (filter !== "diff" || entry.hasDiff) &&
-          (!deferredQuery ||
-            `${entry.name} ${entry.id} ${summary(entry.spec)}`
-              .toLowerCase()
-              .includes(deferredQuery)),
+          matchesNote(
+            { ...mcpSubject(entry), description: summary(entry.spec) },
+            notes?.entries[noteKey("mcp", entry.id)],
+            deferredQuery,
+          ),
       ),
-    [snapshot, deferredQuery, filter],
+    [snapshot, deferredQuery, filter, notes],
   );
   const closeEditor = useCallback(() => setDrawer(null), []);
   const closeDelete = useCallback(() => setDeleteEntry(null), []);
@@ -259,9 +286,10 @@ export function McpHubView({
         <ExtSearchInput
           value={query}
           onChange={setQuery}
-          placeholder="搜索 MCP 名称、命令或地址..."
+          placeholder="搜索中文备注、名称、命令或地址..."
           testId="ext-mcp-search"
         />
+        <AiOrganizeButton disabled={busy} onClick={() => setOrganizeOpen(true)} />
         <SegmentedControl
           value={filter}
           onChange={setFilter}
@@ -308,34 +336,24 @@ export function McpHubView({
       <div className="tako-card-surface min-w-0 overflow-hidden border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)]">
         <ExtMatrixHeader />
         {entries.map((entry) => (
+          <div key={entry.id} className="border-b border-[var(--border)] last:border-b-0">
           <div
-            key={entry.id}
             data-testid={`ext-mcp-row-${entry.id}`}
-            className="grid min-w-0 items-center gap-1 border-b border-[var(--border)] px-3 py-3 last:border-b-0 hover:bg-[var(--bg-subtle)]/35 transition-colors"
+            className="grid min-w-0 items-center gap-1 px-3 py-3 hover:bg-[var(--bg-subtle)]/35 transition-colors"
             style={{
               gridTemplateColumns: "minmax(0, 1fr) 70px 64px 76px 86px",
             }}
           >
             <div className="min-w-0 pr-2">
-              <div className="flex min-w-0 items-center gap-1.5">
-                <span
-                  className="min-w-0 truncate text-[12px] font-semibold text-[var(--text-primary)]"
-                  title={entry.name}
-                >
-                  {entry.name}
-                </span>
-                {entry.hasDiff && (
-                  <span className="shrink-0 whitespace-nowrap rounded bg-[var(--warning-soft)] px-1 text-[10px] text-[var(--warning)]">
-                    有差异
-                  </span>
-                )}
-              </div>
-              <div
-                className="mt-1 truncate font-mono text-[10.5px] text-[var(--text-muted)]"
-                title={summary(entry.spec)}
-              >
-                {summary(entry.spec)}
-              </div>
+              <NoteTitle
+                subject={{ ...mcpSubject(entry), description: summary(entry.spec) }}
+                record={notes?.entries[noteKey("mcp", entry.id)]}
+                query={deferredQuery}
+                onEdit={() => setEditingKey(noteKey("mcp", entry.id))}
+              />
+              {entry.hasDiff && (
+                <span className="mt-1 inline-flex rounded bg-[var(--warning-soft)] px-1 text-[10px] text-[var(--warning)]">有差异</span>
+              )}
             </div>
             {EXT_PLATFORMS.map((platform) => (
               <div key={platform.id} className="flex justify-center">
@@ -390,6 +408,19 @@ export function McpHubView({
               </button>
             </div>
           </div>
+          {editingKey === noteKey("mcp", entry.id) && (
+            <NoteEditPanel
+              subject={mcpSubject(entry)}
+              record={notes?.entries[noteKey("mcp", entry.id)]}
+              categories={Object.values(notes?.entries ?? {}).map((item) => item.category)}
+              onCancel={() => setEditingKey(null)}
+              onSaved={(next) => {
+                setNotes(next);
+                setEditingKey(null);
+              }}
+            />
+          )}
+        </div>
         ))}
         {entries.length === 0 && (
           <div className="flex min-h-[180px] flex-col items-center justify-center gap-2 px-4 text-[12px] text-[var(--text-muted)]">
@@ -457,6 +488,28 @@ export function McpHubView({
         </ExtSlideDrawer>
       )}
       {backup.drawer}
+      {organizeOpen && (
+        <AiOrganizeDialog
+          subjects={(snapshot?.entries ?? []).map(mcpSubject)}
+          notes={notes}
+          groupingSupported={false}
+          onClose={() => setOrganizeOpen(false)}
+          onApplied={(next) => {
+            setNotes(next);
+            setUndoVisible(next.canUndo);
+            setOrganizeOpen(false);
+          }}
+        />
+      )}
+      {undoVisible && notes?.canUndo && (
+        <UndoOrganizeBar
+          grouped={false}
+          onUndo={async () => {
+            setNotes(await api.undoExtensionNotes());
+            setUndoVisible(false);
+          }}
+        />
+      )}
     </div>
   );
 }
