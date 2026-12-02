@@ -47,7 +47,7 @@ ELECTRON_FUSE_SENTINEL = b"dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX"
 ELECTRON_INTEGRITY_SLOT = b"AGbevlPCksUGKNL8TSn7wGmJEuJsXb2A"
 
 EXPECTED_BUNDLE_IDS: dict[str, str] = {
-    "dsh-tako": "com.dshtako.desktop",
+    "dsh-tako": "tech.shiroha.dsh-tako",
     "codex": "com.openai.codex",
     "claude": "com.anthropic.claudefordesktop",
     "antigravity": "com.google.antigravity",
