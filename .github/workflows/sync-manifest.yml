@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "check-candidates | mirror-pinned | mirror-canary | mirror-agy-cli | approve-agy-cli | approve-antigravity-desktop"
+        description: "check-candidates | mirror-pinned | mirror-canary | mirror-agy-cli | approve-agy-cli | approve-antigravity-desktop | approve-all"
         required: true
         default: "check-candidates"
         type: choice
@@ -18,6 +18,7 @@ on:
           - mirror-agy-cli
           - approve-agy-cli
           - approve-antigravity-desktop
+          - approve-all
       reason:
         description: "Optional approval reason (used by approve-* modes)"
         required: false
@@ -26,6 +27,12 @@ on:
 
 permissions:
   contents: write
+
+# Serialize every run of this pipeline: approve/mirror jobs push commits to main,
+# so two concurrent runs would race git push. Queued runs wait instead of cancelling.
+concurrency:
+  group: sync-manifest-pipeline
+  cancel-in-progress: false
 
 jobs:
   check-candidates:
@@ -373,3 +380,86 @@ jobs:
           AWS_ENDPOINT_URL: ${{ secrets.MIRROR_ENDPOINT_URL }}
         run: |
           aws s3 cp manifest/manifest.json "s3://${MIRROR_S3_BUCKET}/tako-switch/manifest.json"
+
+  approve-all:
+    name: One-Click Merged Approve & Mirror Antigravity CLI + Desktop
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'approve-all'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch upstream candidates for CLI & Desktop
+        run: |
+          cp manifest/manifest.json /tmp/prev-manifest.json
+          python3 scripts/manage-releases.py check \
+            --pinned manifest/pinned-versions.json \
+            --out-json /tmp/upstream-candidates.json \
+            --out-md /tmp/upstream-candidates.md
+          cat /tmp/upstream-candidates.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Promote agy-cli in pinned-versions.json & render agy-cli manifests (direct pass-through)
+        run: |
+          python3 scripts/manage-releases.py promote-agy-cli \
+            --candidate /tmp/upstream-candidates.json \
+            --force-skip-gate \
+            --pinned manifest/pinned-versions.json \
+            --agy-cli-out-dir manifest/agy-cli/manifests \
+            --reason "${{ inputs.reason || 'Approved via agy-gateway console (merged approve-all, direct pass-through)' }}"
+
+      - name: Promote Antigravity Desktop in pinned-versions.json & render manifest.json (direct pass-through)
+        run: |
+          python3 scripts/manage-releases.py promote \
+            --app antigravity \
+            --candidate /tmp/upstream-candidates.json \
+            --force-skip-gate \
+            --pinned manifest/pinned-versions.json \
+            --manifest-out manifest/manifest.json \
+            --reason "${{ inputs.reason || 'Approved via agy-gateway console (merged approve-all, direct pass-through)' }}"
+
+      - name: Mirror approved CLI + Desktop artifacts & sync manifests to China OSS / R2
+        env:
+          DOGE_ACCESS_KEY: ${{ secrets.DOGE_ACCESS_KEY }}
+          DOGE_SECRET_KEY: ${{ secrets.DOGE_SECRET_KEY }}
+          DOGE_OSS_BUCKET: ${{ secrets.DOGE_OSS_BUCKET }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          MIRROR_APPS_BASE: ${{ vars.MIRROR_APPS_BASE }}
+          MIRROR_APPS: ${{ vars.MIRROR_APPS }}
+        run: |
+          python3 scripts/mirror-to-r2.py \
+            --manifest manifest/manifest.json \
+            --pinned manifest/pinned-versions.json \
+            --prev-manifest /tmp/prev-manifest.json \
+            --agy-cli-manifests-dir manifest/agy-cli/manifests
+
+      - name: Commit updated pinned-versions & both manifests in ONE push (no parallel-push race)
+        run: |
+          if git diff --quiet manifest/pinned-versions.json manifest/manifest.json manifest/agy-cli/manifests && [ -z "$(git ls-files --others --exclude-standard manifest/agy-cli/manifests)" ]; then
+            echo "No CLI or Desktop manifest changes after merged approval."
+            exit 0
+          fi
+          git config user.name "tako-bot"
+          git config user.email "bot@shiroha.tech"
+          git add manifest/pinned-versions.json manifest/manifest.json manifest/agy-cli/manifests
+          git commit -m "chore(release): approve & mirror latest agy-cli + Antigravity Desktop (approve-all) [skip ci]"
+          git push
+
+      - name: Sync manifest.json & agy-cli manifests to China mirror bucket (optional)
+        if: env.MIRROR_S3_BUCKET != ''
+        env:
+          MIRROR_S3_BUCKET: ${{ secrets.MIRROR_S3_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.MIRROR_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_SECRET_ACCESS_KEY }}
+          AWS_ENDPOINT_URL: ${{ secrets.MIRROR_ENDPOINT_URL }}
+        run: |
+          aws s3 cp manifest/manifest.json "s3://${MIRROR_S3_BUCKET}/tako-switch/manifest.json"
+          if [ -d manifest/agy-cli/manifests ]; then
+            aws s3 sync manifest/agy-cli/manifests "s3://${MIRROR_S3_BUCKET}/tako-switch/agy-cli/manifests" --delete
+          fi
