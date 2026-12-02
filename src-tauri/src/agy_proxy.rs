@@ -35,7 +35,7 @@ pub const AGY_PROXY_URL: &str = "http://127.0.0.1:18419";
 pub const AGY_PROXY_HEALTH_PATH: &str = "/__tako_proxy_health";
 /// Bump whenever the local gateway adds wire-level behavior (e.g. model alias decoding,
 /// live model picker pricing descriptions) that older running daemon processes cannot serve safely.
-pub const GATEWAY_PROTOCOL_REV: u32 = 5;
+pub const GATEWAY_PROTOCOL_REV: u32 = 6;
 const GATEWAY_CAPABILITY_CLAUDE_WIRE_ALIAS: &str = "claude_wire_alias";
 
 pub const LOCAL_GATEWAY_PORT: u16 = AGY_PROXY_PORT;
@@ -52,6 +52,11 @@ pub const CODEX_OFFICIAL_UPSTREAM_BASE: &str = "https://chatgpt.com/backend-api/
 /// Model slug prefix that routes a fusion request to Tako instead of OpenAI.
 pub const TAKO_MODEL_PREFIX: &str = "tako-";
 pub const CLAUDE_PROXY_BASE_URL: &str = "http://127.0.0.1:18419/claude";
+/// Dedicated local gateway base URL for Claude Code IDE extensions (VS Code / Cursor / Windsurf).
+/// Injects the real Tako API key at the proxy layer so editor `settings.json` only carries a
+/// non-secret placeholder token (safe for Settings Sync) while `/v1/models` stays unencoded.
+pub const CLAUDE_CODE_PROXY_BASE_URL: &str = "http://127.0.0.1:18419/claude-code";
+pub const CLAUDE_CODE_LOCAL_PLACEHOLDER_TOKEN: &str = "tako-local-gateway";
 pub const WORKBUDDY_PROXY_BASE_URL: &str = "http://127.0.0.1:18419/workbuddy/v1";
 pub const CLAUDE_CODE_MIRROR_BASE_URL: &str = "https://dl.lven.asia/apps/claude-code";
 pub const CLAUDE_CODE_UPSTREAM_BASE_URL: &str = "https://downloads.claude.ai/claude-code-releases";
@@ -2710,10 +2715,13 @@ fn third_party_family_order(id: &str) -> (i64, String) {
     }
     if lower.starts_with("gemini-") || lower.starts_with("gemma-") {
         let sub = match lower.as_str() {
-            "gemini-3.8-flash" => 0,
-            "gemini-3.1-pro-preview" | "gemini-3.1-pro" => 1,
-            "gemini-3.5-flash-lite" => 2,
-            "gemma-4-31b-it" => 3,
+            "gemini-4-neon" => 0,
+            "gemini-4-hydrogen" => 1,
+            "gemini-4-carbon" => 2,
+            "gemini-3.1-pro-preview" | "gemini-3.1-pro" => 5,
+            "gemini-3.8-flash" => 6,
+            "gemini-3.5-flash-lite" => 7,
+            "gemma-4-31b-it" => 8,
             _ => 9,
         };
         return (30, format!("{sub:02}_{lower}"));
@@ -3576,7 +3584,8 @@ pub async fn refresh_claude_catalog_cache(paths: &AppPaths) -> Result<(), String
     let pricing = pricing_res.map(|s| s.parsed).unwrap_or_default();
 
     let full = build_claude_models_catalog(&json_body, &pricing);
-    let filtered = filter_claude_models_catalog(&full, &state.model_filters.claude);
+    let claude_filter = state.effective_model_filter_for(AppId::Claude);
+    let filtered = filter_claude_models_catalog(&full, &claude_filter);
     let bytes = serde_json::to_vec(&filtered).map_err(|e| e.to_string())?;
     fs::write(claude_catalog_cache_path(paths), bytes)
         .map_err(|e| format!("写入 Claude 模型缓存失败: {e}"))
@@ -3997,11 +4006,12 @@ pub async fn refresh_workbuddy_catalog_cache(paths: &AppPaths) -> Result<(), Str
     let json_body = models_res?;
     let pricing = pricing_res.map(|s| s.parsed).unwrap_or_default();
     let empty_perf = HashMap::new();
+    let wb_filter = state.effective_model_filter_for(AppId::WorkBuddy);
     let resp = build_workbuddy_model_options(
         &json_body,
         &pricing,
         &empty_perf,
-        &state.model_filters.workbuddy,
+        &wb_filter,
     );
     write_workbuddy_catalog_cache(paths, &resp);
     Ok(())
@@ -4935,7 +4945,8 @@ pub async fn fetch_client_models_for_ui_with_refresh(
 
     if app_id == AppId::Claude {
         let full = build_claude_models_catalog(&json_body, &pricing);
-        let filtered = filter_claude_models_catalog(&full, &switch_state.model_filters.claude);
+        let claude_filter = switch_state.effective_model_filter_for(AppId::Claude);
+        let filtered = filter_claude_models_catalog(&full, &claude_filter);
         if let Ok(bytes) = serde_json::to_vec(&filtered) {
             let _ = fs::write(claude_catalog_cache_path(paths), bytes);
         }
@@ -4943,31 +4954,21 @@ pub async fn fetch_client_models_for_ui_with_refresh(
 
     Ok(match app_id {
         AppId::DshTako => unreachable!(),
-        AppId::Claude => build_claude_model_options(
-            &json_body,
-            &pricing,
-            &perf,
-            &switch_state.model_filters.claude,
-        ),
-        AppId::Codex => build_codex_model_options(
-            &json_body,
-            &pricing,
-            &perf,
-            &switch_state.model_filters.codex,
-        ),
-        AppId::Antigravity => build_antigravity_model_options(
-            &json_body,
-            &pricing,
-            &perf,
-            &switch_state.model_filters.antigravity,
-        ),
+        AppId::Claude => {
+            let filter = switch_state.effective_model_filter_for(AppId::Claude);
+            build_claude_model_options(&json_body, &pricing, &perf, &filter)
+        }
+        AppId::Codex => {
+            let filter = switch_state.effective_model_filter_for(AppId::Codex);
+            build_codex_model_options(&json_body, &pricing, &perf, &filter)
+        }
+        AppId::Antigravity => {
+            let filter = switch_state.effective_model_filter_for(AppId::Antigravity);
+            build_antigravity_model_options(&json_body, &pricing, &perf, &filter)
+        }
         AppId::WorkBuddy => {
-            let resp = build_workbuddy_model_options(
-                &json_body,
-                &pricing,
-                &perf,
-                &switch_state.model_filters.workbuddy,
-            );
+            let filter = switch_state.effective_model_filter_for(AppId::WorkBuddy);
+            let resp = build_workbuddy_model_options(&json_body, &pricing, &perf, &filter);
             write_workbuddy_catalog_cache(paths, &resp);
             resp
         }
@@ -5017,10 +5018,11 @@ async fn handle_models_list(
     if status == StatusCode::OK {
         if let Ok(json_body) = serde_json::from_slice::<Value>(&bytes) {
             if json_body.get("models").and_then(Value::as_array).is_some() {
+                let agy_filter = switch_state.effective_model_filter_for(AppId::Antigravity);
                 let (expanded_body, routes) = expand_models_catalog_with_filter(
                     json_body,
                     &pricing,
-                    Some(&switch_state.model_filters.antigravity),
+                    Some(&agy_filter),
                 );
                 {
                     let mut guard = state.synthetic_routes.write().await;
@@ -5090,8 +5092,8 @@ async fn handle_codex_models(
             if json_body.get("data").and_then(Value::as_array).is_some() {
                 let full_catalog =
                     build_codex_models_catalog(&json_body, &pricing, cached_mm.as_ref());
-                let catalog =
-                    filter_codex_models_catalog(&full_catalog, &switch_state.model_filters.codex);
+                let codex_filter = switch_state.effective_model_filter_for(AppId::Codex);
+                let catalog = filter_codex_models_catalog(&full_catalog, &codex_filter);
                 if let Ok(out_bytes) = serde_json::to_vec(&catalog) {
                     return Response::builder()
                         .status(StatusCode::OK)
@@ -5154,10 +5156,8 @@ async fn handle_claude_models(
         if let Ok(json_body) = serde_json::from_slice::<Value>(&bytes) {
             if json_body.get("data").and_then(Value::as_array).is_some() {
                 let full_catalog = build_claude_models_catalog(&json_body, &pricing);
-                let filtered = filter_claude_models_catalog(
-                    &full_catalog,
-                    &switch_state.model_filters.claude,
-                );
+                let claude_filter = switch_state.effective_model_filter_for(AppId::Claude);
+                let filtered = filter_claude_models_catalog(&full_catalog, &claude_filter);
                 let catalog = encode_claude_models_response_wire_ids(filtered);
                 if let Ok(out_bytes) = serde_json::to_vec(&catalog) {
                     return Response::builder()
@@ -5693,7 +5693,8 @@ pub async fn refresh_codex_fusion_catalog(paths: &AppPaths) -> Result<usize, Str
     let json_body = models_res?;
     let pricing = pricing_res.map(|s| s.parsed).unwrap_or_default();
     let full = build_codex_models_catalog(&json_body, &pricing, None);
-    let filtered = filter_codex_models_catalog(&full, &state.model_filters.codex);
+    let codex_filter = state.effective_model_filter_for(AppId::Codex);
+    let filtered = filter_codex_models_catalog(&full, &codex_filter);
 
     let merged = build_fusion_merged_catalog_with_official(
         paths,
@@ -5739,7 +5740,7 @@ async fn handle_request(
             "protocol_rev": GATEWAY_PROTOCOL_REV,
             "capabilities": [GATEWAY_CAPABILITY_CLAUDE_WIRE_ALIAS],
             "exe_mtime": exe_mtime,
-            "routes": ["antigravity", "codex", "claude", "workbuddy", "claude-code-releases"]
+            "routes": ["antigravity", "codex", "claude", "claude-code", "workbuddy", "claude-code-releases"]
         });
         let bytes = serde_json::to_vec(&payload).unwrap_or_default();
         return Ok(Response::builder()
@@ -5795,7 +5796,10 @@ async fn handle_request(
     }
 
     let is_claude_models = *req.method() == hyper::Method::GET
-        && ((path == "/claude/v1/models" || path == "/claude/v1/models/")
+        && ((path == "/claude/v1/models"
+            || path == "/claude/v1/models/"
+            || path == "/claude-code/v1/models"
+            || path == "/claude-code/v1/models/")
             || ((path == "/v1/models" || path == "/v1/models/")
                 && req.headers().contains_key("anthropic-version")));
     if is_claude_models {
@@ -5929,6 +5933,31 @@ async fn handle_request(
                     Err(resp) => return Ok(resp),
                 };
                 (ClientKind::WorkBuddy, target_pq, body, sig)
+            }
+        } else if path == "/claude-code" || path.starts_with("/claude-code/") {
+            let stripped_path = path.strip_prefix("/claude-code").unwrap_or(&path);
+            let target_pq = strip_route_prefix(&path_and_query, "/claude-code");
+            if method == Method::POST
+                && (stripped_path == "/v1/messages"
+                    || stripped_path == "/v1/messages/count_tokens")
+            {
+                let bytes = match collect_body(incoming_body).await {
+                    Ok(b) => b,
+                    Err(resp) => return Ok(resp),
+                };
+                let normalized = Bytes::from(normalize_claude_request_body(&bytes));
+                (
+                    ClientKind::Claude,
+                    target_pq,
+                    reqwest::Body::from(normalized),
+                    BodyDoneSignal::new(true),
+                )
+            } else {
+                let (body, sig) = match passthrough_body(incoming_body).await {
+                    Ok(pair) => pair,
+                    Err(resp) => return Ok(resp),
+                };
+                (ClientKind::Claude, target_pq, body, sig)
             }
         } else if path == "/claude" || path.starts_with("/claude/") {
             let stripped_path = path.strip_prefix("/claude").unwrap_or(&path);
@@ -6330,7 +6359,11 @@ fn health_matches_current_binary(http_text: &str, expected_exe_mtime: Option<u64
         .get("routes")
         .and_then(Value::as_array)
         .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("workbuddy")));
-    if !has_claude_wire || !has_workbuddy {
+    let has_claude_code = json
+        .get("routes")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("claude-code")));
+    if !has_claude_wire || !has_workbuddy || !has_claude_code {
         return false;
     }
     if let Some(expected_mtime) = expected_exe_mtime {
@@ -6495,7 +6528,7 @@ pub fn ensure_gateway_service(paths: &AppPaths) -> Result<(), String> {
     }
 }
 
-/// Stops the local gateway daemon only when all gateway-backed desktop apps have returned to Official mode.
+/// Stops the local gateway daemon only when all gateway-backed desktop apps and IDE plugins have returned to Official mode.
 pub fn stop_gateway_service_if_unused(paths: &AppPaths) -> Result<(), String> {
     let any_gateway = AppId::all()
         .iter()
@@ -6506,7 +6539,9 @@ pub fn stop_gateway_service_if_unused(paths: &AppPaths) -> Result<(), String> {
                 get_adapter(id).read_mode(paths),
                 AppMode::Tako | AppMode::Fusion
             )
-        });
+        })
+        || crate::ide_plugins::any_ide_plugin_uses_local_gateway(paths)
+        || crate::cli_tools::any_cli_tool_uses_local_gateway(paths);
     if any_gateway {
         return Ok(());
     }
@@ -8006,7 +8041,7 @@ mod tests {
     fn health_matches_current_binary_rejects_stale_protocol_or_exe_mtime() {
         let ver = env!("CARGO_PKG_VERSION");
         let fresh = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n{{\"ok\":true,\"service\":\"tako-switch-gateway\",\"version\":\"{ver}\",\"protocol_rev\":{GATEWAY_PROTOCOL_REV},\"capabilities\":[\"claude_wire_alias\"],\"exe_mtime\":1795690000,\"routes\":[\"antigravity\",\"codex\",\"claude\",\"workbuddy\",\"claude-code-releases\"]}}"
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n{{\"ok\":true,\"service\":\"tako-switch-gateway\",\"version\":\"{ver}\",\"protocol_rev\":{GATEWAY_PROTOCOL_REV},\"capabilities\":[\"claude_wire_alias\"],\"exe_mtime\":1795690000,\"routes\":[\"antigravity\",\"codex\",\"claude\",\"claude-code\",\"workbuddy\",\"claude-code-releases\"]}}"
         );
         assert!(health_matches_current_binary(&fresh, Some(1795690000)));
         assert!(!health_matches_current_binary(&fresh, Some(1795699999)));
@@ -8936,6 +8971,89 @@ mod tests {
         assert_eq!(rows[0]["slug"], "gpt-6.2-sol");
         assert_eq!(rows[1]["slug"], "tako-deepseek-v4.1-flash");
         assert_eq!(rows[1]["display_name"], "[Tako] DeepSeek V4.1 Flash");
+    }
+
+    #[tokio::test]
+    async fn claude_code_route_swaps_placeholder_auth_and_normalizes_1m_model() {
+        let captured = Arc::new(std::sync::Mutex::new(
+            None::<(String, Option<String>, Option<String>, Value)>,
+        ));
+        let captured_srv = captured.clone();
+
+        let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend_listener.local_addr().unwrap();
+        let backend_task = tokio::spawn(async move {
+            let Ok((stream, _)) = backend_listener.accept().await else {
+                return;
+            };
+            let io = TokioIo::new(stream);
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let captured_srv = captured_srv.clone();
+                async move {
+                    let path = req.uri().path().to_string();
+                    let auth = req
+                        .headers()
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    let x_api_key = req
+                        .headers()
+                        .get("x-api-key")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    let body_bytes = req.into_body().collect().await.unwrap().to_bytes();
+                    let body_json: Value = serde_json::from_slice(&body_bytes).unwrap();
+                    *captured_srv.lock().unwrap() = Some((path, auth, x_api_key, body_json));
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(full_body(r#"{"id":"msg_ok","type":"message"}"#))
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = http1::Builder::new().serve_connection(io, svc).await;
+        });
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let mut st = read_switch_state(&paths);
+        st.base_url = format!("http://{backend_addr}");
+        crate::config::save_switch_state(&paths, &st).unwrap();
+        crate::config::save_switch_auth(&paths, Some("cr_real_tako_key_999"), None, Some("api_key"))
+            .unwrap();
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_task = tokio::spawn(async move {
+            let _ = serve_proxy_on_listener(proxy_listener, paths).await;
+        });
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .post(format!("http://{proxy_addr}/claude-code/v1/messages"))
+            .header("x-api-key", CLAUDE_CODE_LOCAL_PLACEHOLDER_TOKEN)
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .body(r#"{"model":"claude-sonnet-4-5[1m]","max_tokens":16,"messages":[]}"#)
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp_json: Value = resp.json().await.unwrap();
+        assert_eq!(resp_json["id"], "msg_ok");
+
+        let (upstream_path, upstream_auth, upstream_x_key, upstream_body) =
+            captured.lock().unwrap().clone().expect("upstream request captured");
+        assert_eq!(upstream_path, "/v1/messages");
+        assert_eq!(upstream_auth.as_deref(), Some("Bearer cr_real_tako_key_999"));
+        assert!(upstream_x_key.is_none(), "placeholder x-api-key must be stripped");
+        assert_eq!(upstream_body["model"], "claude-sonnet-4-5");
+
+        proxy_task.abort();
+        backend_task.abort();
     }
 
 }

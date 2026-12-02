@@ -1,8 +1,8 @@
-use crate::adapters::AppId;
+use crate::adapters::{AppId, AppMode};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -18,6 +18,10 @@ pub const DEFAULT_MANIFEST_URL: &str =
     "https://dl.lven.asia/tako-switch/manifest.json";
 pub const DEFAULT_FALLBACK_MANIFEST_URL: &str =
     "https://raw.githubusercontent.com/tako-dev/tako-switch/main/manifest/manifest.json";
+pub const DEFAULT_CANARY_MANIFEST_URL: &str =
+    "https://dl.lven.asia/tako-switch/manifest-canary.json";
+pub const DEFAULT_FALLBACK_CANARY_MANIFEST_URL: &str =
+    "https://raw.githubusercontent.com/tako-dev/tako-switch/main/manifest/manifest-canary.json";
 pub const DEFAULT_TELEMETRY_URL: &str = "https://telemetry.lven.asia";
 
 pub const DEFAULT_CLAUDE_RECOMMENDED_MODELS: &[&str] = &[
@@ -43,7 +47,6 @@ pub const DEFAULT_CODEX_RECOMMENDED_MODELS: &[&str] = &[
 pub const DEFAULT_ANTIGRAVITY_RECOMMENDED_MODELS: &[&str] = &[
     "gemini-4-neon",
     "gemini-4-hydrogen",
-    "gemini-3.8-flash",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
     "gpt-6.2-sol",
@@ -59,6 +62,36 @@ pub const DEFAULT_WORKBUDDY_RECOMMENDED_MODELS: &[&str] = &[
     "gpt-6.2-astra",
     "deepseek-v4.1-flash",
     "swe-2-1",
+];
+
+/// Curated Simple Mode default models per desktop client:
+/// - Antigravity: Gemini 4 series + Claude 5.5 duo + image
+/// - Claude Desktop: Claude flagship/workhorse/light tiers
+/// - Codex: GPT flagship models (research-focused)
+/// - WorkBuddy: Balanced flagship roster across Gemini 4 + Claude 5.5 + GPT 6.2
+pub const SIMPLE_MODE_ANTIGRAVITY_MODELS: &[&str] = &[
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+    "claude-sonnet-5-5",
+    "claude-opus-5-5",
+    "gemini-3.1-flash-image",
+];
+pub const SIMPLE_MODE_CLAUDE_MODELS: &[&str] = &[
+    "claude-sonnet-5-5",
+    "claude-opus-5-5",
+    "claude-fable-5-2",
+];
+pub const SIMPLE_MODE_CODEX_MODELS: &[&str] = &[
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
+];
+pub const SIMPLE_MODE_WORKBUDDY_MODELS: &[&str] = &[
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+    "claude-sonnet-5-5",
+    "claude-opus-5-5",
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
 ];
 
 #[derive(Debug, Clone)]
@@ -145,6 +178,15 @@ impl AppPaths {
         }
     }
 
+    /// Isolated sandbox paths for headless release-lab patching/verification.
+    /// Keeps all state & backups strictly inside `root` while setting `is_test = false`
+    /// so production codesign, Info.plist ASAR integrity, and Windows PE integrity checks run for real.
+    pub fn for_sandbox(root: &Path) -> Self {
+        let mut p = Self::for_test(root);
+        p.is_test = false;
+        p
+    }
+
     pub fn switch_dir(&self) -> PathBuf {
         self.tako_dir.join("switch")
     }
@@ -159,6 +201,10 @@ impl AppPaths {
 
     pub fn balance_cache_path(&self) -> PathBuf {
         self.switch_dir().join("balance-cache.json")
+    }
+
+    pub fn growth_cache_path(&self) -> PathBuf {
+        self.switch_dir().join("growth-cache.json")
     }
 
     pub fn device_id_path(&self) -> PathBuf {
@@ -427,6 +473,16 @@ impl ClientModelFilter {
         }
     }
 
+    pub fn simple_mode_ids_for(app_id: AppId) -> &'static [&'static str] {
+        match app_id {
+            AppId::DshTako => &[],
+            AppId::Claude => SIMPLE_MODE_CLAUDE_MODELS,
+            AppId::Codex => SIMPLE_MODE_CODEX_MODELS,
+            AppId::Antigravity => SIMPLE_MODE_ANTIGRAVITY_MODELS,
+            AppId::WorkBuddy => SIMPLE_MODE_WORKBUDDY_MODELS,
+        }
+    }
+
     pub fn normalized(self) -> Self {
         let mut seen = HashSet::new();
         let mut enabled_ids = Vec::with_capacity(self.enabled_ids.len());
@@ -539,6 +595,161 @@ impl ClaudeWorkspaceMode {
     }
 }
 
+/// Workbench presentation mode (`simple` = 6:2:1 model-first quick launch, `developer` = full workbench).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UiMode {
+    Simple,
+    #[default]
+    Developer,
+}
+
+/// Active view mode for the homepage multi-entry workbench.
+/// Legacy `"all"` values deserialize directly into `Desktop`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HomeEntryView {
+    #[default]
+    #[serde(alias = "all")]
+    Desktop,
+    Cli,
+    Ide,
+}
+
+/// Per-CLI persisted preferences (default model, mode, reasoning effort, skip-permissions flag).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliToolPref {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<AppMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub skip_permissions: bool,
+}
+
+/// Top-level entry groups that can be reordered on the homepage when `HomeEntryView::All` is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HomeEntryGroup {
+    Desktop,
+    Cli,
+    Ide,
+}
+
+impl HomeEntryGroup {
+    pub fn default_order() -> Vec<Self> {
+        vec![Self::Desktop, Self::Cli, Self::Ide]
+    }
+}
+
+/// Supported VS Code-family IDE editors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IdeEditorId {
+    TraeCn,
+    Vscode,
+    VscodeInsiders,
+    Cursor,
+    Windsurf,
+}
+
+impl IdeEditorId {
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::TraeCn,
+            Self::Vscode,
+            Self::Cursor,
+            Self::Windsurf,
+            Self::VscodeInsiders,
+        ]
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TraeCn => "trae-cn",
+            Self::Vscode => "vscode",
+            Self::VscodeInsiders => "vscode-insiders",
+            Self::Cursor => "cursor",
+            Self::Windsurf => "windsurf",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::TraeCn => "Trae CN",
+            Self::Vscode => "VS Code",
+            Self::VscodeInsiders => "VS Code Insiders",
+            Self::Cursor => "Cursor",
+            Self::Windsurf => "Windsurf",
+        }
+    }
+}
+
+/// Supported AI IDE extensions managed by Tako Switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IdePluginId {
+    ClaudeCode,
+    Codex,
+    Antigravity,
+}
+
+impl IdePluginId {
+    pub fn all() -> &'static [Self] {
+        &[Self::ClaudeCode, Self::Codex, Self::Antigravity]
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude-code",
+            Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
+    pub fn extension_id(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "anthropic.claude-code",
+            Self::Codex => "openai.chatgpt",
+            Self::Antigravity => "Google.google-antigravity",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "Claude Code",
+            Self::Codex => "Codex",
+            Self::Antigravity => "Antigravity",
+        }
+    }
+}
+
+pub fn default_desktop_app_order() -> Vec<AppId> {
+    vec![
+        AppId::Claude,
+        AppId::Codex,
+        AppId::Antigravity,
+        AppId::WorkBuddy,
+        AppId::DshTako,
+    ]
+}
+
+fn default_home_entry_order() -> Vec<HomeEntryGroup> {
+    HomeEntryGroup::default_order()
+}
+
+/// Software manifest release channel (`stable` default, or `canary` for post-smoke pre-release testing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseChannel {
+    #[default]
+    Stable,
+    Canary,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SwitchState {
@@ -547,6 +758,8 @@ pub struct SwitchState {
     pub agy_api_key: Option<String>,
     pub manifest_url: String,
     pub fallback_manifest_url: String,
+    #[serde(default)]
+    pub release_channel: ReleaseChannel,
     pub auto_check_updates: bool,
     #[serde(default)]
     pub codex_preserve_official_auth: bool,
@@ -596,6 +809,39 @@ pub struct SwitchState {
     /// Defaults to `AgentOnly` (`desktopHome: "off"`) so users land straight in Agent/Code mode.
     #[serde(default)]
     pub claude_workspace_mode: ClaudeWorkspaceMode,
+    /// Hide the homepage "Usage & Invite" banner card when set to true.
+    #[serde(default)]
+    pub hide_growth_card: bool,
+    /// Active homepage multi-entry view mode (`desktop` | `cli` | `ide`).
+    #[serde(default)]
+    pub home_entry_view: HomeEntryView,
+    /// Order of homepage entry groups (kept for backward compatibility).
+    #[serde(default = "default_home_entry_order")]
+    pub home_entry_order: Vec<HomeEntryGroup>,
+    /// Custom display order for desktop clients (empty = default canonical order).
+    #[serde(default)]
+    pub desktop_app_order: Vec<AppId>,
+    /// Custom display order for IDE plugins (empty = default canonical order).
+    #[serde(default)]
+    pub ide_plugin_order: Vec<IdePluginId>,
+    /// Last actively selected IDE editor (`trae-cn` | `vscode` | `cursor` | `windsurf` | `vscode-insiders`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_ide_editor: Option<IdeEditorId>,
+    /// Workbench UI mode (`simple` | `developer`).
+    #[serde(default)]
+    pub ui_mode: UiMode,
+    /// Whether the user has completed the initial Simple vs Developer mode chooser.
+    #[serde(default)]
+    pub ui_mode_selected: bool,
+    /// Preferred local terminal identifier for one-click CLI launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_terminal: Option<String>,
+    /// Default working directory used when launching CLI tools in a terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_work_dir: Option<String>,
+    /// Per-CLI persisted preferences keyed by CliToolId kebab-case string.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cli_tool_prefs: BTreeMap<String, CliToolPref>,
 }
 
 impl SwitchState {
@@ -605,6 +851,7 @@ impl SwitchState {
             agy_api_key: None,
             manifest_url: DEFAULT_MANIFEST_URL.to_string(),
             fallback_manifest_url: DEFAULT_FALLBACK_MANIFEST_URL.to_string(),
+            release_channel: ReleaseChannel::Stable,
             auto_check_updates: true,
             codex_preserve_official_auth: false,
             gateway_display_name: DEFAULT_GATEWAY_DISPLAY_NAME.to_string(),
@@ -623,11 +870,84 @@ impl SwitchState {
             hidden_apps: Vec::new(),
             workbuddy_default_model: None,
             claude_workspace_mode: ClaudeWorkspaceMode::AgentOnly,
+            hide_growth_card: false,
+            home_entry_view: HomeEntryView::Desktop,
+            home_entry_order: HomeEntryGroup::default_order(),
+            desktop_app_order: Vec::new(),
+            ide_plugin_order: Vec::new(),
+            selected_ide_editor: None,
+            ui_mode: UiMode::Developer,
+            ui_mode_selected: false,
+            preferred_terminal: None,
+            cli_work_dir: None,
+            cli_tool_prefs: BTreeMap::new(),
+        }
+    }
+
+    pub fn normalize_layout_preferences(&mut self) {
+        let mut entry_order = Vec::with_capacity(HomeEntryGroup::default_order().len());
+        for &g in &self.home_entry_order {
+            if !entry_order.contains(&g) {
+                entry_order.push(g);
+            }
+        }
+        for g in HomeEntryGroup::default_order() {
+            if !entry_order.contains(&g) {
+                entry_order.push(g);
+            }
+        }
+        self.home_entry_order = entry_order;
+
+        if !self.desktop_app_order.is_empty() {
+            let mut deduped = Vec::with_capacity(default_desktop_app_order().len());
+            for &id in &self.desktop_app_order {
+                if !deduped.contains(&id) {
+                    deduped.push(id);
+                }
+            }
+            for id in default_desktop_app_order() {
+                if !deduped.contains(&id) {
+                    deduped.push(id);
+                }
+            }
+            self.desktop_app_order = deduped;
+        }
+
+        if !self.ide_plugin_order.is_empty() {
+            let mut deduped = Vec::with_capacity(IdePluginId::all().len());
+            for &id in &self.ide_plugin_order {
+                if !deduped.contains(&id) {
+                    deduped.push(id);
+                }
+            }
+            for &id in IdePluginId::all() {
+                if !deduped.contains(&id) {
+                    deduped.push(id);
+                }
+            }
+            self.ide_plugin_order = deduped;
         }
     }
 
     pub fn is_app_hidden(&self, app_id: AppId) -> bool {
         self.hidden_apps.contains(&app_id)
+    }
+
+    /// Returns the effective model filter for a desktop client without mutating
+    /// persisted Developer Mode `model_filters`. In Simple Mode, each client receives
+    /// its curated default models; switching back to Developer Mode restores the
+    /// user's saved `model_filters` automatically.
+    pub fn effective_model_filter_for(&self, app_id: AppId) -> ClientModelFilter {
+        if self.ui_mode == UiMode::Simple {
+            let ids = ClientModelFilter::simple_mode_ids_for(app_id);
+            if !ids.is_empty() {
+                return ClientModelFilter {
+                    mode: ModelFilterMode::Custom,
+                    enabled_ids: ids.iter().map(|s| (*s).to_string()).collect(),
+                };
+            }
+        }
+        self.model_filters.for_app(app_id).clone()
     }
 
     pub fn normalize_hidden_apps(&mut self) {
@@ -1360,6 +1680,7 @@ pub fn read_switch_state(paths: &AppPaths) -> SwitchState {
     }
     state.mcp.normalize();
     state.normalize_hidden_apps();
+    state.normalize_layout_preferences();
     state
 }
 
@@ -1367,6 +1688,7 @@ pub fn save_switch_state(paths: &AppPaths, state: &SwitchState) -> Result<(), St
     let mut normalized = state.clone();
     normalized.mcp.normalize();
     normalized.normalize_hidden_apps();
+    normalized.normalize_layout_preferences();
     let bytes = serde_json::to_vec_pretty(&normalized)
         .map_err(|e| format!("序列化 switch state 失败: {e}"))?;
     write_atomic(&paths.state_path(), &bytes, true)
@@ -1869,5 +2191,120 @@ mod tests {
         save_switch_state(&paths, &all_hidden).unwrap();
         let recovered = read_switch_state(&paths);
         assert!(recovered.hidden_apps.is_empty());
+    }
+
+    #[test]
+    fn layout_preferences_normalize_dedupe_and_roundtrip() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+
+        let mut state = read_switch_state(&paths);
+        assert_eq!(state.home_entry_view, HomeEntryView::Desktop);
+        // Legacy "all" deserializes transparently to Desktop.
+        let legacy: HomeEntryView = serde_json::from_str("\"all\"").unwrap();
+        assert_eq!(legacy, HomeEntryView::Desktop);
+        assert_eq!(
+            state.home_entry_order,
+            vec![
+                HomeEntryGroup::Desktop,
+                HomeEntryGroup::Cli,
+                HomeEntryGroup::Ide
+            ]
+        );
+        assert!(state.desktop_app_order.is_empty());
+        assert!(state.ide_plugin_order.is_empty());
+        assert_eq!(state.selected_ide_editor, None);
+        assert_eq!(state.ui_mode, UiMode::Developer);
+        assert!(!state.ui_mode_selected);
+
+        state.home_entry_view = HomeEntryView::Cli;
+        state.home_entry_order = vec![HomeEntryGroup::Ide, HomeEntryGroup::Ide];
+        state.desktop_app_order = vec![AppId::Antigravity, AppId::Codex, AppId::Codex];
+        state.ide_plugin_order = vec![IdePluginId::Antigravity, IdePluginId::ClaudeCode];
+        state.selected_ide_editor = Some(IdeEditorId::TraeCn);
+        state.ui_mode = UiMode::Simple;
+        state.ui_mode_selected = true;
+        save_switch_state(&paths, &state).unwrap();
+
+        let reloaded = read_switch_state(&paths);
+        assert_eq!(reloaded.home_entry_view, HomeEntryView::Cli);
+        assert_eq!(
+            reloaded.home_entry_order,
+            vec![
+                HomeEntryGroup::Ide,
+                HomeEntryGroup::Desktop,
+                HomeEntryGroup::Cli
+            ]
+        );
+        assert_eq!(
+            reloaded.desktop_app_order,
+            vec![
+                AppId::Antigravity,
+                AppId::Codex,
+                AppId::Claude,
+                AppId::WorkBuddy,
+                AppId::DshTako,
+            ]
+        );
+        assert_eq!(
+            reloaded.ide_plugin_order,
+            vec![
+                IdePluginId::Antigravity,
+                IdePluginId::ClaudeCode,
+                IdePluginId::Codex,
+            ]
+        );
+        assert_eq!(reloaded.selected_ide_editor, Some(IdeEditorId::TraeCn));
+        assert_eq!(reloaded.ui_mode, UiMode::Simple);
+        assert!(reloaded.ui_mode_selected);
+    }
+
+    #[test]
+    fn simple_mode_effective_model_filter_overrides_non_destructively() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let mut state = SwitchState::default_for(&paths);
+        state.model_filters.claude = ClientModelFilter {
+            mode: ModelFilterMode::Custom,
+            enabled_ids: vec!["claude-opus-5-5".to_string(), "deepseek-v4.1-flash".to_string()],
+        };
+        state.model_filters.antigravity = ClientModelFilter {
+            mode: ModelFilterMode::All,
+            enabled_ids: vec![],
+        };
+
+        // In Simple Mode, each client receives curated defaults without mutating saved Developer filters
+        state.ui_mode = UiMode::Simple;
+        let agy_simple = state.effective_model_filter_for(AppId::Antigravity);
+        assert_eq!(agy_simple.mode, ModelFilterMode::Custom);
+        assert!(agy_simple.enabled_ids.iter().any(|id| id == "gemini-4-neon"));
+        assert!(agy_simple.enabled_ids.iter().any(|id| id == "gemini-4-hydrogen"));
+        assert!(agy_simple.enabled_ids.iter().any(|id| id == "claude-sonnet-5-5"));
+        assert!(agy_simple.enabled_ids.iter().any(|id| id == "claude-opus-5-5"));
+        assert!(!agy_simple.enabled_ids.iter().any(|id| id == "gemini-3.8-flash"));
+        assert!(!DEFAULT_ANTIGRAVITY_RECOMMENDED_MODELS.contains(&"gemini-3.8-flash"));
+
+        let claude_simple = state.effective_model_filter_for(AppId::Claude);
+        assert!(claude_simple.enabled_ids.iter().all(|id| id.starts_with("claude-")));
+
+        let codex_simple = state.effective_model_filter_for(AppId::Codex);
+        assert!(codex_simple.enabled_ids.iter().all(|id| id.starts_with("gpt-")));
+
+        let wb_simple = state.effective_model_filter_for(AppId::WorkBuddy);
+        assert!(wb_simple.enabled_ids.iter().any(|id| id.starts_with("gemini-4-")));
+        assert!(!wb_simple.enabled_ids.iter().any(|id| id == "gemini-3.8-flash"));
+        assert!(wb_simple.enabled_ids.iter().any(|id| id.starts_with("claude-")));
+        assert!(wb_simple.enabled_ids.iter().any(|id| id.starts_with("gpt-")));
+
+        // Switching back to Developer Mode restores original saved filters untouched
+        state.ui_mode = UiMode::Developer;
+        assert_eq!(
+            state.effective_model_filter_for(AppId::Claude).enabled_ids,
+            vec!["claude-opus-5-5".to_string(), "deepseek-v4.1-flash".to_string()]
+        );
+        assert_eq!(
+            state.effective_model_filter_for(AppId::Antigravity).mode,
+            ModelFilterMode::All
+        );
     }
 }

@@ -673,6 +673,109 @@ class TestWinLabCore(unittest.TestCase):
         self.assertEqual(recs[0]["ticket_id"], "abc12345")
         self.assertEqual(len(sent_calls), 0)
 
+    def test_windows_real_patch_helper_and_missing_i18n_artifact_export(self) -> None:
+        # Non-patchable app short-circuits cleanly
+        res_np = gates.run_windows_real_ui_patch_sandbox(
+            "",
+            app_id="codex",
+            target_app_dir=self.tmp,
+            sandbox_home=self.tmp / "home",
+        )
+        self.assertTrue(res_np["ok"])
+        self.assertEqual(res_np["engine"], "not_applicable")
+
+        # Fake patcher script returning structured JSON on stdout
+        fake_patcher = self.tmp / "fake-patcher.sh"
+        fake_patcher.write_text(
+            '#!/bin/sh\necho \'{"ok": true, "status": "patched", "patchVersion": "claude-zh-v2"}\'\n',
+            encoding="utf-8",
+        )
+        fake_patcher.chmod(0o755)
+        res_ok = gates.run_windows_real_ui_patch_sandbox(
+            str(fake_patcher),
+            app_id="claude",
+            target_app_dir=self.tmp,
+            sandbox_home=self.tmp / "sandbox-home",
+        )
+        self.assertTrue(res_ok["executed"])
+        self.assertTrue(res_ok["ok"])
+        self.assertEqual(res_ok["patchVersion"], "claude-zh-v2")
+
+        # Verify Claude gate exports missing_i18n.json and records realPatch when patcher_bin is configured
+        asar_bytes = build_fake_asar(
+            {
+                ".vite/build/index.js": (
+                    b'const locales = ["en-US","ja-JP","id-ID"]; const re = /[a-z]{2}-[A-Z]{2}/; '
+                    b'const cfg = {inferenceGatewayBaseUrl:1,managedMcpServers:1,inferenceModels:1,'
+                    b'disableAutoUpdates:1,disableNonessentialTelemetry:1};'
+                ),
+                "resources/i18n/en-US.json": json.dumps(
+                    {
+                        "k1": "Settings",
+                        "k2": "Brand New Untranslated Label 2026",
+                    }
+                ).encode("utf-8"),
+                "resources/i18n/zh-Hans.json": json.dumps({"k1": "设置"}).encode("utf-8"),
+            }
+        )
+        ion_bytes = build_fake_asar({"index.js": b'const whitelist = ["en-US", "ja-JP"];'})
+        unpacked = self.tmp / "claude-unpacked"
+        (unpacked / "resources").mkdir(parents=True)
+        (unpacked / "resources" / "app.asar").write_bytes(asar_bytes)
+        (unpacked / "resources" / "ion-dist.asar").write_bytes(ion_bytes)
+        (unpacked / "Claude.exe").write_bytes(b"MZ" + b"\x00" * 64)
+
+        art_dir = self.tmp / "run-arts"
+        cfg = LabConfig(**{**self.cfg.__dict__, "patcher_bin": str(fake_patcher)})
+        res = gates.verify_windows_artifact(
+            cfg,
+            app_id="claude",
+            artifact_path=unpacked,
+            version_hint="18.19841.1",
+            apply_real_patch=True,
+            check_remote_mirrors=False,
+            artifacts_out_dir=art_dir,
+        )
+        self.assertEqual(res["gates"]["localization"]["status"], "warn")  # 50% < 60%
+        self.assertEqual(res["i18nDiff"]["missingCount"], 1)
+        self.assertTrue((art_dir / "missing_i18n.json").is_file())
+        diff_doc = json.loads((art_dir / "missing_i18n.json").read_text(encoding="utf-8"))
+        self.assertEqual(diff_doc["missingItems"][0]["key"], "k2")
+        self.assertTrue(res["realPatch"]["ok"])
+        self.assertIn("missing_i18n.json", res["artifactFiles"])
+
+        # Verify /api/runs/<id>/artifacts/<name> serves the file cleanly
+        run = self.store.create_run(kind="gate", app_id="claude", target_version="18.19841.1")
+        run_art = cfg.run_artifacts_dir(run["id"])
+        (run_art / "missing_i18n.json").write_text('{"ok": true}\n', encoding="utf-8")
+        reporter = HqReporter(cfg, self.store)
+        runner = LabRunner(cfg, self.store, reporter)
+        srv = WinLabServer(cfg, self.store, reporter, runner)
+        httpd = srv.create_http_server()
+        port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/api/runs/{run['id']}/artifacts/missing_i18n.json", timeout=5
+            ) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(json.loads(resp.read().decode("utf-8"))["ok"], True)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_claude_18x_long_manifest_extraction(self) -> None:
+        padding = "x" * 2200
+        js = (
+            "function Qr(){return JSON.parse('{\"version\":\"2.1.334\",\"manifest\":{\"padding\":\""
+            + padding
+            + "\"},\"baseUrl\":\"https://downloads.claude.ai/claude-code-releases\"}')}"
+            "function eve(){return JSON.parse('{\"version\":\"edb2ad3a\"}')}"
+        ).encode("utf-8")
+        parsed = gates.extract_claude_code_manifest_from_bytes(js)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["version"], "2.1.334")
+
 
 if __name__ == "__main__":
     unittest.main()

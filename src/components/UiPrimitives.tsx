@@ -2,14 +2,65 @@ import { HelpCircle } from "lucide-react";
 import type {
   AppId,
   AppSnapshot,
+  CliToolId,
   ClientModelFilter,
+  IdeEditorId,
+  IdePluginId,
   ThemePref,
   UiDensity,
 } from "../lib/api";
 
-export type NavRoute = "overview" | "general" | "mcp" | "webpage" | "extensions" | AppId;
+export type CliDetailRoute = `cli:${CliToolId}`;
+
+export type NavRoute =
+  | "overview"
+  | "general"
+  | "mcp"
+  | "webpage"
+  | "extensions"
+  | "growth"
+  | "ide-plugins"
+  | "model-square"
+  | CliDetailRoute
+  | AppId;
 export type ExtensionTab = "mcp" | "skills" | "plugins" | "prompts";
 export type { ThemePref, UiDensity };
+
+export const CLI_TOOL_ORDER: CliToolId[] = [
+  "claude-cli",
+  "codex-cli",
+  "agy-cli",
+  "traex",
+  "pi-cli",
+  "grok-cli",
+];
+
+export const CLI_TOOL_DISPLAY_NAMES: Record<CliToolId, string> = {
+  "claude-cli": "Claude Code CLI",
+  "codex-cli": "Codex CLI",
+  "agy-cli": "Antigravity CLI",
+  traex: "TraeX CLI",
+  "pi-cli": "Pi CLI",
+  "grok-cli": "Grok Build CLI",
+};
+
+export const CLI_TOOL_SHORT_NAMES: Record<CliToolId, string> = {
+  "claude-cli": "Claude CLI",
+  "codex-cli": "Codex CLI",
+  "agy-cli": "Agy CLI",
+  traex: "TraeX",
+  "pi-cli": "Pi CLI",
+  "grok-cli": "Grok CLI",
+};
+
+export function isCliDetailRoute(route: NavRoute): route is CliDetailRoute {
+  return typeof route === "string" && route.startsWith("cli:");
+}
+
+export function extractCliToolId(route: NavRoute): CliToolId | null {
+  if (!isCliDetailRoute(route)) return null;
+  return route.slice(4) as CliToolId;
+}
 
 export const CLIENT_ORDER: AppId[] = [
   "claude",
@@ -18,6 +69,42 @@ export const CLIENT_ORDER: AppId[] = [
   "workbuddy",
   "dsh-tako",
 ];
+
+export const IDE_PLUGIN_ORDER: IdePluginId[] = [
+  "claude-code",
+  "codex",
+  "antigravity",
+];
+
+export const IDE_EDITOR_ORDER: IdeEditorId[] = [
+  "trae-cn",
+  "vscode",
+  "cursor",
+  "windsurf",
+  "vscode-insiders",
+];
+
+export const IDE_EDITOR_DISPLAY_NAMES: Record<IdeEditorId, string> = {
+  "trae-cn": "Trae CN",
+  vscode: "VS Code",
+  "vscode-insiders": "VS Code Insiders",
+  cursor: "Cursor",
+  windsurf: "Windsurf",
+};
+
+export const IDE_EDITOR_SHORT_NAMES: Record<IdeEditorId, string> = {
+  "trae-cn": "Trae CN",
+  vscode: "VS Code",
+  "vscode-insiders": "Insiders",
+  cursor: "Cursor",
+  windsurf: "Windsurf",
+};
+
+export const IDE_PLUGIN_DISPLAY_NAMES: Record<IdePluginId, string> = {
+  "claude-code": "Claude Code",
+  codex: "Codex",
+  antigravity: "Antigravity",
+};
 
 export const APP_DISPLAY_NAMES: Record<AppId, string> = {
   claude: "Claude Desktop",

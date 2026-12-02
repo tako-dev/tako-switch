@@ -24,6 +24,22 @@ def _env_int(name: str, default: int, minimum: int = 0) -> int:
         return default
 
 
+def _discover_patcher_bin(repo_root: Path, data_dir: Path) -> str:
+    env_bin = (os.environ.get("WIN_LAB_PATCHER_BIN") or os.environ.get("TAKO_PATCHER_BIN") or "").strip()
+    if env_bin and Path(env_bin).is_file():
+        return str(Path(env_bin).resolve())
+    candidates = [
+        data_dir.parent / "bin" / "tako-switch.exe",
+        Path(r"C:\fleet\tako-win-lab\bin\tako-switch.exe"),
+        repo_root / "src-tauri" / "target" / "release" / "tako-switch.exe",
+        repo_root / "src-tauri" / "target" / "debug" / "tako-switch.exe",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand.resolve())
+    return ""
+
+
 @dataclass(frozen=True)
 class LabConfig:
     host: str
@@ -32,9 +48,12 @@ class LabConfig:
     data_dir: Path
     cache_dir: Path
     work_dir: Path
+    artifacts_dir: Path
     db_path: Path
+    patcher_bin: str
     hq_url: str
     telemetry_url: str
+    tako_gateway_url: str
     manifest_cdn_url: str
     auto_report_hq: bool
     auto_report_telemetry: bool
@@ -47,7 +66,13 @@ class LabConfig:
     ops_console_url: str
 
     @classmethod
-    def from_env(cls, *, repo_root_override: Path | None = None, data_dir_override: Path | None = None) -> "LabConfig":
+    def from_env(
+        cls,
+        *,
+        repo_root_override: Path | None = None,
+        data_dir_override: Path | None = None,
+        patcher_bin_override: str | None = None,
+    ) -> "LabConfig":
         default_repo = Path(__file__).resolve().parents[3]
         repo_root = (
             repo_root_override
@@ -61,7 +86,13 @@ class LabConfig:
         ).resolve()
         cache_dir = Path(os.environ.get("WIN_LAB_CACHE_DIR") or (data_dir / "cache")).resolve()
         work_dir = Path(os.environ.get("WIN_LAB_WORK_DIR") or (data_dir / "work")).resolve()
+        artifacts_dir = Path(os.environ.get("WIN_LAB_ARTIFACTS_DIR") or (data_dir / "artifacts")).resolve()
         db_path = Path(os.environ.get("WIN_LAB_DB_PATH") or (data_dir / "win-lab.db")).resolve()
+        patcher_bin = (
+            patcher_bin_override
+            if patcher_bin_override is not None
+            else _discover_patcher_bin(repo_root, data_dir)
+        )
 
         return cls(
             host=os.environ.get("WIN_LAB_HOST", "0.0.0.0").strip() or "0.0.0.0",
@@ -70,9 +101,12 @@ class LabConfig:
             data_dir=data_dir,
             cache_dir=cache_dir,
             work_dir=work_dir,
+            artifacts_dir=artifacts_dir,
             db_path=db_path,
+            patcher_bin=patcher_bin,
             hq_url=os.environ.get("WIN_LAB_HQ_URL", "http://172.17.66.26:8789").rstrip("/"),
             telemetry_url=os.environ.get("WIN_LAB_TELEMETRY_URL", "http://172.17.66.15:18080").rstrip("/"),
+            tako_gateway_url=os.environ.get("WIN_LAB_GATEWAY_URL", "https://tako.shiroha.tech").rstrip("/"),
             manifest_cdn_url=os.environ.get(
                 "WIN_LAB_MANIFEST_CDN_URL", "https://dl.lven.asia/tako-switch/manifest.json"
             ).strip(),
@@ -101,8 +135,14 @@ class LabConfig:
     def baselines_dir(self) -> Path:
         return self.repo_root / "manifest" / "baselines"
 
+    def run_artifacts_dir(self, run_id: str) -> Path:
+        d = self.artifacts_dir / run_id
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
     def ensure_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.artifacts_dir.mkdir(parents=True, exist_ok=True)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)

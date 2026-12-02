@@ -1,0 +1,1681 @@
+import assert from "node:assert/strict";
+import { mkdir } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { createServer } from "vite";
+
+const root = fileURLToPath(new URL("../", import.meta.url));
+const outputDir = "/tmp/tako-growth-verify/dual-modes-ui";
+await mkdir(outputDir, { recursive: true });
+
+async function loadChromium() {
+  const customModule = process.env.PLAYWRIGHT_MODULE;
+  const mod = customModule
+    ? await import(pathToFileURL(path.resolve(customModule)).href)
+    : await import("playwright");
+  return mod.chromium;
+}
+
+async function launchBrowser(chromium) {
+  const candidates = [
+    { headless: true },
+    { headless: true, channel: "chrome" },
+    {
+      headless: true,
+      executablePath:
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    },
+  ];
+  let lastErr;
+  for (const opts of candidates) {
+    try {
+      return await chromium.launch(opts);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr;
+}
+
+function installDualModesMock(config) {
+  const calls = [];
+  window.__TAKO_TEST__ = { calls };
+  const clone = (v) => JSON.parse(JSON.stringify(v));
+
+  const baseOrigin = "https://tako.example.com";
+  const loggedIn = config.loggedIn !== false;
+
+  const account = {
+    loggedIn,
+    baseUrl: baseOrigin,
+    maskedKey: loggedIn ? "cr_tako…9f2a" : null,
+    userName: loggedIn ? "Shiroha" : null,
+    keyName: loggedIn ? "takoswitch@mac-m4" : null,
+    activeKeyId: loggedIn ? "key-1" : null,
+    activeKeyAlias: loggedIn ? "主力" : null,
+    displayLabel: loggedIn ? "Shiroha - 主力" : null,
+    savedKeys: loggedIn
+      ? [
+          {
+            id: "key-1",
+            maskedKey: "cr_tako…9f2a",
+            userName: "Shiroha",
+            keyName: "takoswitch@mac-m4",
+            alias: "主力",
+            displayLabel: "Shiroha - 主力",
+            active: true,
+          },
+        ]
+      : [],
+    planName: loggedIn ? "Pro" : null,
+    walletRemain: loggedIn ? 24500000 : null,
+    walletUsed: loggedIn ? 48200000 : null,
+    walletRemainUsd: loggedIn ? 48.2 : null,
+    walletUsedUsd: loggedIn ? 96.4 : null,
+    quota: loggedIn
+      ? {
+          windowCostLimit: 20,
+          windowUsed: 3.4,
+          windowMinutes: 300,
+          dailyCostLimit: 0,
+          dailyUsed: 0,
+          weeklyCostLimit: 100,
+          weeklyUsed: 24.5,
+        }
+      : null,
+    growthSupported: true,
+    error: null,
+  };
+
+  const state = {
+    baseUrl: baseOrigin,
+    manifestUrl: `${baseOrigin}/manifest.json`,
+    fallbackManifestUrl: `${baseOrigin}/manifest.json`,
+    autoCheckUpdates: false,
+    preferChineseUi: true,
+    showTrayBalance: true,
+    bypassSystemProxy: true,
+    telemetryEnabled: true,
+    autoLaunchAtLogin: true,
+    themePref: config.theme ?? "light",
+    uiDensity: config.density ?? "compact",
+    hideGrowthCard: Boolean(config.hideGrowthCard),
+    homeEntryView: config.homeEntryView ?? "desktop",
+    homeEntryOrder: config.homeEntryOrder ?? ["desktop", "cli", "ide"],
+    desktopAppOrder: [],
+    idePluginOrder: [],
+    selectedIdeEditor: config.selectedIdeEditor ?? "trae-cn",
+    uiMode: config.uiMode ?? "developer",
+    uiModeSelected:
+      config.uiModeSelected !== undefined ? config.uiModeSelected : true,
+    preferredTerminal: config.preferredTerminal ?? "iterm2",
+    cliWorkDir: config.cliWorkDir ?? "~/workspace",
+    explicitOfficialApps: [],
+    mcp: {
+      image: true,
+      video: true,
+      audio: true,
+      search: true,
+      consult: true,
+      webPage: false,
+      outputDir: "/tmp/tako-media",
+      consultModel: "gemini-4-neon",
+    },
+  };
+
+  const apps = [
+    {
+      id: "antigravity",
+      name: "Antigravity",
+      mode: config.initialAgyMode ?? "tako",
+      mcpEnabled: true,
+      hasBackup: true,
+      running: config.agyRunning ?? false,
+      chineseConfigured: true,
+      install: {
+        installed: true,
+        version: "1.9.2",
+        installPath: "/Applications/Antigravity.app",
+        installKind: "app",
+      },
+      diagnostic: { ok: true, issues: [], notes: [] },
+      uiPatch: {
+        status: "patched",
+        patchVersion: "2.1.0",
+        updateAvailable: false,
+        hasValidBackup: true,
+        targetAsarPath: null,
+        note: null,
+      },
+    },
+    {
+      id: "claude",
+      name: "Claude Desktop",
+      mode: config.initialClaudeMode ?? "tako",
+      mcpEnabled: true,
+      hasBackup: true,
+      running: false,
+      chineseConfigured: true,
+      install: {
+        installed: true,
+        version: "0.9.4",
+        installPath: "/Applications/Claude.app",
+        installKind: "app",
+      },
+      diagnostic: { ok: true, issues: [], notes: [] },
+      uiPatch: {
+        status: "patched",
+        patchVersion: "2.1.0",
+        updateAvailable: false,
+        hasValidBackup: true,
+        targetAsarPath: null,
+        note: null,
+      },
+    },
+    {
+      id: "codex",
+      name: "Codex Desktop",
+      mode: config.initialCodexMode ?? "fusion",
+      mcpEnabled: true,
+      hasBackup: true,
+      running: false,
+      chineseConfigured: true,
+      install: {
+        installed: true,
+        version: "0.42.0",
+        installPath: "/Applications/Codex.app",
+        installKind: "app",
+      },
+      diagnostic: { ok: true, issues: [], notes: [] },
+      uiPatch: {
+        status: "unsupported",
+        patchVersion: null,
+        updateAvailable: false,
+        hasValidBackup: false,
+        targetAsarPath: null,
+        note: null,
+      },
+    },
+    {
+      id: "workbuddy",
+      name: "WorkBuddy",
+      mode: config.initialWorkBuddyMode ?? "official",
+      mcpEnabled: true,
+      hasBackup: false,
+      running: false,
+      chineseConfigured: true,
+      install: {
+        installed: config.workbuddyInstalled !== false,
+        version: config.workbuddyInstalled !== false ? "2.4.1" : null,
+        installPath:
+          config.workbuddyInstalled !== false
+            ? "/Applications/WorkBuddy.app"
+            : null,
+        installKind: config.workbuddyInstalled !== false ? "app" : null,
+      },
+      diagnostic: { ok: true, issues: [], notes: [] },
+      uiPatch: {
+        status: "unsupported",
+        patchVersion: null,
+        updateAvailable: false,
+        hasValidBackup: false,
+        targetAsarPath: null,
+        note: null,
+      },
+    },
+    {
+      id: "dsh-tako",
+      name: "科研版",
+      mode: "tako",
+      mcpEnabled: true,
+      hasBackup: false,
+      running: false,
+      chineseConfigured: true,
+      install: {
+        installed: Boolean(config.dshTakoInstalled),
+        version: config.dshTakoInstalled ? "1.2.0" : null,
+        installPath: config.dshTakoInstalled ? "/Applications/DSH Tako.app" : null,
+        installKind: config.dshTakoInstalled ? "app" : null,
+      },
+      diagnostic: { ok: true, issues: [], notes: [] },
+      uiPatch: {
+        status: "unsupported",
+        patchVersion: null,
+        updateAvailable: false,
+        hasValidBackup: false,
+        targetAsarPath: null,
+        note: null,
+      },
+    },
+  ];
+
+  const ideSnapshot = {
+    editors: [
+      {
+        id: "trae-cn",
+        name: "Trae CN",
+        installed: true,
+        running: false,
+        cliAvailable: true,
+        cliPath: "/usr/local/bin/trae-cn",
+        settingsPath: "~/Library/Application Support/Trae CN/User/settings.json",
+        downloadUrl: "https://www.trae.cn/",
+        plugins: [
+          {
+            id: "claude-code",
+            name: "Claude Code 插件",
+            installed: true,
+            version: "1.2.4",
+            mode: "tako",
+            supportedModes: ["tako", "official"],
+            configPath: "~/Library/Application Support/Trae CN/User/settings.json",
+            configSummary: "settings.json · claudeCode.environmentVariables",
+            sharedWithDesktop: false,
+            hasBackup: true,
+            diagnostic: { ok: true, issues: [], notes: [] },
+          },
+          {
+            id: "codex",
+            name: "Codex 插件",
+            installed: true,
+            version: "0.42.0",
+            mode: "fusion",
+            supportedModes: ["fusion", "tako", "official"],
+            configPath: "~/.codex/config.toml",
+            configSummary: "融合 Profile · 与 Codex 桌面端共享",
+            sharedWithDesktop: true,
+            hasBackup: true,
+            diagnostic: { ok: true, issues: [], notes: [] },
+          },
+          {
+            id: "antigravity",
+            name: "Antigravity 插件",
+            installed: false,
+            version: null,
+            mode: "tako",
+            supportedModes: ["tako", "official"],
+            configPath: "~/.antigravity/config.json",
+            configSummary: "统一本地网关 · 127.0.0.1:18419",
+            sharedWithDesktop: true,
+            hasBackup: false,
+            diagnostic: { ok: true, issues: [], notes: [] },
+          },
+        ],
+      },
+      {
+        id: "vscode",
+        name: "VS Code",
+        installed: true,
+        running: true,
+        cliAvailable: true,
+        cliPath: "/usr/local/bin/code",
+        settingsPath: "~/Library/Application Support/Code/User/settings.json",
+        downloadUrl: "https://code.visualstudio.com/",
+        plugins: [
+          {
+            id: "claude-code",
+            name: "Claude Code 插件",
+            installed: true,
+            version: "1.2.4",
+            mode: "tako",
+            supportedModes: ["tako", "official"],
+            configPath: "~/Library/Application Support/Code/User/settings.json",
+            configSummary: "settings.json · claudeCode.environmentVariables",
+            sharedWithDesktop: false,
+            hasBackup: true,
+            diagnostic: { ok: true, issues: [], notes: [] },
+          },
+          {
+            id: "codex",
+            name: "Codex 插件",
+            installed: true,
+            version: "0.42.0",
+            mode: "fusion",
+            supportedModes: ["fusion", "tako", "official"],
+            configPath: "~/.codex/config.toml",
+            configSummary: "融合 Profile · 与 Codex 桌面端共享",
+            sharedWithDesktop: true,
+            hasBackup: true,
+            diagnostic: { ok: true, issues: [], notes: [] },
+          },
+          {
+            id: "antigravity",
+            name: "Antigravity 插件",
+            installed: true,
+            version: "1.9.2",
+            mode: "tako",
+            supportedModes: ["tako", "official"],
+            configPath: "~/.antigravity/config.json",
+            configSummary: "统一本地网关 · 127.0.0.1:18419",
+            sharedWithDesktop: true,
+            hasBackup: true,
+            diagnostic: { ok: true, issues: [], notes: [] },
+          },
+        ],
+      },
+      {
+        id: "cursor",
+        name: "Cursor",
+        installed: true,
+        running: false,
+        cliAvailable: true,
+        cliPath: "/usr/local/bin/cursor",
+        settingsPath: "~/Library/Application Support/Cursor/User/settings.json",
+        downloadUrl: "https://cursor.com/",
+        plugins: [
+          {
+            id: "claude-code",
+            name: "Claude Code 插件",
+            installed: false,
+            version: null,
+            mode: "official",
+            supportedModes: ["tako", "official"],
+            configPath: "~/Library/Application Support/Cursor/User/settings.json",
+            configSummary: "未配置",
+            sharedWithDesktop: false,
+            hasBackup: false,
+            diagnostic: { ok: true, issues: [], notes: [] },
+          },
+        ],
+      },
+      {
+        id: "windsurf",
+        name: "Windsurf",
+        installed: false,
+        running: false,
+        cliAvailable: false,
+        cliPath: null,
+        settingsPath: "~/Library/Application Support/Windsurf/User/settings.json",
+        downloadUrl: "https://windsurf.com/",
+        plugins: [],
+      },
+      {
+        id: "vscode-insiders",
+        name: "VS Code Insiders",
+        installed: false,
+        running: false,
+        cliAvailable: false,
+        cliPath: null,
+        settingsPath: "~/Library/Application Support/Code - Insiders/User/settings.json",
+        downloadUrl: "https://code.visualstudio.com/insiders/",
+        plugins: [],
+      },
+    ],
+    localGatewayHealthy: true,
+    localGatewayUrl: "http://127.0.0.1:18419",
+  };
+
+  const cliSnapshot = {
+    takoCli: {
+      installed: true,
+      version: "0.3.69",
+      binaryPath: "/Users/demo/.tako/bin/tako",
+      keySynced: true,
+      installCommand: "curl -fsSL https://cdn.jsdelivr.net/npm/tako-cli/install.sh | bash",
+    },
+    tools: [
+      {
+        id: "claude-cli",
+        name: "Claude Code CLI",
+        subtitle: "Anthropic 官方终端编码 Agent，支持 1M 上下文与超级 MCP",
+        binary: "claude",
+        takoClientId: "claude-code",
+        managedByTakoCli: true,
+        canOneClickInstall: true,
+        installSource: "tako-cli",
+        installed: true,
+        binaryPath: "~/.tako/tools/claude-code",
+        version: "2.1.322",
+        mode: "tako",
+        supportedModes: ["tako", "official"],
+        configPath: "~/.tako/config.json",
+        model: "claude-sonnet-5-5",
+        effort: "high",
+        skipPermissions: false,
+        supportsEffort: false,
+        supportsSkipPermissions: true,
+        skipPermissionsLabel: "免确认执行（--dangerously-skip-permissions）",
+        launchCommand: "tako --claude --model claude-sonnet-5-5",
+        secondaryLaunchCommand: null,
+        secondaryLaunchLabel: null,
+        installCommand: "tako install claude-code latest",
+        configPreview: "$ tako --claude --model claude-sonnet-5-5",
+        hasBackup: true,
+        notes: ["通过 Tako CLI 快捷启动并按会话透传模型"],
+      },
+      {
+        id: "codex-cli",
+        name: "Codex CLI",
+        subtitle: "OpenAI 终端编码 Agent，支持搜索、沙盒审批与多模型切换",
+        binary: "codex",
+        takoClientId: "codex",
+        managedByTakoCli: true,
+        canOneClickInstall: true,
+        installSource: "tako-cli",
+        installed: true,
+        binaryPath: "~/.tako/tools/codex",
+        version: "0.170.0",
+        mode: "tako",
+        supportedModes: ["tako", "official"],
+        configPath: "~/.tako/config.json",
+        model: "gpt-6.2-sol",
+        effort: "high",
+        skipPermissions: false,
+        supportsEffort: false,
+        supportsSkipPermissions: true,
+        skipPermissionsLabel: "免沙盒审批（--dangerously-bypass-approvals-and-sandbox）",
+        launchCommand: "tako --codex --model gpt-6.2-sol",
+        secondaryLaunchCommand: null,
+        secondaryLaunchLabel: null,
+        installCommand: "tako install codex latest",
+        configPreview: "$ tako --codex --model gpt-6.2-sol",
+        hasBackup: false,
+        notes: ["通过 Tako CLI 独立安装于 ~/.tako/tools/codex"],
+      },
+      {
+        id: "agy-cli",
+        name: "Antigravity CLI",
+        subtitle: "Google Antigravity 命令行 Agent，主力推荐搭配 Gemini 4",
+        binary: "agy",
+        takoClientId: "agy",
+        managedByTakoCli: true,
+        canOneClickInstall: true,
+        installSource: "tako-cli",
+        installed: true,
+        binaryPath: "~/.local/bin/agy",
+        version: "0.3.12",
+        mode: "tako",
+        supportedModes: ["tako", "official"],
+        configPath: "~/.tako/config.json",
+        model: "gemini-4-neon",
+        effort: "high",
+        skipPermissions: false,
+        supportsEffort: false,
+        supportsSkipPermissions: true,
+        skipPermissionsLabel: "免确认执行（--dangerously-skip-permissions）",
+        launchCommand: "tako --agy --model gemini-4-neon",
+        secondaryLaunchCommand: null,
+        secondaryLaunchLabel: null,
+        installCommand: "tako update agy",
+        configPreview: "$ tako --agy --model gemini-4-neon",
+        hasBackup: false,
+        notes: ["通过 Tako 托管渠道一键更新"],
+      },
+      {
+        id: "traex",
+        name: "TraeX CLI",
+        subtitle: "字节 TRAE 命令行 Agent，支持独立融合 Profile 与全托管",
+        binary: "traex",
+        takoClientId: null,
+        managedByTakoCli: false,
+        canOneClickInstall: false,
+        installSource: "system",
+        installed: true,
+        binaryPath: "/usr/local/bin/traex",
+        version: "0.213.1",
+        mode: "fusion",
+        supportedModes: ["fusion", "tako", "official"],
+        configPath: "~/.trae/tako.traecli.toml",
+        model: "gemini-4-neon",
+        effort: "high",
+        skipPermissions: false,
+        supportsEffort: true,
+        supportsSkipPermissions: false,
+        skipPermissionsLabel: null,
+        launchCommand: "traex -p tako",
+        secondaryLaunchCommand: null,
+        secondaryLaunchLabel: null,
+        installCommand: "curl -fsSL https://lf-cdn.trae.com.cn/obj/trae-com-cn/traecli/install.sh | bash",
+        configPreview:
+          '# ~/.trae/tako.traecli.toml (独立 Profile)\nmodel = "gemini-4-neon"\nmodel_provider = "tako"\nmodel_reasoning_effort = "high"',
+        hasBackup: true,
+        notes: ["保留原有 ~/.trae/traecli.toml 官方配置"],
+      },
+      {
+        id: "pi-cli",
+        name: "Pi CLI",
+        subtitle: "轻量多模型终端编程助手，支持一键启动浏览器 Pi Web 界面",
+        binary: "pi",
+        takoClientId: "pi",
+        managedByTakoCli: true,
+        canOneClickInstall: true,
+        installSource: "none",
+        installed: false,
+        binaryPath: null,
+        version: null,
+        mode: "tako",
+        supportedModes: ["tako", "official"],
+        configPath: "~/.tako/config.json",
+        model: "claude-sonnet-5-5",
+        effort: "high",
+        skipPermissions: false,
+        supportsEffort: false,
+        supportsSkipPermissions: false,
+        skipPermissionsLabel: null,
+        launchCommand: "tako --pi --provider tako --model claude-sonnet-5-5",
+        secondaryLaunchCommand: "tako --pi-web",
+        secondaryLaunchLabel: "打开 Pi Web",
+        installCommand: "tako install pi latest",
+        configPreview: "$ tako install pi latest",
+        hasBackup: false,
+        notes: ["支持浏览器 Pi Web 界面"],
+      },
+      {
+        id: "grok-cli",
+        name: "Grok Build CLI",
+        subtitle: "xAI Grok Build 终端编码工具，适合高速探索与代码构建",
+        binary: "grok",
+        takoClientId: "grok",
+        managedByTakoCli: true,
+        canOneClickInstall: true,
+        installSource: "tako-cli",
+        installed: true,
+        binaryPath: "~/.tako/tools/grok/bin",
+        version: "0.9.1",
+        mode: "tako",
+        supportedModes: ["tako", "official"],
+        configPath: "~/.tako/config.json",
+        model: "grok-4.6",
+        effort: "high",
+        skipPermissions: false,
+        supportsEffort: false,
+        supportsSkipPermissions: true,
+        skipPermissionsLabel: "自动批准操作（--always-approve）",
+        launchCommand: "tako --grok --model grok-4.6",
+        secondaryLaunchCommand: null,
+        secondaryLaunchLabel: null,
+        installCommand: "tako install grok latest",
+        configPreview: "$ tako --grok --model grok-4.6",
+        hasBackup: false,
+        notes: ["通过 Tako CLI 自动映射模型"],
+      },
+    ],
+    terminals: [
+      {
+        id: "iterm2",
+        name: "iTerm2",
+        subtitle: "macOS 专业终端 · AppleScript 新标签拉起",
+        installed: true,
+        launchMethod: "osascript",
+      },
+      {
+        id: "warp",
+        name: "Warp",
+        subtitle: "现代 GPU 终端 · URI / 窗口拉起",
+        installed: true,
+        launchMethod: "open",
+      },
+      {
+        id: "terminal",
+        name: "macOS 终端",
+        subtitle: "系统内置 Terminal.app",
+        installed: true,
+        launchMethod: "osascript",
+      },
+      {
+        id: "ghostty",
+        name: "Ghostty",
+        subtitle: "未检测到安装",
+        installed: false,
+        launchMethod: "open",
+      },
+    ],
+    recommendedTerminalId: "iterm2",
+    defaultWorkDir: "~/workspace",
+    localGatewayHealthy: true,
+    localGatewayUrl: "http://127.0.0.1:18419",
+  };
+
+  const growthSummary = {
+    supported: true,
+    accountKey: "101",
+    fetchedAtUnix: 1764565200,
+    stale: false,
+    usage: {
+      days: 7,
+      todayConsumeUsd: 1.42,
+      daily: [{ date: "2026-12-01", consumeUsd: 1.42, requests: 28 }],
+      summary: { totalConsumeUsd: 8.65, requests: 194 },
+      topModels: [{ model: "gemini-4-neon", consumeUsd: 6.1, requests: 148 }],
+    },
+    referral: {
+      code: "TAKO2026",
+      signUpPath: "/register",
+      inviterBound: true,
+      program: {
+        enabled: true,
+        rebateRate: 0.1,
+        newUserBonusUsd: 5,
+        monthlyCapUsd: 200,
+      },
+      stats: {
+        inviteeTotal: 4,
+        currentMonthRebateQuota: 6200000,
+        currentMonthRebateUsd: 12.4,
+        totalRebateQuota: 14000000,
+        totalRebateUsd: 28.0,
+      },
+      invites: [],
+    },
+    error: null,
+  };
+
+  let callbackId = 0;
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+  window.__TAURI_INTERNALS__ = {
+    metadata: {
+      currentWindow: { label: "main" },
+      currentWebview: { label: "main", windowLabel: "main" },
+    },
+    transformCallback: () => ++callbackId,
+    unregisterCallback: () => {},
+    invoke: async (command, args = {}) => {
+      calls.push({ command, args: clone(args) });
+      if (command.startsWith("plugin:event|")) return ++callbackId;
+      switch (command) {
+        case "get_dashboard":
+          return clone({
+            account,
+            state,
+            apps,
+            cachedManifest: null,
+            localGatewayHealthy: true,
+            localGatewayUrl: "http://127.0.0.1:18419",
+            appVersion: "2.3.16",
+            os: "macos",
+            uiPatchPrompts: [],
+          });
+        case "get_ide_plugins_snapshot":
+          return clone(ideSnapshot);
+        case "get_cli_tools_snapshot":
+          return clone(cliSnapshot);
+        case "set_cli_tool_mode": {
+          const tool = cliSnapshot.tools.find((t) => t.id === args.toolId);
+          if (tool) {
+            tool.mode = args.mode;
+            if (tool.id === "traex") {
+              tool.launchCommand =
+                args.mode === "fusion" ? "traex -p tako" : "traex";
+              tool.configPath =
+                args.mode === "fusion"
+                  ? "~/.trae/tako.traecli.toml"
+                  : "~/.trae/traecli.toml";
+            }
+          }
+          return clone({
+            toolId: args.toolId,
+            message: `${tool?.name ?? args.toolId} 已切至 ${args.mode} 模式`,
+            snapshot: cliSnapshot,
+          });
+        }
+        case "update_cli_tool_config": {
+          const tool = cliSnapshot.tools.find((t) => t.id === args.toolId);
+          if (tool) {
+            if (args.model) tool.model = args.model;
+            if (args.effort) tool.effort = args.effort;
+          }
+          return clone({
+            toolId: args.toolId,
+            message: `已更新 ${tool?.name ?? args.toolId} 模型配置`,
+            snapshot: cliSnapshot,
+          });
+        }
+        case "install_or_update_cli_tool": {
+          const tool = cliSnapshot.tools.find((t) => t.id === args.toolId);
+          if (tool) {
+            tool.installed = true;
+            tool.installSource = "tako-cli";
+            tool.version = "1.0.0";
+          }
+          return clone({
+            toolId: args.toolId,
+            message: `${tool?.name ?? args.toolId} 已安装完成`,
+            snapshot: cliSnapshot,
+          });
+        }
+        case "install_or_update_tako_cli":
+        case "sync_tako_cli_auth":
+          return clone({
+            toolId: null,
+            message: "Tako CLI 已就绪",
+            snapshot: cliSnapshot,
+          });
+        case "list_client_models":
+          return clone({
+            appId: args.appId ?? "dsh-tako",
+            filter: { mode: "recommended", enabledIds: ["gemini-4-neon", "claude-sonnet-5-5"] },
+            recommendedIds: ["gemini-4-neon", "claude-sonnet-5-5", "gpt-6.2-sol"],
+            totalCount: 4,
+            visibleCount: 4,
+            models: [
+              {
+                id: "gemini-4-neon",
+                displayName: "Gemini 4 Neon",
+                family: "Google",
+                vendorName: "Google",
+                description: "主力全能模型，响应快且成本低，90% 场景首选。",
+                recommended: true,
+                visible: true,
+                isFree: false,
+                quotaType: 0,
+                inputUsdPerM: 1.5,
+                cacheUsdPerM: 0.3,
+                outputUsdPerM: 6.0,
+                realizedUsdPerM: 1.8,
+                standardLoadUsdPerM: 2.1,
+                requestUsd: null,
+                officialMultiplier: 0.7,
+                promoEndsOn: "2026-12-31",
+                isDynamicPricing: false,
+                cacheHitRate: 0.72,
+                contextWindow: 1000000,
+                effortLevels: ["low", "medium", "high"],
+                capabilities: ["chat", "reason", "vision", "code"],
+                tags: ["推荐", "编程"],
+                avgTps: 182,
+                avgLatencyMs: 1400,
+                successRate: 99.6,
+                channels: [{ name: "Gemini Pro", ratio: 0.7, standardLoadUsdPerM: 2.1 }],
+              },
+              {
+                id: "claude-sonnet-5-5",
+                displayName: "Claude Sonnet 5.5",
+                family: "Anthropic",
+                vendorName: "Anthropic",
+                description: "复杂架构与代码精修主力模型。",
+                recommended: true,
+                visible: true,
+                isFree: false,
+                quotaType: 0,
+                inputUsdPerM: 3.0,
+                cacheUsdPerM: 0.3,
+                outputUsdPerM: 15.0,
+                realizedUsdPerM: 4.2,
+                standardLoadUsdPerM: 5.0,
+                requestUsd: null,
+                officialMultiplier: 0.85,
+                promoEndsOn: null,
+                isDynamicPricing: false,
+                cacheHitRate: 0.81,
+                contextWindow: 1000000,
+                effortLevels: ["medium", "high"],
+                capabilities: ["chat", "reason", "vision", "code"],
+                tags: ["编程"],
+                avgTps: 94,
+                avgLatencyMs: 2100,
+                successRate: 99.4,
+                channels: [{ name: "Claude 1P", ratio: 0.85, standardLoadUsdPerM: 5.0 }],
+              },
+              {
+                id: "gpt-6.2-sol",
+                displayName: "GPT-6.2 Sol",
+                family: "OpenAI",
+                vendorName: "OpenAI",
+                description: "深度科研推导与数学验证模型。",
+                recommended: true,
+                visible: true,
+                isFree: false,
+                quotaType: 0,
+                inputUsdPerM: 2.5,
+                cacheUsdPerM: 0.6,
+                outputUsdPerM: 10.0,
+                realizedUsdPerM: 3.1,
+                standardLoadUsdPerM: 3.8,
+                requestUsd: null,
+                officialMultiplier: 0.9,
+                promoEndsOn: null,
+                isDynamicPricing: false,
+                cacheHitRate: 0.64,
+                contextWindow: 400000,
+                effortLevels: ["low", "medium", "high"],
+                capabilities: ["chat", "reason", "code"],
+                tags: ["科研"],
+                avgTps: 112,
+                avgLatencyMs: 1900,
+                successRate: 99.5,
+                channels: [{ name: "OpenAI Direct", ratio: 0.9, standardLoadUsdPerM: 3.8 }],
+              },
+              {
+                id: "deepseek-v4.1-flash",
+                displayName: "DeepSeek V4.1 Flash",
+                family: "DeepSeek",
+                vendorName: "DeepSeek",
+                description: "极高性价比日常编程与批量处理模型。",
+                recommended: false,
+                visible: true,
+                isFree: false,
+                quotaType: 0,
+                inputUsdPerM: 0.28,
+                cacheUsdPerM: 0.05,
+                outputUsdPerM: 0.42,
+                realizedUsdPerM: 0.19,
+                standardLoadUsdPerM: 0.25,
+                requestUsd: null,
+                officialMultiplier: 0.5,
+                promoEndsOn: null,
+                isDynamicPricing: false,
+                cacheHitRate: 0.78,
+                contextWindow: 128000,
+                effortLevels: [],
+                capabilities: ["chat", "code"],
+                tags: ["省钱"],
+                avgTps: 165,
+                avgLatencyMs: 900,
+                successRate: 99.7,
+                channels: [{ name: "DeepSeek CN", ratio: 0.5, standardLoadUsdPerM: 0.25 }],
+              },
+            ],
+          });
+        case "launch_cli_in_terminal": {
+          const tool = cliSnapshot.tools.find((t) => t.id === args.toolId);
+          if (tool && args.overrideModel) {
+            tool.model = args.overrideModel;
+            tool.launchCommand = `tako --${tool.binary} --model ${args.overrideModel}`;
+          }
+          const term = cliSnapshot.terminals.find(
+            (t) => t.id === (args.terminalId || state.preferredTerminal),
+          );
+          return clone({
+            toolId: args.toolId,
+            message: `已在 ${term?.name ?? "终端"} 启动 ${tool?.launchCommand ?? args.toolId}`,
+            snapshot: cliSnapshot,
+          });
+        }
+        case "set_app_mode": {
+          const app = apps.find((a) => a.id === args.appId);
+          if (app) app.mode = args.mode;
+          return clone(app);
+        }
+        case "launch_app": {
+          const app = apps.find((a) => a.id === args.appId);
+          if (app) app.running = true;
+          return clone(app);
+        }
+        case "close_app": {
+          const app = apps.find((a) => a.id === args.appId);
+          if (app) app.running = false;
+          return clone(app);
+        }
+        case "ensure_local_gateway":
+          return true;
+        case "get_running_states":
+          return Object.fromEntries(apps.map((a) => [a.id, a.running]));
+        case "sync_window_theme":
+          return null;
+        case "get_edgeone_status":
+          return {
+            nodeAvailable: true,
+            nodeVersion: "v20.11.0",
+            cliInstalled: true,
+            cliVersion: "1.4.0",
+            authenticated: true,
+            accountName: "Shiroha",
+            accountId: "acc-1",
+            workspaceId: "ws-1",
+            workspaceName: "default",
+            plan: "Free",
+            workspaceStatus: "active",
+            workspaces: [],
+            error: null,
+          };
+        case "list_edgeone_sites":
+          return [
+            {
+              id: "site-1",
+              name: "portfolio",
+              url: "https://portfolio.edgeone.app",
+              updatedAt: "2026-12-01",
+            },
+          ];
+        case "get_extensions_summary":
+          return {
+            mcpCount: 5,
+            skillsCount: 4,
+            skillsUpdatableCount: 1,
+            pluginsCount: 2,
+            promptsCount: 3,
+          };
+        case "save_settings":
+          Object.assign(state, args.input);
+          return clone(state);
+        case "get_growth_summary":
+        case "get_growth_snapshot":
+          return clone(growthSummary);
+        case "check_app_updates": {
+          const hasUpd = Boolean(config.mockAppUpdates);
+          return clone({
+            sourceUrl: "https://tako.example.com/manifest.json",
+            manifest: { schemaVersion: 1, generatedAt: "2026-12-01T00:00:00Z", apps: {} },
+            updates: apps.map((a) => ({
+              appId: a.id,
+              installed: a.install.installed,
+              installedVersion: a.install.version,
+              remoteVersion:
+                hasUpd && (a.id === "antigravity" || a.id === "claude")
+                  ? a.id === "antigravity"
+                    ? "1.10.0"
+                    : "0.10.0"
+                  : a.install.version,
+              hasUpdate:
+                hasUpd &&
+                a.install.installed &&
+                (a.id === "antigravity" || a.id === "claude"),
+              platformSupported: true,
+              artifact:
+                a.id === "antigravity"
+                  ? {
+                      url: "https://dl.lven.asia/apps/antigravity/Antigravity.zip",
+                      size: 215731561,
+                      installType: "zip",
+                    }
+                  : null,
+              releaseNotes:
+                a.id === "antigravity"
+                  ? "Google Antigravity 1.10.0 维护更新，提升桌面端启动速度与稳定性。"
+                  : a.id === "claude"
+                    ? "Claude Desktop 0.10.0，内置最新 Claude Code CLI。"
+                    : null,
+              highlights:
+                a.id === "antigravity"
+                  ? [
+                      "优化长对话滚动与代码面板渲染帧率",
+                      "修复 macOS 休眠唤醒后的网关重连偶发延迟",
+                    ]
+                  : a.id === "claude"
+                    ? ["升级内嵌 Claude Code CLI 运行时", "修复本地 MCP 工具重连问题"]
+                    : [],
+              publishedAt: "2026-12-01T00:00:00Z",
+              changelogUrl:
+                a.id === "claude"
+                  ? "https://github.com/anthropics/claude-code/releases"
+                  : null,
+              compatibilityNote:
+                a.id === "antigravity"
+                  ? "已通过 Tako 网关接入、模型映射与简体中文汉化兼容验收。"
+                  : null,
+            })),
+          });
+        }
+        case "check_self_update_smart":
+          return config.mockSelfUpdate
+            ? {
+                available: true,
+                version: "2.3.19",
+                notes: "- 简洁模式新增更新入口\n- 修复窄窗布局与图标显示",
+                source: "oss",
+              }
+            : { available: false, version: null, notes: null, source: "oss" };
+        case "install_self_update":
+          return null;
+        case "install_or_upgrade_app": {
+          const app = apps.find((a) => a.id === args.appId);
+          if (app) {
+            app.install.installed = true;
+            if (app.id === "antigravity") app.install.version = "1.10.0";
+            if (app.id === "claude") app.install.version = "0.10.0";
+          }
+          return clone({ appId: args.appId, installedVersion: app?.install.version ?? null, message: "安装更新完成", snapshot: app });
+        }
+        case "open_url":
+        case "track_growth_share":
+          return null;
+        default:
+          return null;
+      }
+    },
+  };
+}
+
+const server = await createServer({
+  root,
+  server: { host: "127.0.0.1", port: 0, strictPort: false },
+});
+
+let browser;
+try {
+  await server.listen();
+  const address = server.httpServer.address();
+  const port = typeof address === "object" && address ? address.port : 1420;
+  const url = `http://127.0.0.1:${port}/`;
+
+  const chromium = await loadChromium();
+  browser = await launchBrowser(chromium);
+
+  async function openPage(mockConfig, viewport = { width: 920, height: 740 }) {
+    const context = await browser.newContext({
+      viewport,
+      deviceScaleFactor: 2,
+    });
+    const page = await context.newPage();
+    const pageErrors = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    await page.addInitScript(installDualModesMock, mockConfig);
+    await page.goto(url, { waitUntil: "networkidle" });
+    return { context, page, pageErrors };
+  }
+
+  // 1. First-run Mode Onboarding Modal (Light & Dark)
+  {
+    const { context, page, pageErrors } = await openPage({
+      uiModeSelected: false,
+      uiMode: "developer",
+      theme: "light",
+    });
+    const modal = page.getByTestId("mode-onboarding-modal");
+    await modal.waitFor({ state: "visible" });
+    assert.ok(
+      await page.getByText(/本机已检测到 TraeX CLI.*Trae CN IDE/).isVisible(),
+      "Onboarding modal should surface detected TraeX CLI and Trae CN IDE",
+    );
+    await page.screenshot({ path: path.join(outputDir, "01-onboarding-light.png") });
+
+    // Pick Simple Mode from modal
+    await page.getByTestId("onboard-pick-simple").click();
+    await modal.waitFor({ state: "hidden" });
+    await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
+
+    const calls = await page.evaluate(() => window.__TAKO_TEST__.calls);
+    assert.ok(
+      calls.some(
+        (c) =>
+          c.command === "save_settings" &&
+          c.args?.input?.uiMode === "simple" &&
+          c.args?.input?.uiModeSelected === true,
+      ),
+      "Choosing Simple Mode should persist uiMode=simple and uiModeSelected=true",
+    );
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+  }
+
+  // 2. Onboarding Modal (Dark)
+  {
+    const { context, page, pageErrors } = await openPage({
+      uiModeSelected: false,
+      uiMode: "developer",
+      theme: "dark",
+    });
+    await page.getByTestId("mode-onboarding-modal").waitFor({ state: "visible" });
+    await page.screenshot({ path: path.join(outputDir, "02-onboarding-dark.png") });
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+  }
+
+  // 3. Simple Mode (Light + WorkBuddy + auto-configure launches + guide modal)
+  {
+    const { context, page, pageErrors } = await openPage({
+      uiMode: "simple",
+      uiModeSelected: true,
+      theme: "light",
+      workbuddyInstalled: true,
+      dshTakoInstalled: true,
+      initialAgyMode: "official",
+      initialWorkBuddyMode: "official",
+      initialCodexMode: "official",
+    });
+    await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
+    await page.getByTestId("simple-hero-gemini").waitFor({ state: "visible" });
+    await page.getByTestId("simple-secondary-claude").waitFor({ state: "visible" });
+    await page.getByTestId("simple-tertiary-gpt").waitFor({ state: "visible" });
+    await page.getByTestId("simple-workbuddy-bar").waitFor({ state: "visible" });
+    assert.equal(
+      await page.getByTestId("simple-client-row-dsh-tako").count(),
+      0,
+      "DSH Tako should not be promoted in primary Simple Mode list even when installed",
+    );
+    await page.screenshot({ path: path.join(outputDir, "03-simple-light-wb.png") });
+
+    // Open model guide modal
+    await page.getByTestId("simple-open-guide").click();
+    await page.getByText("怎么选 · 费用说明").waitFor({ state: "visible" });
+    await page.screenshot({ path: path.join(outputDir, "04-simple-guide-modal.png") });
+    await page.keyboard.press("Escape");
+
+    // Launch Gemini (official -> auto switches to tako -> launches antigravity)
+    await page.getByTestId("simple-launch-gemini").click();
+    await page.getByTestId("simple-close-antigravity").waitFor({ state: "visible" });
+
+    // Close running Antigravity directly from Simple Mode
+    await page.getByTestId("simple-close-antigravity").click();
+    await page.getByTestId("simple-launch-gemini").waitFor({ state: "visible" });
+
+    // Launch WorkBuddy (official -> auto switches to tako -> launches workbuddy)
+    await page.getByTestId("simple-workbuddy-bar").getByRole("button").click();
+    await page.waitForTimeout(120);
+
+    // Launch GPT via Codex (official -> auto switches to fusion -> launches codex)
+    await page.getByTestId("simple-launch-gpt").click();
+    await page.waitForTimeout(120);
+
+    const calls = await page.evaluate(() => window.__TAKO_TEST__.calls);
+    assert.ok(
+      calls.some((c) => c.command === "set_app_mode" && c.args.appId === "antigravity" && c.args.mode === "tako"),
+      "Simple Gemini launch should auto-switch Antigravity to tako mode",
+    );
+    assert.ok(
+      calls.some((c) => c.command === "launch_app" && c.args.appId === "antigravity"),
+      "Simple Gemini launch should invoke launch_app(antigravity)",
+    );
+    assert.ok(
+      calls.some((c) => c.command === "close_app" && c.args.appId === "antigravity"),
+      "Simple Mode close button should invoke close_app(antigravity)",
+    );
+    assert.ok(
+      calls.some((c) => c.command === "set_app_mode" && c.args.appId === "workbuddy" && c.args.mode === "tako"),
+      "Simple WorkBuddy click should auto-switch WorkBuddy to tako mode",
+    );
+    assert.ok(
+      calls.some((c) => c.command === "launch_app" && c.args.appId === "workbuddy"),
+      "Simple WorkBuddy click should invoke launch_app(workbuddy)",
+    );
+    assert.ok(
+      calls.some((c) => c.command === "set_app_mode" && c.args.appId === "codex" && c.args.mode === "fusion"),
+      "Simple GPT click should auto-switch Codex to fusion mode",
+    );
+    assert.ok(
+      calls.some((c) => c.command === "launch_app" && c.args.appId === "codex"),
+      "Simple GPT click should invoke launch_app(codex)",
+    );
+
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+  }
+
+  // 4. Simple Mode Dark (no WorkBuddy) + Guest state
+  {
+    const { context, page, pageErrors } = await openPage({
+      uiMode: "simple",
+      uiModeSelected: true,
+      theme: "dark",
+      workbuddyInstalled: false,
+    });
+    await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
+    assert.equal(await page.getByTestId("simple-workbuddy-bar").count(), 0);
+    await page.screenshot({ path: path.join(outputDir, "05-simple-dark-nowb.png") });
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+  }
+
+  // 5. Developer Mode (No "全部" tab, Default Desktop, CLI Tako Engine + Detail Model Picker, Full-Page Model Square, IDE)
+  {
+    const { context, page, pageErrors } = await openPage(
+      {
+        uiMode: "developer",
+        uiModeSelected: true,
+        theme: "light",
+        selectedIdeEditor: "trae-cn",
+      },
+      { width: 960, height: 780 },
+    );
+
+    await page.getByTestId("topbar-mode-switcher").waitFor({ state: "visible" });
+    await page.getByTestId("home-entry-view-switcher").waitFor({ state: "visible" });
+
+    // Confirm "全部" tab is gone and Desktop tab is active by default
+    assert.equal(await page.getByTestId("home-entry-view-all").count(), 0);
+    assert.equal(
+      await page.getByTestId("home-entry-view-desktop").getAttribute("data-active"),
+      "true",
+    );
+    await page.getByTestId("overview-desktop-section").waitFor({ state: "visible" });
+    assert.equal(await page.getByTestId("overview-cli-section").count(), 0);
+    assert.equal(await page.getByTestId("overview-ide-section").count(), 0);
+    await page.screenshot({ path: path.join(outputDir, "06-dev-light-desktop.png") });
+
+    // Switch to 终端 CLI tab
+    await page.getByTestId("home-entry-view-cli").click();
+    await page.getByTestId("overview-cli-section").waitFor({ state: "visible" });
+    await page.getByTestId("tako-cli-engine-banner").waitFor({ state: "visible" });
+    await page.getByTestId("overview-cli-claude-cli").waitFor({ state: "visible" });
+    await page.getByTestId("overview-cli-codex-cli").waitFor({ state: "visible" });
+    await page.getByTestId("overview-cli-agy-cli").waitFor({ state: "visible" });
+    await page.getByTestId("overview-cli-traex").waitFor({ state: "visible" });
+    await page.getByTestId("overview-cli-pi-cli").waitFor({ state: "visible" });
+    await page.screenshot({ path: path.join(outputDir, "07-dev-light-cli-tab.png") });
+
+    // Test one-click install for Pi CLI via Tako CLI
+    await page.getByTestId("cli-install-pi-cli").click();
+    await page.getByTestId("cli-launch-pi-cli").waitFor({ state: "visible" });
+
+    // Click into Claude Code CLI full-page detail & inline visual model picker (NO drawer!)
+    await page.getByTestId("cli-config-claude-cli").click();
+    await page.getByTestId("cli-detail-panel-claude-cli").waitFor({ state: "visible" });
+    await page.getByTestId("cli-detail-model-picker").waitFor({ state: "visible" });
+    await page.getByTestId("cli-model-card-gemini-4-neon").waitFor({ state: "visible" });
+    await page.getByTestId("cli-model-card-gemini-4-neon").click();
+    await page.waitForTimeout(120);
+    await page.screenshot({ path: path.join(outputDir, "08-dev-cli-detail-models.png") });
+
+    // Verify IPC calls for CLI install & model update
+    const calls = await page.evaluate(() => window.__TAKO_TEST__.calls);
+    assert.ok(
+      calls.some((c) => c.command === "install_or_update_cli_tool" && c.args.toolId === "pi-cli"),
+      "Pi CLI install button should invoke install_or_update_cli_tool",
+    );
+    assert.ok(
+      calls.some(
+        (c) =>
+          c.command === "update_cli_tool_config" &&
+          c.args.toolId === "claude-cli" &&
+          c.args.model === "gemini-4-neon",
+      ),
+      "Clicking model card in CLI detail should update CLI model",
+    );
+
+    // Go back home and check IDE tab
+    await page.keyboard.press("Escape");
+    await page.getByTestId("home-entry-view-ide").click();
+    await page.getByTestId("overview-ide-editor-tabs").waitFor({ state: "visible" });
+    await page.getByTestId("overview-ide-models-claude-code").waitFor({ state: "visible" });
+    await page.screenshot({ path: path.join(outputDir, "09-dev-light-ide-tab.png") });
+
+    // Open full-page Model Square and test Plaza + CLI tabs
+    await page.getByTestId("open-model-square-btn").click();
+    await page.getByTestId("model-square-surface").waitFor({ state: "visible" });
+    await page.getByTestId("plaza-bucket-plaza").waitFor({ state: "visible" });
+    await page.getByTestId("plaza-bucket-desktop").waitFor({ state: "visible" });
+    await page.getByTestId("plaza-bucket-cli").waitFor({ state: "visible" });
+    await page.screenshot({ path: path.join(outputDir, "10-model-square-plaza.png") });
+
+    await page.getByTestId("plaza-bucket-cli").click();
+    await page.getByTestId("plaza-target-claude-cli").waitFor({ state: "visible" });
+    await page.screenshot({ path: path.join(outputDir, "11-model-square-cli.png") });
+
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+  }
+
+  // 6. Developer Mode Dark (CLI Tab + Full-Page Model Square)
+  {
+    const { context, page, pageErrors } = await openPage(
+      {
+        uiMode: "developer",
+        uiModeSelected: true,
+        theme: "dark",
+        homeEntryView: "cli",
+      },
+      { width: 960, height: 780 },
+    );
+    await page.getByTestId("overview-cli-section").waitFor({ state: "visible" });
+    await page.screenshot({ path: path.join(outputDir, "12-dev-dark-cli.png") });
+    await page.getByTestId("open-model-square-btn").click();
+    await page.getByTestId("model-square-surface").waitFor({ state: "visible" });
+    await page.screenshot({ path: path.join(outputDir, "13-dev-dark-model-square.png") });
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+  }
+
+  async function assertCleanLayoutAndIcons(page, label) {
+    const report = await page.evaluate(() => {
+      const vw = window.innerWidth;
+      const docOverflow = document.documentElement.scrollWidth - vw;
+
+      // 1. Check all visible images loaded cleanly
+      const brokenImgs = [];
+      for (const img of document.querySelectorAll("img")) {
+        const r = img.getBoundingClientRect();
+        if (r.width === 0 && r.height === 0) continue;
+        if (!img.complete || img.naturalWidth === 0) {
+          brokenImgs.push(img.alt || img.src);
+        }
+      }
+
+      // 2. Check all visible SVGs have non-zero size
+      const zeroSvgs = [];
+      for (const svg of document.querySelectorAll("svg")) {
+        const style = window.getComputedStyle(svg);
+        if (style.display === "none" || style.visibility === "hidden") continue;
+        const r = svg.getBoundingClientRect();
+        if (r.width < 4 || r.height < 4) {
+          zeroSvgs.push(svg.getAttribute("aria-label") || svg.outerHTML.slice(0, 60));
+        }
+      }
+
+      // 3. Check TopHeaderBar brand title not clipped & no overlap with mode switcher / right actions
+      const header = document.querySelector("header");
+      const headerOverflow = header ? header.scrollWidth - header.clientWidth : 0;
+      const brand = document.querySelector("[data-testid=\"topbar-brand-title\"]");
+      const brandClipped = brand ? brand.scrollWidth > brand.clientWidth + 1 : false;
+      const modeSeg = document.querySelector("[data-testid=\"topbar-mode-switcher\"]");
+      const recharge = document.querySelector("[data-testid=\"topbar-recharge\"]");
+      let headerOverlap = false;
+      if (brand && modeSeg) {
+        if (brand.getBoundingClientRect().right > modeSeg.getBoundingClientRect().left + 1) {
+          headerOverlap = true;
+        }
+      }
+      if (modeSeg && recharge) {
+        if (modeSeg.getBoundingClientRect().right > recharge.getBoundingClientRect().left + 1) {
+          headerOverlap = true;
+        }
+      }
+
+      // 4. Check footer statusbar fits viewport
+      const footer = document.querySelector("footer.tako-statusbar");
+      const footerOverflow = footer ? footer.scrollWidth - footer.clientWidth : 0;
+
+      // 5. Check CLI rows have zero horizontal overflow and zero left/right overlap
+      const cliIssues = [];
+      for (const row of document.querySelectorAll("[data-testid^=\"overview-cli-\"]")) {
+        if (row.getAttribute("data-testid") === "overview-cli-section") continue;
+        if (row.scrollWidth > row.clientWidth + 1) {
+          cliIssues.push(`${row.getAttribute("data-testid")}: scrollOverflow=${row.scrollWidth - row.clientWidth}`);
+        }
+        const left = row.children[0];
+        const right = row.children[1];
+        if (left && right) {
+          const lr = left.getBoundingClientRect();
+          const rr = right.getBoundingClientRect();
+          // Only check horizontal overlap when they are on the same horizontal row
+          if (Math.abs(lr.top - rr.top) < 20 && lr.right > rr.left + 1) {
+            cliIssues.push(`${row.getAttribute("data-testid")}: overlap=${(lr.right - rr.left).toFixed(1)}px`);
+          }
+          if (rr.right > vw + 1) {
+            cliIssues.push(`${row.getAttribute("data-testid")}: rightOutOfViewport=${(rr.right - vw).toFixed(1)}px`);
+          }
+        }
+      }
+
+      // 6. Check all client rows in OverviewPanel do not overflow right edge
+      const rowIssues = [];
+      for (const row of document.querySelectorAll(".tako-client-row")) {
+        const rr = row.getBoundingClientRect();
+        if (row.scrollWidth > row.clientWidth + 2 || rr.right > vw + 1) {
+          rowIssues.push(`clientRow overflow scroll=${row.scrollWidth - row.clientWidth} right=${(rr.right - vw).toFixed(1)}`);
+        }
+      }
+
+      // 7. Check CLI terminal corner badges use centered SVG with zero clipping
+      const badgeIssues = [];
+      for (const badge of document.querySelectorAll("[data-cli-terminal-badge]")) {
+        const br = badge.getBoundingClientRect();
+        const svg = badge.querySelector("svg");
+        if (!svg) {
+          badgeIssues.push("badge missing vector svg");
+          continue;
+        }
+        const sr = svg.getBoundingClientRect();
+        if (
+          sr.top < br.top - 0.5 ||
+          sr.bottom > br.bottom + 0.5 ||
+          sr.left < br.left - 0.5 ||
+          sr.right > br.right + 0.5
+        ) {
+          badgeIssues.push(
+            `badge svg clipped: badge=(${br.left.toFixed(1)},${br.top.toFixed(1)},${br.width.toFixed(1)}x${br.height.toFixed(1)}) svg=(${sr.left.toFixed(1)},${sr.top.toFixed(1)},${sr.width.toFixed(1)}x${sr.height.toFixed(1)})`,
+          );
+        }
+        const dy = Math.abs((sr.top + sr.bottom) / 2 - (br.top + br.bottom) / 2);
+        const dx = Math.abs((sr.left + sr.right) / 2 - (br.left + br.right) / 2);
+        if (dy > 1 || dx > 1) {
+          badgeIssues.push(`badge svg off-center dx=${dx.toFixed(2)} dy=${dy.toFixed(2)}`);
+        }
+      }
+
+      return {
+        vw,
+        docOverflow,
+        brokenImgs,
+        zeroSvgs,
+        headerOverflow,
+        brandClipped,
+        headerOverlap,
+        footerOverflow,
+        cliIssues,
+        rowIssues,
+        badgeIssues,
+      };
+    });
+
+    assert.ok(report.docOverflow <= 1, `[${label}] docOverflow=${report.docOverflow}`);
+    assert.deepEqual(report.brokenImgs, [], `[${label}] broken images`);
+    assert.deepEqual(report.zeroSvgs, [], `[${label}] zero-size SVGs`);
+    assert.ok(report.headerOverflow <= 1, `[${label}] headerOverflow=${report.headerOverflow}`);
+    assert.equal(report.brandClipped, false, `[${label}] Tako Switch brand title clipped!`);
+    assert.equal(report.headerOverlap, false, `[${label}] TopHeaderBar elements overlap!`);
+    assert.ok(report.footerOverflow <= 1, `[${label}] footerOverflow=${report.footerOverflow}`);
+    assert.deepEqual(report.cliIssues, [], `[${label}] CLI row layout issues`);
+    assert.deepEqual(report.rowIssues, [], `[${label}] Client row overflow issues`);
+    assert.deepEqual(report.badgeIssues, [], `[${label}] CLI terminal corner badge issues`);
+  }
+
+  // 7. Default Tauri Window (820x650): Simple Mode with Self-Update + Client Updates
+  {
+    const { context, page, pageErrors } = await openPage(
+      {
+        uiMode: "simple",
+        uiModeSelected: true,
+        theme: "light",
+        workbuddyInstalled: true,
+        mockSelfUpdate: true,
+        mockAppUpdates: true,
+      },
+      { width: 820, height: 650 },
+    );
+    await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
+    await page.getByTestId("simple-check-updates-btn").waitFor({ state: "visible" });
+    await page.getByTestId("simple-check-updates-btn").click();
+    await page.getByTestId("simple-self-update-banner").waitFor({ state: "visible" });
+    await page.getByTestId("simple-install-self-update").waitFor({ state: "visible" });
+    await page.getByTestId("simple-upgrade-antigravity").waitFor({ state: "visible" });
+    await page.getByTestId("simple-upgrade-claude").waitFor({ state: "visible" });
+    await assertCleanLayoutAndIcons(page, "820-simple-updates");
+    await page.screenshot({ path: path.join(outputDir, "14-simple-820-updates.png") });
+
+    // Trigger per-app update from Simple Mode -> must open Update Preview Modal first!
+    await page.getByTestId("simple-upgrade-antigravity").click();
+    await page.getByTestId("update-preview-modal").waitFor({ state: "visible" });
+    await page.getByText("优化长对话滚动与代码面板渲染帧率").waitFor({ state: "visible" });
+    await page.screenshot({ path: path.join(outputDir, "25-update-preview-client-820.png") });
+    const callsBeforeConfirm = await page.evaluate(() => window.__TAKO_TEST__.calls);
+    assert.ok(
+      !callsBeforeConfirm.some((c) => c.command === "install_or_upgrade_app"),
+      "Clicking update must preview changelog BEFORE invoking install_or_upgrade_app",
+    );
+
+    // Confirm client update inside preview modal
+    await page.getByTestId("update-preview-confirm").click();
+    await page.getByTestId("update-preview-modal").waitFor({ state: "hidden" });
+    await page.waitForTimeout(120);
+
+    // Trigger self-update from banner -> must open Self-Update Preview Modal first!
+    await page.getByTestId("simple-install-self-update").click();
+    await page.getByTestId("update-preview-modal").waitFor({ state: "visible" });
+    await page.getByText("简洁模式新增更新入口").waitFor({ state: "visible" });
+    await page.screenshot({ path: path.join(outputDir, "26-update-preview-self-820.png") });
+    await page.getByTestId("update-preview-confirm").click();
+    await page.getByTestId("update-preview-modal").waitFor({ state: "hidden" });
+    await page.waitForTimeout(120);
+
+    const calls = await page.evaluate(() => window.__TAKO_TEST__.calls);
+    assert.ok(
+      calls.some((c) => c.command === "check_self_update_smart"),
+      "Simple check updates should call check_self_update_smart",
+    );
+    assert.ok(
+      calls.some((c) => c.command === "install_or_upgrade_app" && c.args.appId === "antigravity"),
+      "Confirming client update preview should call install_or_upgrade_app(antigravity)",
+    );
+    assert.ok(
+      calls.some((c) => c.command === "install_self_update"),
+      "Confirming self-update preview should call install_self_update",
+    );
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+  }
+
+  // 8. Default Tauri Window (820x650): Developer Mode Desktop / CLI / IDE (with updates visible)
+  {
+    const { context, page, pageErrors } = await openPage(
+      {
+        uiMode: "developer",
+        uiModeSelected: true,
+        theme: "light",
+        selectedIdeEditor: "trae-cn",
+        mockAppUpdates: true,
+      },
+      { width: 820, height: 650 },
+    );
+    await page.getByTestId("overview-desktop-section").waitFor({ state: "visible" });
+    await assertCleanLayoutAndIcons(page, "820-dev-desktop");
+    await page.screenshot({ path: path.join(outputDir, "15-dev-820-desktop.png") });
+
+    await page.getByTestId("home-entry-view-cli").click();
+    await page.getByTestId("overview-cli-section").waitFor({ state: "visible" });
+    await assertCleanLayoutAndIcons(page, "820-dev-cli");
+    await page.screenshot({ path: path.join(outputDir, "16-dev-820-cli.png") });
+
+    await page.getByTestId("home-entry-view-ide").click();
+    await page.getByTestId("overview-ide-section").waitFor({ state: "visible" });
+    await assertCleanLayoutAndIcons(page, "820-dev-ide");
+    await page.screenshot({ path: path.join(outputDir, "17-dev-820-ide.png") });
+
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+  }
+
+  // 9. Minimum Tauri Window (720x560): Simple + Developer Desktop / CLI / IDE
+  {
+    const { context, page, pageErrors } = await openPage(
+      {
+        uiMode: "simple",
+        uiModeSelected: true,
+        theme: "light",
+        workbuddyInstalled: true,
+        mockSelfUpdate: true,
+        mockAppUpdates: true,
+      },
+      { width: 720, height: 560 },
+    );
+    await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
+    await page.getByTestId("simple-check-updates-btn").click();
+    await page.getByTestId("simple-self-update-banner").waitFor({ state: "visible" });
+    await assertCleanLayoutAndIcons(page, "720-simple");
+    await page.screenshot({ path: path.join(outputDir, "18-simple-720.png") });
+
+    // Switch to Developer mode at 720x560
+    await page.getByTestId("topbar-mode-developer").click();
+    await page.getByTestId("overview-desktop-section").waitFor({ state: "visible" });
+    await assertCleanLayoutAndIcons(page, "720-dev-desktop");
+    await page.screenshot({ path: path.join(outputDir, "19-dev-720-desktop.png") });
+
+    await page.getByTestId("home-entry-view-cli").click();
+    await page.getByTestId("overview-cli-section").waitFor({ state: "visible" });
+    await assertCleanLayoutAndIcons(page, "720-dev-cli");
+    await page.screenshot({ path: path.join(outputDir, "20-dev-720-cli.png") });
+
+    await page.getByTestId("home-entry-view-ide").click();
+    await page.getByTestId("overview-ide-section").waitFor({ state: "visible" });
+    await assertCleanLayoutAndIcons(page, "720-dev-ide");
+    await page.screenshot({ path: path.join(outputDir, "21-dev-720-ide.png") });
+
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+  }
+
+  // 10. Default Tauri Window (820x650): Redesigned Model Square (Plaza Expanded / Desktop / CLI)
+  {
+    const { context, page, pageErrors } = await openPage(
+      {
+        uiMode: "developer",
+        uiModeSelected: true,
+        theme: "light",
+      },
+      { width: 820, height: 650 },
+    );
+    await page.getByTestId("open-model-square-btn").click();
+    await page.getByTestId("model-square-surface").waitFor({ state: "visible" });
+    await assertCleanLayoutAndIcons(page, "820-model-square-plaza");
+
+    // Expand first model row accordion detail
+    await page.getByRole("button", { name: "展开详情" }).first().click();
+    await page.getByText("价格明细").waitFor({ state: "visible" });
+    await page.screenshot({ path: path.join(outputDir, "22-model-square-plaza-expanded-820.png") });
+
+    // Switch to Desktop target (Claude)
+    await page.getByTestId("plaza-bucket-desktop").click();
+    await page.getByTestId("plaza-target-claude").waitFor({ state: "visible" });
+    await assertCleanLayoutAndIcons(page, "820-model-square-desktop");
+    await page.screenshot({ path: path.join(outputDir, "23-model-square-desktop-820.png") });
+
+    // Switch to CLI target and verify Grok chip is fully visible inside viewport
+    await page.getByTestId("plaza-bucket-cli").click();
+    const grokChip = page.getByTestId("plaza-target-grok-cli");
+    await grokChip.waitFor({ state: "visible" });
+    const grokBox = await grokChip.boundingBox();
+    assert.ok(grokBox && grokBox.x + grokBox.width <= 820, "Grok CLI chip must not clip outside 820px viewport");
+    await assertCleanLayoutAndIcons(page, "820-model-square-cli");
+    await page.screenshot({ path: path.join(outputDir, "24-model-square-cli-820.png") });
+
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+  }
+
+  // 11. Simple Mode Model Square (820x650): Curated Default Models Only + Switch Back to Developer Mode
+  {
+    const { context, page, pageErrors } = await openPage(
+      {
+        uiMode: "simple",
+        uiModeSelected: true,
+        theme: "light",
+        workbuddyInstalled: true,
+      },
+      { width: 820, height: 650 },
+    );
+    await page.getByTestId("simple-open-model-square").click();
+    await page.getByTestId("model-square-surface").waitFor({ state: "visible" });
+    await page.getByTestId("plaza-simple-mode-banner").waitFor({ state: "visible" });
+    assert.equal(
+      await page.getByTestId("plaza-bucket-cli").count(),
+      0,
+      "Simple Mode Model Square should hide CLI bucket",
+    );
+    await page.getByText("Gemini 4 Neon").waitFor({ state: "visible" });
+    await page.getByText("Claude Sonnet 5.5").waitFor({ state: "visible" });
+    await page.getByText("GPT-6.2 Sol").waitFor({ state: "visible" });
+    assert.equal(
+      await page.getByText("DeepSeek V4.1 Flash").count(),
+      0,
+      "Simple Mode Model Square should only display curated default models",
+    );
+    await assertCleanLayoutAndIcons(page, "820-simple-model-square");
+    await page.screenshot({ path: path.join(outputDir, "27-model-square-simple-820.png") });
+
+    // Check Desktop target in Simple Mode: Antigravity shows Gemini 4 + Claude 5.5 duo (no GPT/3.8 Flash), WorkBuddy shows all 3 families
+    await page.getByTestId("plaza-bucket-desktop").click();
+    await page.getByTestId("plaza-target-antigravity").click();
+    await page.getByText("Gemini 4 Neon").waitFor({ state: "visible" });
+    await page.getByText("Claude Sonnet 5.5").waitFor({ state: "visible" });
+    assert.equal(
+      await page.getByText("GPT-6.2 Sol").count(),
+      0,
+      "Simple Mode Antigravity should only show Gemini 4 + Claude 5.5 default models (no GPT)",
+    );
+    assert.equal(
+      await page.getByText("Gemini 3.8 Flash").count(),
+      0,
+      "Simple Mode Antigravity must not recommend Gemini 3.8 Flash",
+    );
+    await page.getByTestId("plaza-target-workbuddy").click();
+    await page.getByText("Gemini 4 Neon").waitFor({ state: "visible" });
+    await page.getByText("Claude Sonnet 5.5").waitFor({ state: "visible" });
+    await page.getByText("GPT-6.2 Sol").waitFor({ state: "visible" });
+    assert.equal(
+      await page.getByText("DeepSeek V4.1 Flash").count(),
+      0,
+      "Simple Mode WorkBuddy should show Gemini/Claude/GPT flagship models without non-default clutter",
+    );
+
+    // Switch back to Developer Mode directly from banner -> full catalog & CLI bucket restore immediately
+    await page.getByTestId("plaza-switch-to-dev-btn").click();
+    await page.getByTestId("plaza-bucket-cli").waitFor({ state: "visible" });
+    await page.getByText("DeepSeek V4.1 Flash").waitFor({ state: "visible" });
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+  }
+
+  console.log("PASS: All Dual-Mode + Tako CLI + Full-Page Model Square + 820/720 Narrow Layout & Icons E2E checks succeeded!");
+} finally {
+  if (browser) await browser.close();
+  await server.close();
+}

@@ -31,8 +31,91 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 
-from . import APP_ORDER
+from . import APP_ORDER, PATCHABLE_APPS
 from .config import LabConfig
+
+
+def run_windows_real_ui_patch_sandbox(
+    patcher_bin: str,
+    *,
+    app_id: str,
+    target_app_dir: Path,
+    sandbox_home: Path,
+    timeout: int = 180,
+    log: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Execute production `tako-switch.exe ui-patch-worker` against an isolated Windows sandbox."""
+    result: dict[str, Any] = {
+        "executed": False,
+        "ok": False,
+        "engine": "unavailable",
+        "appId": app_id,
+        "patchStatus": "",
+        "patchVersion": "",
+        "error": "",
+    }
+    if app_id not in PATCHABLE_APPS:
+        result["engine"] = "not_applicable"
+        result["ok"] = True
+        return result
+    if not patcher_bin or not Path(patcher_bin).is_file():
+        result["error"] = "未配置 WIN_LAB_PATCHER_BIN，保留静态门禁校验"
+        return result
+
+    sandbox_home.mkdir(parents=True, exist_ok=True)
+    result["engine"] = "tako-switch-ui-patch-worker"
+    result["executed"] = True
+    cmd = [
+        patcher_bin,
+        "ui-patch-worker",
+        "--app",
+        app_id,
+        "--action",
+        "patch",
+        "--target-dir",
+        str(target_app_dir),
+        "--sandbox-home",
+        str(sandbox_home),
+        "--json",
+    ]
+    if log:
+        log(f"[i18n:patch] running Windows real patcher on {target_app_dir} ({app_id})")
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            env={**os.environ, "USERPROFILE": str(sandbox_home), "HOME": str(sandbox_home)},
+        )
+    except Exception as exc:
+        result["error"] = f"调用 ui-patch-worker 异常: {exc}"
+        return result
+
+    stdout = (proc.stdout or "").strip()
+    stderr = (proc.stderr or "").strip()
+    parsed: dict[str, Any] = {}
+    for line in reversed(stdout.splitlines()):
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                parsed = json.loads(line)
+                break
+            except Exception:
+                pass
+    if proc.returncode != 0:
+        result["error"] = str(parsed.get("error") or stderr or stdout or f"exit {proc.returncode}")[:800]
+        if log:
+            log(f"[i18n:patch] FAILED ({app_id}): {result['error']}")
+        return result
+    result["patchStatus"] = str(parsed.get("status") or "patched")
+    result["patchVersion"] = str(parsed.get("patchVersion") or "")
+    result["ok"] = True
+    if log:
+        log(f"[i18n:patch] SUCCESS ({app_id}): status={result['patchStatus']} ver={result['patchVersion']}")
+    return result
 
 
 ELECTRON_FUSE_SENTINEL = b"dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX"
@@ -347,18 +430,38 @@ def inspect_authenticode_signature(path: Path) -> dict[str, Any]:
 
 
 def extract_claude_code_manifest_from_bytes(raw: bytes) -> dict[str, Any] | None:
-    idx = raw.find(b"claude-code-releases")
+    idx = raw.find(b"https://downloads.claude.ai/claude-code-releases")
+    if idx < 0:
+        idx = raw.find(b"127.0.0.1:18419/claude-code-releases")
+    if idx < 0:
+        idx = raw.find(b"claude-code-releases")
     if idx < 0:
         return None
-    snippet = raw[max(0, idx - 500) : min(len(raw), idx + 5000)].decode("utf-8", errors="replace")
-    ver_m = re.search(r'"version"\s*:\s*"([0-9]+\.[0-9]+\.[0-9]+)"', snippet)
-    if not ver_m:
-        ver_m = re.search(r'version\s*:\s*"([0-9]+\.[0-9]+\.[0-9]+)"', snippet)
-    base_m = re.search(r'baseUrl\s*:\s*"(https?://[^"]+)"', snippet)
-    if not ver_m:
+    start = raw.rfind(b"JSON.parse('", max(0, idx - 12000), idx)
+    end = raw.find(b"')}", idx, min(len(raw), idx + 2048))
+    if start != -1 and end != -1:
+        js_obj = raw[start + len(b"JSON.parse('") : end].decode("utf-8", errors="replace")
+        js_obj = re.sub(
+            r'"baseUrl":"\'\+\(\(\(\)=>.*?\)\(\)\)\+\'"',
+            '"baseUrl":"https://downloads.claude.ai/claude-code-releases"',
+            js_obj,
+        )
+        try:
+            parsed = json.loads(js_obj)
+            if isinstance(parsed, dict) and parsed.get("version"):
+                return {
+                    "version": str(parsed["version"]),
+                    "baseUrl": str(parsed.get("baseUrl") or "https://downloads.claude.ai/claude-code-releases"),
+                }
+        except Exception:
+            pass
+    snippet = raw[max(0, idx - 8192) : min(len(raw), idx + 2048)].decode("utf-8", errors="replace")
+    vers = re.findall(r'"?version"?\s*:\s*"([0-9]+\.[0-9]+\.[0-9]+)"', snippet)
+    base_m = re.search(r'"?baseUrl"?\s*:\s*"(https?://[^"]+)"', snippet)
+    if not vers:
         return None
     return {
-        "version": ver_m.group(1),
+        "version": vers[-1],
         "baseUrl": base_m.group(1) if base_m else "https://downloads.claude.ai/claude-code-releases",
     }
 
@@ -875,7 +978,9 @@ def verify_windows_artifact(
     version_hint: str = "",
     pinned: dict[str, Any] | None = None,
     update_baseline: bool = False,
+    apply_real_patch: bool = True,
     check_remote_mirrors: bool = True,
+    artifacts_out_dir: Path | None = None,
     log: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Run Windows 3-gate verification on a local Windows installer or unpacked directory."""
@@ -892,6 +997,9 @@ def verify_windows_artifact(
     inj_status = "pass"
     inj_details: list[str] = []
     extra_audit: dict[str, Any] = {}
+    i18n_diff_summary: dict[str, Any] = {}
+    real_patch_report: dict[str, Any] = {}
+    artifact_files: list[str] = []
     profile: dict[str, Any] = {
         "artifactName": artifact_path.name,
         "artifactSize": artifact_size,
@@ -1041,16 +1149,54 @@ def verify_windows_artifact(
                             zh_existing = json.loads(zh_bytes.decode("utf-8"))
                         except Exception:
                             pass
-                    total_keys = len(en_map)
-                    covered = sum(
-                        1
-                        for k, v in en_map.items()
-                        if isinstance(v, str) and (k in zh_existing or v in zh_dict)
+                    total_keys = 0
+                    covered = 0
+                    missing_items: list[dict[str, str]] = []
+                    for k, v in sorted(en_map.items()):
+                        if not isinstance(v, str):
+                            continue
+                        total_keys += 1
+                        if k in zh_existing or v in zh_dict:
+                            covered += 1
+                        else:
+                            missing_items.append({"key": str(k), "en": v})
+                    cov = round((covered / total_keys * 100.0), 2) if total_keys else 0.0
+                    loc_details.append(
+                        f"app.asar i18n 词条覆盖: {covered}/{total_keys} ({cov:.1f}%), 未翻译 {len(missing_items)} 条"
                     )
-                    cov = (covered / total_keys * 100.0) if total_keys else 0.0
-                    loc_details.append(f"app.asar i18n 词条覆盖: {covered}/{total_keys} ({cov:.1f}%)")
                     if cov < 60.0 and loc_status == "pass":
                         loc_status = "warn"
+                    i18n_diff_summary = {
+                        "totalKeys": total_keys,
+                        "coveredKeys": covered,
+                        "missingCount": len(missing_items),
+                        "coveragePct": cov,
+                        "missingSample": missing_items[:30],
+                    }
+                    extra_audit["i18nCoveragePct"] = cov
+                    extra_audit["i18nMissingCount"] = len(missing_items)
+                    if artifacts_out_dir is not None:
+                        artifacts_out_dir.mkdir(parents=True, exist_ok=True)
+                        diff_file = artifacts_out_dir / "missing_i18n.json"
+                        diff_file.write_text(
+                            json.dumps(
+                                {
+                                    "ok": True,
+                                    "appId": "claude",
+                                    "totalKeys": total_keys,
+                                    "coveredKeys": covered,
+                                    "missingCount": len(missing_items),
+                                    "coveragePct": cov,
+                                    "missingItems": missing_items,
+                                },
+                                indent=2,
+                                ensure_ascii=False,
+                            )
+                            + "\n",
+                            encoding="utf-8",
+                        )
+                        artifact_files.append(diff_file.name)
+                        i18n_diff_summary["artifactFile"] = diff_file.name
 
                 build_js = [p for p in app_asar.file_paths() if p.startswith(".vite/build/") and p.endswith(".js")]
                 has_intl = False
@@ -1166,6 +1312,16 @@ def verify_windows_artifact(
                     )
                 inj_details.append("Antigravity Windows 代理环境变量与 mcp_config 注入结构兼容")
 
+        elif app_id == "workbuddy":
+            loc_details.append("WorkBuddy 原生简体中文客户端")
+            if any(e.lower() == "workbuddy.exe" for e in exes):
+                inj_details.append("WorkBuddy.exe 主程序就绪")
+            elif artifact_path.is_file() and artifact_size > 10_000_000:
+                inj_details.append(f"安装包体积完整 ({artifact_size} bytes)，unpack={unpack_method}")
+            else:
+                inj_status = "fail"
+                inj_details.append("未找到 WorkBuddy.exe 且安装包体积异常")
+
         elif app_id == "dsh-tako":
             loc_details.append("自研客户端原生简体中文")
             if any(e.lower() == "dsh tako.exe" for e in exes):
@@ -1175,6 +1331,28 @@ def verify_windows_artifact(
             else:
                 inj_status = "fail"
                 inj_details.append("未找到 DSH Tako.exe 且安装包体积异常")
+
+        # Real production sandbox UI patch verification when patcher_bin is configured
+        if apply_real_patch and app_id in PATCHABLE_APPS and loc_status != "fail":
+            app_asars_for_patch = [p for p in unpack_dir.rglob("app.asar") if p.is_file()]
+            patch_target_dir = app_asars_for_patch[0].parent.parent if app_asars_for_patch else unpack_dir
+            real_patch_report = run_windows_real_ui_patch_sandbox(
+                cfg.patcher_bin,
+                app_id=app_id,
+                target_app_dir=patch_target_dir,
+                sandbox_home=tmp_root / "patch_sandbox_home",
+                log=log,
+            )
+            extra_audit["realPatch"] = real_patch_report
+            if real_patch_report.get("executed"):
+                if real_patch_report.get("ok"):
+                    loc_details.append(
+                        f"真汉化沙箱实测通过（engine={real_patch_report['engine']}, "
+                        f"patchVersion={real_patch_report.get('patchVersion') or '-'}）"
+                    )
+                else:
+                    loc_status = "fail"
+                    loc_details.append(f"真汉化沙箱实测失败: {real_patch_report.get('error')}")
 
         # Cleanup Inno/NSIS isolated sandbox uninstall artifacts if any were left behind (TempDir cleans dir itself)
         if sig_info.get("checked") and sig_info.get("status") not in ("Valid", "NotSigned", "skipped_non_windows"):
@@ -1214,6 +1392,9 @@ def verify_windows_artifact(
         "overall": overall,
         "profile": profile,
         "extraAudit": extra_audit,
+        "i18nDiff": i18n_diff_summary,
+        "realPatch": real_patch_report,
+        "artifactFiles": artifact_files,
         "gates": {
             "localization": {"status": loc_status, "details": loc_details},
             "injection": {"status": inj_status, "details": inj_details},

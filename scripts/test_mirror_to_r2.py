@@ -483,6 +483,53 @@ class TimeoutRetryTests(unittest.TestCase):
                 ],
             )
 
+    def test_mirror_canary_skips_pruning_stable_objects(self) -> None:
+        payload = b"canary-installer-bytes"
+        stable_key = "apps/claude/macos-universal/7.37095.0/Claude-old.zip"
+        canary_key = "apps/claude/macos-universal/18.19841.1/Claude-new.zip"
+        manifest = {
+            "schemaVersion": 1,
+            "channel": "canary",
+            "apps": {
+                "claude": {
+                    "displayName": "Claude Desktop",
+                    "version": "18.19841.1",
+                    "platforms": {
+                        "macos-universal": {
+                            "url": "https://downloads.claude.ai/releases/darwin/universal/18.19841.1/Claude-new.zip",
+                            "version": "18.19841.1",
+                        }
+                    },
+                }
+            },
+        }
+        fake_s3 = FakeS3(
+            existing={
+                stable_key: {"ContentLength": 100},
+                "apps/claude/macos-universal/6.0.0/Claude-older.zip": {"ContentLength": 100},
+            }
+        )
+
+        def fake_download(_url: str, dest: Path) -> None:
+            dest.write_bytes(payload)
+
+        with unittest.mock.patch.object(mod, "download_file", side_effect=fake_download):
+            updated = mod.mirror_manifest_to_r2(
+                manifest=manifest,
+                s3=fake_s3,
+                mirror_base="https://dl.lven.asia/apps",
+                apps_to_mirror={"claude"},
+                keep_versions=1,
+                skip_prune=True,
+            )
+
+        self.assertEqual(fake_s3.deleted, [])
+        self.assertEqual([k for k, _, _ in fake_s3.uploaded], [canary_key])
+        self.assertEqual(
+            updated["apps"]["claude"]["platforms"]["macos-universal"]["url"],
+            f"https://dl.lven.asia/{canary_key}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

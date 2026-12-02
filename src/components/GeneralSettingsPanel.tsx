@@ -925,6 +925,31 @@ export function GeneralSettingsPanel({
             </div>
 
             <div className="tako-setting-row flex items-center justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                  工作台模式
+                </div>
+                <div className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug">
+                  简洁模式按模型直达主力客户端；开发者模式完整管理桌面端、CLI 与 IDE 插件。
+                </div>
+              </div>
+              <SegmentedControl
+                testId="settings-ui-mode"
+                options={[
+                  { id: "simple", label: "简洁" },
+                  { id: "developer", label: "开发者" },
+                ]}
+                value={dashboard?.state.uiMode ?? "developer"}
+                onChange={(next) =>
+                  void onSavePatch(
+                    { uiMode: next, uiModeSelected: true },
+                    next === "simple" ? "已切换为简洁模式" : "已切换为开发者模式",
+                  )
+                }
+              />
+            </div>
+
+            <div className="tako-setting-row flex items-center justify-between gap-3">
               <div className="min-w-0 flex-1 text-[12.5px] font-medium text-[var(--text-primary)]">
                 界面主题
               </div>
@@ -970,6 +995,29 @@ export function GeneralSettingsPanel({
                   void onSavePatch(
                     { showTrayBalance: next },
                     next ? "已开启菜单栏实时余额" : "已关闭菜单栏实时余额",
+                  )
+                }
+              />
+            </div>
+
+            <div className="tako-setting-row flex items-center justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                  首页显示「用量与邀请」卡片
+                </div>
+                <div className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug">
+                  在首页概览展示近 7 天消耗趋势、快捷邀请链接与战报入口。关闭后仍可从顶栏账号下拉进入。
+                </div>
+              </div>
+              <ToggleSwitch
+                checked={!(dashboard?.state.hideGrowthCard ?? false)}
+                disabled={savingSettings || !dashboard}
+                ariaLabel="首页显示用量与邀请卡片"
+                testId="setting-show-growth-card"
+                onChange={(next) =>
+                  void onSavePatch(
+                    { hideGrowthCard: !next },
+                    next ? "已恢复首页「用量与邀请」卡片" : "已隐藏首页「用量与邀请」卡片",
                   )
                 }
               />
@@ -1137,6 +1185,33 @@ export function GeneralSettingsPanel({
                 onChange={(e) => setBaseUrl(e.target.value)}
                 placeholder="https://api.tako.example"
                 className="h-[34px] px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-canvas)] text-[12px] font-mono text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-3 py-1">
+              <div className="min-w-0 flex-1">
+                <div className="text-[12px] font-medium text-[var(--text-primary)]">
+                  客户端更新频道
+                </div>
+                <div className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug">
+                  稳定版面向全量用户；灰度尝鲜 (Canary) 可提前体验刚通过双机冒烟的候选客户端。
+                </div>
+              </div>
+              <SegmentedControl
+                testId="settings-release-channel"
+                options={[
+                  { id: "stable", label: "稳定版" },
+                  { id: "canary", label: "灰度尝鲜" },
+                ]}
+                value={dashboard?.state.releaseChannel ?? "stable"}
+                onChange={(next) =>
+                  void onSavePatch(
+                    { releaseChannel: next },
+                    next === "canary"
+                      ? "已切换至 Canary 灰度更新频道"
+                      : "已切回稳定版更新频道",
+                  )
+                }
               />
             </div>
 

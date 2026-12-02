@@ -1,7 +1,7 @@
 {
   "name": "tako-switch",
   "private": true,
-  "version": "2.3.18",
+  "version": "2.4.0",
   "description": "Ultra-simple Tako desktop app configurator & built-in Tako Super MCP host",
   "type": "module",
   "scripts": {
@@ -12,6 +12,7 @@
     "test:skills-ui": "node scripts/test_skills_hub_ui.mjs",
     "dev:skills-preview": "node scripts/test_skills_hub_ui.mjs --preview",
     "test:plugins-ui": "node scripts/test_ext_hub_phase3_ui.mjs",
+    "test:growth-ui": "node scripts/test_growth_ui.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

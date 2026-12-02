@@ -31,7 +31,7 @@ const AGY_MACOS_BUNDLE_ID: &str = "com.google.antigravity";
 const AGY_TAKO_MCP_GRANT: &str = "mcp(tako/*)";
 const AGY_EDGEONE_MCP_GRANT: &str = "mcp(tako-web-page/*)";
 const AGY_AUTO_CHECK_UPDATES_KEY: &str = "autoCheckForUpdates";
-const STALE_AGY_ENV_KEYS: &[&str] = &[
+pub(crate) const STALE_AGY_ENV_KEYS: &[&str] = &[
     "AGY_LLM_GATEWAY_MODELS",
     "AGY_LLM_GATEWAY_TIER_PRO",
     "AGY_LLM_GATEWAY_TIER_FLASH",
@@ -242,7 +242,7 @@ impl AntigravityAdapter {
         paths.switch_dir().join("agy-test-env.json")
     }
 
-    fn read_gateway_env(paths: &AppPaths) -> BTreeMap<String, String> {
+    pub(crate) fn read_gateway_env(paths: &AppPaths) -> BTreeMap<String, String> {
         #[cfg(target_os = "windows")]
         {
             if !paths.is_test {

@@ -441,6 +441,30 @@
     let detailHtml = "";
     if (state.selectedRun) {
       const r = state.selectedRun;
+      const art = r.artifacts || {};
+      const files = Array.isArray(art.files) ? art.files : [];
+      let filesHtml = "";
+      if (files.length) {
+        filesHtml =
+          '<div style="margin-bottom:10px;display:flex;gap:8px;flex-wrap:wrap">' +
+          files
+            .map(function (f) {
+              const href = embed.apiUrl(
+                "/api/runs/" + encodeURIComponent(r.id) + "/artifacts/" + encodeURIComponent(f),
+              );
+              let piece =
+                '<a class="btn" target="_blank" href="' + esc(href) + '">下载产物：' + esc(f) + "</a>";
+              if (String(f).toLowerCase().endsWith(".png")) {
+                piece +=
+                  '<div style="width:100%"><img style="max-width:100%;border-radius:8px;border:1px solid var(--border);margin-top:6px" src="' +
+                  esc(href) +
+                  '" alt="Windows smoke screenshot" /></div>';
+              }
+              return piece;
+            })
+            .join("") +
+          "</div>";
+      }
       detailHtml =
         '<div class="panel">' +
         '<div class="panel-head"><div><div class="panel-title">运行详情 · ' +
@@ -452,6 +476,7 @@
         ')</div><div class="panel-sub">' +
         esc(r.summary) +
         '</div></div><button class="btn" data-act="close-detail">关闭</button></div>' +
+        filesHtml +
         '<div class="pre-box mono">' +
         esc(JSON.stringify({ gates: r.gates, smoke: r.smoke, artifacts: r.artifacts }, null, 2)) +
         "</div>" +

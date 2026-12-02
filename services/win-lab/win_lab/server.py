@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
 import logging
+import mimetypes
 import os
 from pathlib import Path
 import platform
@@ -131,6 +132,8 @@ class WinLabServer:
             "capabilities": [
                 "embedded-v4-ui",
                 "windows-release-gate",
+                "real-localization-patch",
+                "i18n-missing-diff",
                 "windows-live-smoke",
                 "changelog-audit",
                 "hq-event-reporter",
@@ -323,6 +326,28 @@ class WinLabServer:
                     )
                     return
 
+                m_art = re.fullmatch(r"/api/runs/([A-Za-z0-9._-]+)/artifacts/([A-Za-z0-9._-]+)", path)
+                if m_art:
+                    rid = unquote(m_art.group(1))
+                    fname = unquote(m_art.group(2))
+                    if "/" in fname or "\\" in fname or ".." in fname:
+                        self._send_json(400, {"ok": False, "error": "invalid artifact filename"})
+                        return
+                    fpath = (srv.cfg.artifacts_dir / rid / fname).resolve()
+                    try:
+                        fpath.relative_to(srv.cfg.artifacts_dir.resolve())
+                    except ValueError:
+                        self._send_json(403, {"ok": False, "error": "forbidden artifact path"})
+                        return
+                    if not fpath.is_file():
+                        self._send_json(404, {"ok": False, "error": "artifact not found"})
+                        return
+                    ctype = mimetypes.guess_type(str(fpath))[0] or "application/octet-stream"
+                    if fpath.suffix.lower() == ".json":
+                        ctype = "application/json; charset=utf-8"
+                    self._send_bytes(200, fpath.read_bytes(), ctype)
+                    return
+
                 m_run = re.fullmatch(r"/api/runs/([A-Za-z0-9._-]+)", path)
                 if m_run:
                     run = srv.store.get_run(unquote(m_run.group(1)))
@@ -374,6 +399,7 @@ class WinLabServer:
                             candidate_url=str(body.get("candidate_url") or ""),
                             version_override=str(body.get("version") or ""),
                             update_baseline=bool(body.get("update_baseline")),
+                            apply_real_patch=bool(body.get("apply_real_patch", True)),
                             report_hq=bool(body.get("report_hq", True)),
                             trigger=str(body.get("trigger") or "ops_ui"),
                         )
@@ -391,6 +417,7 @@ class WinLabServer:
                             version_override=str(body.get("version") or ""),
                             hold_seconds=int(body.get("hold_seconds") or 15),
                             keep_installed=bool(body.get("keep_installed")),
+                            apply_patch=bool(body.get("apply_patch", True)),
                             report_hq=bool(body.get("report_hq", True)),
                             trigger=str(body.get("trigger") or "ops_ui"),
                         )

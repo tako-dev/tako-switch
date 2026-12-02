@@ -222,13 +222,13 @@ impl WorkBuddyAdapter {
 
     fn resolve_target_models(paths: &AppPaths) -> Vec<WorkBuddyModelEntrySpec> {
         let state = read_switch_state(paths);
-        let filter = &state.model_filters.workbuddy;
-        if let Some(cached) = load_workbuddy_model_catalog(paths, filter) {
+        let filter = state.effective_model_filter_for(AppId::WorkBuddy);
+        if let Some(cached) = load_workbuddy_model_catalog(paths, &filter) {
             if !cached.is_empty() {
                 return cached;
             }
         }
-        Self::default_fallback_specs(filter)
+        Self::default_fallback_specs(&filter)
     }
 
     fn build_workbuddy_model_value(

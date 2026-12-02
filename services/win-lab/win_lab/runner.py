@@ -60,6 +60,7 @@ class LabRunner:
         candidate_url: str = "",
         version_override: str = "",
         update_baseline: bool = False,
+        apply_real_patch: bool = True,
         report_hq: bool = True,
         trigger: str = "manual",
     ) -> list[dict[str, Any]]:
@@ -83,6 +84,7 @@ class LabRunner:
                     "candidate_url": candidate_url if app_id != "all" else "",
                     "version_override": version_override if app_id != "all" else "",
                     "update_baseline": update_baseline,
+                    "apply_real_patch": apply_real_patch,
                     "report_hq": report_hq,
                 }
             )
@@ -97,6 +99,7 @@ class LabRunner:
         version_override: str = "",
         hold_seconds: int = 15,
         keep_installed: bool = False,
+        apply_patch: bool = True,
         report_hq: bool = True,
         trigger: str = "manual",
     ) -> dict[str, Any]:
@@ -118,6 +121,7 @@ class LabRunner:
                 "version_override": version_override,
                 "hold_seconds": hold_seconds,
                 "keep_installed": keep_installed,
+                "apply_patch": apply_patch,
                 "report_hq": report_hq,
             }
         )
@@ -215,6 +219,7 @@ class LabRunner:
                 fallback_url=spec["fallback_url"],
                 log=_log,
             )
+            art_dir = self.cfg.run_artifacts_dir(run_id)
             gate_res = verify_windows_artifact(
                 self.cfg,
                 app_id=app_id,
@@ -222,6 +227,8 @@ class LabRunner:
                 version_hint=spec["version"],
                 pinned=spec["pinned"],
                 update_baseline=bool(job.get("update_baseline")),
+                apply_real_patch=bool(job.get("apply_real_patch", True)),
+                artifacts_out_dir=art_dir,
                 log=_log,
             )
             overall = str(gate_res["overall"])
@@ -245,6 +252,9 @@ class LabRunner:
                 artifacts_json={
                     "profile": gate_res.get("profile") or {},
                     "extraAudit": gate_res.get("extraAudit") or {},
+                    "i18nDiff": gate_res.get("i18nDiff") or {},
+                    "realPatch": gate_res.get("realPatch") or {},
+                    "files": gate_res.get("artifactFiles") or [],
                     "cached": dl["cached"],
                 },
                 log_text="\n".join(logs),
@@ -304,12 +314,15 @@ class LabRunner:
                 fallback_url=spec["fallback_url"],
                 log=_log,
             )
+            art_dir = self.cfg.run_artifacts_dir(run_id)
             smoke_status, smoke_data = run_windows_runtime_smoke(
                 self.cfg,
                 app_id=app_id,
                 artifact_path=dl["path"],
                 hold_seconds=int(job.get("hold_seconds") or 15),
                 keep_installed=bool(job.get("keep_installed")),
+                apply_patch=bool(job.get("apply_patch", True)),
+                artifacts_out_dir=art_dir,
                 log=_log,
             )
             crashes = len(smoke_data.get("crash_events") or [])
@@ -320,12 +333,14 @@ class LabRunner:
             elif not smoke_data.get("launched"):
                 summary = f"{app_id} {spec['version']} 未拉起进程（crash_events={crashes}）"
             else:
+                patch_tag = "已真汉化" if smoke_data.get("patched") else "原版"
                 summary = (
-                    f"{app_id} {spec['version']} 冷启动 {smoke_status}: "
+                    f"{app_id} {spec['version']} 冷启动({patch_tag}) {smoke_status}: "
                     f"存活 {smoke_data.get('survived_sec', 0)}s / 峰值进程 {smoke_data.get('peak_processes', 0)} / 崩溃事件 {crashes}"
                 )
             _log(f"completed smoke status={smoke_status} | {summary}")
 
+            files = [smoke_data["screenshotFile"]] if smoke_data.get("screenshotFile") else []
             dur_ms = int((time.monotonic() - t0) * 1000)
             updated = self.store.update_run(
                 run_id,
@@ -335,6 +350,7 @@ class LabRunner:
                 duration_ms=dur_ms,
                 summary=summary,
                 smoke_json=smoke_data,
+                artifacts_json={"files": files, "cached": dl["cached"]},
                 log_text="\n".join(logs),
             )
             if updated and job.get("report_hq", True):

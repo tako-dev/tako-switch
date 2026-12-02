@@ -61,6 +61,12 @@ class ManageReleasesTests(unittest.TestCase):
         # Companion metadata must not leak into public manifest apps schema
         self.assertNotIn("companionArtifacts", rendered["apps"]["claude"])
         self.assertNotIn("gates", rendered["apps"]["claude"])
+        self.assertNotIn("changelogSummary", rendered["apps"]["claude"])
+        # User-facing release notes metadata must be forwarded cleanly
+        self.assertTrue(rendered["apps"]["claude"].get("releaseNotes"))
+        self.assertTrue(rendered["apps"]["claude"].get("highlights"))
+        self.assertTrue(rendered["apps"]["claude"].get("publishedAt"))
+        self.assertTrue(rendered["apps"]["claude"].get("compatibilityNote"))
 
     def test_analyze_changelog_risks_flags_breaking_and_auth_keywords(self) -> None:
         risks = self.mod.analyze_changelog_risks(
@@ -344,6 +350,178 @@ class ManageReleasesTests(unittest.TestCase):
         self.assertEqual(updated["cliTools"]["agy"]["minSupportedVersion"], "1.5.17")
         # Independent promotion must never mutate Desktop app pins
         self.assertEqual(updated["apps"], original_apps)
+
+    def test_verify_dual_concurrent_orchestration_markdown_and_hq(self) -> None:
+        calls: list[tuple[str, str, str]] = []
+
+        def fake_req(base: str, method: str, path: str, body: dict | None = None) -> dict:
+            calls.append((base, method, path))
+            is_mac = "18796" in base
+            is_hq = "8789" in base
+            if is_hq:
+                self.assertEqual(path, "/v1/events")
+                self.assertEqual((body or {}).get("event_type"), "releaselab.dual_verify_ready")
+                return {"ok": True, "ticket_id": "t_dual_001"}
+            if method == "POST" and path == "/api/runs/gate":
+                rid = "mac_g1" if is_mac else "win_g1"
+                return {"ok": True, "data": {"runs": [{"id": rid}]}}
+            if method == "POST" and path == "/api/runs/smoke":
+                rid = "mac_s1" if is_mac else "win_s1"
+                return {"ok": True, "data": {"run": {"id": rid}}}
+            if method == "GET" and path.endswith("g1"):
+                return {
+                    "ok": True,
+                    "data": {
+                        "id": "mac_g1" if is_mac else "win_g1",
+                        "app_id": "claude",
+                        "target_version": "18.19841.1",
+                        "status": "pass",
+                        "summary": "gate pass",
+                        "gates": {
+                            "localization": {"status": "pass", "details": ["98.5% covered"]},
+                            "injection": {"status": "pass", "details": ["5/5 anchors"]},
+                            "anomalyAudit": {"status": "pass", "details": ["ok"]},
+                        },
+                        "artifacts": {
+                            "extraAudit": {"claudeCodeVersion": "2.1.334"},
+                            "i18nDiff": {
+                                "totalKeys": 200,
+                                "coveredKeys": 197,
+                                "missingCount": 3,
+                                "newlyAddedMissingCount": 1,
+                                "coveragePct": 98.5,
+                                "artifactFile": "missing_i18n.json",
+                            },
+                            "realPatch": {
+                                "executed": True,
+                                "ok": True,
+                                "engine": "tako-switch-ui-patch-worker",
+                                "codesignOk": True,
+                            },
+                        },
+                    },
+                }
+            if method == "GET" and path.endswith("s1"):
+                return {
+                    "ok": True,
+                    "data": {
+                        "id": "mac_s1" if is_mac else "win_s1",
+                        "app_id": "claude",
+                        "target_version": "18.19841.1",
+                        "status": "pass",
+                        "summary": "冷启动(已真汉化) pass: 存活 15s",
+                        "smoke": {"screenshotFile": "smoke.png", "patched": True},
+                    },
+                }
+            raise AssertionError(f"Unexpected call: {base} {method} {path}")
+
+        cand = {
+            "apps": {
+                "claude": {
+                    "displayName": "Claude Desktop",
+                    "upstreamEntry": {
+                        "displayName": "Claude Desktop",
+                        "version": "18.19841.1",
+                        "platforms": {
+                            "macos-universal": {"url": "https://example.com/Claude.zip", "version": "18.19841.1"},
+                            "windows-x64": {"url": "https://example.com/Claude.exe", "version": "18.19841.1"},
+                        },
+                    },
+                    "changelog": {
+                        "entries": [
+                            {
+                                "body": "- Fix startup crash on macOS\n- Improve MCP tool response latency",
+                                "publishedAt": "2026-12-01T10:00:00Z",
+                            }
+                        ]
+                    },
+                }
+            }
+        }
+        report = self.mod.run_dual_platform_verify(
+            app_id="claude",
+            mac_lab_url="http://172.17.66.26:18796",
+            win_lab_url="http://172.17.66.6:18795",
+            candidate_report=cand,
+            poll_interval_sec=0.01,
+            request_fn=fake_req,
+        )
+        self.assertEqual(report["overall"], "pass")
+        self.assertTrue(report["dualPlatform"])
+        self.assertEqual(report["gates"]["runtimeSmoke"]["status"], "pass")
+        self.assertEqual(report["i18nSummary"]["macos"]["coveragePct"], 98.5)
+        self.assertIn("missing_i18n.json", report["i18nSummary"]["windows"]["diffArtifactUrl"])
+        self.assertIn("smoke.png", report["screenshots"]["macos"])
+        self.assertIn("smoke.png", report["screenshots"]["windows"])
+        self.assertIn("2.1.334", report["suggestedReleaseNotes"])
+        self.assertTrue(any("修复" in h for h in report["suggestedHighlights"]))
+
+        md = self.mod.format_dual_verify_markdown(report)
+        self.assertIn("双机发布验收报告", md)
+        self.assertIn("missing_i18n.json", md)
+        self.assertIn("smoke.png", md)
+
+        hq = self.mod.push_dual_verify_hq_event(report, hq_url="http://172.17.66.26:8789", request_fn=fake_req)
+        self.assertEqual(hq["ticket_id"], "t_dual_001")
+
+    def test_canary_promote_render_and_auto_clear_on_stable_promote(self) -> None:
+        pinned = json.loads(self.mod.DEFAULT_PINNED_PATH.read_text(encoding="utf-8"))
+        orig_stable_ver = pinned["apps"]["claude"]["version"]
+        cand = {
+            "apps": {
+                "claude": {
+                    "displayName": "Claude Desktop",
+                    "upstreamEntry": {
+                        "displayName": "Claude Desktop",
+                        "version": "18.19841.1",
+                        "platforms": {
+                            "macos-universal": {"url": "https://example.com/Claude.zip", "version": "18.19841.1"},
+                            "windows-x64": {"url": "https://example.com/Claude.exe", "version": "18.19841.1"},
+                        },
+                    },
+                    "changelog": {"entries": [{"body": "- Add dark theme polish\n- Fix crash when opening settings"}]},
+                }
+            }
+        }
+        dual_gate = {
+            "appId": "claude",
+            "version": "18.19841.1",
+            "dualPlatform": True,
+            "overall": "pass",
+            "platforms": {"macos": {"status": "pass"}, "windows": {"status": "pass"}},
+            "gates": {
+                "localization": {"status": "pass"},
+                "injection": {"status": "pass"},
+                "anomalyAudit": {"status": "pass"},
+                "runtimeSmoke": {"status": "pass"},
+            },
+            "i18nSummary": {"macos": {"coveragePct": 99.1}, "windows": {"coveragePct": 99.1}},
+        }
+
+        # Promote to canary: stable apps untouched, canaryApps populated with auto Chinese notes
+        with_canary = self.mod.promote_candidate(pinned, "claude", cand, dual_gate, channel="canary")
+        self.assertEqual(with_canary["apps"]["claude"]["version"], orig_stable_ver)
+        self.assertEqual(with_canary["canaryApps"]["claude"]["version"], "18.19841.1")
+        self.assertEqual(with_canary["canaryApps"]["claude"]["status"], "canary")
+        self.assertTrue(with_canary["canaryApps"]["claude"]["releaseNotes"])
+        self.assertTrue(len(with_canary["canaryApps"]["claude"]["highlights"]) >= 1)
+        self.assertIn("双机", with_canary["canaryApps"]["claude"]["compatibilityNote"])
+
+        stable_mf = self.mod.render_manifest_from_pinned(with_canary)
+        canary_mf = self.mod.render_canary_manifest_from_pinned(with_canary)
+        self.assertEqual(stable_mf["apps"]["claude"]["version"], orig_stable_ver)
+        self.assertEqual(canary_mf["channel"], "canary")
+        self.assertEqual(canary_mf["apps"]["claude"]["version"], "18.19841.1")
+
+        # Promote to stable: updates stable apps and automatically clears canaryApps[claude]
+        promoted_stable = self.mod.promote_candidate(with_canary, "claude", cand, dual_gate, channel="stable")
+        self.assertEqual(promoted_stable["apps"]["claude"]["version"], "18.19841.1")
+        self.assertNotIn("canaryApps", promoted_stable)
+
+        # Failing dual gate must refuse both canary and stable promotion
+        failed_gate = {**dual_gate, "overall": "fail"}
+        with self.assertRaises(ValueError):
+            self.mod.promote_candidate(pinned, "claude", cand, failed_gate, channel="canary")
 
 
 if __name__ == "__main__":

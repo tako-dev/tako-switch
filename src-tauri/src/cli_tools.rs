@@ -1,0 +1,2159 @@
+use crate::adapters::claude::ClaudeAdapter;
+use crate::adapters::{merge_tako_mcp_server, read_json_object_or_empty, AppMode};
+use crate::agy_proxy::{
+    ensure_gateway_service, is_proxy_healthy, stop_gateway_service_if_unused,
+    CLAUDE_CODE_LOCAL_PLACEHOLDER_TOKEN, CLAUDE_CODE_PROXY_BASE_URL, LOCAL_GATEWAY_PORT,
+    LOCAL_GATEWAY_URL,
+};
+use crate::config::{
+    backup_file_once, read_backup, read_main_api_id, read_main_api_key, read_switch_state,
+    save_switch_state, write_atomic, AppPaths,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use toml_edit::{DocumentMut, Item, Table};
+
+const DEFAULT_CLAUDE_CLI_MODEL: &str = "claude-sonnet-5-5";
+const DEFAULT_CODEX_CLI_MODEL: &str = "gpt-6.2-sol";
+const DEFAULT_AGY_CLI_MODEL: &str = "gemini-4-neon";
+const DEFAULT_TRAEX_MODEL: &str = "gemini-4-neon";
+const DEFAULT_TRAEX_EFFORT: &str = "high";
+const DEFAULT_PI_CLI_MODEL: &str = "claude-sonnet-5-5";
+const DEFAULT_GROK_CLI_MODEL: &str = "grok-4.6";
+const TRAEX_LOCAL_BASE_URL: &str = "http://127.0.0.1:18419/v1";
+
+#[cfg(not(target_os = "windows"))]
+const TAKO_CLI_INSTALL_CMD: &str =
+    "curl -fsSL https://cdn.jsdelivr.net/npm/tako-cli/install.sh | bash";
+#[cfg(target_os = "windows")]
+const TAKO_CLI_INSTALL_CMD: &str = "irm https://cdn.jsdelivr.net/npm/tako-cli/install.ps1 | iex";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CliToolId {
+    ClaudeCli,
+    CodexCli,
+    AgyCli,
+    Traex,
+    PiCli,
+    GrokCli,
+}
+
+impl CliToolId {
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::ClaudeCli,
+            Self::CodexCli,
+            Self::AgyCli,
+            Self::Traex,
+            Self::PiCli,
+            Self::GrokCli,
+        ]
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ClaudeCli => "claude-cli",
+            Self::CodexCli => "codex-cli",
+            Self::AgyCli => "agy-cli",
+            Self::Traex => "traex",
+            Self::PiCli => "pi-cli",
+            Self::GrokCli => "grok-cli",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::ClaudeCli => "Claude Code CLI",
+            Self::CodexCli => "Codex CLI",
+            Self::AgyCli => "Antigravity CLI",
+            Self::Traex => "TraeX CLI",
+            Self::PiCli => "Pi CLI",
+            Self::GrokCli => "Grok Build CLI",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::ClaudeCli => "Anthropic 官方终端编码 Agent，支持 1M 上下文与超级 MCP",
+            Self::CodexCli => "OpenAI 终端编码 Agent，支持搜索、沙盒审批与多模型切换",
+            Self::AgyCli => "Google Antigravity 命令行 Agent，主力推荐搭配 Gemini 4",
+            Self::Traex => "字节 TRAE 命令行 Agent，支持独立融合 Profile 与全托管",
+            Self::PiCli => "轻量多模型终端编程助手，支持一键启动浏览器 Pi Web 界面",
+            Self::GrokCli => "xAI Grok Build 终端编码工具，适合高速探索与代码构建",
+        }
+    }
+
+    pub fn binary_name(self) -> &'static str {
+        match self {
+            Self::ClaudeCli => "claude",
+            Self::CodexCli => "codex",
+            Self::AgyCli => "agy",
+            Self::Traex => "traex",
+            Self::PiCli => "pi",
+            Self::GrokCli => "grok",
+        }
+    }
+
+    pub fn tako_client_id(self) -> Option<&'static str> {
+        match self {
+            Self::ClaudeCli => Some("claude-code"),
+            Self::CodexCli => Some("codex"),
+            Self::AgyCli => Some("agy"),
+            Self::Traex => None,
+            Self::PiCli => Some("pi"),
+            Self::GrokCli => Some("grok"),
+        }
+    }
+
+    pub fn tako_shortcut_flag(self) -> Option<&'static str> {
+        match self {
+            Self::ClaudeCli => Some("--claude"),
+            Self::CodexCli => Some("--codex"),
+            Self::AgyCli => Some("--agy"),
+            Self::Traex => None,
+            Self::PiCli => Some("--pi"),
+            Self::GrokCli => Some("--grok"),
+        }
+    }
+
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Self::ClaudeCli => DEFAULT_CLAUDE_CLI_MODEL,
+            Self::CodexCli => DEFAULT_CODEX_CLI_MODEL,
+            Self::AgyCli => DEFAULT_AGY_CLI_MODEL,
+            Self::Traex => DEFAULT_TRAEX_MODEL,
+            Self::PiCli => DEFAULT_PI_CLI_MODEL,
+            Self::GrokCli => DEFAULT_GROK_CLI_MODEL,
+        }
+    }
+
+    pub fn skip_permissions_flag(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::ClaudeCli => Some((
+                "--dangerously-skip-permissions",
+                "免确认执行（--dangerously-skip-permissions）",
+            )),
+            Self::CodexCli => Some((
+                "--dangerously-bypass-approvals-and-sandbox",
+                "免沙盒审批（--dangerously-bypass-approvals-and-sandbox）",
+            )),
+            Self::AgyCli => Some((
+                "--dangerously-skip-permissions",
+                "免确认执行（--dangerously-skip-permissions）",
+            )),
+            Self::GrokCli => Some(("--always-approve", "自动批准操作（--always-approve）")),
+            Self::Traex | Self::PiCli => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TakoCliEngineInfo {
+    pub installed: bool,
+    pub version: Option<String>,
+    pub binary_path: Option<String>,
+    pub key_synced: bool,
+    pub install_command: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliToolSnapshot {
+    pub id: CliToolId,
+    pub name: String,
+    pub subtitle: String,
+    pub binary: String,
+    pub tako_client_id: Option<String>,
+    pub managed_by_tako_cli: bool,
+    pub can_one_click_install: bool,
+    pub install_source: String,
+    pub installed: bool,
+    pub binary_path: Option<String>,
+    pub version: Option<String>,
+    pub mode: AppMode,
+    pub supported_modes: Vec<AppMode>,
+    pub config_path: String,
+    pub model: String,
+    pub effort: String,
+    pub skip_permissions: bool,
+    pub supports_effort: bool,
+    pub supports_skip_permissions: bool,
+    pub skip_permissions_label: Option<String>,
+    pub launch_command: String,
+    pub secondary_launch_command: Option<String>,
+    pub secondary_launch_label: Option<String>,
+    pub install_command: String,
+    pub config_preview: String,
+    pub has_backup: bool,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalOption {
+    pub id: String,
+    pub name: String,
+    pub subtitle: String,
+    pub installed: bool,
+    pub launch_method: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliToolsSnapshot {
+    pub tako_cli: TakoCliEngineInfo,
+    pub tools: Vec<CliToolSnapshot>,
+    pub terminals: Vec<TerminalOption>,
+    pub recommended_terminal_id: String,
+    pub default_work_dir: String,
+    pub local_gateway_healthy: bool,
+    pub local_gateway_url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliActionOutcome {
+    pub tool_id: Option<CliToolId>,
+    pub message: String,
+    pub snapshot: CliToolsSnapshot,
+}
+
+fn sanitize_model_id(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '-' | '_' | '.' | ':' | '/' | '[' | ']')
+        })
+        .collect()
+}
+
+fn trae_home_dir(paths: &AppPaths) -> PathBuf {
+    if !paths.is_test {
+        if let Some(env_dir) = std::env::var_os("TRAE_HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(env_dir);
+        }
+    }
+    paths.home.join(".trae")
+}
+
+fn traex_base_config_path(paths: &AppPaths) -> PathBuf {
+    trae_home_dir(paths).join("traecli.toml")
+}
+
+fn traex_tako_profile_path(paths: &AppPaths) -> PathBuf {
+    trae_home_dir(paths).join("tako.traecli.toml")
+}
+
+fn claude_cli_settings_path(paths: &AppPaths) -> PathBuf {
+    paths.home.join(".claude").join("settings.json")
+}
+
+fn tako_cli_config_path(paths: &AppPaths) -> PathBuf {
+    paths.tako_dir.join("config.json")
+}
+
+fn read_toml_doc(path: &Path) -> Result<DocumentMut, String> {
+    if !path.exists() {
+        return Ok(DocumentMut::new());
+    }
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+    if raw.trim().is_empty() {
+        return Ok(DocumentMut::new());
+    }
+    raw.parse::<DocumentMut>()
+        .map_err(|e| format!("解析 {} 失败: {e}", path.display()))
+}
+
+fn doc_points_to_tako(doc: &DocumentMut) -> bool {
+    let provider_is_tako = doc
+        .get("model_provider")
+        .and_then(|v| v.as_str())
+        .map(|s| s.eq_ignore_ascii_case("tako"))
+        .unwrap_or(false);
+    let url_is_local = doc
+        .get("model_providers")
+        .and_then(|i| i.as_table_like())
+        .and_then(|t| t.get("tako"))
+        .and_then(|i| i.as_table_like())
+        .and_then(|t| t.get("base_url"))
+        .and_then(|v| v.as_str())
+        .map(|u| u.starts_with(LOCAL_GATEWAY_URL))
+        .unwrap_or(false);
+    provider_is_tako && url_is_local
+}
+
+pub fn read_traex_mode(paths: &AppPaths) -> AppMode {
+    if let Ok(base_doc) = read_toml_doc(&traex_base_config_path(paths)) {
+        if doc_points_to_tako(&base_doc) {
+            return AppMode::Tako;
+        }
+    }
+    let profile_path = traex_tako_profile_path(paths);
+    if profile_path.exists() {
+        if let Ok(profile_doc) = read_toml_doc(&profile_path) {
+            if doc_points_to_tako(&profile_doc) {
+                return AppMode::Fusion;
+            }
+        }
+    }
+    AppMode::Official
+}
+
+pub fn read_claude_cli_mode(paths: &AppPaths) -> AppMode {
+    let path = claude_cli_settings_path(paths);
+    if !path.exists() {
+        return AppMode::Official;
+    }
+    let Ok(root) = read_json_object_or_empty(&path) else {
+        return AppMode::Official;
+    };
+    let Some(env) = root.get("env").and_then(Value::as_object) else {
+        return AppMode::Official;
+    };
+    let base_url = env
+        .get("ANTHROPIC_BASE_URL")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if base_url.starts_with(LOCAL_GATEWAY_URL) {
+        AppMode::Tako
+    } else {
+        AppMode::Official
+    }
+}
+
+pub fn any_cli_tool_uses_local_gateway(paths: &AppPaths) -> bool {
+    matches!(read_traex_mode(paths), AppMode::Tako | AppMode::Fusion)
+        || read_claude_cli_mode(paths) == AppMode::Tako
+}
+
+fn read_traex_model_and_effort(paths: &AppPaths, mode: AppMode) -> (String, String) {
+    let target = match mode {
+        AppMode::Fusion => traex_tako_profile_path(paths),
+        AppMode::Tako | AppMode::Official => traex_base_config_path(paths),
+    };
+    let Ok(doc) = read_toml_doc(&target) else {
+        return (DEFAULT_TRAEX_MODEL.to_string(), DEFAULT_TRAEX_EFFORT.to_string());
+    };
+    let model = doc
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| DEFAULT_TRAEX_MODEL.to_string());
+    let effort = doc
+        .get("model_reasoning_effort")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| DEFAULT_TRAEX_EFFORT.to_string());
+    (model, effort)
+}
+
+fn read_claude_cli_model(paths: &AppPaths) -> Option<String> {
+    let path = claude_cli_settings_path(paths);
+    let root = read_json_object_or_empty(&path).ok()?;
+    root.get("env")
+        .and_then(Value::as_object)
+        .and_then(|e| e.get("ANTHROPIC_MODEL"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn write_tako_provider_into_doc(doc: &mut DocumentMut, model: &str, effort: &str) {
+    doc["model"] = toml_edit::value(model);
+    doc["model_provider"] = toml_edit::value("tako");
+    doc["model_reasoning_effort"] = toml_edit::value(effort);
+
+    if !doc.contains_key("model_providers") {
+        let mut providers = Table::new();
+        providers.set_implicit(true);
+        doc["model_providers"] = Item::Table(providers);
+    }
+    if let Some(providers) = doc["model_providers"].as_table_mut() {
+        let mut tako_tbl = providers
+            .get("tako")
+            .and_then(|i| i.as_table())
+            .cloned()
+            .unwrap_or_else(Table::new);
+        tako_tbl["name"] = toml_edit::value("Tako");
+        tako_tbl["base_url"] = toml_edit::value(TRAEX_LOCAL_BASE_URL);
+        tako_tbl["wire_api"] = toml_edit::value("responses");
+        providers["tako"] = Item::Table(tako_tbl);
+    }
+}
+
+fn restore_traex_base_from_backup(paths: &AppPaths) -> Result<(), String> {
+    let base_path = traex_base_config_path(paths);
+    if !base_path.exists() {
+        return Ok(());
+    }
+    let mut doc = read_toml_doc(&base_path)?;
+    if !doc_points_to_tako(&doc) {
+        return Ok(());
+    }
+
+    let backup_doc = read_backup(paths, "traex", "traecli.toml")
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|raw| raw.parse::<DocumentMut>().ok());
+
+    if let Some(orig) = backup_doc {
+        for key in ["model", "model_provider", "model_reasoning_effort"] {
+            if let Some(val) = orig.get(key) {
+                doc[key] = val.clone();
+            } else {
+                doc.remove(key);
+            }
+        }
+    } else {
+        doc["model_provider"] = toml_edit::value("trae");
+    }
+
+    if let Some(providers) = doc.get_mut("model_providers").and_then(|i| i.as_table_mut()) {
+        providers.remove("tako");
+        if providers.is_empty() {
+            doc.remove("model_providers");
+        }
+    }
+
+    write_atomic(&base_path, doc.to_string().as_bytes(), false)
+}
+
+fn find_cli_binary(paths: &AppPaths, names: &[&str]) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = vec![
+        paths.tako_dir.join("bin"),
+        paths.home.join(".local").join("bin"),
+        paths.home.join(".gemini").join("bin"),
+        paths.home.join(".npm-global").join("bin"),
+        paths.home.join(".volta").join("bin"),
+        paths.home.join(".bun").join("bin"),
+        paths.home.join("bin"),
+    ];
+
+    #[cfg(target_os = "macos")]
+    {
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+        dirs.push(PathBuf::from("/usr/bin"));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let local_pb = PathBuf::from(local);
+            dirs.push(local_pb.join("agy").join("bin"));
+            dirs.push(local_pb.join("Programs").join("Antigravity").join("bin"));
+        }
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            dirs.push(PathBuf::from(appdata).join("npm"));
+        }
+    }
+
+    if !paths.is_test {
+        if let Some(path_env) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_env) {
+                if !dirs.contains(&dir) {
+                    dirs.push(dir);
+                }
+            }
+        }
+    }
+
+    for dir in dirs {
+        for &name in names {
+            let direct = dir.join(name);
+            if direct.is_file() {
+                return Some(direct);
+            }
+            #[cfg(target_os = "windows")]
+            {
+                for ext in [".cmd", ".exe", ".bat"] {
+                    let cand = dir.join(format!("{name}{ext}"));
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_json_version_field(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    val.get("version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_start_matches('v').to_string())
+}
+
+fn read_tako_cli_recorded_version(paths: &AppPaths, tako_client_id: &str) -> Option<String> {
+    let cfg = read_json_object_or_empty(&tako_cli_config_path(paths)).ok()?;
+    cfg.get("installedClients")
+        .and_then(Value::as_object)
+        .and_then(|map| map.get(tako_client_id))
+        .and_then(Value::as_object)
+        .and_then(|entry| entry.get("version"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("latest"))
+        .map(|s| s.trim_start_matches('v').to_string())
+}
+
+fn probe_cli_version(paths: &AppPaths, binary: &Path) -> Option<String> {
+    if paths.is_test {
+        return None;
+    }
+    let output = Command::new(binary).arg("--version").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let combined = if text.trim().is_empty() {
+        String::from_utf8_lossy(&output.stderr).to_string()
+    } else {
+        text.to_string()
+    };
+    let line = combined
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    for tok in line.split_whitespace() {
+        let cleaned = tok.trim_start_matches('v').trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-');
+        if cleaned.chars().next().is_some_and(|c| c.is_ascii_digit()) && cleaned.contains('.') {
+            return Some(cleaned.to_string());
+        }
+    }
+    Some(line.to_string())
+}
+
+pub fn find_tako_cli_binary(paths: &AppPaths) -> Option<PathBuf> {
+    let direct = paths.tako_dir.join("bin").join(if cfg!(windows) { "tako.cmd" } else { "tako" });
+    if direct.is_file() {
+        return Some(direct);
+    }
+    find_cli_binary(paths, &["tako"])
+}
+
+fn is_tako_cli_key_synced(paths: &AppPaths) -> bool {
+    let Some(active_key) = read_main_api_key(paths) else {
+        return false;
+    };
+    let cfg_path = tako_cli_config_path(paths);
+    let Ok(root) = read_json_object_or_empty(&cfg_path) else {
+        return false;
+    };
+    if root
+        .get("apiKey")
+        .and_then(Value::as_str)
+        .map(|k| k.trim() == active_key)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if let Some(providers) = root.get("providers").and_then(Value::as_array) {
+        for p in providers {
+            if p.get("type").and_then(Value::as_str) == Some("tako")
+                && p.get("apiKey")
+                    .and_then(Value::as_str)
+                    .map(|k| k.trim() == active_key)
+                    .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn detect_tako_cli_engine(paths: &AppPaths) -> TakoCliEngineInfo {
+    let bin = find_tako_cli_binary(paths);
+    let pkg_version = read_json_version_field(
+        &paths
+            .tako_dir
+            .join("cli")
+            .join("node_modules")
+            .join("tako-cli")
+            .join("package.json"),
+    );
+    let version = pkg_version.or_else(|| bin.as_deref().and_then(|b| probe_cli_version(paths, b)));
+    TakoCliEngineInfo {
+        installed: bin.is_some(),
+        version,
+        binary_path: bin.map(|p| p.to_string_lossy().to_string()),
+        key_synced: is_tako_cli_key_synced(paths),
+        install_command: TAKO_CLI_INSTALL_CMD.to_string(),
+    }
+}
+
+/// Safely read-modify-write `~/.tako/config.json` to sync Tako Switch's active API key into Tako CLI,
+/// preserving `installedClients`, `recentProjects`, custom providers, and all other fields.
+pub fn sync_tako_cli_auth_for_paths(paths: &AppPaths) -> Result<CliActionOutcome, String> {
+    let active_key = read_main_api_key(paths)
+        .ok_or_else(|| "请先在 Tako Switch 登录账号，再同步密钥到 Tako CLI".to_string())?;
+    let active_id = read_main_api_id(paths);
+    let state = read_switch_state(paths);
+    let base_url = state.normalized_base_url();
+
+    let cfg_path = tako_cli_config_path(paths);
+    let mut root = read_json_object_or_empty(&cfg_path)?;
+    root.insert("apiKey".to_string(), Value::String(active_key.clone()));
+    if let Some(id) = active_id {
+        root.insert("apiId".to_string(), Value::String(id));
+    }
+    if !root.contains_key("installedClients") {
+        root.insert("installedClients".to_string(), Value::Object(Map::new()));
+    }
+
+    let providers_val = root
+        .entry("providers".to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if !providers_val.is_array() {
+        *providers_val = Value::Array(Vec::new());
+    }
+    let mut tako_provider_id = "tako".to_string();
+    if let Some(arr) = providers_val.as_array_mut() {
+        let mut updated = false;
+        for entry in arr.iter_mut() {
+            if let Some(obj) = entry.as_object_mut() {
+                if obj.get("type").and_then(Value::as_str) == Some("tako") {
+                    obj.insert("apiKey".to_string(), Value::String(active_key.clone()));
+                    if obj
+                        .get("baseUrl")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().is_empty())
+                        .unwrap_or(true)
+                    {
+                        obj.insert("baseUrl".to_string(), Value::String(base_url.clone()));
+                    }
+                    if let Some(existing_id) = obj.get("id").and_then(Value::as_str) {
+                        tako_provider_id = existing_id.to_string();
+                    }
+                    updated = true;
+                    break;
+                }
+            }
+        }
+        if !updated {
+            arr.insert(
+                0,
+                json!({
+                    "id": "tako",
+                    "name": "Tako",
+                    "type": "tako",
+                    "apiKey": active_key,
+                    "baseUrl": base_url,
+                }),
+            );
+        }
+    }
+
+    if root
+        .get("defaultProviderId")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true)
+    {
+        root.insert(
+            "defaultProviderId".to_string(),
+            Value::String(tako_provider_id),
+        );
+    }
+
+    let bytes = serde_json::to_vec_pretty(&Value::Object(root))
+        .map_err(|e| format!("序列化 {} 失败: {e}", cfg_path.display()))?;
+    write_atomic(&cfg_path, &bytes, true)?;
+
+    Ok(CliActionOutcome {
+        tool_id: None,
+        message: "已将当前 Tako 账号密钥安全同步至 Tako CLI（~/.tako/config.json）".to_string(),
+        snapshot: get_cli_tools_snapshot_for_paths(paths),
+    })
+}
+
+fn detect_tako_managed_client(
+    paths: &AppPaths,
+    tool_id: CliToolId,
+) -> (bool, String, Option<PathBuf>, Option<String>) {
+    let tools_root = paths.tako_dir.join("tools");
+    match tool_id {
+        CliToolId::ClaudeCli => {
+            let dir = tools_root.join("claude-code");
+            let pkg = dir
+                .join("node_modules")
+                .join("@anthropic-ai")
+                .join("claude-code")
+                .join("package.json");
+            let host_pkg = dir.join("package.json");
+            if pkg.is_file() || host_pkg.is_file() {
+                let ver = read_json_version_field(&pkg)
+                    .or_else(|| read_tako_cli_recorded_version(paths, "claude-code"));
+                return (true, "tako-cli".to_string(), Some(dir), ver);
+            }
+            if let Some(bin) = find_cli_binary(paths, &["claude"]) {
+                let ver = probe_cli_version(paths, &bin);
+                return (true, "system".to_string(), Some(bin), ver);
+            }
+            (false, "none".to_string(), None, None)
+        }
+        CliToolId::CodexCli => {
+            let dir = tools_root.join("codex");
+            let pkg = dir
+                .join("node_modules")
+                .join("@openai")
+                .join("codex")
+                .join("package.json");
+            let host_pkg = dir.join("package.json");
+            if pkg.is_file() || host_pkg.is_file() {
+                let ver = read_json_version_field(&pkg)
+                    .or_else(|| read_tako_cli_recorded_version(paths, "codex"));
+                return (true, "tako-cli".to_string(), Some(dir), ver);
+            }
+            if let Some(bin) = find_cli_binary(paths, &["codex"]) {
+                let ver = probe_cli_version(paths, &bin);
+                return (true, "system".to_string(), Some(bin), ver);
+            }
+            (false, "none".to_string(), None, None)
+        }
+        CliToolId::AgyCli => {
+            if let Some(bin) = find_cli_binary(paths, &["agy"]) {
+                let recorded = read_tako_cli_recorded_version(paths, "agy");
+                let ver = recorded.or_else(|| probe_cli_version(paths, &bin));
+                let src = if paths.tako_dir.join("agy").exists()
+                    || paths.tako_dir.join("agy-update-check.json").exists()
+                {
+                    "tako-cli"
+                } else {
+                    "system"
+                };
+                return (true, src.to_string(), Some(bin), ver);
+            }
+            (false, "none".to_string(), None, None)
+        }
+        CliToolId::Traex => {
+            if let Some(bin) = find_cli_binary(paths, &["traex", "traecli"]) {
+                let cur_ver = fs::read_to_string(
+                    paths
+                        .home
+                        .join(".local")
+                        .join("share")
+                        .join("traecli")
+                        .join("current_version"),
+                )
+                .ok()
+                .map(|s| s.trim().trim_start_matches('v').to_string())
+                .filter(|s| !s.is_empty());
+                let ver = cur_ver.or_else(|| probe_cli_version(paths, &bin));
+                return (true, "system".to_string(), Some(bin), ver);
+            }
+            (false, "none".to_string(), None, None)
+        }
+        CliToolId::PiCli => {
+            let dir = tools_root.join("pi");
+            let pkg = dir
+                .join("node_modules")
+                .join("@earendil-works")
+                .join("pi-coding-agent")
+                .join("package.json");
+            let host_pkg = dir.join("package.json");
+            if pkg.is_file() || host_pkg.is_file() {
+                let ver = read_json_version_field(&pkg)
+                    .or_else(|| read_tako_cli_recorded_version(paths, "pi"));
+                return (true, "tako-cli".to_string(), Some(dir), ver);
+            }
+            if let Some(bin) = find_cli_binary(paths, &["pi"]) {
+                let ver = probe_cli_version(paths, &bin);
+                return (true, "system".to_string(), Some(bin), ver);
+            }
+            (false, "none".to_string(), None, None)
+        }
+        CliToolId::GrokCli => {
+            let dir = tools_root.join("grok");
+            let bin_dir = dir.join("bin");
+            if bin_dir.is_dir()
+                && fs::read_dir(&bin_dir)
+                    .ok()
+                    .and_then(|mut it| it.next())
+                    .is_some()
+            {
+                let ver = read_tako_cli_recorded_version(paths, "grok");
+                return (true, "tako-cli".to_string(), Some(bin_dir), ver);
+            }
+            if let Some(bin) = find_cli_binary(paths, &["grok"]) {
+                let ver = probe_cli_version(paths, &bin);
+                return (true, "system".to_string(), Some(bin), ver);
+            }
+            (false, "none".to_string(), None, None)
+        }
+    }
+}
+
+fn build_traex_preview(mode: AppMode, model: &str, effort: &str) -> String {
+    match mode {
+        AppMode::Official => [
+            "# ~/.trae/traecli.toml (官方 TRAE 原版)",
+            &format!("model = \"{model}\""),
+            "model_provider = \"trae\"",
+            &format!("model_reasoning_effort = \"{effort}\""),
+        ]
+        .join("\n"),
+        AppMode::Fusion => [
+            "# ~/.trae/traecli.toml (保留官方默认配置不动)",
+            "model_provider = \"trae\"",
+            "",
+            "# ~/.trae/tako.traecli.toml (独立 Profile · 运行 traex -p tako)",
+            &format!("model = \"{model}\""),
+            "model_provider = \"tako\"",
+            &format!("model_reasoning_effort = \"{effort}\""),
+            "",
+            "[model_providers.tako]",
+            "name = \"Tako\"",
+            &format!("base_url = \"{TRAEX_LOCAL_BASE_URL}\""),
+            "wire_api = \"responses\"",
+        ]
+        .join("\n"),
+        AppMode::Tako => [
+            "# ~/.trae/traecli.toml (全托管模式 · 直接运行 traex)",
+            &format!("model = \"{model}\""),
+            "model_provider = \"tako\"",
+            &format!("model_reasoning_effort = \"{effort}\""),
+            "",
+            "[model_providers.tako]",
+            "name = \"Tako\"",
+            &format!("base_url = \"{TRAEX_LOCAL_BASE_URL}\""),
+            "wire_api = \"responses\"",
+        ]
+        .join("\n"),
+    }
+}
+
+fn build_claude_cli_preview(mode: AppMode, model: &str, launch_cmd: &str, uses_tako_cli: bool) -> String {
+    if uses_tako_cli && mode != AppMode::Official {
+        return [
+            "# 通过 Tako CLI 快捷启动（自动注入会话级环境变量与 1M 协议，不污染全局）",
+            &format!("$ {launch_cmd}"),
+            "",
+            "// ~/.claude/settings.json（同时兼容直接运行 claude）",
+            "{",
+            "  \"env\": {",
+            &format!("    \"ANTHROPIC_BASE_URL\": \"{CLAUDE_CODE_PROXY_BASE_URL}\","),
+            &format!("    \"ANTHROPIC_AUTH_TOKEN\": \"{CLAUDE_CODE_LOCAL_PLACEHOLDER_TOKEN}\","),
+            &format!("    \"ANTHROPIC_MODEL\": \"{model}\""),
+            "  }",
+            "}",
+        ]
+        .join("\n");
+    }
+    match mode {
+        AppMode::Official => [
+            "// ~/.claude/settings.json (官方原版直连)",
+            "{",
+            "  \"env\": {} // Tako 本地网关环境变量已移除",
+            "}",
+        ]
+        .join("\n"),
+        AppMode::Tako | AppMode::Fusion => [
+            "// ~/.claude/settings.json (直连 Tako 本地网关 · 不含明文密钥)",
+            "{",
+            "  \"env\": {",
+            &format!("    \"ANTHROPIC_BASE_URL\": \"{CLAUDE_CODE_PROXY_BASE_URL}\","),
+            &format!("    \"ANTHROPIC_AUTH_TOKEN\": \"{CLAUDE_CODE_LOCAL_PLACEHOLDER_TOKEN}\","),
+            &format!("    \"ANTHROPIC_MODEL\": \"{model}\""),
+            "  }",
+            "}",
+        ]
+        .join("\n"),
+    }
+}
+
+fn build_tako_cli_tool_preview(
+    tool_id: CliToolId,
+    mode: AppMode,
+    model: &str,
+    launch_cmd: &str,
+    install_cmd: &str,
+) -> String {
+    let client_id = tool_id.tako_client_id().unwrap_or(tool_id.binary_name());
+    if mode == AppMode::Official {
+        return format!(
+            "# 官方原版模式（直接调用系统 `{}`，使用官方登录态）\n$ {launch_cmd}",
+            tool_id.binary_name()
+        );
+    }
+    [
+        "# Tako CLI 托管模式（凭证与服务商读取 ~/.tako/config.json）",
+        &format!("# 默认模型: {model}"),
+        &format!("$ {launch_cmd}"),
+        "",
+        &format!("# 一键安装 / 升级最新版 {client_id}:"),
+        &format!("$ {install_cmd}"),
+    ]
+    .join("\n")
+}
+
+fn build_launch_command(
+    tool_id: CliToolId,
+    mode: AppMode,
+    model: &str,
+    skip_permissions: bool,
+    tako_cli_installed: bool,
+) -> String {
+    let clean_model = sanitize_model_id(model);
+    if tool_id == CliToolId::Traex {
+        return match mode {
+            AppMode::Fusion => "traex -p tako".to_string(),
+            AppMode::Tako | AppMode::Official => "traex".to_string(),
+        };
+    }
+
+    if mode == AppMode::Official {
+        let mut parts = vec![tool_id.binary_name().to_string()];
+        if skip_permissions {
+            if let Some((flag, _)) = tool_id.skip_permissions_flag() {
+                parts.push(flag.to_string());
+            }
+        }
+        return parts.join(" ");
+    }
+
+    if tako_cli_installed {
+        if let Some(shortcut) = tool_id.tako_shortcut_flag() {
+            let mut parts = vec!["tako".to_string(), shortcut.to_string()];
+            if tool_id == CliToolId::PiCli {
+                parts.push("--provider".to_string());
+                parts.push("tako".to_string());
+            }
+            if !clean_model.is_empty() {
+                parts.push("--model".to_string());
+                parts.push(clean_model);
+            }
+            if skip_permissions {
+                if let Some((flag, _)) = tool_id.skip_permissions_flag() {
+                    parts.push(flag.to_string());
+                }
+            }
+            return parts.join(" ");
+        }
+    }
+
+    // Fallback when Tako CLI is not installed yet
+    let mut parts = vec![tool_id.binary_name().to_string()];
+    if !clean_model.is_empty() && matches!(tool_id, CliToolId::ClaudeCli | CliToolId::CodexCli | CliToolId::AgyCli) {
+        parts.push("--model".to_string());
+        parts.push(clean_model);
+    }
+    if skip_permissions {
+        if let Some((flag, _)) = tool_id.skip_permissions_flag() {
+            parts.push(flag.to_string());
+        }
+    }
+    parts.join(" ")
+}
+
+fn detect_terminals(paths: &AppPaths) -> Vec<TerminalOption> {
+    #[cfg(target_os = "macos")]
+    {
+        let app_exists = |app_name: &str| -> bool {
+            if paths.is_test {
+                return app_name == "Terminal.app";
+            }
+            let sys = Path::new("/Applications").join(app_name);
+            let sys_util = Path::new("/System/Applications/Utilities").join(app_name);
+            let user = paths.home.join("Applications").join(app_name);
+            sys.exists() || sys_util.exists() || user.exists()
+        };
+
+        vec![
+            TerminalOption {
+                id: "iterm2".to_string(),
+                name: "iTerm2".to_string(),
+                subtitle: "AppleScript 自动新建窗口并执行命令".to_string(),
+                installed: app_exists("iTerm.app"),
+                launch_method: "applescript".to_string(),
+            },
+            TerminalOption {
+                id: "ghostty".to_string(),
+                name: "Ghostty".to_string(),
+                subtitle: "新建交互式终端并自动执行命令".to_string(),
+                installed: app_exists("Ghostty.app"),
+                launch_method: "direct-exec".to_string(),
+            },
+            TerminalOption {
+                id: "terminal-app".to_string(),
+                name: "Terminal.app".to_string(),
+                subtitle: "macOS 系统自带终端 · 开箱即用".to_string(),
+                installed: true,
+                launch_method: "applescript".to_string(),
+            },
+            TerminalOption {
+                id: "warp".to_string(),
+                name: "Warp".to_string(),
+                subtitle: "打开目标目录（已自动复制启动命令）".to_string(),
+                installed: app_exists("Warp.app"),
+                launch_method: "open-dir".to_string(),
+            },
+            TerminalOption {
+                id: "trae-cn-term".to_string(),
+                name: "Trae CN 内置终端".to_string(),
+                subtitle: "在 Trae CN 打开目录（配合集成终端）".to_string(),
+                installed: app_exists("Trae CN.app") || app_exists("TRAE CN.app"),
+                launch_method: "open-dir".to_string(),
+            },
+        ]
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let has_wt = !paths.is_test && find_cli_binary(paths, &["wt"]).is_some();
+        vec![
+            TerminalOption {
+                id: "wt".to_string(),
+                name: "Windows Terminal".to_string(),
+                subtitle: "wt 新建标签页并自动运行".to_string(),
+                installed: has_wt,
+                launch_method: "direct-exec".to_string(),
+            },
+            TerminalOption {
+                id: "powershell".to_string(),
+                name: "PowerShell".to_string(),
+                subtitle: "Windows 系统终端 · 开箱即用".to_string(),
+                installed: true,
+                launch_method: "direct-exec".to_string(),
+            },
+        ]
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = paths;
+        vec![TerminalOption {
+            id: "sh".to_string(),
+            name: "系统终端".to_string(),
+            subtitle: "默认 Shell 终端".to_string(),
+            installed: true,
+            launch_method: "direct-exec".to_string(),
+        }]
+    }
+}
+
+pub fn get_cli_tools_snapshot_for_paths(paths: &AppPaths) -> CliToolsSnapshot {
+    let state = read_switch_state(paths);
+    let tako_cli = detect_tako_cli_engine(paths);
+    let terminals = detect_terminals(paths);
+
+    let preferred = state.preferred_terminal.as_deref();
+    let recommended_terminal_id = preferred
+        .and_then(|id| terminals.iter().find(|t| t.id == id && t.installed))
+        .map(|t| t.id.clone())
+        .or_else(|| {
+            terminals
+                .iter()
+                .find(|t| t.installed)
+                .map(|t| t.id.clone())
+        })
+        .unwrap_or_else(|| "terminal-app".to_string());
+
+    let default_work_dir = state
+        .cli_work_dir
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| paths.home.to_string_lossy().to_string());
+
+    let mut tools = Vec::with_capacity(CliToolId::all().len());
+
+    for &tool_id in CliToolId::all() {
+        let pref = state
+            .cli_tool_prefs
+            .get(tool_id.as_str())
+            .cloned()
+            .unwrap_or_default();
+        let (installed, install_source, bin_path, version) =
+            detect_tako_managed_client(paths, tool_id);
+
+        let skip_info = tool_id.skip_permissions_flag();
+        let supports_skip_permissions = skip_info.is_some();
+        let skip_permissions_label = skip_info.map(|(_, label)| label.to_string());
+
+        if tool_id == CliToolId::Traex {
+            let mode = read_traex_mode(paths);
+            let (model, effort) = read_traex_model_and_effort(paths, mode);
+            let cfg_path = match mode {
+                AppMode::Fusion => traex_tako_profile_path(paths),
+                AppMode::Tako | AppMode::Official => traex_base_config_path(paths),
+            };
+            let launch_command = build_launch_command(tool_id, mode, &model, false, tako_cli.installed);
+            let has_backup = read_backup(paths, "traex", "traecli.toml").is_some();
+            tools.push(CliToolSnapshot {
+                id: tool_id,
+                name: tool_id.display_name().to_string(),
+                subtitle: tool_id.subtitle().to_string(),
+                binary: tool_id.binary_name().to_string(),
+                tako_client_id: None,
+                managed_by_tako_cli: false,
+                can_one_click_install: false,
+                install_source,
+                installed,
+                binary_path: bin_path.map(|p| p.to_string_lossy().to_string()),
+                version,
+                mode,
+                supported_modes: vec![AppMode::Fusion, AppMode::Tako, AppMode::Official],
+                config_path: cfg_path.to_string_lossy().to_string(),
+                model: model.clone(),
+                effort: effort.clone(),
+                skip_permissions: false,
+                supports_effort: true,
+                supports_skip_permissions: false,
+                skip_permissions_label: None,
+                launch_command,
+                secondary_launch_command: None,
+                secondary_launch_label: None,
+                install_command: "curl -fsSL https://lf-cdn.trae.com.cn/obj/trae-com-cn/traecli/install.sh | bash".to_string(),
+                config_preview: build_traex_preview(mode, &model, &effort),
+                has_backup,
+                notes: vec![
+                    "融合模式使用独立 Profile（~/.trae/tako.traecli.toml），完全保留官方默认配置".to_string(),
+                    "所有请求通过本地网关 127.0.0.1:18419/v1 自动注入当前 Tako 密钥".to_string(),
+                ],
+            });
+            continue;
+        }
+
+        if tool_id == CliToolId::ClaudeCli {
+            let file_mode = read_claude_cli_mode(paths);
+            let mode = if let Some(saved_mode) = pref.mode {
+                saved_mode
+            } else if file_mode == AppMode::Tako || (tako_cli.installed && installed) {
+                AppMode::Tako
+            } else {
+                file_mode
+            };
+            let model = pref
+                .model
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| read_claude_cli_model(paths))
+                .unwrap_or_else(|| tool_id.default_model().to_string());
+            let launch_command = build_launch_command(
+                tool_id,
+                mode,
+                &model,
+                pref.skip_permissions,
+                tako_cli.installed,
+            );
+            let install_command = "tako install claude-code latest".to_string();
+            let has_backup = read_backup(paths, "claude-cli", "settings.json").is_some();
+            tools.push(CliToolSnapshot {
+                id: tool_id,
+                name: tool_id.display_name().to_string(),
+                subtitle: tool_id.subtitle().to_string(),
+                binary: tool_id.binary_name().to_string(),
+                tako_client_id: Some("claude-code".to_string()),
+                managed_by_tako_cli: true,
+                can_one_click_install: true,
+                install_source,
+                installed,
+                binary_path: bin_path.map(|p| p.to_string_lossy().to_string()),
+                version,
+                mode,
+                supported_modes: vec![AppMode::Tako, AppMode::Official],
+                config_path: if tako_cli.installed {
+                    tako_cli_config_path(paths).to_string_lossy().to_string()
+                } else {
+                    claude_cli_settings_path(paths).to_string_lossy().to_string()
+                },
+                model: model.clone(),
+                effort: "high".to_string(),
+                skip_permissions: pref.skip_permissions,
+                supports_effort: false,
+                supports_skip_permissions,
+                skip_permissions_label,
+                launch_command: launch_command.clone(),
+                secondary_launch_command: None,
+                secondary_launch_label: None,
+                install_command,
+                config_preview: build_claude_cli_preview(
+                    mode,
+                    &model,
+                    &launch_command,
+                    tako_cli.installed,
+                ),
+                has_backup,
+                notes: vec![
+                    "优先通过 Tako CLI（tako --claude）隔离安装与运行，按会话透传模型且自动启用 1M 协议".to_string(),
+                    "同时兼容写入 ~/.claude/settings.json 本地网关，在任意终端直接运行 claude 也可生效".to_string(),
+                ],
+            });
+            continue;
+        }
+
+        // Tako-CLI managed tools: CodexCli, AgyCli, PiCli, GrokCli
+        let tako_client_id = tool_id.tako_client_id().unwrap_or(tool_id.binary_name());
+        let mode = pref.mode.unwrap_or(if tako_cli.installed {
+            AppMode::Tako
+        } else {
+            AppMode::Official
+        });
+        let model = pref
+            .model
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| tool_id.default_model().to_string());
+        let launch_command = build_launch_command(
+            tool_id,
+            mode,
+            &model,
+            pref.skip_permissions,
+            tako_cli.installed,
+        );
+        let install_command = if tool_id == CliToolId::AgyCli && installed {
+            "tako update agy".to_string()
+        } else {
+            format!("tako install {tako_client_id} latest")
+        };
+        let (secondary_launch_command, secondary_launch_label) = if tool_id == CliToolId::PiCli {
+            (
+                Some("tako --pi-web".to_string()),
+                Some("打开 Pi Web".to_string()),
+            )
+        } else {
+            (None, None)
+        };
+        let notes = match tool_id {
+            CliToolId::CodexCli => vec![
+                "通过 Tako CLI 独立安装于 ~/.tako/tools/codex，与系统全局包完全隔离".to_string(),
+                "支持在详情页直接点选任意模型，启动时自动通过 tako --codex --model 注入".to_string(),
+            ],
+            CliToolId::AgyCli => vec![
+                "通过 Tako 托管渠道一键安装与更新（tako install agy / tako update agy）".to_string(),
+                "启动时自动注入 Tako MCP 与状态栏配置，首选 Gemini 4 系列模型".to_string(),
+            ],
+            CliToolId::PiCli => vec![
+                "轻量级多模型编码 Agent，除终端外还支持一键启动浏览器版 Pi Web".to_string(),
+                "通过 Tako CLI 隔离安装于 ~/.tako/tools/pi，免手动配置 Node/Provider".to_string(),
+            ],
+            CliToolId::GrokCli => vec![
+                "通过 Tako CLI 自动映射 Grok / 第三方模型为 tako/<slug> 协议启动".to_string(),
+                "支持一键开启自动批准（--always-approve）提升迭代速度".to_string(),
+            ],
+            _ => Vec::new(),
+        };
+
+        tools.push(CliToolSnapshot {
+            id: tool_id,
+            name: tool_id.display_name().to_string(),
+            subtitle: tool_id.subtitle().to_string(),
+            binary: tool_id.binary_name().to_string(),
+            tako_client_id: Some(tako_client_id.to_string()),
+            managed_by_tako_cli: true,
+            can_one_click_install: true,
+            install_source,
+            installed,
+            binary_path: bin_path.map(|p| p.to_string_lossy().to_string()),
+            version,
+            mode,
+            supported_modes: vec![AppMode::Tako, AppMode::Official],
+            config_path: tako_cli_config_path(paths).to_string_lossy().to_string(),
+            model: model.clone(),
+            effort: pref.effort.unwrap_or_else(|| "high".to_string()),
+            skip_permissions: pref.skip_permissions,
+            supports_effort: false,
+            supports_skip_permissions,
+            skip_permissions_label,
+            launch_command: launch_command.clone(),
+            secondary_launch_command,
+            secondary_launch_label,
+            install_command: install_command.clone(),
+            config_preview: build_tako_cli_tool_preview(
+                tool_id,
+                mode,
+                &model,
+                &launch_command,
+                &install_command,
+            ),
+            has_backup: false,
+            notes,
+        });
+    }
+
+    CliToolsSnapshot {
+        tako_cli,
+        tools,
+        terminals,
+        recommended_terminal_id,
+        default_work_dir,
+        local_gateway_healthy: !paths.is_test && is_proxy_healthy(LOCAL_GATEWAY_PORT),
+        local_gateway_url: LOCAL_GATEWAY_URL.to_string(),
+    }
+}
+
+pub fn set_cli_tool_mode_for_paths(
+    paths: &AppPaths,
+    tool_id: CliToolId,
+    mode: AppMode,
+) -> Result<CliActionOutcome, String> {
+    if mode != AppMode::Official && read_main_api_key(paths).is_none() {
+        return Err("请先登录 Tako 账号，再切换 CLI 工具至 Tako 通道".to_string());
+    }
+
+    match tool_id {
+        CliToolId::Traex => {
+            let current_mode = read_traex_mode(paths);
+            let (model, effort) = read_traex_model_and_effort(paths, current_mode);
+            let effective_model = if model.is_empty() || model.starts_with("GPT-5") {
+                DEFAULT_TRAEX_MODEL.to_string()
+            } else {
+                model
+            };
+            let base_path = traex_base_config_path(paths);
+            let profile_path = traex_tako_profile_path(paths);
+
+            match mode {
+                AppMode::Fusion => {
+                    if !paths.is_test {
+                        ensure_gateway_service(paths)?;
+                    }
+                    restore_traex_base_from_backup(paths)?;
+                    let mut pdoc =
+                        read_toml_doc(&profile_path).unwrap_or_else(|_| DocumentMut::new());
+                    write_tako_provider_into_doc(&mut pdoc, &effective_model, &effort);
+                    write_atomic(&profile_path, pdoc.to_string().as_bytes(), false)?;
+                }
+                AppMode::Tako => {
+                    if !paths.is_test {
+                        ensure_gateway_service(paths)?;
+                    }
+                    if base_path.exists() {
+                        backup_file_once(paths, "traex", "traecli.toml", &base_path)?;
+                    }
+                    let mut doc = read_toml_doc(&base_path)?;
+                    write_tako_provider_into_doc(&mut doc, &effective_model, &effort);
+                    write_atomic(&base_path, doc.to_string().as_bytes(), false)?;
+                    if profile_path.exists() {
+                        let _ = fs::remove_file(&profile_path);
+                    }
+                }
+                AppMode::Official => {
+                    if profile_path.exists() {
+                        let _ = fs::remove_file(&profile_path);
+                    }
+                    restore_traex_base_from_backup(paths)?;
+                    if !paths.is_test {
+                        let _ = stop_gateway_service_if_unused(paths);
+                    }
+                }
+            }
+
+            let label = match mode {
+                AppMode::Fusion => "融合 Profile（运行 traex -p tako）",
+                AppMode::Tako => "Tako 全托管（直接运行 traex）",
+                AppMode::Official => "官方原版直连",
+            };
+            Ok(CliActionOutcome {
+                tool_id: Some(tool_id),
+                message: format!("TraeX CLI 已切换为 {label}"),
+                snapshot: get_cli_tools_snapshot_for_paths(paths),
+            })
+        }
+        CliToolId::ClaudeCli => {
+            if mode == AppMode::Fusion {
+                return Err("Claude Code CLI 仅支持 Tako 托管与官方原版两种模式".to_string());
+            }
+            let settings_path = claude_cli_settings_path(paths);
+            let mut state = read_switch_state(paths);
+            let pref = state
+                .cli_tool_prefs
+                .entry(tool_id.as_str().to_string())
+                .or_default();
+            pref.mode = Some(mode);
+            let preferred_model = pref
+                .model
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| read_claude_cli_model(paths))
+                .unwrap_or_else(|| DEFAULT_CLAUDE_CLI_MODEL.to_string());
+            save_switch_state(paths, &state)?;
+
+            match mode {
+                AppMode::Tako => {
+                    if !paths.is_test {
+                        ensure_gateway_service(paths)?;
+                    }
+                    if find_tako_cli_binary(paths).is_some() {
+                        let _ = sync_tako_cli_auth_for_paths(paths);
+                    }
+                    if settings_path.exists() {
+                        backup_file_once(paths, "claude-cli", "settings.json", &settings_path)?;
+                    }
+                    let mut root = read_json_object_or_empty(&settings_path)?;
+                    let env_val = root
+                        .entry("env".to_string())
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if !env_val.is_object() {
+                        *env_val = Value::Object(Map::new());
+                    }
+                    if let Some(env) = env_val.as_object_mut() {
+                        env.insert(
+                            "ANTHROPIC_BASE_URL".to_string(),
+                            Value::String(CLAUDE_CODE_PROXY_BASE_URL.to_string()),
+                        );
+                        env.insert(
+                            "ANTHROPIC_AUTH_TOKEN".to_string(),
+                            Value::String(CLAUDE_CODE_LOCAL_PLACEHOLDER_TOKEN.to_string()),
+                        );
+                        env.insert(
+                            "ANTHROPIC_MODEL".to_string(),
+                            Value::String(preferred_model),
+                        );
+                    }
+                    let bytes = serde_json::to_vec_pretty(&Value::Object(root))
+                        .map_err(|e| format!("序列化 {} 失败: {e}", settings_path.display()))?;
+                    write_atomic(&settings_path, &bytes, false)?;
+
+                    let mcp_cfg_path = paths.home.join(".claude.json");
+                    let _ = merge_tako_mcp_server(&mcp_cfg_path, paths, true);
+                    let _ = ClaudeAdapter::set_claude_code_mcp_permissions(paths, true);
+                    let _ = ClaudeAdapter::ensure_tako_profile_up_to_date(paths);
+                }
+                AppMode::Official => {
+                    if settings_path.exists() {
+                        let mut root = read_json_object_or_empty(&settings_path)?;
+                        if let Some(env) = root.get_mut("env").and_then(Value::as_object_mut) {
+                            env.remove("ANTHROPIC_BASE_URL");
+                            env.remove("ANTHROPIC_AUTH_TOKEN");
+                            env.remove("ANTHROPIC_MODEL");
+                        }
+                        let bytes = serde_json::to_vec_pretty(&Value::Object(root))
+                            .map_err(|e| format!("序列化 {} 失败: {e}", settings_path.display()))?;
+                        write_atomic(&settings_path, &bytes, false)?;
+                    }
+                    if !paths.is_test {
+                        let _ = stop_gateway_service_if_unused(paths);
+                    }
+                }
+                AppMode::Fusion => unreachable!(),
+            }
+
+            let label = if mode == AppMode::Tako {
+                "Tako 托管"
+            } else {
+                "官方原版直连"
+            };
+            Ok(CliActionOutcome {
+                tool_id: Some(tool_id),
+                message: format!("Claude Code CLI 已切换为 {label}"),
+                snapshot: get_cli_tools_snapshot_for_paths(paths),
+            })
+        }
+        CliToolId::CodexCli | CliToolId::AgyCli | CliToolId::PiCli | CliToolId::GrokCli => {
+            if mode == AppMode::Fusion {
+                return Err(format!(
+                    "{} 仅支持 Tako 托管与官方原版两种模式",
+                    tool_id.display_name()
+                ));
+            }
+            let mut state = read_switch_state(paths);
+            let pref = state
+                .cli_tool_prefs
+                .entry(tool_id.as_str().to_string())
+                .or_default();
+            pref.mode = Some(mode);
+            save_switch_state(paths, &state)?;
+
+            if mode == AppMode::Tako && find_tako_cli_binary(paths).is_some() {
+                let _ = sync_tako_cli_auth_for_paths(paths);
+            }
+
+            let label = if mode == AppMode::Tako {
+                "Tako CLI 托管"
+            } else {
+                "官方原版"
+            };
+            Ok(CliActionOutcome {
+                tool_id: Some(tool_id),
+                message: format!("{} 已切换为 {label}", tool_id.display_name()),
+                snapshot: get_cli_tools_snapshot_for_paths(paths),
+            })
+        }
+    }
+}
+
+pub fn update_cli_tool_config_for_paths(
+    paths: &AppPaths,
+    tool_id: CliToolId,
+    model: Option<String>,
+    effort: Option<String>,
+    skip_permissions: Option<bool>,
+) -> Result<CliActionOutcome, String> {
+    let clean_model = model
+        .map(|m| sanitize_model_id(&m))
+        .filter(|m| !m.is_empty());
+
+    match tool_id {
+        CliToolId::Traex => {
+            let mode = read_traex_mode(paths);
+            let (cur_model, cur_effort) = read_traex_model_and_effort(paths, mode);
+            let next_model = clean_model.unwrap_or(cur_model);
+            let next_effort = effort
+                .map(|e| e.trim().to_string())
+                .filter(|e| !e.is_empty())
+                .unwrap_or(cur_effort);
+
+            let target = match mode {
+                AppMode::Fusion => traex_tako_profile_path(paths),
+                AppMode::Tako | AppMode::Official => traex_base_config_path(paths),
+            };
+            if mode == AppMode::Official && target.exists() {
+                backup_file_once(paths, "traex", "traecli.toml", &target)?;
+            }
+            let mut doc = read_toml_doc(&target)?;
+            if mode == AppMode::Official {
+                doc["model"] = toml_edit::value(next_model.as_str());
+                doc["model_reasoning_effort"] = toml_edit::value(next_effort.as_str());
+            } else {
+                write_tako_provider_into_doc(&mut doc, &next_model, &next_effort);
+            }
+            write_atomic(&target, doc.to_string().as_bytes(), false)?;
+
+            let mut state = read_switch_state(paths);
+            let pref = state
+                .cli_tool_prefs
+                .entry(tool_id.as_str().to_string())
+                .or_default();
+            pref.model = Some(next_model.clone());
+            pref.effort = Some(next_effort.clone());
+            save_switch_state(paths, &state)?;
+
+            Ok(CliActionOutcome {
+                tool_id: Some(tool_id),
+                message: format!("TraeX CLI 配置已更新（{next_model} · {next_effort}）"),
+                snapshot: get_cli_tools_snapshot_for_paths(paths),
+            })
+        }
+        CliToolId::ClaudeCli => {
+            let mut state = read_switch_state(paths);
+            let pref = state
+                .cli_tool_prefs
+                .entry(tool_id.as_str().to_string())
+                .or_default();
+            let next_model = clean_model
+                .or_else(|| pref.model.clone())
+                .or_else(|| read_claude_cli_model(paths))
+                .unwrap_or_else(|| DEFAULT_CLAUDE_CLI_MODEL.to_string());
+            pref.model = Some(next_model.clone());
+            if let Some(skip) = skip_permissions {
+                pref.skip_permissions = skip;
+            }
+            save_switch_state(paths, &state)?;
+
+            let settings_path = claude_cli_settings_path(paths);
+            if settings_path.exists() || read_claude_cli_mode(paths) == AppMode::Tako {
+                if settings_path.exists() {
+                    backup_file_once(paths, "claude-cli", "settings.json", &settings_path)?;
+                }
+                let mut root = read_json_object_or_empty(&settings_path)?;
+                let env_val = root
+                    .entry("env".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if !env_val.is_object() {
+                    *env_val = Value::Object(Map::new());
+                }
+                if let Some(env) = env_val.as_object_mut() {
+                    env.insert("ANTHROPIC_MODEL".to_string(), Value::String(next_model.clone()));
+                }
+                let bytes = serde_json::to_vec_pretty(&Value::Object(root))
+                    .map_err(|e| format!("序列化 {} 失败: {e}", settings_path.display()))?;
+                write_atomic(&settings_path, &bytes, false)?;
+            }
+
+            Ok(CliActionOutcome {
+                tool_id: Some(tool_id),
+                message: format!("Claude Code CLI 默认模型已更新为 {next_model}"),
+                snapshot: get_cli_tools_snapshot_for_paths(paths),
+            })
+        }
+        CliToolId::CodexCli | CliToolId::AgyCli | CliToolId::PiCli | CliToolId::GrokCli => {
+            let mut state = read_switch_state(paths);
+            let pref = state
+                .cli_tool_prefs
+                .entry(tool_id.as_str().to_string())
+                .or_default();
+            if let Some(m) = clean_model {
+                pref.model = Some(m);
+            }
+            if let Some(e) = effort.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                pref.effort = Some(e);
+            }
+            if let Some(skip) = skip_permissions {
+                pref.skip_permissions = skip;
+            }
+            let effective_model = pref
+                .model
+                .clone()
+                .unwrap_or_else(|| tool_id.default_model().to_string());
+            save_switch_state(paths, &state)?;
+
+            Ok(CliActionOutcome {
+                tool_id: Some(tool_id),
+                message: format!("{} 配置已更新（{}）", tool_id.display_name(), effective_model),
+                snapshot: get_cli_tools_snapshot_for_paths(paths),
+            })
+        }
+    }
+}
+
+pub fn install_or_update_tako_cli_for_paths(paths: &AppPaths) -> Result<CliActionOutcome, String> {
+    if paths.is_test {
+        return Ok(CliActionOutcome {
+            tool_id: None,
+            message: "Tako CLI 已就绪（测试模式）".to_string(),
+            snapshot: get_cli_tools_snapshot_for_paths(paths),
+        });
+    }
+
+    let existing = find_tako_cli_binary(paths);
+    let output = if let Some(tako_bin) = existing {
+        Command::new(&tako_bin)
+            .arg("update")
+            .output()
+            .map_err(|e| format!("执行 tako update 失败: {e}"))?
+    } else {
+        #[cfg(not(target_os = "windows"))]
+        {
+            Command::new("/bin/bash")
+                .args(["-lc", TAKO_CLI_INSTALL_CMD])
+                .output()
+                .map_err(|e| format!("安装 Tako CLI 失败: {e}"))?
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    TAKO_CLI_INSTALL_CMD,
+                ])
+                .output()
+                .map_err(|e| format!("安装 Tako CLI 失败: {e}"))?
+        }
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim().to_string()
+        } else {
+            stdout.trim().to_string()
+        };
+        let brief: String = detail.chars().take(280).collect();
+        return Err(format!("Tako CLI 安装/更新失败: {brief}"));
+    }
+
+    if read_main_api_key(paths).is_some() {
+        let _ = sync_tako_cli_auth_for_paths(paths);
+    }
+
+    let snap = get_cli_tools_snapshot_for_paths(paths);
+    let ver_suffix = snap
+        .tako_cli
+        .version
+        .as_deref()
+        .map(|v| format!("（v{v}）"))
+        .unwrap_or_default();
+    Ok(CliActionOutcome {
+        tool_id: None,
+        message: format!("Tako CLI 已就绪{ver_suffix}"),
+        snapshot: snap,
+    })
+}
+
+pub fn install_or_update_cli_tool_for_paths(
+    paths: &AppPaths,
+    tool_id: CliToolId,
+) -> Result<CliActionOutcome, String> {
+    let Some(tako_client_id) = tool_id.tako_client_id() else {
+        return Err(
+            "TraeX CLI 暂不通过 Tako CLI 安装，请点击「复制安装命令」在终端中安装 TraeX CLI"
+                .to_string(),
+        );
+    };
+
+    if paths.is_test {
+        return Ok(CliActionOutcome {
+            tool_id: Some(tool_id),
+            message: format!("{} 已就绪（测试模式）", tool_id.display_name()),
+            snapshot: get_cli_tools_snapshot_for_paths(paths),
+        });
+    }
+
+    // Ensure Tako CLI is installed first
+    if find_tako_cli_binary(paths).is_none() {
+        install_or_update_tako_cli_for_paths(paths)?;
+    }
+    let tako_bin = find_tako_cli_binary(paths)
+        .ok_or_else(|| "安装 Tako CLI 后未找到可执行文件 ~/.tako/bin/tako".to_string())?;
+
+    // Sync Tako Switch active API key into ~/.tako/config.json if logged in
+    if read_main_api_key(paths).is_some() {
+        let _ = sync_tako_cli_auth_for_paths(paths);
+    }
+
+    let was_installed = detect_tako_managed_client(paths, tool_id).0;
+    let output = if tool_id == CliToolId::AgyCli && was_installed {
+        let upd = Command::new(&tako_bin)
+            .args(["update", "agy"])
+            .output()
+            .map_err(|e| format!("更新 Antigravity CLI 失败: {e}"))?;
+        if upd.status.success() {
+            upd
+        } else {
+            Command::new(&tako_bin)
+                .args(["install", "agy", "latest"])
+                .output()
+                .map_err(|e| format!("安装 Antigravity CLI 失败: {e}"))?
+        }
+    } else {
+        Command::new(&tako_bin)
+            .args(["install", tako_client_id, "latest"])
+            .output()
+            .map_err(|e| format!("通过 Tako CLI 安装 {} 失败: {e}", tool_id.display_name()))?
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim().to_string()
+        } else {
+            stdout.trim().to_string()
+        };
+        let brief: String = detail.chars().take(320).collect();
+        return Err(format!("{} 安装失败: {brief}", tool_id.display_name()));
+    }
+
+    // Default to Tako mode after one-click install if logged in
+    if read_main_api_key(paths).is_some() {
+        let mut state = read_switch_state(paths);
+        let pref = state
+            .cli_tool_prefs
+            .entry(tool_id.as_str().to_string())
+            .or_default();
+        if pref.mode.is_none() {
+            pref.mode = Some(AppMode::Tako);
+            let _ = save_switch_state(paths, &state);
+        }
+    }
+
+    let snap = get_cli_tools_snapshot_for_paths(paths);
+    let ver = snap
+        .tools
+        .iter()
+        .find(|t| t.id == tool_id)
+        .and_then(|t| t.version.as_deref())
+        .map(|v| format!("（v{v}）"))
+        .unwrap_or_default();
+    Ok(CliActionOutcome {
+        tool_id: Some(tool_id),
+        message: format!(
+            "{} 已{}完成{ver}",
+            tool_id.display_name(),
+            if was_installed { "更新" } else { "安装" }
+        ),
+        snapshot: snap,
+    })
+}
+
+fn expand_work_dir(paths: &AppPaths, raw: Option<&str>) -> PathBuf {
+    let trimmed = raw.unwrap_or("").trim();
+    if trimmed.is_empty() {
+        return paths.home.clone();
+    }
+    let expanded = if trimmed == "~" {
+        paths.home.clone()
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        paths.home.join(rest)
+    } else {
+        PathBuf::from(trimmed)
+    };
+    if expanded.is_dir() {
+        expanded
+    } else {
+        paths.home.clone()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn sh_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+#[cfg(target_os = "macos")]
+fn applescript_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+pub fn launch_cli_in_terminal_for_paths(
+    paths: &AppPaths,
+    tool_id: CliToolId,
+    terminal_id: Option<String>,
+    work_dir: Option<String>,
+    override_model: Option<String>,
+    use_secondary: Option<bool>,
+) -> Result<CliActionOutcome, String> {
+    if let Some(m) = override_model
+        .as_deref()
+        .map(sanitize_model_id)
+        .filter(|m| !m.is_empty())
+    {
+        let _ = update_cli_tool_config_for_paths(paths, tool_id, Some(m), None, None);
+    }
+
+    let mut state = read_switch_state(paths);
+    let snapshot_before = get_cli_tools_snapshot_for_paths(paths);
+    let tool = snapshot_before
+        .tools
+        .iter()
+        .find(|t| t.id == tool_id)
+        .ok_or_else(|| "未找到目标 CLI 工具".to_string())?;
+
+    if !tool.installed && !paths.is_test {
+        if tool.can_one_click_install {
+            return Err(format!(
+                "本机尚未安装 {}，请先点击「一键安装」通过 Tako CLI 安装后再启动",
+                tool.name
+            ));
+        }
+        return Err(format!(
+            "本机尚未检测到 {}（命令 `{}`），请先安装后再一键启动",
+            tool.name, tool.binary
+        ));
+    }
+
+    let term_id = terminal_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| snapshot_before.recommended_terminal_id.clone());
+
+    let term = snapshot_before
+        .terminals
+        .iter()
+        .find(|t| t.id == term_id && t.installed)
+        .or_else(|| snapshot_before.terminals.iter().find(|t| t.installed))
+        .ok_or_else(|| "未检测到可用终端".to_string())?;
+
+    let resolved_dir = expand_work_dir(
+        paths,
+        work_dir.as_deref().or(state.cli_work_dir.as_deref()),
+    );
+    let dir_str = resolved_dir.to_string_lossy().to_string();
+
+    state.preferred_terminal = Some(term.id.clone());
+    if let Some(wd) = work_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        state.cli_work_dir = Some(wd.to_string());
+    }
+    let _ = save_switch_state(paths, &state);
+
+    if !paths.is_test && tool.mode != AppMode::Official {
+        if tool.managed_by_tako_cli
+            && snapshot_before.tako_cli.installed
+            && read_main_api_key(paths).is_some()
+            && !snapshot_before.tako_cli.key_synced
+        {
+            let _ = sync_tako_cli_auth_for_paths(paths);
+        }
+        if tool_id == CliToolId::Traex || tool_id == CliToolId::ClaudeCli {
+            let _ = ensure_gateway_service(paths);
+        }
+    }
+
+    let launch_cmd = if use_secondary.unwrap_or(false) {
+        tool.secondary_launch_command
+            .clone()
+            .unwrap_or_else(|| tool.launch_command.clone())
+    } else {
+        tool.launch_command.clone()
+    };
+
+    if !paths.is_test {
+        #[cfg(target_os = "macos")]
+        {
+            let shell_line = format!("cd {} && {}", sh_single_quote(&dir_str), launch_cmd);
+            match term.id.as_str() {
+                "terminal-app" => {
+                    let script = format!(
+                        "tell application \"Terminal\"\nactivate\ndo script \"{}\"\nend tell",
+                        applescript_escape(&shell_line)
+                    );
+                    let status = Command::new("/usr/bin/osascript")
+                        .args(["-e", &script])
+                        .status()
+                        .map_err(|e| format!("拉起 Terminal.app 失败: {e}"))?;
+                    if !status.success() {
+                        return Err("拉起 Terminal.app 失败，请检查系统自动化权限".to_string());
+                    }
+                }
+                "iterm2" => {
+                    let script = format!(
+                        "tell application \"iTerm\"\nactivate\ncreate window with default profile\ntell current session of current window to write text \"{}\"\nend tell",
+                        applescript_escape(&shell_line)
+                    );
+                    let status = Command::new("/usr/bin/osascript")
+                        .args(["-e", &script])
+                        .status()
+                        .map_err(|e| format!("拉起 iTerm2 失败: {e}"))?;
+                    if !status.success() {
+                        return Err("拉起 iTerm2 失败，请检查系统自动化权限".to_string());
+                    }
+                }
+                "ghostty" => {
+                    let wrapped = format!("{shell_line}; exec $SHELL -l");
+                    Command::new("/usr/bin/open")
+                        .args(["-na", "Ghostty", "--args", "-e", "/bin/zsh", "-lc", &wrapped])
+                        .spawn()
+                        .map_err(|e| format!("拉起 Ghostty 失败: {e}"))?;
+                }
+                "warp" => {
+                    Command::new("/usr/bin/open")
+                        .args(["-a", "Warp", &dir_str])
+                        .spawn()
+                        .map_err(|e| format!("拉起 Warp 失败: {e}"))?;
+                }
+                "trae-cn-term" => {
+                    Command::new("/usr/bin/open")
+                        .args(["-a", "Trae CN", &dir_str])
+                        .spawn()
+                        .map_err(|e| format!("拉起 Trae CN 失败: {e}"))?;
+                }
+                _ => {
+                    let script = format!(
+                        "tell application \"Terminal\"\nactivate\ndo script \"{}\"\nend tell",
+                        applescript_escape(&shell_line)
+                    );
+                    Command::new("/usr/bin/osascript")
+                        .args(["-e", &script])
+                        .spawn()
+                        .map_err(|e| format!("拉起终端失败: {e}"))?;
+                }
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if term.id == "wt" {
+                Command::new("wt")
+                    .args(["-d", &dir_str, "powershell", "-NoExit", "-Command", &launch_cmd])
+                    .spawn()
+                    .map_err(|e| format!("拉起 Windows Terminal 失败: {e}"))?;
+            } else {
+                Command::new("powershell")
+                    .args([
+                        "-NoExit",
+                        "-Command",
+                        &format!(
+                            "Set-Location -LiteralPath '{}'; {launch_cmd}",
+                            dir_str.replace('\'', "''")
+                        ),
+                    ])
+                    .spawn()
+                    .map_err(|e| format!("拉起 PowerShell 失败: {e}"))?;
+            }
+        }
+    }
+
+    let msg = if term.id == "warp" || term.id == "trae-cn-term" {
+        format!(
+            "已在 {} 打开目录，请输入 `{}` 启动 {}",
+            term.name, launch_cmd, tool.name
+        )
+    } else {
+        format!("已在 {} 启动 {}（{}）", term.name, tool.name, launch_cmd)
+    };
+
+    Ok(CliActionOutcome {
+        tool_id: Some(tool_id),
+        message: msg,
+        snapshot: get_cli_tools_snapshot_for_paths(paths),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::save_switch_auth;
+    use tempfile::TempDir;
+
+    #[test]
+    fn traex_fusion_tako_official_preserves_projects_and_roundtrips() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("sk-tako-test-key"), Some("tester"), None).unwrap();
+
+        let base_path = traex_base_config_path(&paths);
+        let original = r#"model = "GPT-5.6-Sol"
+model_provider = "trae"
+model_reasoning_effort = "xhigh"
+
+[features]
+hooks = true
+
+[projects."/Users/demo/project-a"]
+trust_level = "trusted"
+"#;
+        write_atomic(&base_path, original.as_bytes(), false).unwrap();
+
+        let res_fusion =
+            set_cli_tool_mode_for_paths(&paths, CliToolId::Traex, AppMode::Fusion).unwrap();
+        assert_eq!(read_traex_mode(&paths), AppMode::Fusion);
+        assert!(traex_tako_profile_path(&paths).exists());
+        let base_after_fusion = fs::read_to_string(&base_path).unwrap();
+        assert!(base_after_fusion.contains("model_provider = \"trae\""));
+        assert!(base_after_fusion.contains("/Users/demo/project-a"));
+        let traex_snap = res_fusion
+            .snapshot
+            .tools
+            .iter()
+            .find(|t| t.id == CliToolId::Traex)
+            .unwrap();
+        assert_eq!(traex_snap.launch_command, "traex -p tako");
+
+        update_cli_tool_config_for_paths(
+            &paths,
+            CliToolId::Traex,
+            Some("claude-sonnet-5-5".to_string()),
+            Some("medium".to_string()),
+            None,
+        )
+        .unwrap();
+        let profile_raw = fs::read_to_string(traex_tako_profile_path(&paths)).unwrap();
+        assert!(profile_raw.contains("model = \"claude-sonnet-5-5\""));
+        assert!(profile_raw.contains("model_reasoning_effort = \"medium\""));
+        assert!(profile_raw.contains("http://127.0.0.1:18419/v1"));
+
+        set_cli_tool_mode_for_paths(&paths, CliToolId::Traex, AppMode::Tako).unwrap();
+        assert_eq!(read_traex_mode(&paths), AppMode::Tako);
+        assert!(!traex_tako_profile_path(&paths).exists());
+        let base_after_tako = fs::read_to_string(&base_path).unwrap();
+        assert!(base_after_tako.contains("model_provider = \"tako\""));
+        assert!(base_after_tako.contains("/Users/demo/project-a"));
+        assert!(any_cli_tool_uses_local_gateway(&paths));
+
+        set_cli_tool_mode_for_paths(&paths, CliToolId::Traex, AppMode::Official).unwrap();
+        assert_eq!(read_traex_mode(&paths), AppMode::Official);
+        assert!(!any_cli_tool_uses_local_gateway(&paths));
+        let base_restored = fs::read_to_string(&base_path).unwrap();
+        assert!(base_restored.contains("model_provider = \"trae\""));
+        assert!(base_restored.contains("/Users/demo/project-a"));
+    }
+
+    #[test]
+    fn claude_cli_tako_official_roundtrip_preserves_other_settings() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("sk-tako-test-key"), Some("tester"), None).unwrap();
+
+        let settings_path = claude_cli_settings_path(&paths);
+        write_atomic(
+            &settings_path,
+            br#"{"permissions":{"allow":["Read"]},"env":{"CUSTOM_FLAG":"1"}}"#,
+            false,
+        )
+        .unwrap();
+
+        set_cli_tool_mode_for_paths(&paths, CliToolId::ClaudeCli, AppMode::Tako).unwrap();
+        assert_eq!(read_claude_cli_mode(&paths), AppMode::Tako);
+        assert!(any_cli_tool_uses_local_gateway(&paths));
+
+        let raw_tako = fs::read_to_string(&settings_path).unwrap();
+        assert!(raw_tako.contains("http://127.0.0.1:18419/claude-code"));
+        assert!(raw_tako.contains("\"CUSTOM_FLAG\": \"1\""));
+
+        set_cli_tool_mode_for_paths(&paths, CliToolId::ClaudeCli, AppMode::Official).unwrap();
+        assert_eq!(read_claude_cli_mode(&paths), AppMode::Official);
+        let raw_off = fs::read_to_string(&settings_path).unwrap();
+        assert!(!raw_off.contains("ANTHROPIC_BASE_URL"));
+        assert!(raw_off.contains("\"CUSTOM_FLAG\": \"1\""));
+    }
+
+    #[test]
+    fn tako_cli_detection_auth_sync_and_command_generation() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("sk-switch-sync-key"), Some("uid-42"), None).unwrap();
+
+        // Simulate Tako CLI installed + existing config with custom provider & recentProjects
+        let tako_bin = paths.tako_dir.join("bin").join(if cfg!(windows) { "tako.cmd" } else { "tako" });
+        write_atomic(&tako_bin, b"#!/bin/bash\n", false).unwrap();
+        write_atomic(
+            &paths
+                .tako_dir
+                .join("cli/node_modules/tako-cli/package.json"),
+            br#"{"name":"tako-cli","version":"0.3.69"}"#,
+            false,
+        )
+        .unwrap();
+        write_atomic(
+            &paths
+                .tako_dir
+                .join("tools/codex/node_modules/@openai/codex/package.json"),
+            br#"{"name":"@openai/codex","version":"0.170.0"}"#,
+            false,
+        )
+        .unwrap();
+        write_atomic(
+            &tako_cli_config_path(&paths),
+            br#"{"apiKey":"old-key","recentProjects":[{"path":"/work/app","launchCount":3}],"providers":[{"id":"custom","name":"Custom","type":"openai","apiKey":"sk-other"}]}"#,
+            false,
+        )
+        .unwrap();
+
+        // Sync auth should preserve recentProjects and custom provider
+        let sync_res = sync_tako_cli_auth_for_paths(&paths).unwrap();
+        assert!(sync_res.snapshot.tako_cli.installed);
+        assert_eq!(sync_res.snapshot.tako_cli.version.as_deref(), Some("0.3.69"));
+        assert!(sync_res.snapshot.tako_cli.key_synced);
+
+        let raw_cfg = fs::read_to_string(tako_cli_config_path(&paths)).unwrap();
+        assert!(raw_cfg.contains("sk-switch-sync-key"));
+        assert!(raw_cfg.contains("/work/app"));
+        assert!(raw_cfg.contains("sk-other"));
+
+        // Update Codex CLI model + skip_permissions and verify generated command
+        let upd = update_cli_tool_config_for_paths(
+            &paths,
+            CliToolId::CodexCli,
+            Some("gpt-6.2-astra".to_string()),
+            None,
+            Some(true),
+        )
+        .unwrap();
+        let codex = upd
+            .snapshot
+            .tools
+            .iter()
+            .find(|t| t.id == CliToolId::CodexCli)
+            .unwrap();
+        assert!(codex.installed);
+        assert_eq!(codex.install_source, "tako-cli");
+        assert_eq!(codex.version.as_deref(), Some("0.170.0"));
+        assert_eq!(
+            codex.launch_command,
+            "tako --codex --model gpt-6.2-astra --dangerously-bypass-approvals-and-sandbox"
+        );
+    }
+}

@@ -520,10 +520,21 @@ def main(argv: list[str] | None = None) -> int:
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Preserve generatedAt when apps dictionary has not changed to avoid empty cron commits.
+    # Preserve curated release notes metadata and generatedAt when apps did not change.
     if out_path.exists():
         try:
             existing = json.loads(out_path.read_text(encoding="utf-8"))
+            existing_apps = existing.get("apps") or {}
+            for app_id, entry in (manifest.get("apps") or {}).items():
+                prev_entry = existing_apps.get(app_id)
+                if not isinstance(prev_entry, dict):
+                    continue
+                if prev_entry.get("changelogUrl") and not entry.get("changelogUrl"):
+                    entry["changelogUrl"] = prev_entry["changelogUrl"]
+                if prev_entry.get("version") == entry.get("version"):
+                    for field in ("releaseNotes", "highlights", "publishedAt", "compatibilityNote"):
+                        if prev_entry.get(field) and not entry.get(field):
+                            entry[field] = prev_entry[field]
             if existing.get("apps") == manifest["apps"] and existing.get("generatedAt"):
                 manifest["generatedAt"] = existing["generatedAt"]
         except Exception:

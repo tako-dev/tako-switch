@@ -2,6 +2,145 @@ import { invoke } from "@tauri-apps/api/core";
 
 export type AppId = "dsh-tako" | "codex" | "claude" | "antigravity" | "workbuddy";
 export type AppMode = "official" | "tako" | "fusion";
+export type UiMode = "simple" | "developer";
+export type HomeEntryView = "desktop" | "cli" | "ide";
+export type HomeEntryGroup = "desktop" | "cli" | "ide";
+export type IdeEditorId = "trae-cn" | "vscode" | "vscode-insiders" | "cursor" | "windsurf";
+export type IdePluginId = "claude-code" | "codex" | "antigravity";
+export type CliToolId =
+  | "claude-cli"
+  | "codex-cli"
+  | "agy-cli"
+  | "traex"
+  | "pi-cli"
+  | "grok-cli";
+
+export interface TakoCliEngineInfo {
+  installed: boolean;
+  version: string | null;
+  binaryPath: string | null;
+  keySynced: boolean;
+  installCommand: string;
+}
+
+export interface CliToolSnapshot {
+  id: CliToolId;
+  name: string;
+  subtitle: string;
+  binary: string;
+  takoClientId: string | null;
+  managedByTakoCli: boolean;
+  canOneClickInstall: boolean;
+  installSource: "tako-cli" | "system" | "none" | string;
+  installed: boolean;
+  binaryPath: string | null;
+  version: string | null;
+  mode: AppMode;
+  supportedModes: AppMode[];
+  configPath: string;
+  model: string;
+  effort: string;
+  skipPermissions: boolean;
+  supportsEffort: boolean;
+  supportsSkipPermissions: boolean;
+  skipPermissionsLabel: string | null;
+  launchCommand: string;
+  secondaryLaunchCommand: string | null;
+  secondaryLaunchLabel: string | null;
+  installCommand: string;
+  configPreview: string;
+  hasBackup: boolean;
+  notes: string[];
+}
+
+export interface TerminalOption {
+  id: string;
+  name: string;
+  subtitle: string;
+  installed: boolean;
+  launchMethod: string;
+}
+
+export interface CliToolsSnapshot {
+  takoCli: TakoCliEngineInfo;
+  tools: CliToolSnapshot[];
+  terminals: TerminalOption[];
+  recommendedTerminalId: string;
+  defaultWorkDir: string;
+  localGatewayHealthy: boolean;
+  localGatewayUrl: string;
+}
+
+export interface CliActionOutcome {
+  toolId: CliToolId | null;
+  message: string;
+  snapshot: CliToolsSnapshot;
+}
+
+export interface IdeDiagnosticResult {
+  issues: string[];
+  notes: string[];
+}
+
+export interface IdePluginSnapshot {
+  id: IdePluginId;
+  editorId: IdeEditorId;
+  extensionId: string;
+  name: string;
+  installed: boolean;
+  version: string | null;
+  installPath: string | null;
+  mode: AppMode;
+  supportedModes: AppMode[];
+  mcpEnabled: boolean;
+  sharesDesktopConfig: boolean;
+  sharedWithAppId: AppId | null;
+  requiresEditorRestart: boolean;
+  restartHint: string;
+  configPaths: string[];
+  diagnostic: IdeDiagnosticResult;
+}
+
+export interface IdeEditorSnapshot {
+  id: IdeEditorId;
+  name: string;
+  installed: boolean;
+  running: boolean;
+  version: string | null;
+  appPath: string | null;
+  cliPath: string | null;
+  cliAvailable: boolean;
+  settingsPath: string;
+  extensionsDir: string;
+  hasSettingsBackup: boolean;
+  downloadUrl: string;
+  plugins: IdePluginSnapshot[];
+}
+
+export interface IdePluginsSnapshot {
+  editors: IdeEditorSnapshot[];
+  recommendedEditor: IdeEditorId;
+  installedEditorCount: number;
+  activeTakoPluginCount: number;
+  localGatewayHealthy: boolean;
+  localGatewayUrl: string;
+  claudeCodeGatewayUrl: string;
+}
+
+export interface IdeActionOutcome {
+  editorId: IdeEditorId;
+  pluginId: IdePluginId | null;
+  message: string;
+  needsEditorRestart: boolean;
+  snapshot: IdePluginsSnapshot;
+}
+
+export interface IdeBatchApplyResult {
+  appliedEditors: IdeEditorId[];
+  failedEditors: string[];
+  message: string;
+  snapshot: IdePluginsSnapshot;
+}
 
 /** Read-only Codex login posture. UI for recovery ships after the designer sketch. */
 export interface CodexLoginProbe {
@@ -60,6 +199,7 @@ export interface AccountStatus {
   walletRemainUsd: number | null;
   walletUsedUsd: number | null;
   quota: QuotaSummary | null;
+  growthSupported?: boolean;
   error: string | null;
 }
 
@@ -284,12 +424,14 @@ export interface ClientModelsResponse {
 }
 
 export type ClaudeWorkspaceMode = "agent_only" | "full";
+export type ReleaseChannel = "stable" | "canary";
 
 export interface SwitchState {
   baseUrl: string;
   agyApiKey?: string | null;
   manifestUrl: string;
   fallbackManifestUrl: string;
+  releaseChannel?: ReleaseChannel;
   autoCheckUpdates: boolean;
   gatewayDisplayName?: string;
   gatewayDisplaySubtitle?: string;
@@ -307,6 +449,16 @@ export interface SwitchState {
   hiddenApps?: AppId[];
   workbuddyDefaultModel?: string | null;
   claudeWorkspaceMode?: ClaudeWorkspaceMode;
+  hideGrowthCard?: boolean;
+  homeEntryView?: HomeEntryView;
+  homeEntryOrder?: HomeEntryGroup[];
+  desktopAppOrder?: AppId[];
+  idePluginOrder?: IdePluginId[];
+  selectedIdeEditor?: IdeEditorId | null;
+  uiMode?: UiMode;
+  uiModeSelected?: boolean;
+  preferredTerminal?: string | null;
+  cliWorkDir?: string | null;
 }
 
 export interface InstallInfo {
@@ -444,17 +596,21 @@ export interface PlatformArtifact {
   appBundleName?: string;
 }
 
+export interface ManifestAppEntry {
+  displayName: string;
+  version: string;
+  releaseNotes?: string | null;
+  highlights?: string[];
+  publishedAt?: string | null;
+  changelogUrl?: string | null;
+  compatibilityNote?: string | null;
+  platforms: Record<string, PlatformArtifact>;
+}
+
 export interface Manifest {
   schemaVersion: number;
   generatedAt: string;
-  apps: Record<
-    string,
-    {
-      displayName: string;
-      version: string;
-      platforms: Record<string, PlatformArtifact>;
-    }
-  >;
+  apps: Record<string, ManifestAppEntry>;
 }
 
 export interface AppUpdateStatus {
@@ -465,6 +621,11 @@ export interface AppUpdateStatus {
   hasUpdate: boolean;
   platformSupported: boolean;
   artifact: PlatformArtifact | null;
+  releaseNotes?: string | null;
+  highlights?: string[];
+  publishedAt?: string | null;
+  changelogUrl?: string | null;
+  compatibilityNote?: string | null;
 }
 
 export interface ManifestCheckResult {
@@ -486,9 +647,13 @@ export interface DashboardPayload {
 }
 
 export const DEFAULT_MANIFEST_URL =
-  "https://dsh-tako-dl.oss-cn-shanghai.aliyuncs.com/tako-switch/manifest.json";
+  "https://dl.lven.asia/tako-switch/manifest.json";
 export const DEFAULT_FALLBACK_MANIFEST_URL =
   "https://raw.githubusercontent.com/tako-dev/tako-switch/main/manifest/manifest.json";
+export const DEFAULT_CANARY_MANIFEST_URL =
+  "https://dl.lven.asia/tako-switch/manifest-canary.json";
+export const DEFAULT_FALLBACK_CANARY_MANIFEST_URL =
+  "https://raw.githubusercontent.com/tako-dev/tako-switch/main/manifest/manifest-canary.json";
 export const TAKO_FEEDBACK_URL = "https://github.com/tako-dev/tako-switch/issues";
 export const TAKO_RELEASES_URL = "https://github.com/tako-dev/tako-switch/releases/latest";
 
@@ -536,6 +701,7 @@ export interface SettingsPatch {
   agyApiKey?: string;
   manifestUrl?: string;
   fallbackManifestUrl?: string;
+  releaseChannel?: ReleaseChannel;
   autoCheckUpdates?: boolean;
   gatewayDisplayName?: string;
   gatewayDisplaySubtitle?: string;
@@ -551,7 +717,144 @@ export interface SettingsPatch {
   hiddenApps?: AppId[];
   workbuddyDefaultModel?: string;
   claudeWorkspaceMode?: ClaudeWorkspaceMode;
+  hideGrowthCard?: boolean;
+  homeEntryView?: HomeEntryView;
+  homeEntryOrder?: HomeEntryGroup[];
+  desktopAppOrder?: AppId[];
+  idePluginOrder?: IdePluginId[];
+  selectedIdeEditor?: IdeEditorId | null;
+  uiMode?: UiMode;
+  uiModeSelected?: boolean;
+  preferredTerminal?: string | null;
+  cliWorkDir?: string | null;
 }
+
+export interface UsageAccount {
+  remainQuota: number;
+  usedQuota: number;
+  remainUsd: number;
+  usedUsd: number;
+  planName: string;
+}
+
+export interface UsageWindow {
+  name: string;
+  periodUnit: string;
+  periodValue: number;
+  limitUsd: number;
+  usedUsd: number;
+  percent: number;
+  resetTime: number;
+  exceeded: boolean;
+}
+
+export interface UsageMainQuota {
+  limitUsd: number;
+  usedUsd: number;
+  percent: number;
+  resetTime: number;
+}
+
+export interface UsageRange {
+  days: number;
+  start: number;
+  end: number;
+  dayBucket: string;
+}
+
+export interface UsageDaily {
+  date: string;
+  consumeUsd: number;
+  creditUsd: number;
+}
+
+export interface UsageSummary {
+  totalConsumeUsd: number;
+  requests: number;
+}
+
+export interface UsageModel {
+  model: string;
+  requests: number;
+  promptTokens: number;
+  completionTokens: number;
+  costUsd: number;
+  share: number;
+}
+
+export interface DesktopUsage {
+  schemaVersion: number;
+  generatedAt: number;
+  quotaPerUnit: number;
+  account: UsageAccount;
+  windows: UsageWindow[];
+  mainQuota: UsageMainQuota | null;
+  range: UsageRange;
+  todayConsumeUsd: number;
+  daily: UsageDaily[];
+  summary: UsageSummary;
+  topModels: UsageModel[];
+  topModelsTruncated: boolean;
+}
+
+export interface ReferralProgram {
+  trialActive: boolean;
+  trialUsd: string;
+  rebateRateBps: number;
+  availableSlots: number;
+  slotExpiringAt: number;
+  rewardedInviteLimit: number;
+  rewardedInvitesUsed: number;
+}
+
+export interface ReferralStats {
+  inviteeTotal: number;
+  currentMonthRebateQuota: number;
+  currentMonthRebateUsd: number;
+  totalRebateQuota: number;
+  totalRebateUsd: number;
+}
+
+export interface ReferralInvite {
+  inviteeKey: string;
+  maskedUsername: string;
+  registeredAt: number;
+  trialUsd: number;
+  rewardEligible: boolean;
+  ineligibleReason: string;
+  paid: boolean;
+  subscriptionActive: boolean;
+  netRebateUsd: number;
+}
+
+export interface DesktopReferral {
+  schemaVersion: number;
+  code: string;
+  signUpPath: string;
+  rewardsFrozen: boolean;
+  inviterBound: boolean;
+  program: ReferralProgram;
+  stats: ReferralStats;
+  invites: ReferralInvite[];
+  hasMore: boolean;
+}
+
+export interface GrowthSnapshot {
+  supported: boolean;
+  accountKey: string | null;
+  fetchedAtUnix: number;
+  stale: boolean;
+  usage: DesktopUsage | null;
+  referral: DesktopReferral | null;
+  error: string | null;
+}
+
+export type GrowthShareMedium =
+  | "copy_link"
+  | "copy_text"
+  | "qr"
+  | "poster_copy"
+  | "poster_save";
 
 export interface FrontendErrorInput {
   source: "frontend_error" | "unhandled_rejection" | "tauri_invoke";
@@ -1153,4 +1456,76 @@ export const api = {
     invoke<FeedbackReceipt>("submit_user_feedback", { input }),
   getSanitizedDiagnosticsPreview: () =>
     invoke<Record<string, unknown>>("get_sanitized_diagnostics_preview"),
+  getGrowthSnapshot: (refresh: boolean, days: 7 | 30 = 7) =>
+    invoke<GrowthSnapshot>("get_growth_snapshot", { refresh, days }),
+  getGrowthSummary: () =>
+    invoke<GrowthSnapshot>("get_growth_summary"),
+  bindReferralInviter: (code: string) =>
+    invoke<GrowthSnapshot>("bind_referral_inviter", { code }),
+  saveSharePoster: (pngBase64: string) =>
+    invoke<string>("save_share_poster", { pngBase64 }),
+  revealPath: (path: string) =>
+    invoke<void>("reveal_path", { path }),
+  trackGrowthShare: (medium: GrowthShareMedium) =>
+    invoke<void>("track_growth_share", { medium }).catch(() => {
+      // Telemetry share tracking must never disrupt user flows.
+    }),
+  getIdePluginsSnapshot: () =>
+    invoke<IdePluginsSnapshot>("get_ide_plugins_snapshot"),
+  setIdePluginMode: (
+    editorId: IdeEditorId,
+    pluginId: IdePluginId,
+    mode: AppMode,
+  ) =>
+    invoke<IdeActionOutcome>("set_ide_plugin_mode", {
+      editorId,
+      pluginId,
+      mode,
+    }),
+  applyIdeClaudeCodeAllEditors: (mode: AppMode) =>
+    invoke<IdeBatchApplyResult>("apply_ide_claude_code_all_editors", { mode }),
+  installIdePlugin: (editorId: IdeEditorId, pluginId: IdePluginId) =>
+    invoke<IdeActionOutcome>("install_ide_plugin", { editorId, pluginId }),
+  uninstallIdePlugin: (editorId: IdeEditorId, pluginId: IdePluginId) =>
+    invoke<IdeActionOutcome>("uninstall_ide_plugin", { editorId, pluginId }),
+  launchIdeEditor: (editorId: IdeEditorId) =>
+    invoke<IdeActionOutcome>("launch_ide_editor", { editorId }),
+  restartIdeEditor: (editorId: IdeEditorId) =>
+    invoke<IdeActionOutcome>("restart_ide_editor", { editorId }),
+  restoreIdeEditorBackup: (editorId: IdeEditorId) =>
+    invoke<IdeActionOutcome>("restore_ide_editor_backup", { editorId }),
+  getCliToolsSnapshot: () => invoke<CliToolsSnapshot>("get_cli_tools_snapshot"),
+  setCliToolMode: (toolId: CliToolId, mode: AppMode) =>
+    invoke<CliActionOutcome>("set_cli_tool_mode", { toolId, mode }),
+  updateCliToolConfig: (
+    toolId: CliToolId,
+    model?: string | null,
+    effort?: string | null,
+    skipPermissions?: boolean | null,
+  ) =>
+    invoke<CliActionOutcome>("update_cli_tool_config", {
+      toolId,
+      model: model ?? null,
+      effort: effort ?? null,
+      skipPermissions: skipPermissions ?? null,
+    }),
+  installOrUpdateTakoCli: () =>
+    invoke<CliActionOutcome>("install_or_update_tako_cli"),
+  installOrUpdateCliTool: (toolId: CliToolId) =>
+    invoke<CliActionOutcome>("install_or_update_cli_tool", { toolId }),
+  syncTakoCliAuth: () => invoke<CliActionOutcome>("sync_tako_cli_auth"),
+  launchCliInTerminal: (
+    toolId: CliToolId,
+    terminalId?: string | null,
+    workDir?: string | null,
+    overrideModel?: string | null,
+    useSecondary?: boolean | null,
+  ) =>
+    invoke<CliActionOutcome>("launch_cli_in_terminal", {
+      toolId,
+      terminalId: terminalId ?? null,
+      workDir: workDir ?? null,
+      overrideModel: overrideModel ?? null,
+      useSecondary: useSecondary ?? null,
+    }),
 };

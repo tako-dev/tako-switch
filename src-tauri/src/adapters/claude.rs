@@ -218,7 +218,7 @@ impl ClaudeAdapter {
             .unwrap_or(false)
     }
 
-    fn set_claude_code_mcp_permissions(paths: &AppPaths, enable: bool) -> Result<(), String> {
+    pub(crate) fn set_claude_code_mcp_permissions(paths: &AppPaths, enable: bool) -> Result<(), String> {
         let path = Self::claude_code_settings_path(paths);
         if !enable && !path.exists() {
             return Ok(());
@@ -310,9 +310,10 @@ impl ClaudeAdapter {
 
         if enable {
             let state = read_switch_state(paths);
+            let claude_filter = state.effective_model_filter_for(AppId::Claude);
             let windows = crate::agy_proxy::load_claude_model_context_windows(
                 paths,
-                &state.model_filters.claude,
+                &claude_filter,
             );
             let desired: std::collections::HashMap<String, u64> =
                 windows.iter().cloned().collect();
@@ -412,9 +413,10 @@ impl ClaudeAdapter {
     fn are_claude_code_model_settings_synced(paths: &AppPaths) -> bool {
         const CLAUDE_MODEL_SETTINGS_KEY_CAP: usize = 60;
         let state = read_switch_state(paths);
+        let claude_filter = state.effective_model_filter_for(AppId::Claude);
         let expected = crate::agy_proxy::load_claude_model_context_windows(
             paths,
-            &state.model_filters.claude,
+            &claude_filter,
         );
         if expected.is_empty() {
             return true;
@@ -1029,8 +1031,9 @@ impl DesktopAppAdapter for ClaudeAdapter {
                     Value::String(instructions.to_string()),
                 );
                 // Desktop only offers effort levels for gateway models declared here.
+                let claude_filter = state.effective_model_filter_for(AppId::Claude);
                 if let Some(inference_models) =
-                    crate::agy_proxy::load_claude_inference_models(paths, &state.model_filters.claude)
+                    crate::agy_proxy::load_claude_inference_models(paths, &claude_filter)
                 {
                     profile.insert("inferenceModels".to_string(), inference_models);
                 }

@@ -1,5 +1,9 @@
 use crate::adapters::{get_adapter, AppId};
-use crate::config::{read_switch_state, write_atomic, AppPaths};
+use crate::config::{
+    read_switch_state, write_atomic, AppPaths, ReleaseChannel, SwitchState,
+    DEFAULT_CANARY_MANIFEST_URL, DEFAULT_FALLBACK_CANARY_MANIFEST_URL,
+    DEFAULT_FALLBACK_MANIFEST_URL, DEFAULT_MANIFEST_URL,
+};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -36,6 +40,16 @@ pub struct PlatformArtifact {
 pub struct AppManifestEntry {
     pub display_name: String,
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub highlights: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changelog_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compatibility_note: Option<String>,
     #[serde(default)]
     pub platforms: HashMap<String, PlatformArtifact>,
 }
@@ -59,6 +73,16 @@ pub struct AppUpdateStatus {
     pub has_update: bool,
     pub platform_supported: bool,
     pub artifact: Option<PlatformArtifact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub highlights: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changelog_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compatibility_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,6 +115,25 @@ pub fn merge_with_bundled_fallback(mut manifest: Manifest) -> Manifest {
             Some(existing) => {
                 for (plat, art) in bundled_entry.platforms {
                     existing.platforms.entry(plat).or_insert(art);
+                }
+                if existing.changelog_url.is_none() {
+                    existing.changelog_url = bundled_entry.changelog_url;
+                }
+                // Only backfill version-specific notes when remote matches the bundled version
+                // so a newer remote release never displays stale bundled release notes.
+                if compare_versions(&existing.version, &bundled_entry.version) == Ordering::Equal {
+                    if existing.release_notes.is_none() {
+                        existing.release_notes = bundled_entry.release_notes;
+                    }
+                    if existing.highlights.is_empty() {
+                        existing.highlights = bundled_entry.highlights;
+                    }
+                    if existing.published_at.is_none() {
+                        existing.published_at = bundled_entry.published_at;
+                    }
+                    if existing.compatibility_note.is_none() {
+                        existing.compatibility_note = bundled_entry.compatibility_note;
+                    }
                 }
             }
         }
@@ -221,14 +264,12 @@ pub fn compute_updates(paths: &AppPaths, manifest: &Manifest) -> Vec<AppUpdateSt
         .map(|&app_id| {
             let adapter = get_adapter(app_id);
             let install = adapter.detect_install(paths);
+            let entry = manifest.apps.get(app_id.as_str());
             let resolved = resolve_platform_artifact(manifest, app_id);
             let (remote_version, platform_supported, artifact) = match resolved {
                 Some((ver, art)) => (Some(ver), true, Some(art.clone())),
                 None => {
-                    let top_ver = manifest
-                        .apps
-                        .get(app_id.as_str())
-                        .map(|e| e.version.clone());
+                    let top_ver = entry.map(|e| e.version.clone());
                     (top_ver, false, None)
                 }
             };
@@ -246,9 +287,59 @@ pub fn compute_updates(paths: &AppPaths, manifest: &Manifest) -> Vec<AppUpdateSt
                 has_update,
                 platform_supported,
                 artifact,
+                release_notes: entry.and_then(|e| e.release_notes.clone()),
+                highlights: entry.map(|e| e.highlights.clone()).unwrap_or_default(),
+                published_at: entry.and_then(|e| e.published_at.clone()),
+                changelog_url: entry.and_then(|e| e.changelog_url.clone()),
+                compatibility_note: entry.and_then(|e| e.compatibility_note.clone()),
             }
         })
         .collect()
+}
+
+const LEGACY_DEFAULT_MANIFEST_URL: &str =
+    "https://dsh-tako-dl.oss-cn-shanghai.aliyuncs.com/tako-switch/manifest.json";
+
+/// Compute ordered manifest feed URLs for `state`.
+/// - On `Stable`: `[manifest_url, fallback_manifest_url]`.
+/// - On `Canary`: if using default feeds, tries `manifest-canary.json` (CDN + GitHub) first,
+///   then falls back seamlessly to stable feeds when no Canary candidate is active (e.g. HTTP 404).
+pub fn effective_manifest_urls(state: &SwitchState) -> Vec<String> {
+    let mut urls: Vec<String> = Vec::new();
+    let mut push_unique = |raw: &str| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !urls.iter().any(|u| u == trimmed) {
+            urls.push(trimmed.to_string());
+        }
+    };
+
+    let primary = state.manifest_url.trim();
+    let fallback = state.fallback_manifest_url.trim();
+
+    if state.release_channel == ReleaseChannel::Canary {
+        let is_default_primary = primary.is_empty()
+            || primary == DEFAULT_MANIFEST_URL
+            || primary == LEGACY_DEFAULT_MANIFEST_URL;
+        let is_default_fallback = fallback.is_empty() || fallback == DEFAULT_FALLBACK_MANIFEST_URL;
+        if is_default_primary {
+            push_unique(DEFAULT_CANARY_MANIFEST_URL);
+        } else {
+            push_unique(primary);
+        }
+        if is_default_fallback {
+            push_unique(DEFAULT_FALLBACK_CANARY_MANIFEST_URL);
+        } else {
+            push_unique(fallback);
+        }
+        // Always fall back to stable manifest when no active canary feed exists.
+        push_unique(primary);
+        push_unique(fallback);
+        return urls;
+    }
+
+    push_unique(primary);
+    push_unique(fallback);
+    urls
 }
 
 pub async fn fetch_manifest(paths: &AppPaths) -> Result<(String, Manifest), String> {
@@ -258,11 +349,7 @@ pub async fn fetch_manifest(paths: &AppPaths) -> Result<(String, Manifest), Stri
         .build()
         .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
 
-    let mut urls = vec![state.manifest_url.trim().to_string()];
-    let fallback = state.fallback_manifest_url.trim().to_string();
-    if !fallback.is_empty() && !urls.contains(&fallback) {
-        urls.push(fallback);
-    }
+    let urls = effective_manifest_urls(&state);
 
     let mut errors = Vec::new();
     for url in urls {
@@ -308,6 +395,11 @@ mod tests {
             AppManifestEntry {
                 display_name: "Claude Desktop".to_string(),
                 version: "9.9.9".to_string(),
+                release_notes: None,
+                highlights: Vec::new(),
+                published_at: None,
+                changelog_url: None,
+                compatibility_note: None,
                 platforms: HashMap::from([(
                     "macos-universal".to_string(),
                     PlatformArtifact {
@@ -335,9 +427,41 @@ mod tests {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         assert!(resolve_platform_artifact(&merged, AppId::WorkBuddy).is_some());
         assert_eq!(merged.apps["claude"].version, "9.9.9");
+        // Newer remote version must NOT inherit stale bundled release notes
+        assert!(merged.apps["claude"].release_notes.is_none());
+        assert!(merged.apps["claude"].highlights.is_empty());
         assert_eq!(
             merged.apps["claude"].platforms["macos-universal"].url,
             "https://example.com/claude-9.9.9.zip"
+        );
+    }
+
+    #[test]
+    fn bundled_fallback_backfills_release_notes_only_when_version_matches() {
+        let bundled = bundled_manifest().expect("bundled manifest must parse");
+        let agy = &bundled.apps["antigravity"];
+        let mut remote = Manifest {
+            schema_version: 1,
+            generated_at: "2026-12-01T00:00:00Z".to_string(),
+            apps: HashMap::new(),
+        };
+        remote.apps.insert(
+            "antigravity".to_string(),
+            AppManifestEntry {
+                display_name: agy.display_name.clone(),
+                version: agy.version.clone(),
+                release_notes: None,
+                highlights: Vec::new(),
+                published_at: None,
+                changelog_url: None,
+                compatibility_note: None,
+                platforms: agy.platforms.clone(),
+            },
+        );
+        let merged = merge_with_bundled_fallback(remote);
+        assert!(
+            merged.apps["antigravity"].release_notes.is_some()
+                || !merged.apps["antigravity"].highlights.is_empty()
         );
     }
 
@@ -355,5 +479,40 @@ mod tests {
         );
         assert_eq!(compare_versions("1.20.0", "1.20.0-beta.1"), Ordering::Greater);
         assert_eq!(compare_versions("1.3.0", "1.12.0"), Ordering::Less);
+    }
+
+    #[test]
+    fn canary_channel_prefers_canary_feed_with_stable_fallback() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let mut state = SwitchState::default_for(&paths);
+        assert_eq!(
+            effective_manifest_urls(&state),
+            vec![
+                DEFAULT_MANIFEST_URL.to_string(),
+                DEFAULT_FALLBACK_MANIFEST_URL.to_string(),
+            ]
+        );
+
+        state.release_channel = ReleaseChannel::Canary;
+        assert_eq!(
+            effective_manifest_urls(&state),
+            vec![
+                DEFAULT_CANARY_MANIFEST_URL.to_string(),
+                DEFAULT_FALLBACK_CANARY_MANIFEST_URL.to_string(),
+                DEFAULT_MANIFEST_URL.to_string(),
+                DEFAULT_FALLBACK_MANIFEST_URL.to_string(),
+            ]
+        );
+
+        state.manifest_url = "https://custom.example.com/manifest.json".to_string();
+        assert_eq!(
+            effective_manifest_urls(&state),
+            vec![
+                "https://custom.example.com/manifest.json".to_string(),
+                DEFAULT_FALLBACK_CANARY_MANIFEST_URL.to_string(),
+                DEFAULT_FALLBACK_MANIFEST_URL.to_string(),
+            ]
+        );
     }
 }

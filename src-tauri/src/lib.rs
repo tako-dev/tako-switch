@@ -1,11 +1,14 @@
 pub mod adapters;
 pub mod agy_proxy;
 pub mod auth;
+pub mod cli_tools;
 pub mod client_monitor;
 pub mod config;
 pub mod edgeone;
 pub mod edgeone_sites;
 pub mod extensions;
+pub mod growth;
+pub mod ide_plugins;
 pub mod installer;
 pub mod manifest;
 pub mod mcp_server;
@@ -137,6 +140,7 @@ pub struct SettingsPatch {
     pub agy_api_key: Option<String>,
     pub manifest_url: Option<String>,
     pub fallback_manifest_url: Option<String>,
+    pub release_channel: Option<config::ReleaseChannel>,
     pub auto_check_updates: Option<bool>,
     pub codex_preserve_official_auth: Option<bool>,
     pub gateway_display_name: Option<String>,
@@ -153,6 +157,16 @@ pub struct SettingsPatch {
     pub hidden_apps: Option<Vec<AppId>>,
     pub workbuddy_default_model: Option<String>,
     pub claude_workspace_mode: Option<config::ClaudeWorkspaceMode>,
+    pub hide_growth_card: Option<bool>,
+    pub home_entry_view: Option<config::HomeEntryView>,
+    pub home_entry_order: Option<Vec<config::HomeEntryGroup>>,
+    pub desktop_app_order: Option<Vec<AppId>>,
+    pub ide_plugin_order: Option<Vec<config::IdePluginId>>,
+    pub selected_ide_editor: Option<config::IdeEditorId>,
+    pub ui_mode: Option<config::UiMode>,
+    pub ui_mode_selected: Option<bool>,
+    pub preferred_terminal: Option<String>,
+    pub cli_work_dir: Option<String>,
 }
 
 fn current_cached_account(app: &AppHandle, paths: &AppPaths) -> Option<AccountStatus> {
@@ -834,6 +848,310 @@ fn open_url(url: String) -> Result<(), String> {
     open_external_url(&url)
 }
 
+#[tauri::command]
+async fn get_growth_snapshot(refresh: bool, days: u32) -> Result<growth::GrowthSnapshot, String> {
+    let paths = AppPaths::detect()?;
+    Ok(growth::get_growth_snapshot_for_paths(&paths, refresh, days).await)
+}
+
+#[tauri::command]
+async fn get_growth_summary() -> Result<growth::GrowthSnapshot, String> {
+    let paths = AppPaths::detect()?;
+    Ok(growth::get_growth_summary_for_paths(&paths).await)
+}
+
+#[tauri::command]
+async fn bind_referral_inviter(code: String) -> Result<growth::GrowthSnapshot, String> {
+    let paths = AppPaths::detect()?;
+    growth::bind_referral_inviter_for_paths(&paths, &code).await
+}
+
+#[tauri::command]
+async fn save_share_poster(png_base64: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || growth::save_share_poster(&png_base64))
+        .await
+        .map_err(|e| format!("保存分享图片失败: {e}"))?
+}
+
+#[tauri::command]
+async fn reveal_path(path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || growth::reveal_path(&path))
+        .await
+        .map_err(|e| format!("打开文件目录失败: {e}"))?
+}
+
+#[tauri::command]
+fn track_growth_share(medium: String) -> Result<(), String> {
+    let allowed = matches!(
+        medium.as_str(),
+        "copy_link" | "copy_text" | "qr" | "poster_copy" | "poster_save"
+    );
+    if !allowed {
+        return Ok(());
+    }
+    let paths = AppPaths::detect()?;
+    telemetry::track_event(
+        &paths,
+        "growth_share",
+        "tako-switch",
+        true,
+        0,
+        serde_json::json!({ "medium": medium }),
+    );
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_ide_plugins_snapshot() -> Result<ide_plugins::IdePluginsSnapshot, String> {
+    tokio::task::spawn_blocking(|| {
+        let paths = AppPaths::detect()?;
+        Ok(ide_plugins::get_ide_plugins_snapshot_for_paths(&paths))
+    })
+    .await
+    .map_err(|e| format!("读取 IDE 插件状态失败: {e}"))?
+}
+
+#[tauri::command]
+async fn set_ide_plugin_mode(
+    app: AppHandle,
+    editor_id: config::IdeEditorId,
+    plugin_id: config::IdePluginId,
+    mode: AppMode,
+) -> Result<ide_plugins::IdeActionOutcome, String> {
+    let outcome = tokio::task::spawn_blocking(move || {
+        let paths = AppPaths::detect()?;
+        let res = ide_plugins::set_ide_plugin_mode_for_paths(&paths, editor_id, plugin_id, mode)?;
+        telemetry::track_event(
+            &paths,
+            "ide_plugin_mode",
+            editor_id.as_str(),
+            true,
+            0,
+            serde_json::json!({
+                "plugin": plugin_id.as_str(),
+                "mode": format!("{mode:?}").to_ascii_lowercase(),
+            }),
+        );
+        Ok::<_, String>((paths, res))
+    })
+    .await
+    .map_err(|e| format!("切换 IDE 插件模式失败: {e}"))??;
+    let (paths, res) = outcome;
+    update_tray(&app, &paths, false);
+    let _ = app.emit("state-changed", ());
+    Ok(res)
+}
+
+#[tauri::command]
+async fn apply_ide_claude_code_all_editors(
+    app: AppHandle,
+    mode: AppMode,
+) -> Result<ide_plugins::IdeBatchApplyResult, String> {
+    let outcome = tokio::task::spawn_blocking(move || {
+        let paths = AppPaths::detect()?;
+        let res = ide_plugins::apply_claude_code_to_all_installed_editors_for_paths(&paths, mode)?;
+        Ok::<_, String>((paths, res))
+    })
+    .await
+    .map_err(|e| format!("批量配置 IDE 插件失败: {e}"))??;
+    let (paths, res) = outcome;
+    update_tray(&app, &paths, false);
+    let _ = app.emit("state-changed", ());
+    Ok(res)
+}
+
+#[tauri::command]
+async fn install_ide_plugin(
+    app: AppHandle,
+    editor_id: config::IdeEditorId,
+    plugin_id: config::IdePluginId,
+) -> Result<ide_plugins::IdeActionOutcome, String> {
+    let res = tokio::task::spawn_blocking(move || {
+        let paths = AppPaths::detect()?;
+        ide_plugins::install_or_uninstall_ide_plugin_for_paths(&paths, editor_id, plugin_id, true)
+    })
+    .await
+    .map_err(|e| format!("安装 IDE 插件失败: {e}"))??;
+    let _ = app.emit("state-changed", ());
+    Ok(res)
+}
+
+#[tauri::command]
+async fn uninstall_ide_plugin(
+    app: AppHandle,
+    editor_id: config::IdeEditorId,
+    plugin_id: config::IdePluginId,
+) -> Result<ide_plugins::IdeActionOutcome, String> {
+    let res = tokio::task::spawn_blocking(move || {
+        let paths = AppPaths::detect()?;
+        ide_plugins::install_or_uninstall_ide_plugin_for_paths(&paths, editor_id, plugin_id, false)
+    })
+    .await
+    .map_err(|e| format!("卸载 IDE 插件失败: {e}"))??;
+    let _ = app.emit("state-changed", ());
+    Ok(res)
+}
+
+#[tauri::command]
+async fn launch_ide_editor(
+    editor_id: config::IdeEditorId,
+) -> Result<ide_plugins::IdeActionOutcome, String> {
+    tokio::task::spawn_blocking(move || {
+        let paths = AppPaths::detect()?;
+        ide_plugins::launch_ide_editor_for_paths(&paths, editor_id)
+    })
+    .await
+    .map_err(|e| format!("启动编辑器失败: {e}"))?
+}
+
+#[tauri::command]
+async fn restart_ide_editor(
+    app: AppHandle,
+    editor_id: config::IdeEditorId,
+) -> Result<ide_plugins::IdeActionOutcome, String> {
+    let res = tokio::task::spawn_blocking(move || {
+        let paths = AppPaths::detect()?;
+        ide_plugins::restart_ide_editor_for_paths(&paths, editor_id)
+    })
+    .await
+    .map_err(|e| format!("重启编辑器失败: {e}"))??;
+    let _ = app.emit("state-changed", ());
+    Ok(res)
+}
+
+#[tauri::command]
+async fn restore_ide_editor_backup(
+    app: AppHandle,
+    editor_id: config::IdeEditorId,
+) -> Result<ide_plugins::IdeActionOutcome, String> {
+    let (paths, res) = tokio::task::spawn_blocking(move || {
+        let paths = AppPaths::detect()?;
+        let res = ide_plugins::restore_editor_settings_backup_for_paths(&paths, editor_id)?;
+        Ok::<_, String>((paths, res))
+    })
+    .await
+    .map_err(|e| format!("恢复编辑器配置备份失败: {e}"))??;
+    update_tray(&app, &paths, false);
+    let _ = app.emit("state-changed", ());
+    Ok(res)
+}
+
+#[tauri::command]
+async fn get_cli_tools_snapshot() -> Result<cli_tools::CliToolsSnapshot, String> {
+    tokio::task::spawn_blocking(|| {
+        let paths = AppPaths::detect()?;
+        Ok(cli_tools::get_cli_tools_snapshot_for_paths(&paths))
+    })
+    .await
+    .map_err(|e| format!("读取 CLI 工具状态失败: {e}"))?
+}
+
+#[tauri::command]
+async fn set_cli_tool_mode(
+    app: AppHandle,
+    tool_id: cli_tools::CliToolId,
+    mode: AppMode,
+) -> Result<cli_tools::CliActionOutcome, String> {
+    let (paths, res) = tokio::task::spawn_blocking(move || {
+        let paths = AppPaths::detect()?;
+        let res = cli_tools::set_cli_tool_mode_for_paths(&paths, tool_id, mode)?;
+        Ok::<_, String>((paths, res))
+    })
+    .await
+    .map_err(|e| format!("切换 CLI 工具模式失败: {e}"))??;
+    update_tray(&app, &paths, false);
+    let _ = app.emit("state-changed", ());
+    Ok(res)
+}
+
+#[tauri::command]
+async fn update_cli_tool_config(
+    app: AppHandle,
+    tool_id: cli_tools::CliToolId,
+    model: Option<String>,
+    effort: Option<String>,
+    skip_permissions: Option<bool>,
+) -> Result<cli_tools::CliActionOutcome, String> {
+    let res = tokio::task::spawn_blocking(move || {
+        let paths = AppPaths::detect()?;
+        cli_tools::update_cli_tool_config_for_paths(
+            &paths,
+            tool_id,
+            model,
+            effort,
+            skip_permissions,
+        )
+    })
+    .await
+    .map_err(|e| format!("更新 CLI 工具配置失败: {e}"))??;
+    let _ = app.emit("state-changed", ());
+    Ok(res)
+}
+
+#[tauri::command]
+async fn install_or_update_tako_cli(
+    app: AppHandle,
+) -> Result<cli_tools::CliActionOutcome, String> {
+    let res = tokio::task::spawn_blocking(move || {
+        let paths = AppPaths::detect()?;
+        cli_tools::install_or_update_tako_cli_for_paths(&paths)
+    })
+    .await
+    .map_err(|e| format!("安装或更新 Tako CLI 失败: {e}"))??;
+    let _ = app.emit("state-changed", ());
+    Ok(res)
+}
+
+#[tauri::command]
+async fn install_or_update_cli_tool(
+    app: AppHandle,
+    tool_id: cli_tools::CliToolId,
+) -> Result<cli_tools::CliActionOutcome, String> {
+    let res = tokio::task::spawn_blocking(move || {
+        let paths = AppPaths::detect()?;
+        cli_tools::install_or_update_cli_tool_for_paths(&paths, tool_id)
+    })
+    .await
+    .map_err(|e| format!("安装或更新 CLI 工具失败: {e}"))??;
+    let _ = app.emit("state-changed", ());
+    Ok(res)
+}
+
+#[tauri::command]
+async fn sync_tako_cli_auth(app: AppHandle) -> Result<cli_tools::CliActionOutcome, String> {
+    let res = tokio::task::spawn_blocking(move || {
+        let paths = AppPaths::detect()?;
+        cli_tools::sync_tako_cli_auth_for_paths(&paths)
+    })
+    .await
+    .map_err(|e| format!("同步 Tako CLI 密钥失败: {e}"))??;
+    let _ = app.emit("state-changed", ());
+    Ok(res)
+}
+
+#[tauri::command]
+async fn launch_cli_in_terminal(
+    tool_id: cli_tools::CliToolId,
+    terminal_id: Option<String>,
+    work_dir: Option<String>,
+    override_model: Option<String>,
+    use_secondary: Option<bool>,
+) -> Result<cli_tools::CliActionOutcome, String> {
+    tokio::task::spawn_blocking(move || {
+        let paths = AppPaths::detect()?;
+        cli_tools::launch_cli_in_terminal_for_paths(
+            &paths,
+            tool_id,
+            terminal_id,
+            work_dir,
+            override_model,
+            use_secondary,
+        )
+    })
+    .await
+    .map_err(|e| format!("启动终端失败: {e}"))?
+}
+
 pub fn apply_settings_patch_for_paths(
     paths: &AppPaths,
     input: SettingsPatch,
@@ -884,6 +1202,9 @@ pub fn apply_settings_patch_for_paths(
         if !furl.trim().is_empty() {
             state.fallback_manifest_url = furl.trim().to_string();
         }
+    }
+    if let Some(channel) = input.release_channel {
+        state.release_channel = channel;
     }
     if let Some(auto_chk) = input.auto_check_updates {
         state.auto_check_updates = auto_chk;
@@ -952,6 +1273,38 @@ pub fn apply_settings_patch_for_paths(
     }
     if let Some(claude_ws) = input.claude_workspace_mode {
         state.claude_workspace_mode = claude_ws;
+    }
+    if let Some(hide_growth) = input.hide_growth_card {
+        state.hide_growth_card = hide_growth;
+    }
+    if let Some(view) = input.home_entry_view {
+        state.home_entry_view = view;
+    }
+    if let Some(entry_order) = input.home_entry_order {
+        state.home_entry_order = entry_order;
+    }
+    if let Some(app_order) = input.desktop_app_order {
+        state.desktop_app_order = app_order;
+    }
+    if let Some(plugin_order) = input.ide_plugin_order {
+        state.ide_plugin_order = plugin_order;
+    }
+    if let Some(editor) = input.selected_ide_editor {
+        state.selected_ide_editor = Some(editor);
+    }
+    if let Some(mode) = input.ui_mode {
+        state.ui_mode = mode;
+    }
+    if let Some(selected) = input.ui_mode_selected {
+        state.ui_mode_selected = selected;
+    }
+    if let Some(term) = input.preferred_terminal {
+        let clean = term.trim();
+        state.preferred_terminal = (!clean.is_empty()).then(|| clean.to_string());
+    }
+    if let Some(wd) = input.cli_work_dir {
+        let clean = wd.trim();
+        state.cli_work_dir = (!clean.is_empty()).then(|| clean.to_string());
     }
 
     save_switch_state(paths, &state)?;
@@ -1023,6 +1376,7 @@ pub fn apply_settings_patch_for_paths(
     }
     if prev_zh != state.prefer_chinese_ui {
         sync_standalone_chinese_for_installed(paths, state.prefer_chinese_ui);
+        let _ = ide_plugins::sync_ide_chinese_preferences(paths, state.prefer_chinese_ui);
     }
 
     Ok(state)
@@ -1041,6 +1395,7 @@ fn apply_auto_launch_registration(app: &AppHandle, enabled: bool) -> Result<(), 
 #[tauri::command]
 async fn save_settings(app: AppHandle, input: SettingsPatch) -> Result<SwitchState, String> {
     let paths = AppPaths::detect()?;
+    let prev_ui_mode = read_switch_state(&paths).ui_mode;
     let theme_changed = input.theme_pref.is_some();
     // Apply the OS-level autostart registration first so a failing platform
     // operation aborts the whole save without persisting a divergent preference.
@@ -1048,6 +1403,27 @@ async fn save_settings(app: AppHandle, input: SettingsPatch) -> Result<SwitchSta
         apply_auto_launch_registration(&app, desired)?;
     }
     let state = apply_settings_patch_for_paths(&paths, input)?;
+    if prev_ui_mode != state.ui_mode {
+        // Re-sync active desktop clients immediately so switching Simple <-> Developer
+        // seamlessly applies curated Simple defaults or restores saved Developer filters.
+        let paths_bg = paths.clone();
+        tauri::async_runtime::spawn(async move {
+            let claude_tako = get_adapter(AppId::Claude).read_mode(&paths_bg) == AppMode::Tako;
+            if claude_tako {
+                let _ = crate::agy_proxy::refresh_claude_catalog_cache(&paths_bg).await;
+                let _ = get_adapter(AppId::Claude).apply_mode(&paths_bg, AppMode::Tako);
+            }
+            let wb_tako = get_adapter(AppId::WorkBuddy).read_mode(&paths_bg) == AppMode::Tako;
+            if wb_tako {
+                let _ = crate::agy_proxy::refresh_workbuddy_catalog_cache(&paths_bg).await;
+                let _ = get_adapter(AppId::WorkBuddy).apply_mode(&paths_bg, AppMode::Tako);
+            }
+            let codex_fusion = get_adapter(AppId::Codex).read_mode(&paths_bg) == AppMode::Fusion;
+            if codex_fusion {
+                let _ = crate::agy_proxy::refresh_codex_fusion_catalog(&paths_bg).await;
+            }
+        });
+    }
     if theme_changed {
         if let Some(win) = app.get_webview_window("main") {
             apply_native_window_appearance(&win, state.theme_pref, None);
@@ -3371,7 +3747,9 @@ pub fn run() {
                         get_adapter(id).read_mode(&paths),
                         AppMode::Tako | AppMode::Fusion
                     )
-                });
+                })
+                || ide_plugins::any_ide_plugin_uses_local_gateway(&paths)
+                || cli_tools::any_cli_tool_uses_local_gateway(&paths);
             if any_gateway {
                 let _ = agy_proxy::ensure_gateway_service(&paths);
             }
@@ -3620,6 +3998,27 @@ pub fn run() {
             report_frontend_error,
             submit_user_feedback,
             get_sanitized_diagnostics_preview,
+            get_growth_snapshot,
+            get_growth_summary,
+            bind_referral_inviter,
+            save_share_poster,
+            reveal_path,
+            track_growth_share,
+            get_ide_plugins_snapshot,
+            set_ide_plugin_mode,
+            apply_ide_claude_code_all_editors,
+            install_ide_plugin,
+            uninstall_ide_plugin,
+            launch_ide_editor,
+            restart_ide_editor,
+            restore_ide_editor_backup,
+            get_cli_tools_snapshot,
+            set_cli_tool_mode,
+            update_cli_tool_config,
+            install_or_update_tako_cli,
+            install_or_update_cli_tool,
+            sync_tako_cli_auth,
+            launch_cli_in_terminal,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Tako Switch");

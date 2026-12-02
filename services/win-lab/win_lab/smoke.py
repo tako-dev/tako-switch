@@ -21,8 +21,30 @@ import subprocess
 import time
 from typing import Any, Callable
 
+from . import PATCHABLE_APPS
 from .config import LabConfig
-from .hq_reporter import scrub_text
+from .hq_reporter import probe_http_health, scrub_text
+
+
+def _capture_windows_screenshot(out_path: Path, log: Callable[[str], None]) -> tuple[bool, str]:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    escaped = str(out_path).replace("'", "''")
+    ps = f"""
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
+$bmp = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$g.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+$bmp.Save('{escaped}', [System.Drawing.Imaging.ImageFormat]::Png)
+$g.Dispose()
+$bmp.Dispose()
+"""
+    rc, out, err = _run_powershell(ps, timeout=20)
+    if rc == 0 and out_path.is_file() and out_path.stat().st_size > 1000:
+        log(f"[smoke] captured Windows screenshot -> {out_path.name} ({out_path.stat().st_size} bytes)")
+        return True, ""
+    return False, scrub_text(err or out or f"exit {rc}", max_len=240)
 
 
 def _run_powershell(ps_script: str, timeout: int = 120) -> tuple[int, str, str]:
@@ -374,24 +396,32 @@ def _smoke_sandbox_exe(
     artifact_path: Path,
     *,
     hold_seconds: int,
+    apply_patch: bool = True,
+    artifacts_out_dir: Path | None = None,
     log: Callable[[str], None],
 ) -> dict[str, Any]:
-    """Isolated sandbox install & launch probe for Antigravity / DSH Tako / Claude."""
+    """Isolated sandbox install & launch probe for Antigravity / DSH Tako / Claude / WorkBuddy."""
     started_epoch = time.time()
     since_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     exe_names = {
         "claude": ["claude"],
         "antigravity": ["antigravity"],
         "dsh-tako": ["dsh tako"],
+        "workbuddy": ["workbuddy"],
     }[app_id]
     result: dict[str, Any] = {
         "appId": app_id,
         "installed": False,
+        "patched": False,
+        "patchResult": {},
         "launched": False,
         "launchMethod": "",
         "survived_sec": 0.0,
         "peak_processes": 0,
         "window_titles": [],
+        "screenshotFile": "",
+        "screenshotNote": "",
+        "gatewayProbe": {},
         "crash_events": [],
         "log_tails": [],
         "install_error": "",
@@ -426,6 +456,18 @@ def _smoke_sandbox_exe(
                 return result
             found = list(sandbox_dir.rglob("DSH Tako.exe"))
             target_exe = found[0] if found else None
+        elif app_id == "workbuddy":
+            from .gates import _extract_windows_installer_sandbox
+
+            log(f"[smoke:workbuddy] non-exec sandbox unpack -> {sandbox_dir}")
+            unpack_dir, method = _extract_windows_installer_sandbox(
+                app_id, artifact_path, sandbox_dir, log=log, allow_execute=False
+            )
+            found = list(unpack_dir.rglob("WorkBuddy.exe"))
+            target_exe = found[0] if found else None
+            if target_exe is None:
+                result["install_error"] = f"免执行解包未提取到 WorkBuddy.exe (method={method})"
+                return result
         elif app_id == "claude":
             # Extract Squirrel/Velopack embedded nupkg directly to sandbox without overwriting user's real Claude!
             from .gates import _extract_embedded_zip_from_exe
@@ -442,8 +484,41 @@ def _smoke_sandbox_exe(
             return result
 
         result["installed"] = True
+
+        # Optionally apply REAL production UI localization patch BEFORE cold-start smoke
+        if apply_patch and app_id in PATCHABLE_APPS:
+            if cfg.patcher_bin and Path(cfg.patcher_bin).is_file():
+                from .gates import run_windows_real_ui_patch_sandbox
+
+                patch_res = run_windows_real_ui_patch_sandbox(
+                    cfg.patcher_bin,
+                    app_id=app_id,
+                    target_app_dir=target_exe.parent,
+                    sandbox_home=sandbox_dir / "patch_home",
+                    log=log,
+                )
+                result["patchResult"] = patch_res
+                if not patch_res.get("ok"):
+                    result["install_error"] = f"冒烟前真汉化补丁失败: {patch_res.get('error')}"
+                    return result
+                result["patched"] = True
+            else:
+                result["patchResult"] = {
+                    "executed": False,
+                    "ok": False,
+                    "error": "未配置 WIN_LAB_PATCHER_BIN，按原版执行冷启动冒烟",
+                }
+
         result["launchMethod"] = str(target_exe)
-        log(f"[smoke:{app_id}] launching {target_exe}")
+        log(f"[smoke:{app_id}] launching {target_exe} (patched={result['patched']})")
+
+        if cfg.tako_gateway_url:
+            gw_probe = probe_http_health(f"{cfg.tako_gateway_url}/api/status", timeout=5.0)
+            if not gw_probe.get("ok"):
+                root_probe = probe_http_health(cfg.tako_gateway_url, timeout=5.0)
+                if root_probe.get("ok") or int(root_probe.get("status") or 0) in (200, 301, 302, 401, 403):
+                    gw_probe = {**root_probe, "ok": True}
+            result["gatewayProbe"] = gw_probe
 
         env = os.environ.copy()
         iso_profile = sandbox_dir / "user_data"
@@ -458,6 +533,8 @@ def _smoke_sandbox_exe(
         seen_alive_at: float | None = None
         last_alive_at: float | None = None
         titles: set[str] = set()
+        screenshot_taken = False
+        screenshot_at = max(3, min(8, hold_seconds - 2))
         polls = max(4, int(hold_seconds))
         for i in range(polls):
             time.sleep(1.0)
@@ -474,6 +551,13 @@ def _smoke_sandbox_exe(
                     seen_alive_at = elapsed
                     result["launched"] = True
                 last_alive_at = elapsed
+                if not screenshot_taken and i >= screenshot_at and artifacts_out_dir is not None:
+                    ok_sc, note_sc = _capture_windows_screenshot(artifacts_out_dir / "smoke.png", log)
+                    screenshot_taken = True
+                    if ok_sc:
+                        result["screenshotFile"] = "smoke.png"
+                    else:
+                        result["screenshotNote"] = note_sc
             if i in (0, 2, 5, 10, polls - 1) or (seen_alive_at is not None and not procs):
                 result["timeline"].append({"t_sec": elapsed, "proc_count": len(procs), "exit_code": child.poll()})
             if seen_alive_at is not None and not procs and elapsed >= 3.0:
@@ -500,6 +584,8 @@ def run_windows_runtime_smoke(
     artifact_path: Path,
     hold_seconds: int = 15,
     keep_installed: bool = False,
+    apply_patch: bool = True,
+    artifacts_out_dir: Path | None = None,
     log: Callable[[str], None] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Execute Gate 4 live Windows smoke test and return `(status, details_dict)`."""
@@ -516,7 +602,15 @@ def run_windows_runtime_smoke(
     if app_id == "codex":
         data = _smoke_codex_msix(artifact_path, hold_seconds=hold_seconds, keep_installed=keep_installed, log=logger)
     else:
-        data = _smoke_sandbox_exe(cfg, app_id, artifact_path, hold_seconds=hold_seconds, log=logger)
+        data = _smoke_sandbox_exe(
+            cfg,
+            app_id,
+            artifact_path,
+            hold_seconds=hold_seconds,
+            apply_patch=apply_patch,
+            artifacts_out_dir=artifacts_out_dir,
+            log=logger,
+        )
 
     crashes = data.get("crash_events") or []
     app_crashes = [e for e in crashes if int(e.get("id") or 0) in (1000, 1001, 1026)]

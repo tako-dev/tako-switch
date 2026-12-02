@@ -47,7 +47,7 @@ import {
   type EdgeOneStatus,
   type McpToolsConfig,
 } from "../lib/api";
-import { encodeQrMatrix, qrMatrixToSvgPath } from "../lib/qrcode";
+import { QrSvg } from "./growth/QrSvg";
 import { SegmentedControl, StatusPill, ToggleSwitch } from "./UiPrimitives";
 import {
   EXT_BUTTON,
@@ -111,24 +111,7 @@ function compactPath(raw?: string | null): string {
 }
 
 function LocalQrSvg({ url, size = 152 }: { url: string; size?: number }) {
-  const { viewBox, path } = useMemo(() => {
-    const matrix = encodeQrMatrix(url);
-    return qrMatrixToSvgPath(matrix, 2);
-  }, [url]);
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox={`0 0 ${viewBox} ${viewBox}`}
-      shapeRendering="crispEdges"
-      role="img"
-      aria-label={`访问二维码 ${url}`}
-      className="block rounded-md bg-white"
-    >
-      <rect width={viewBox} height={viewBox} fill="#ffffff" />
-      <path d={path} fill="#111827" />
-    </svg>
-  );
+  return <QrSvg url={url} size={size} ariaLabel={`访问二维码 ${url}`} />;
 }
 
 export function WebPagePanel({

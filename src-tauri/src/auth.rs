@@ -80,6 +80,8 @@ pub struct AccountStatus {
     #[serde(default)]
     pub wallet_used_usd: Option<f64>,
     pub quota: Option<QuotaSummary>,
+    #[serde(default)]
+    pub growth_supported: bool,
     pub error: Option<String>,
 }
 
@@ -157,6 +159,7 @@ pub fn build_local_account_status(
             wallet_remain_usd: None,
             wallet_used_usd: None,
             quota: None,
+            growth_supported: false,
             error: None,
         };
     };
@@ -206,6 +209,7 @@ pub fn build_local_account_status(
                 .wallet_used_usd
                 .or_else(|| c.wallet_used.map(quota_units_to_usd)),
             quota: c.quota,
+            growth_supported: c.growth_supported,
             error: c.error,
         }
     } else {
@@ -233,6 +237,7 @@ pub fn build_local_account_status(
             wallet_remain_usd: None,
             wallet_used_usd: None,
             quota: None,
+            growth_supported: false,
             error: None,
         }
     }
@@ -362,7 +367,7 @@ pub fn mask_api_key(key: &str) -> String {
     format!("{head}…{tail}")
 }
 
-fn build_http_client(bypass_system_proxy: bool) -> Result<Client, String> {
+pub(crate) fn build_http_client(bypass_system_proxy: bool) -> Result<Client, String> {
     crate::config::apply_proxy_policy(
         Client::builder().timeout(Duration::from_secs(20)),
         bypass_system_proxy,
@@ -844,6 +849,7 @@ pub async fn remove_saved_key(paths: &AppPaths, key_id: &str) -> Result<AccountS
     if next_active.is_some() || read_main_api_key(paths).is_none() {
         clear_balance_cache(paths);
     }
+    crate::growth::prune_orphan_cache_buckets(paths);
     Ok(fetch_account_status(paths).await)
 }
 
@@ -882,6 +888,7 @@ pub async fn logout(paths: &AppPaths) -> Result<AccountStatus, String> {
     }
     deactivate_current_auth(paths, true)?;
     clear_balance_cache(paths);
+    crate::growth::prune_orphan_cache_buckets(paths);
     Ok(fetch_account_status(paths).await)
 }
 
@@ -922,6 +929,7 @@ pub async fn fetch_account_status(paths: &AppPaths) -> AccountStatus {
             wallet_remain_usd: None,
             wallet_used_usd: None,
             quota: None,
+            growth_supported: false,
             error: None,
         };
     };
@@ -955,6 +963,7 @@ pub async fn fetch_account_status(paths: &AppPaths) -> AccountStatus {
             wallet_remain_usd: None,
             wallet_used_usd: None,
             quota: None,
+            growth_supported: false,
             error: Some("无法初始化 HTTP 客户端".to_string()),
         };
     };
@@ -967,6 +976,7 @@ pub async fn fetch_account_status(paths: &AppPaths) -> AccountStatus {
     let mut plan_name = None;
     let mut wallet_remain = None;
     let mut wallet_used = None;
+    let mut growth_supported = false;
     let mut err_msg = None;
 
     match client
@@ -1004,6 +1014,15 @@ pub async fn fetch_account_status(paths: &AppPaths) -> AccountStatus {
                         .map(str::to_string);
                     wallet_remain = val.pointer("/data/quota/remain").and_then(|v| v.as_i64());
                     wallet_used = val.pointer("/data/quota/used").and_then(|v| v.as_i64());
+                    let usage_v = val
+                        .pointer("/data/features/usage")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    let referral_v = val
+                        .pointer("/data/features/referral")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    growth_supported = usage_v >= 1 && referral_v >= 1;
                     if api_id.is_none() {
                         api_id = json_value_to_id_string(val.pointer("/data/user/id"));
                     }
@@ -1140,6 +1159,7 @@ pub async fn fetch_account_status(paths: &AppPaths) -> AccountStatus {
         wallet_remain_usd: wallet_remain.map(quota_units_to_usd),
         wallet_used_usd: wallet_used.map(quota_units_to_usd),
         quota,
+        growth_supported,
         error: err_msg,
     };
     if status.logged_in && status.error.is_none() {
@@ -1189,6 +1209,7 @@ mod tests {
             wallet_remain_usd: Some(12.5),
             wallet_used_usd: Some(2.0),
             quota: None,
+            growth_supported: false,
             error: None,
         };
         assert_eq!(

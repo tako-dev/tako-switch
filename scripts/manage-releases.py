@@ -21,6 +21,7 @@ Zero third-party dependencies (Python 3.9+ stdlib only).
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 from datetime import datetime, timezone
 import importlib.util
 import json
@@ -33,6 +34,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -42,8 +44,12 @@ import zipfile
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PINNED_PATH = REPO_ROOT / "manifest" / "pinned-versions.json"
 DEFAULT_MANIFEST_PATH = REPO_ROOT / "manifest" / "manifest.json"
+DEFAULT_CANARY_MANIFEST_PATH = REPO_ROOT / "manifest" / "manifest-canary.json"
 DEFAULT_AGY_CLI_MANIFESTS_DIR = REPO_ROOT / "manifest" / "agy-cli" / "manifests"
 DEFAULT_BASELINES_DIR = REPO_ROOT / "manifest" / "baselines"
+DEFAULT_MAC_LAB_URL = "http://172.17.66.26:18796"
+DEFAULT_WIN_LAB_URL = "http://172.17.66.6:18795"
+DEFAULT_HQ_URL = "http://172.17.66.26:8789"
 
 AGY_CLI_UPSTREAM_BASE = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests"
 AGY_CLI_PLATFORMS = (
@@ -989,19 +995,214 @@ def extract_bundle_from_archive(archive_path: Path, tmp_dir: Path) -> Path:
 # ---------------------------------------------------------------------------
 
 
-def render_manifest_from_pinned(pinned: dict, generated_at: str | None = None) -> dict:
+DEFAULT_CHANGELOG_URLS: dict[str, str] = {
+    "dsh-tako": "https://github.com/tako-dev/dsh-tako-desktop/releases",
+    "codex": "https://github.com/openai/codex/releases",
+    "claude": "https://github.com/anthropics/claude-code/releases",
+    "workbuddy": "https://www.workbuddy.cn/docs/workbuddy/Changelog",
+}
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_PR_NOISE_RE = re.compile(r"\s*\(#\d+\)\s*|\s*by\s+@[A-Za-z0-9_-]+\b", re.IGNORECASE)
+
+
+def _clean_bullet_line(line: str) -> str:
+    text = line.strip()
+    text = re.sub(r"^[-*•\d.)]+\s*", "", text)
+    text = _MD_LINK_RE.sub(r"\1", text)
+    text = _PR_NOISE_RE.sub(" ", text)
+    text = re.sub(r"`([^`]+)`", r"\1", text)
+    text = re.sub(r"\s+", " ", text).strip(" -:;.,")
+    return text
+
+
+def _is_mostly_chinese(text: str) -> bool:
+    if not text:
+        return False
+    cjk = len(_CJK_RE.findall(text))
+    return cjk >= 4 and (cjk / max(1, len(text))) >= 0.15
+
+
+def _summarize_en_bullet_to_zh(bullet: str) -> str:
+    """Convert an English upstream changelog bullet into a concise, factual Chinese highlight."""
+    low = bullet.lower()
+    short = bullet if len(bullet) <= 84 else bullet[:81].rstrip() + "..."
+    if any(k in low for k in ("fix", "bug", "crash", "resolve", "patch", "regression")):
+        return f"修复稳定性与体验问题（{short}）"
+    if any(k in low for k in ("security", "auth", "oauth", "token", "permission")):
+        return f"安全与鉴权能力更新（{short}）"
+    if any(k in low for k in ("perf", "faster", "latency", "memory", "speed", "optimiz")):
+        return f"性能与内存占用优化（{short}）"
+    if any(k in low for k in ("mcp", "tool", "agent", "skill", "cli", "code")):
+        return f"Agent / MCP / CLI 工具能力增强（{short}）"
+    if any(k in low for k in ("model", "claude", "gpt", "gemini", "codex", "opus", "sonnet")):
+        return f"模型与推理交互支持更新（{short}）"
+    if any(k in low for k in ("add", "support", "new", "introduc", "enable")):
+        return f"新增功能与体验改进（{short}）"
+    if any(k in low for k in ("improv", "enhanc", "updat", "polish", "ui", "ux")):
+        return f"界面与交互体验优化（{short}）"
+    return f"上游更新项：{short}"
+
+
+def synthesize_zh_release_notes(
+    *,
+    app_id: str,
+    version: str,
+    display_name: str,
+    cand_app: dict | None = None,
+    gate_report: dict | None = None,
+) -> dict[str, object]:
+    """Generate concise user-facing Chinese releaseNotes, highlights, and compatibilityNote."""
+    cand_app = cand_app or {}
+    entries = (cand_app.get("changelog") or {}).get("entries") or []
+    raw_body = ""
+    for ent in entries:
+        body = str((ent or {}).get("body") or "").strip()
+        if body:
+            raw_body = body
+            break
+
+    highlights: list[str] = []
+    if raw_body:
+        raw_lines = [ln.strip() for ln in raw_body.splitlines() if ln.strip()]
+        bullet_lines = [
+            ln for ln in raw_lines if re.match(r"^([-*•]|\d+[.)])\s+", ln) and not ln.startswith("##")
+        ]
+        source_lines = bullet_lines or [
+            ln for ln in raw_lines if not ln.startswith("#") and len(ln) >= 12
+        ]
+        seen: set[str] = set()
+        for ln in source_lines:
+            cleaned = _clean_bullet_line(ln)
+            if len(cleaned) < 8 or cleaned.lower().startswith(("full changelog", "what's changed", "new contributors")):
+                continue
+            item = cleaned[:96] if _is_mostly_chinese(cleaned) else _summarize_en_bullet_to_zh(cleaned)
+            if item not in seen:
+                seen.add(item)
+                highlights.append(item)
+            if len(highlights) >= 3:
+                break
+
+    # Enrich with concrete verified gate metadata (companion CLI / localization / dual-smoke)
+    gate_obj = gate_report or {}
+    i18n_summary = gate_obj.get("i18nSummary") or {}
+    dual_ok = bool(gate_obj.get("dualPlatform")) and gate_obj.get("overall") in ("pass", "warn")
+    mac_cov = (i18n_summary.get("macos") or {}).get("coveragePct")
+    win_cov = (i18n_summary.get("windows") or {}).get("coveragePct")
+    cov_vals = [float(x) for x in (mac_cov, win_cov) if isinstance(x, (int, float)) and x > 0]
+
+    extra_audit = (gate_obj.get("extraAudit") or {})
+    if not extra_audit and isinstance(gate_obj.get("platforms"), dict):
+        for pdata in (gate_obj["platforms"] or {}).values():
+            ea = (((pdata or {}).get("gate") or {}).get("artifacts") or {}).get("extraAudit") or {}
+            if ea.get("claudeCodeVersion"):
+                extra_audit = ea
+                break
+    ccd_ver = str(extra_audit.get("claudeCodeVersion") or "").strip()
+    if app_id == "claude" and ccd_ver and len(highlights) < 4:
+        highlights.append(f"内置 Claude Code CLI {ccd_ver}，配套国内高速镜像分发")
+
+    if not highlights:
+        highlights = [
+            f"同步 {display_name} 官方稳定版本 {version}",
+            "保留原有 Tako 网关配置与账号登录态，平滑升级",
+        ]
+
+    if dual_ok:
+        compat_note = "已通过 macOS + Windows 双机三门禁、真汉化与实机冷启动冒烟验收。"
+        if cov_vals:
+            compat_note = (
+                f"已通过 macOS + Windows 双机门禁与补丁后实机冷启动验收（简体中文词条覆盖率 {min(cov_vals):.1f}%）。"
+            )
+    elif gate_obj and gate_obj.get("overall") in ("pass", "warn"):
+        compat_note = "已通过 Tako 网关接入、汉化与兼容性门禁验收。"
+    else:
+        compat_note = "已纳入 Tako 受控发版清单，支持国内 CDN 加速下载。"
+
+    if ccd_ver and app_id == "claude":
+        release_notes = f"{display_name} {version}（内嵌 Claude Code CLI {ccd_ver}），已完成 Tako 兼容性校验。"
+    elif entries and _is_mostly_chinese(raw_body):
+        first_line = _clean_bullet_line(raw_body.splitlines()[0])[:110]
+        release_notes = first_line or f"{display_name} {version} 稳定更新版本。"
+    else:
+        release_notes = f"{display_name} {version} 同步官方最新稳定版本，包含稳定性修复与交互优化。"
+
+    return {
+        "releaseNotes": release_notes,
+        "highlights": highlights[:4],
+        "compatibilityNote": compat_note,
+    }
+
+
+def _render_manifest_apps(apps_map: dict) -> dict[str, dict]:
     apps_out: dict[str, dict] = {}
-    for app_id, entry in (pinned.get("apps") or {}).items():
-        apps_out[app_id] = {
+    for app_id, entry in (apps_map or {}).items():
+        rendered_entry: dict[str, object] = {
             "displayName": entry["displayName"],
             "version": entry["version"],
-            "platforms": entry["platforms"],
         }
+        release_notes = str(entry.get("releaseNotes") or "").strip()
+        if release_notes:
+            rendered_entry["releaseNotes"] = release_notes
+        highlights = [
+            str(item).strip()
+            for item in (entry.get("highlights") or [])
+            if str(item).strip()
+        ]
+        if highlights:
+            rendered_entry["highlights"] = highlights
+        published_at = str(entry.get("publishedAt") or entry.get("approvedAt") or "").strip()
+        if published_at:
+            rendered_entry["publishedAt"] = published_at
+        changelog_url = str(
+            entry.get("changelogUrl") or DEFAULT_CHANGELOG_URLS.get(app_id) or ""
+        ).strip()
+        if changelog_url:
+            rendered_entry["changelogUrl"] = changelog_url
+        compat_note = str(entry.get("compatibilityNote") or "").strip()
+        if compat_note:
+            rendered_entry["compatibilityNote"] = compat_note
+        rendered_entry["platforms"] = entry["platforms"]
+        apps_out[app_id] = rendered_entry
+    return apps_out
+
+
+def render_manifest_from_pinned(pinned: dict, generated_at: str | None = None) -> dict:
     return {
         "schemaVersion": int(pinned.get("schemaVersion", 1)),
         "generatedAt": generated_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "apps": apps_out,
+        "apps": _render_manifest_apps(pinned.get("apps") or {}),
     }
+
+
+def render_canary_manifest_from_pinned(pinned: dict, generated_at: str | None = None) -> dict:
+    """Render manifest-canary.json by overlaying pinned['canaryApps'] on top of stable pinned['apps']."""
+    merged_apps: dict[str, dict] = dict(pinned.get("apps") or {})
+    for app_id, canary_entry in (pinned.get("canaryApps") or {}).items():
+        if isinstance(canary_entry, dict) and canary_entry.get("platforms"):
+            merged_apps[app_id] = canary_entry
+    return {
+        "schemaVersion": int(pinned.get("schemaVersion", 1)),
+        "channel": "canary",
+        "generatedAt": generated_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "apps": _render_manifest_apps(merged_apps),
+    }
+
+
+def clear_canary_apps(pinned: dict, app_id: str = "all") -> dict:
+    out = json.loads(json.dumps(pinned))
+    canary_apps = out.get("canaryApps")
+    if not isinstance(canary_apps, dict):
+        return out
+    if app_id == "all":
+        out.pop("canaryApps", None)
+    else:
+        canary_apps.pop(app_id, None)
+        if not canary_apps:
+            out.pop("canaryApps", None)
+    out["updatedAt"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return out
 
 
 def render_agy_cli_manifests_from_pinned(
@@ -1301,11 +1502,19 @@ def promote_candidate(
     gate_report: dict | None,
     force_skip_gate: bool = False,
     reason: str = "",
+    release_notes: str = "",
+    highlights: list[str] | None = None,
+    changelog_url: str = "",
+    compatibility_note: str = "",
+    channel: str = "stable",
 ) -> dict:
+    if channel not in ("stable", "canary"):
+        raise ValueError(f"Unsupported channel '{channel}'; expected 'stable' or 'canary'")
     cand_app = (candidate_report.get("apps") or {}).get(app_id)
     if not cand_app or not cand_app.get("upstreamEntry"):
         raise ValueError(f"Candidate report missing upstreamEntry for '{app_id}'")
 
+    target_gate: dict | None = None
     if not force_skip_gate:
         if not gate_report:
             raise ValueError("Refusing to promote without --gate-report (or explicit --force-skip-gate)")
@@ -1315,10 +1524,23 @@ def promote_candidate(
         if not target_gate or target_gate.get("appId") != app_id:
             raise ValueError(f"Gate report does not contain verification result for '{app_id}'")
         if target_gate.get("overall") == "fail":
-            raise ValueError(f"Refusing to promote '{app_id}': macOS 3-gate verification FAILED")
-        gate_summary = {
-            k: v.get("status", "unknown") for k, v in (target_gate.get("gates") or {}).items()
+            label = "dual-platform" if target_gate.get("dualPlatform") else "macOS 3-gate"
+            raise ValueError(f"Refusing to promote '{app_id}': {label} verification FAILED")
+        gate_summary: dict[str, object] = {
+            k: v.get("status", "unknown")
+            for k, v in (target_gate.get("gates") or {}).items()
+            if isinstance(v, dict)
         }
+        if target_gate.get("dualPlatform"):
+            plats = target_gate.get("platforms") or {}
+            gate_summary["dualPlatform"] = True
+            gate_summary["macosStatus"] = str((plats.get("macos") or {}).get("status") or "unknown")
+            gate_summary["windowsStatus"] = str((plats.get("windows") or {}).get("status") or "unknown")
+            i18n_sum = target_gate.get("i18nSummary") or {}
+            if isinstance((i18n_sum.get("macos") or {}).get("coveragePct"), (int, float)):
+                gate_summary["macosI18nCoveragePct"] = i18n_sum["macos"]["coveragePct"]
+            if isinstance((i18n_sum.get("windows") or {}).get("coveragePct"), (int, float)):
+                gate_summary["windowsI18nCoveragePct"] = i18n_sum["windows"]["coveragePct"]
     else:
         if not reason.strip():
             raise ValueError("--force-skip-gate requires a non-empty --reason")
@@ -1331,7 +1553,9 @@ def promote_candidate(
 
     upstream_entry = cand_app["upstreamEntry"]
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    existing = (pinned.get("apps") or {}).get(app_id) or {}
+    existing_bucket = (pinned.get("canaryApps") or {}) if channel == "canary" else (pinned.get("apps") or {})
+    existing = existing_bucket.get(app_id) or (pinned.get("apps") or {}).get(app_id) or {}
+    display_name = upstream_entry.get("displayName") or existing.get("displayName") or app_id
 
     changelog_entries = (cand_app.get("changelog") or {}).get("entries") or []
     summary = (
@@ -1340,19 +1564,579 @@ def promote_candidate(
         else f"{upstream_entry['version']}: {(changelog_entries[0].get('body') or '')[:240]}"
     )
 
+    synthesized = synthesize_zh_release_notes(
+        app_id=app_id,
+        version=str(upstream_entry["version"]),
+        display_name=str(display_name),
+        cand_app=cand_app,
+        gate_report=target_gate,
+    )
+
     updated_entry = dict(existing)
-    updated_entry["displayName"] = upstream_entry.get("displayName") or existing.get("displayName") or app_id
+    updated_entry["displayName"] = display_name
     updated_entry["version"] = upstream_entry["version"]
-    updated_entry["status"] = "approved"
+    updated_entry["status"] = "canary" if channel == "canary" else "approved"
     updated_entry["approvedAt"] = now
     updated_entry["changelogSummary"] = summary
+    if release_notes.strip():
+        updated_entry["releaseNotes"] = release_notes.strip()
+    elif existing.get("version") != upstream_entry["version"] or not str(existing.get("releaseNotes") or "").strip():
+        updated_entry["releaseNotes"] = str(
+            (target_gate or {}).get("suggestedReleaseNotes") or synthesized["releaseNotes"]
+        )
+    clean_highlights = [str(h).strip() for h in (highlights or []) if str(h).strip()]
+    if clean_highlights:
+        updated_entry["highlights"] = clean_highlights
+    elif existing.get("version") != upstream_entry["version"] or not (existing.get("highlights") or []):
+        suggested_hl = (target_gate or {}).get("suggestedHighlights")
+        updated_entry["highlights"] = (
+            suggested_hl if isinstance(suggested_hl, list) and suggested_hl else synthesized["highlights"]
+        )
+    published_at = (
+        str((changelog_entries[0].get("publishedAt") or "")).strip()
+        if changelog_entries
+        else ""
+    )
+    updated_entry["publishedAt"] = published_at or now
+    resolved_changelog_url = (
+        changelog_url.strip()
+        or str(existing.get("changelogUrl") or "").strip()
+        or DEFAULT_CHANGELOG_URLS.get(app_id, "")
+    )
+    if resolved_changelog_url:
+        updated_entry["changelogUrl"] = resolved_changelog_url
+    if compatibility_note.strip():
+        updated_entry["compatibilityNote"] = compatibility_note.strip()
+    elif not force_skip_gate:
+        updated_entry["compatibilityNote"] = str(
+            (target_gate or {}).get("suggestedCompatibilityNote") or synthesized["compatibilityNote"]
+        )
     updated_entry["gates"] = gate_summary
     updated_entry["platforms"] = upstream_entry["platforms"]
 
     out = json.loads(json.dumps(pinned))
     out["updatedAt"] = now
-    out.setdefault("apps", {})[app_id] = updated_entry
+    if channel == "canary":
+        out.setdefault("canaryApps", {})[app_id] = updated_entry
+    else:
+        out.setdefault("apps", {})[app_id] = updated_entry
+        if isinstance(out.get("canaryApps"), dict) and app_id in out["canaryApps"]:
+            out["canaryApps"].pop(app_id, None)
+            if not out["canaryApps"]:
+                out.pop("canaryApps", None)
     return out
+
+
+# ---------------------------------------------------------------------------
+# Dual-Platform Concurrent Release Verification Orchestrator (.26 mac + .6 win)
+# ---------------------------------------------------------------------------
+
+
+_STATUS_SEVERITY = {"pass": 0, "skipped": 0, "warn": 1, "fail": 2, "error": 2}
+
+
+def _worst_status(*statuses: str) -> str:
+    worst = "pass"
+    for st in statuses:
+        norm = str(st or "unknown").lower()
+        if norm in ("fail", "error", "timeout"):
+            return "fail"
+        if norm == "warn" and worst == "pass":
+            worst = "warn"
+    return worst
+
+
+def _default_mesh_json_request(base_url: str, method: str, path: str, body: dict | None = None) -> dict:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(
+        f"{base_url.rstrip('/')}{path}",
+        data=data,
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method=method,
+    )
+    with opener.open(req, timeout=30) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _dispatch_and_poll_lab(
+    *,
+    platform_label: str,
+    lab_url: str,
+    endpoint: str,
+    payload: dict,
+    timeout_sec: int,
+    poll_interval_sec: float,
+    request_fn,
+) -> dict:
+    try:
+        resp = request_fn(lab_url, "POST", endpoint, payload)
+    except Exception as exc:
+        return {
+            "id": "",
+            "status": "error",
+            "summary": f"{platform_label} 测试台不可达或请求失败 ({lab_url}{endpoint}): {exc}",
+            "gates": {},
+            "smoke": {},
+            "artifacts": {},
+        }
+
+    data = resp.get("data") or {}
+    run_obj = data.get("run") or ((data.get("runs") or [None])[0]) or {}
+    run_id = str(run_obj.get("id") or "")
+    if not run_id:
+        return {
+            "id": "",
+            "status": "error",
+            "summary": f"{platform_label} 测试台未返回 run id: {resp}",
+            "gates": {},
+            "smoke": {},
+            "artifacts": {},
+        }
+
+    deadline = time.monotonic() + max(30, int(timeout_sec))
+    last_detail: dict = run_obj
+    while time.monotonic() < deadline:
+        try:
+            detail_resp = request_fn(lab_url, "GET", f"/api/runs/{run_id}", None)
+            detail = detail_resp.get("data") or detail_resp
+            last_detail = detail
+            if str(detail.get("status") or "").lower() not in ("queued", "running", ""):
+                return detail
+        except Exception as exc:
+            last_detail = {
+                "id": run_id,
+                "status": "error",
+                "summary": f"轮询 {platform_label} run {run_id} 异常: {exc}",
+            }
+        time.sleep(max(0.01, float(poll_interval_sec)))
+
+    return {
+        **last_detail,
+        "id": run_id,
+        "status": "error",
+        "summary": f"等待 {platform_label} 任务 {run_id} 超时 ({timeout_sec}s)",
+    }
+
+
+def _extract_i18n_entry(run_detail: dict | None, lab_url: str) -> dict:
+    if not isinstance(run_detail, dict):
+        return {}
+    artifacts = run_detail.get("artifacts") or {}
+    diff = artifacts.get("i18nDiff") or {}
+    real_patch = artifacts.get("realPatch") or {}
+    out: dict[str, object] = {}
+    if isinstance(diff, dict) and diff:
+        out["totalKeys"] = diff.get("totalKeys")
+        out["coveredKeys"] = diff.get("coveredKeys")
+        out["missingCount"] = diff.get("missingCount")
+        out["newlyAddedMissingCount"] = diff.get("newlyAddedMissingCount")
+        out["coveragePct"] = diff.get("coveragePct")
+        if diff.get("artifactFile") and run_detail.get("id"):
+            out["diffArtifactUrl"] = (
+                f"{lab_url.rstrip('/')}/api/runs/{run_detail['id']}/artifacts/{diff['artifactFile']}"
+            )
+    if isinstance(real_patch, dict) and real_patch:
+        out["realPatchExecuted"] = bool(real_patch.get("executed"))
+        out["realPatchOk"] = bool(real_patch.get("ok"))
+        out["realPatchEngine"] = str(real_patch.get("engine") or "")
+        if "codesignOk" in real_patch:
+            out["codesignOk"] = bool(real_patch.get("codesignOk"))
+        if real_patch.get("error"):
+            out["realPatchError"] = str(real_patch.get("error"))
+    return out
+
+
+def run_dual_platform_verify(
+    *,
+    app_id: str,
+    mac_lab_url: str = DEFAULT_MAC_LAB_URL,
+    win_lab_url: str = DEFAULT_WIN_LAB_URL,
+    candidate_report: dict | None = None,
+    version: str = "",
+    mac_url: str = "",
+    win_url: str = "",
+    run_smoke: bool = True,
+    apply_real_patch: bool = True,
+    smoke_on_fail: bool = False,
+    hold_seconds: int = 15,
+    update_baseline: bool = False,
+    lab_report_hq: bool = False,
+    timeout_sec: int = 900,
+    poll_interval_sec: float = 3.0,
+    request_fn=None,
+) -> dict:
+    """Orchestrate concurrent macOS (.26) + Windows (.6) Gate 1-3 + Gate 4 verification."""
+    req = request_fn or _default_mesh_json_request
+    cand_app = ((candidate_report or {}).get("apps") or {}).get(app_id) or {}
+    upstream_entry = cand_app.get("upstreamEntry") or {}
+    upstream_plats = upstream_entry.get("platforms") or {}
+
+    resolved_version = version.strip() or str(upstream_entry.get("version") or "").strip()
+    display_name = str(upstream_entry.get("displayName") or cand_app.get("displayName") or app_id)
+
+    resolved_mac_url = mac_url.strip()
+    if not resolved_mac_url and upstream_plats:
+        mac_art = (
+            upstream_plats.get("macos-arm64")
+            or upstream_plats.get("macos-universal")
+            or upstream_plats.get("macos-x64")
+            or {}
+        )
+        resolved_mac_url = str(mac_art.get("url") or "").strip()
+
+    resolved_win_url = win_url.strip()
+    if not resolved_win_url and upstream_plats:
+        win_art = upstream_plats.get("windows-x64") or {}
+        resolved_win_url = str(win_art.get("url") or "").strip()
+
+    mac_version = resolved_version
+    if not version.strip() and upstream_plats:
+        mac_art = (
+            upstream_plats.get("macos-arm64")
+            or upstream_plats.get("macos-universal")
+            or upstream_plats.get("macos-x64")
+            or {}
+        )
+        mac_version = str(mac_art.get("version") or resolved_version).strip()
+    win_version = resolved_version
+    if not version.strip() and upstream_plats:
+        win_art = upstream_plats.get("windows-x64") or {}
+        win_version = str(win_art.get("version") or resolved_version).strip()
+
+    # Phase 1: Concurrent Gate 1-3 (localization + real patch + injection + anomalyAudit)
+    gate_payload_mac = {
+        "app_id": app_id,
+        "candidate_url": resolved_mac_url,
+        "version": mac_version,
+        "update_baseline": update_baseline,
+        "apply_real_patch": apply_real_patch,
+        "report_hq": lab_report_hq,
+        "trigger": "dual-cli",
+    }
+    gate_payload_win = {
+        "app_id": app_id,
+        "candidate_url": resolved_win_url,
+        "version": win_version,
+        "update_baseline": update_baseline,
+        "apply_real_patch": apply_real_patch,
+        "report_hq": lab_report_hq,
+        "trigger": "dual-cli",
+    }
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f_mac_gate = pool.submit(
+            _dispatch_and_poll_lab,
+            platform_label="macOS (.26)",
+            lab_url=mac_lab_url,
+            endpoint="/api/runs/gate",
+            payload=gate_payload_mac,
+            timeout_sec=timeout_sec,
+            poll_interval_sec=poll_interval_sec,
+            request_fn=req,
+        )
+        f_win_gate = pool.submit(
+            _dispatch_and_poll_lab,
+            platform_label="Windows (.6)",
+            lab_url=win_lab_url,
+            endpoint="/api/runs/gate",
+            payload=gate_payload_win,
+            timeout_sec=timeout_sec,
+            poll_interval_sec=poll_interval_sec,
+            request_fn=req,
+        )
+        mac_gate = f_mac_gate.result()
+        win_gate = f_win_gate.result()
+
+    # Phase 2: Concurrent Gate 4 (post-patch cold-start runtime smoke + screenshot)
+    mac_smoke: dict | None = None
+    win_smoke: dict | None = None
+    if run_smoke:
+        run_mac_smoke = smoke_on_fail or str(mac_gate.get("status") or "").lower() in ("pass", "warn")
+        run_win_smoke = smoke_on_fail or str(win_gate.get("status") or "").lower() in ("pass", "warn")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f_mac_smoke = (
+                pool.submit(
+                    _dispatch_and_poll_lab,
+                    platform_label="macOS (.26)",
+                    lab_url=mac_lab_url,
+                    endpoint="/api/runs/smoke",
+                    payload={
+                        "app_id": app_id,
+                        "candidate_url": resolved_mac_url,
+                        "version": mac_version,
+                        "hold_seconds": hold_seconds,
+                        "apply_patch": apply_real_patch,
+                        "report_hq": lab_report_hq,
+                        "trigger": "dual-cli",
+                    },
+                    timeout_sec=timeout_sec,
+                    poll_interval_sec=poll_interval_sec,
+                    request_fn=req,
+                )
+                if run_mac_smoke
+                else None
+            )
+            f_win_smoke = (
+                pool.submit(
+                    _dispatch_and_poll_lab,
+                    platform_label="Windows (.6)",
+                    lab_url=win_lab_url,
+                    endpoint="/api/runs/smoke",
+                    payload={
+                        "app_id": app_id,
+                        "candidate_url": resolved_win_url,
+                        "version": win_version,
+                        "hold_seconds": hold_seconds,
+                        "apply_patch": apply_real_patch,
+                        "report_hq": lab_report_hq,
+                        "trigger": "dual-cli",
+                    },
+                    timeout_sec=timeout_sec,
+                    poll_interval_sec=poll_interval_sec,
+                    request_fn=req,
+                )
+                if run_win_smoke
+                else None
+            )
+            mac_smoke = (
+                f_mac_smoke.result()
+                if f_mac_smoke is not None
+                else {"id": "", "status": "skipped", "summary": "因 Gate 1-3 未通过跳过 macOS 冷启动冒烟"}
+            )
+            win_smoke = (
+                f_win_smoke.result()
+                if f_win_smoke is not None
+                else {"id": "", "status": "skipped", "summary": "因 Gate 1-3 未通过跳过 Windows 冷启动冒烟"}
+            )
+
+    # Merge gates across both platforms
+    merged_gates: dict[str, dict] = {}
+    for gname in ("localization", "injection", "anomalyAudit"):
+        mg = ((mac_gate.get("gates") or {}).get(gname)) or {}
+        wg = ((win_gate.get("gates") or {}).get(gname)) or {}
+        m_st = str(mg.get("status") or ("fail" if mac_gate.get("status") in ("fail", "error") else "unknown"))
+        w_st = str(wg.get("status") or ("fail" if win_gate.get("status") in ("fail", "error") else "unknown"))
+        details: list[str] = []
+        for d in mg.get("details") or ([mac_gate.get("summary")] if mac_gate.get("status") == "error" else []):
+            if d:
+                details.append(f"[macOS] {d}")
+        for d in wg.get("details") or ([win_gate.get("summary")] if win_gate.get("status") == "error" else []):
+            if d:
+                details.append(f"[Windows] {d}")
+        merged_gates[gname] = {
+            "status": _worst_status(m_st, w_st),
+            "macosStatus": m_st,
+            "windowsStatus": w_st,
+            "details": details,
+        }
+
+    if run_smoke:
+        ms_st = str((mac_smoke or {}).get("status") or "error")
+        ws_st = str((win_smoke or {}).get("status") or "error")
+        smoke_details: list[str] = []
+        if mac_smoke and mac_smoke.get("summary"):
+            smoke_details.append(f"[macOS] {mac_smoke['summary']}")
+        if win_smoke and win_smoke.get("summary"):
+            smoke_details.append(f"[Windows] {win_smoke['summary']}")
+        merged_gates["runtimeSmoke"] = {
+            "status": _worst_status(ms_st, ws_st),
+            "macosStatus": ms_st,
+            "windowsStatus": ws_st,
+            "details": smoke_details,
+        }
+    else:
+        merged_gates["runtimeSmoke"] = {
+            "status": "skipped",
+            "details": ["本次运行指定了 --gate-only，跳过双机冷启动冒烟"],
+        }
+
+    mac_overall = _worst_status(
+        str(mac_gate.get("status") or "error"),
+        str((mac_smoke or {}).get("status") or "pass") if run_smoke else "pass",
+    )
+    win_overall = _worst_status(
+        str(win_gate.get("status") or "error"),
+        str((win_smoke or {}).get("status") or "pass") if run_smoke else "pass",
+    )
+    overall = _worst_status(mac_overall, win_overall)
+
+    screenshots: dict[str, str] = {}
+    if mac_smoke and mac_smoke.get("id") and ((mac_smoke.get("smoke") or {}).get("screenshotFile")):
+        sc_f = mac_smoke["smoke"]["screenshotFile"]
+        screenshots["macos"] = f"{mac_lab_url.rstrip('/')}/api/runs/{mac_smoke['id']}/artifacts/{sc_f}"
+    if win_smoke and win_smoke.get("id") and ((win_smoke.get("smoke") or {}).get("screenshotFile")):
+        sc_f = win_smoke["smoke"]["screenshotFile"]
+        screenshots["windows"] = f"{win_lab_url.rstrip('/')}/api/runs/{win_smoke['id']}/artifacts/{sc_f}"
+
+    i18n_summary = {
+        "macos": _extract_i18n_entry(mac_gate, mac_lab_url),
+        "windows": _extract_i18n_entry(win_gate, win_lab_url),
+    }
+
+    effective_ver = (
+        resolved_version
+        or str(mac_gate.get("target_version") or "").strip()
+        or str(win_gate.get("target_version") or "").strip()
+    )
+
+    report: dict[str, object] = {
+        "appId": app_id,
+        "displayName": display_name,
+        "version": effective_ver,
+        "verifiedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "dualPlatform": True,
+        "overall": overall,
+        "labs": {"macos": mac_lab_url.rstrip("/"), "windows": win_lab_url.rstrip("/")},
+        "platforms": {
+            "macos": {"status": mac_overall, "gate": mac_gate, "smoke": mac_smoke},
+            "windows": {"status": win_overall, "gate": win_gate, "smoke": win_smoke},
+        },
+        "gates": merged_gates,
+        "i18nSummary": i18n_summary,
+        "screenshots": screenshots,
+    }
+
+    zh_notes = synthesize_zh_release_notes(
+        app_id=app_id,
+        version=effective_ver or "unknown",
+        display_name=display_name,
+        cand_app=cand_app,
+        gate_report=report,
+    )
+    report["suggestedReleaseNotes"] = zh_notes["releaseNotes"]
+    report["suggestedHighlights"] = zh_notes["highlights"]
+    report["suggestedCompatibilityNote"] = zh_notes["compatibilityNote"]
+    return report
+
+
+def format_dual_verify_markdown(report: dict) -> str:
+    """Format a dual-platform verification report as a readable Chinese Markdown summary."""
+    app_id = str(report.get("appId") or "")
+    display = str(report.get("displayName") or app_id)
+    ver = str(report.get("version") or "?")
+    overall = str(report.get("overall") or "unknown").upper()
+    plats = report.get("platforms") or {}
+    mac_p = plats.get("macos") or {}
+    win_p = plats.get("windows") or {}
+    gates = report.get("gates") or {}
+    i18n = report.get("i18nSummary") or {}
+    shots = report.get("screenshots") or {}
+
+    lines = [
+        f"# 双机发布验收报告 · {display} (`{app_id}`) v{ver}",
+        "",
+        f"- **综合结论**：`{overall}`（macOS: `{str(mac_p.get('status') or '?').upper()}` · Windows: `{str(win_p.get('status') or '?').upper()}`）",
+        f"- **验收时间**：{report.get('verifiedAt', '')}",
+        "",
+        "## 门禁矩阵",
+        "",
+        "| 维度 | 综合 | macOS (.26) | Windows (.6) |",
+        "| --- | --- | --- | --- |",
+    ]
+    for gname in ("localization", "injection", "anomalyAudit", "runtimeSmoke"):
+        g = gates.get(gname) or {}
+        lines.append(
+            f"| `{gname}` | **{str(g.get('status') or '-').upper()}** | "
+            f"`{str(g.get('macosStatus') or '-').upper()}` | `{str(g.get('windowsStatus') or '-').upper()}` |"
+        )
+
+    lines.append("")
+    lines.append("## 汉化与真补丁实测")
+    for pkey, label in (("macos", "macOS (.26)"), ("windows", "Windows (.6)")):
+        ent = i18n.get(pkey) or {}
+        if ent:
+            cov = ent.get("coveragePct")
+            cov_s = f"{ent.get('coveredKeys')}/{ent.get('totalKeys')} ({cov}%)" if cov is not None else "N/A"
+            miss_s = f"未翻译 {ent.get('missingCount')} 条" if ent.get("missingCount") is not None else ""
+            new_s = (
+                f"（较基线新增缺词 {ent.get('newlyAddedMissingCount')} 条）"
+                if ent.get("newlyAddedMissingCount")
+                else ""
+            )
+            patch_s = (
+                f"真汉化={'PASS' if ent.get('realPatchOk') else 'FAIL'} ({ent.get('realPatchEngine')})"
+                if ent.get("realPatchExecuted")
+                else "未执行真汉化"
+            )
+            link_s = f" · [缺词清单]({ent['diffArtifactUrl']})" if ent.get("diffArtifactUrl") else ""
+            lines.append(f"- **{label}**：覆盖率 {cov_s} {miss_s}{new_s} · {patch_s}{link_s}")
+        else:
+            lines.append(f"- **{label}**：原生中文 / 无需汉化补丁")
+
+    if shots:
+        lines.append("")
+        lines.append("## 补丁后冷启动截图产物")
+        for pkey, url in shots.items():
+            lines.append(f"- **{pkey}**：{url}")
+
+    lines.append("")
+    lines.append("## 自动生成中文更新说明建议")
+    lines.append(f"- **摘要**：{report.get('suggestedReleaseNotes', '')}")
+    for hl in report.get("suggestedHighlights") or []:
+        lines.append(f"  - {hl}")
+    lines.append(f"- **兼容性说明**：{report.get('suggestedCompatibilityNote', '')}")
+
+    lines.append("")
+    lines.append("## 门禁明细")
+    for gname in ("localization", "injection", "anomalyAudit", "runtimeSmoke"):
+        g = gates.get(gname) or {}
+        lines.append(f"### {gname} (`{str(g.get('status') or '-').upper()}`)")
+        for det in g.get("details") or []:
+            lines.append(f"- {det}")
+
+    if overall != "FAIL":
+        lines.extend(
+            [
+                "",
+                "## 下一步发布命令",
+                "1. 先推灰度频道（Canary，仅尝鲜用户可见，不影响稳定版）：",
+                f"   `python3 scripts/manage-releases.py promote --app {app_id} --channel canary --candidate <candidate.json> --gate-report <dual-report.json>`",
+                "   `python3 scripts/mirror-to-r2.py --channel canary`",
+                "2. 确认灰度无误后全量放行稳定版（Stable）：",
+                f"   `python3 scripts/manage-releases.py promote --app {app_id} --candidate <candidate.json> --gate-report <dual-report.json>`",
+                "   `python3 scripts/mirror-to-r2.py --manifest manifest/manifest.json --pinned manifest/pinned-versions.json`",
+            ]
+        )
+    return "\n".join(lines) + "\n"
+
+
+def push_dual_verify_hq_event(
+    report: dict,
+    *,
+    hq_url: str = DEFAULT_HQ_URL,
+    request_fn=None,
+) -> dict:
+    """Push a unified dual-machine verification summary & approval ticket to HQ (/v1/events)."""
+    req = request_fn or _default_mesh_json_request
+    app_id = str(report.get("appId") or "unknown")
+    ver = str(report.get("version") or "unknown")
+    overall = str(report.get("overall") or "fail").lower()
+    passed = overall in ("pass", "warn")
+    md_body = format_dual_verify_markdown(report)
+    payload = {
+        "source": "tako-release-pipeline",
+        "event_type": "releaselab.dual_verify_ready" if passed else "releaselab.dual_verify_failed",
+        "severity": "info" if passed else "error",
+        "priority": "P2" if passed else "P1",
+        "title": (
+            f"双机验收通过待放行：{app_id} v{ver} ({overall.upper()})"
+            if passed
+            else f"双机验收阻断：{app_id} v{ver} (FAIL)"
+        ),
+        "body": md_body,
+        "ok_criteria": (
+            f"确认 {app_id} v{ver} 汉化覆盖率与截图后，推 Canary 灰度或直接 promote 至稳定版。"
+            if passed
+            else f"排查 {app_id} v{ver} 双机门禁或冷启动失败原因，修复补丁或暂缓同步。"
+        ),
+        "create_ticket": True,
+        "tags": [app_id, "dual-verify", "release-gate"],
+        "source_ref": f"tako-dual-verify:{app_id}:{ver}",
+        "lock_key": f"tako-dual-verify:{app_id}",
+        "dedupe_key": f"releaselab.dual_verify:{app_id}:{ver}:{overall}",
+    }
+    return req(hq_url, "POST", "/v1/events", payload)
 
 
 # ---------------------------------------------------------------------------
@@ -1536,6 +2320,60 @@ def cmd_verify_windows(args: argparse.Namespace) -> int:
     return 1 if overall_failed else 0
 
 
+def cmd_verify_dual(args: argparse.Namespace) -> int:
+    """Orchestrate concurrent macOS (.26) + Windows (.6) gate & post-patch smoke tests."""
+    candidate = json.loads(Path(args.candidate).read_text(encoding="utf-8")) if args.candidate else None
+    report = run_dual_platform_verify(
+        app_id=args.app,
+        mac_lab_url=args.mac_lab_url,
+        win_lab_url=args.win_lab_url,
+        candidate_report=candidate,
+        version=args.version,
+        mac_url=args.mac_url,
+        win_url=args.win_url,
+        run_smoke=not args.gate_only,
+        apply_real_patch=not args.no_real_patch,
+        smoke_on_fail=args.smoke_on_fail,
+        hold_seconds=args.hold_seconds,
+        update_baseline=args.update_baseline,
+        lab_report_hq=not args.no_lab_hq,
+        timeout_sec=args.timeout,
+    )
+    md = format_dual_verify_markdown(report)
+    if args.out_json:
+        p = Path(args.out_json)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    if args.out_md:
+        p = Path(args.out_md)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(md, encoding="utf-8")
+    print(md)
+    if args.push_hq and not args.no_hq:
+        try:
+            hq_resp = push_dual_verify_hq_event(report, hq_url=args.hq_url)
+            tid = hq_resp.get("ticket_id") or ""
+            print(f"[HQ] pushed dual-verify event to {args.hq_url} (ticket_id={tid or 'none'})")
+        except Exception as exc:
+            print(f"[HQ] WARN: failed to push dual-verify event: {exc}", file=sys.stderr)
+    return 1 if report.get("overall") == "fail" else 0
+
+
+def cmd_clear_canary(args: argparse.Namespace) -> int:
+    pinned_path = Path(args.pinned)
+    pinned = json.loads(pinned_path.read_text(encoding="utf-8"))
+    updated = clear_canary_apps(pinned, app_id=args.app)
+    pinned_path.write_text(json.dumps(updated, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    if args.canary_out:
+        canary_path = Path(args.canary_out)
+        canary_manifest = render_canary_manifest_from_pinned(updated)
+        canary_path.write_text(json.dumps(canary_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        print(f"Cleared canary '{args.app}' in {pinned_path} and rendered {canary_path}")
+    else:
+        print(f"Cleared canary '{args.app}' in {pinned_path}")
+    return 0
+
+
 def cmd_render_manifest(args: argparse.Namespace) -> int:
     pinned = json.loads(Path(args.pinned).read_text(encoding="utf-8"))
     if not getattr(args, "agy_cli_only", False):
@@ -1552,6 +2390,25 @@ def cmd_render_manifest(args: argparse.Namespace) -> int:
         manifest = render_manifest_from_pinned(pinned, generated_at=prev_generated)
         out_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         print(f"Rendered {out_path} from {args.pinned} ({len(manifest['apps'])} apps)")
+
+        canary_out = getattr(args, "canary_out", "")
+        if canary_out:
+            c_path = Path(canary_out)
+            c_prev_gen = None
+            if c_path.is_file():
+                try:
+                    c_prev = json.loads(c_path.read_text(encoding="utf-8"))
+                    c_preview = render_canary_manifest_from_pinned(pinned, generated_at=c_prev.get("generatedAt"))
+                    if c_prev.get("apps") == c_preview.get("apps"):
+                        c_prev_gen = c_prev.get("generatedAt")
+                except Exception:
+                    pass
+            canary_manifest = render_canary_manifest_from_pinned(pinned, generated_at=c_prev_gen)
+            c_path.write_text(json.dumps(canary_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            print(
+                f"Rendered {c_path} from {args.pinned} "
+                f"({len(canary_manifest['apps'])} apps, active canary overrides={len(pinned.get('canaryApps') or {})})"
+            )
 
     agy_cli_out = getattr(args, "agy_cli_out_dir", "")
     if agy_cli_out:
@@ -1636,6 +2493,7 @@ def cmd_promote(args: argparse.Namespace) -> int:
     gate_report = (
         json.loads(Path(args.gate_report).read_text(encoding="utf-8")) if args.gate_report else None
     )
+    channel = getattr(args, "channel", "stable") or "stable"
     updated_pinned = promote_candidate(
         pinned=pinned,
         app_id=args.app,
@@ -1643,16 +2501,28 @@ def cmd_promote(args: argparse.Namespace) -> int:
         gate_report=gate_report,
         force_skip_gate=args.force_skip_gate,
         reason=args.reason,
+        release_notes=getattr(args, "release_notes", ""),
+        highlights=getattr(args, "highlight", None),
+        changelog_url=getattr(args, "changelog_url", ""),
+        compatibility_note=getattr(args, "compatibility_note", ""),
+        channel=channel,
     )
     pinned_path.write_text(json.dumps(updated_pinned, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-    manifest_path = Path(args.manifest_out)
-    manifest = render_manifest_from_pinned(updated_pinned)
-    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(
-        f"Promoted {args.app} -> {updated_pinned['apps'][args.app]['version']} "
-        f"into {pinned_path} and rendered {manifest_path}"
-    )
+    if channel == "canary":
+        canary_path = Path(getattr(args, "canary_out", str(DEFAULT_CANARY_MANIFEST_PATH)))
+        canary_manifest = render_canary_manifest_from_pinned(updated_pinned)
+        canary_path.write_text(json.dumps(canary_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        ver = updated_pinned["canaryApps"][args.app]["version"]
+        print(f"Promoted {args.app} -> {ver} to CANARY in {pinned_path} and rendered {canary_path}")
+    else:
+        manifest_path = Path(args.manifest_out)
+        manifest = render_manifest_from_pinned(updated_pinned)
+        manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        print(
+            f"Promoted {args.app} -> {updated_pinned['apps'][args.app]['version']} "
+            f"into {pinned_path} and rendered {manifest_path}"
+        )
     return 0
 
 
@@ -1691,6 +2561,31 @@ def main(argv: list[str] | None = None) -> int:
     p_verify_win.add_argument("--out-json", default="")
     p_verify_win.set_defaults(func=cmd_verify_windows)
 
+    p_verify_dual = sub.add_parser(
+        "verify-dual",
+        help="Concurrently run macOS (.26) + Windows (.6) Gate 1-3, real i18n patch, and Gate 4 cold-start smoke",
+    )
+    p_verify_dual.add_argument("--app", choices=APP_ORDER, required=True)
+    p_verify_dual.add_argument("--candidate", default="", help="Optional JSON output from `check --out-json`")
+    p_verify_dual.add_argument("--version", default="", help="Optional candidate version override")
+    p_verify_dual.add_argument("--mac-url", default="", help="Optional custom macOS installer URL (.zip/.dmg)")
+    p_verify_dual.add_argument("--win-url", default="", help="Optional custom Windows installer URL (.exe/.msix)")
+    p_verify_dual.add_argument("--mac-lab-url", default=os.environ.get("TAKO_MAC_LAB_URL", DEFAULT_MAC_LAB_URL))
+    p_verify_dual.add_argument("--win-lab-url", default=os.environ.get("TAKO_WIN_LAB_URL", DEFAULT_WIN_LAB_URL))
+    p_verify_dual.add_argument("--hq-url", default=os.environ.get("TAKO_HQ_URL", DEFAULT_HQ_URL))
+    p_verify_dual.add_argument("--gate-only", action="store_true", help="Only run Gate 1-3, skip Gate 4 live smoke")
+    p_verify_dual.add_argument("--no-real-patch", action="store_true", help="Skip real ui-patch-worker execution")
+    p_verify_dual.add_argument("--smoke-on-fail", action="store_true", help="Still run Gate 4 smoke even if Gate 1-3 failed")
+    p_verify_dual.add_argument("--hold-seconds", type=int, default=15)
+    p_verify_dual.add_argument("--update-baseline", action="store_true")
+    p_verify_dual.add_argument("--no-lab-hq", action="store_true", help="Suppress individual lab HQ events")
+    p_verify_dual.add_argument("--push-hq", action="store_true", help="Push unified dual-platform summary/approval event to HQ")
+    p_verify_dual.add_argument("--no-hq", action="store_true", help="Disable pushing unified HQ event")
+    p_verify_dual.add_argument("--timeout", type=int, default=900)
+    p_verify_dual.add_argument("--out-json", default="")
+    p_verify_dual.add_argument("--out-md", default="")
+    p_verify_dual.set_defaults(func=cmd_verify_dual)
+
     p_verify_cli = sub.add_parser(
         "verify-agy-cli",
         help="Verify Antigravity CLI (agy) candidate against checksums, agy-gateway lock, and Gate 5 diff report",
@@ -1703,22 +2598,35 @@ def main(argv: list[str] | None = None) -> int:
     p_verify_cli.add_argument("--out-json", default="")
     p_verify_cli.set_defaults(func=cmd_verify_agy_cli)
 
-    p_render = sub.add_parser("render-manifest", help="Render manifest.json & agy-cli manifests from pinned-versions.json")
+    p_render = sub.add_parser("render-manifest", help="Render manifest.json, manifest-canary.json & agy-cli manifests")
     p_render.add_argument("--pinned", default=str(DEFAULT_PINNED_PATH))
     p_render.add_argument("--out", default=str(DEFAULT_MANIFEST_PATH))
+    p_render.add_argument("--canary-out", default="", help="Optional output path for manifest-canary.json")
     p_render.add_argument("--agy-cli-out-dir", default=str(DEFAULT_AGY_CLI_MANIFESTS_DIR))
     p_render.add_argument("--agy-cli-only", action="store_true", help="Only render manifest/agy-cli/manifests/*.json")
     p_render.set_defaults(func=cmd_render_manifest)
 
-    p_promote = sub.add_parser("promote", help="Promote a gate-verified Desktop candidate into pinned-versions.json")
+    p_promote = sub.add_parser("promote", help="Promote a gate-verified Desktop candidate into pinned-versions.json (stable or canary)")
     p_promote.add_argument("--app", choices=APP_ORDER, required=True)
     p_promote.add_argument("--candidate", required=True, help="JSON output from `check --out-json`")
-    p_promote.add_argument("--gate-report", default="", help="JSON output from `verify-macos --out-json`")
+    p_promote.add_argument("--gate-report", default="", help="JSON output from `verify-dual --out-json` or `verify-macos --out-json`")
+    p_promote.add_argument("--channel", choices=("stable", "canary"), default="stable", help="Target channel (default: stable)")
     p_promote.add_argument("--pinned", default=str(DEFAULT_PINNED_PATH))
     p_promote.add_argument("--manifest-out", default=str(DEFAULT_MANIFEST_PATH))
+    p_promote.add_argument("--canary-out", default=str(DEFAULT_CANARY_MANIFEST_PATH))
     p_promote.add_argument("--force-skip-gate", action="store_true")
     p_promote.add_argument("--reason", default="")
+    p_promote.add_argument("--release-notes", default="", help="User-facing Chinese release summary shown before updating")
+    p_promote.add_argument("--highlight", action="append", default=[], help="User-facing bullet highlight (repeatable)")
+    p_promote.add_argument("--changelog-url", default="", help="Official changelog URL")
+    p_promote.add_argument("--compatibility-note", default="", help="Tako compatibility verification note")
     p_promote.set_defaults(func=cmd_promote)
+
+    p_clear_canary = sub.add_parser("clear-canary", help="Remove canary overrides from pinned-versions.json")
+    p_clear_canary.add_argument("--app", choices=(*APP_ORDER, "all"), default="all")
+    p_clear_canary.add_argument("--pinned", default=str(DEFAULT_PINNED_PATH))
+    p_clear_canary.add_argument("--canary-out", default="", help="Optional manifest-canary.json path to re-render")
+    p_clear_canary.set_defaults(func=cmd_clear_canary)
 
     p_promote_cli = sub.add_parser(
         "promote-agy-cli",

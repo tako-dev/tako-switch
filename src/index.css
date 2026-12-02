@@ -67,6 +67,8 @@
   --backdrop: rgba(15, 23, 42, 0.34);
   --language-grad: linear-gradient(120deg, #f3f2ff 0%, #fff7f4 100%);
   --webpage-grad: linear-gradient(125deg, #ffffff 42%, #f2f0ff 100%);
+  --hero-grad: linear-gradient(125deg, #ffffff 42%, #f2f0ff 100%);
+  --shadow-hero: 0 1px 2px rgba(21, 25, 39, 0.04), 0 10px 28px -10px rgba(81, 71, 229, 0.14);
 
   /* Dual-Density Design Tokens — Default: Compact ("compact") */
   --density-font-base: 13px;
@@ -188,6 +190,8 @@
     --backdrop: rgba(2, 6, 23, 0.62);
     --language-grad: linear-gradient(120deg, rgba(108, 100, 242, 0.14) 0%, rgba(240, 118, 102, 0.08) 100%);
     --webpage-grad: linear-gradient(125deg, #181d2a 42%, rgba(108, 100, 242, 0.16) 100%);
+    --hero-grad: linear-gradient(125deg, #181d2a 42%, rgba(108, 100, 242, 0.16) 100%);
+    --shadow-hero: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 12px 32px -10px rgba(0, 0, 0, 0.50);
   }
 }
 
@@ -256,6 +260,8 @@
   --backdrop: rgba(2, 6, 23, 0.62);
   --language-grad: linear-gradient(120deg, rgba(108, 100, 242, 0.14) 0%, rgba(240, 118, 102, 0.08) 100%);
   --webpage-grad: linear-gradient(125deg, #181d2a 42%, rgba(108, 100, 242, 0.16) 100%);
+  --hero-grad: linear-gradient(125deg, #181d2a 42%, rgba(108, 100, 242, 0.16) 100%);
+  --shadow-hero: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 12px 32px -10px rgba(0, 0, 0, 0.50);
 }
 
 html,
@@ -367,6 +373,109 @@ body,
 
 .tako-ctrl-h {
   height: var(--density-ctrl-h);
+}
+
+/* ==========================================================================
+   Unified Tako Segmented Tab System (L1 Titlebar · L1.5 View · L2 Editor/Sub · L3 Row)
+   Consistent pill-track (--bg-pill) + elevated card thumb (--bg-card) across light & dark
+   ========================================================================== */
+.tako-tab-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 9px;
+  background-color: var(--bg-pill);
+  border: 1px solid var(--border);
+  gap: 1px;
+  flex-shrink: 0;
+}
+
+.tako-tab-seg-lg {
+  height: 30px;
+  padding: 3px;
+  border-radius: 9px;
+}
+
+.tako-tab-seg-sm {
+  padding: 2px;
+  border-radius: 8px;
+}
+
+.tako-tab-seg-btn {
+  height: 26px;
+  padding-inline: 10px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 150ms ease, color 150ms ease, box-shadow 150ms ease, opacity 150ms ease;
+}
+
+.tako-tab-seg-btn:hover {
+  color: var(--text-primary);
+}
+
+.tako-tab-seg-btn[data-active="true"] {
+  background-color: var(--bg-card);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: var(--shadow-segment);
+}
+
+.tako-tab-seg-btn[data-active="true"][data-tone="accent"] {
+  color: var(--accent);
+}
+
+.tako-tab-seg-lg .tako-tab-seg-btn {
+  height: 22px;
+  padding-inline: 12px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+@media (max-width: 779px) {
+  .tako-tab-seg-lg .tako-tab-seg-btn {
+    padding-inline: 9px;
+    font-size: 11.5px;
+  }
+
+  .tako-tab-seg-sm .tako-tab-seg-btn {
+    padding-inline: 7px;
+  }
+}
+
+.tako-tab-seg-sm .tako-tab-seg-btn {
+  height: 24px;
+  padding-inline: 8.5px;
+  border-radius: 6px;
+  font-size: 11px;
+  gap: 4px;
+}
+
+.tako-tab-seg-btn[data-muted="true"] {
+  opacity: 0.65;
+}
+
+.tako-tab-seg-btn[data-muted="true"][data-active="true"] {
+  opacity: 1;
+}
+
+.tako-tab-cnt {
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.tako-tab-seg-btn[data-active="true"] .tako-tab-cnt {
+  color: var(--accent);
+  font-weight: 600;
 }
 
 input,
@@ -542,12 +651,280 @@ pre,
   animation: mcp-shimmer-slide 1.5s linear infinite;
 }
 
+/* ==========================================================================
+   Elevated Topbar Mode Switcher (Simple vs Developer) + Fluid Motion System
+   ========================================================================== */
+.tako-mode-switch {
+  position: relative;
+  display: inline-grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: center;
+  height: 32px;
+  padding: 3px;
+  border-radius: 11px;
+  background: linear-gradient(180deg, var(--bg-pill) 0%, var(--bg-subtle) 100%);
+  border: 1px solid var(--border);
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.05);
+  flex-shrink: 0;
+  isolation: isolate;
+}
+
+:root[data-theme="dark"] .tako-mode-switch {
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.32), 0 1px 0 rgba(255, 255, 255, 0.03);
+}
+
+.tako-mode-thumb {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 3px;
+  width: calc(50% - 3px);
+  border-radius: 8px;
+  background: var(--bg-card);
+  border: 1px solid var(--accent-border);
+  box-shadow:
+    0 2px 7px -2px rgba(81, 71, 229, 0.24),
+    0 1px 2px rgba(21, 25, 39, 0.08);
+  transform: translateX(0%);
+  transition:
+    transform 300ms cubic-bezier(0.32, 1.28, 0.52, 1),
+    border-color 220ms ease,
+    box-shadow 220ms ease,
+    background-color 220ms ease;
+  z-index: 0;
+  pointer-events: none;
+}
+
+.tako-mode-switch[data-mode="developer"] .tako-mode-thumb {
+  transform: translateX(100%);
+  border-color: var(--system-border);
+  box-shadow:
+    0 2px 8px -2px rgba(77, 100, 148, 0.28),
+    0 1px 2px rgba(21, 25, 39, 0.09);
+}
+
+:root[data-theme="dark"] .tako-mode-thumb {
+  background: linear-gradient(180deg, #252c40 0%, #1e2436 100%);
+  box-shadow:
+    0 2px 10px -2px rgba(108, 100, 242, 0.36),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+:root[data-theme="dark"] .tako-mode-switch[data-mode="developer"] .tako-mode-thumb {
+  background: linear-gradient(180deg, #222a3d 0%, #1b2233 100%);
+  box-shadow:
+    0 2px 10px -2px rgba(142, 166, 204, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.tako-mode-btn {
+  position: relative;
+  z-index: 1;
+  height: 24px;
+  min-width: 74px;
+  padding-inline: 11px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 180ms ease, transform 140ms ease;
+}
+
+.tako-mode-btn:hover {
+  color: var(--text-primary);
+}
+
+.tako-mode-btn:active {
+  transform: scale(0.96);
+}
+
+.tako-mode-btn[data-active="true"] {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.tako-mode-icon {
+  transition:
+    transform 260ms cubic-bezier(0.34, 1.56, 0.64, 1),
+    color 180ms ease;
+}
+
+.tako-mode-btn:hover .tako-mode-icon {
+  transform: scale(1.1);
+}
+
+.tako-mode-btn[data-active="true"] .tako-mode-icon-simple {
+  color: var(--accent);
+  animation: tako-icon-pop 340ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.tako-mode-btn[data-active="true"] .tako-mode-icon-dev {
+  color: var(--system);
+  animation: tako-icon-pop 340ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+@media (max-width: 779px) {
+  .tako-mode-switch {
+    height: 30px;
+  }
+
+  .tako-mode-btn {
+    min-width: 66px;
+    padding-inline: 8px;
+    font-size: 11.5px;
+    gap: 4px;
+  }
+}
+
+@keyframes tako-icon-pop {
+  0% {
+    transform: scale(0.76) rotate(-14deg);
+  }
+  65% {
+    transform: scale(1.16) rotate(4deg);
+  }
+  100% {
+    transform: scale(1) rotate(0deg);
+  }
+}
+
+/* Smooth view / mode transition */
+@keyframes tako-view-fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(7px) scale(0.996);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.tako-view-enter {
+  animation: tako-view-fade-up 230ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Staggered card entrance (fast wave, capped at 168ms) */
+@keyframes tako-card-fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.tako-stagger-list > * {
+  animation: tako-card-fade-up 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.tako-stagger-list > *:nth-child(1) { animation-delay: 0ms; }
+.tako-stagger-list > *:nth-child(2) { animation-delay: 28ms; }
+.tako-stagger-list > *:nth-child(3) { animation-delay: 56ms; }
+.tako-stagger-list > *:nth-child(4) { animation-delay: 84ms; }
+.tako-stagger-list > *:nth-child(5) { animation-delay: 112ms; }
+.tako-stagger-list > *:nth-child(6) { animation-delay: 140ms; }
+.tako-stagger-list > *:nth-child(n + 7) { animation-delay: 168ms; }
+
+/* Tactile card hover lift & button micro-press */
+.tako-card-lift {
+  transition:
+    transform 190ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 190ms ease,
+    border-color 180ms ease,
+    background-color 180ms ease;
+}
+
+.tako-card-lift:hover {
+  transform: translateY(-1.5px);
+  box-shadow: 0 6px 18px -8px rgba(21, 25, 39, 0.14), var(--shadow-card);
+}
+
+:root[data-theme="dark"] .tako-card-lift:hover {
+  box-shadow: 0 10px 24px -10px rgba(0, 0, 0, 0.55), var(--shadow-card);
+}
+
+.tako-btn-press {
+  transition:
+    transform 130ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease,
+    box-shadow 150ms ease;
+}
+
+.tako-btn-press:active:not(:disabled) {
+  transform: scale(0.965);
+}
+
+/* Modal & popover spring entrances */
+@keyframes tako-backdrop-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes tako-modal-pop {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.965);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes tako-popover-pop {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.tako-backdrop-enter {
+  animation: tako-backdrop-fade 160ms ease-out both;
+}
+
+.tako-modal-enter {
+  animation: tako-modal-pop 230ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.tako-popover-enter {
+  transform-origin: top right;
+  animation: tako-popover-pop 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .tako-live-dot,
   .drawer-enter,
   .toast-enter,
   .mcp-wave-bar-active,
-  .mcp-stream-shimmer {
+  .mcp-stream-shimmer,
+  .tako-mode-thumb,
+  .tako-mode-icon,
+  .tako-view-enter,
+  .tako-stagger-list > *,
+  .tako-card-lift,
+  .tako-btn-press,
+  .tako-backdrop-enter,
+  .tako-modal-enter,
+  .tako-popover-enter {
     animation: none !important;
     transition: none !important;
   }

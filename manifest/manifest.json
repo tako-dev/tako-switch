@@ -26,7 +26,15 @@
             "/S"
           ]
         }
-      }
+      },
+      "releaseNotes": "DSH Tako 0.1.59 稳定版本，支持与 Tako Switch 一键同步账号凭据。",
+      "highlights": [
+        "原生集成 Tako 账号与多模型对话工作台",
+        "国内镜像直连下载，安装后自动同步当前 Key"
+      ],
+      "publishedAt": "2026-11-25T03:14:43Z",
+      "changelogUrl": "https://github.com/tako-dev/dsh-tako-desktop/releases",
+      "compatibilityNote": "官方原生客户端，默认兼容全部 Tako 能力。"
     },
     "codex": {
       "displayName": "Codex Desktop",
@@ -53,7 +61,15 @@
           "packageFamilyName": "OpenAI.Codex_2p2nqsd0c76g0",
           "size": 770050306
         }
-      }
+      },
+      "releaseNotes": "Codex Desktop 26.1123.91003（macOS）/ 26.1120.6357.0（Windows），内嵌 CLI 升级至 0.173.0-alpha.4.1，双平台冷启动实测稳定。",
+      "highlights": [
+        "内嵌 Codex CLI 升级至 0.173.0-alpha.4.1，支持 MCP 连接共享与懒加载启动",
+        "支持 Tako 融合模式与全托管模式无缝切换，Windows 实机冷启动无闪退"
+      ],
+      "publishedAt": "2026-12-02T06:42:12Z",
+      "changelogUrl": "https://github.com/openai/codex/releases",
+      "compatibilityNote": "已通过 macOS 与 Windows 双平台门禁及实机冷启动验收。"
     },
     "claude": {
       "displayName": "Claude Desktop",
@@ -79,7 +95,15 @@
           "sha256": "6d49474f17c8b6ce3ea6583ec70c5f2dfa0a4b0eaeb40d2120eecead92510ee6",
           "fallbackUrl": "https://downloads.claude.ai/releases/win32/x64/18.19841.1/Claude-8de9990d09702d40816f7eba4cbf8cdb52d52f5b.exe"
         }
-      }
+      },
+      "releaseNotes": "Claude Desktop 18.19841.1，内置 Claude Code CLI 2.1.334，已通过双机汉化与冷启动实测。",
+      "highlights": [
+        "内嵌最新 Claude Code CLI 2.1.334，配套国内高速镜像分发",
+        "简体中文汉化词条 100% 覆盖，保留 3P 网关接入与超级 MCP 配置"
+      ],
+      "publishedAt": "2026-12-01T23:04:02Z",
+      "changelogUrl": "https://github.com/anthropics/claude-code/releases",
+      "compatibilityNote": "已通过 macOS 真汉化重签与 Windows 双机冷启动验收。"
     },
     "antigravity": {
       "displayName": "Google Antigravity",
@@ -117,7 +141,14 @@
           "sha256": "0c39c2d75357323b744a3a1d3776c25155875bd591f81918d47f7d7f644ba849",
           "fallbackUrl": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.37.0-6712985268387840/windows-x64/Antigravity-x64.exe"
         }
-      }
+      },
+      "releaseNotes": "Google Antigravity 2.37.0，新增 MCP App 视图支持，常规稳定性优化。",
+      "highlights": [
+        "新增 MCP App 视图能力并优化桌面端运行稳定性",
+        "核心菜单与界面结构保持兼容，默认支持 Gemini 4 与 Claude 5.5 双系列"
+      ],
+      "publishedAt": "2026-12-01T23:09:16Z",
+      "compatibilityNote": "已通过 macOS 与 Windows 双平台门禁、简体中文汉化与冷启动验收。"
     },
     "workbuddy": {
       "displayName": "WorkBuddy",
@@ -150,7 +181,15 @@
             "/S"
           ]
         }
-      }
+      },
+      "releaseNotes": "WorkBuddy 5.11.3，腾讯官方国内高速直链分发，原生简体中文界面。",
+      "highlights": [
+        "支持本地自定义模型配置无缝接入 Tako 网关",
+        "支持 Tako 超级 MCP（画图、视频、语音、联网搜索）一键注入"
+      ],
+      "publishedAt": "2026-11-15T00:00:00Z",
+      "changelogUrl": "https://www.workbuddy.cn/docs/workbuddy/Changelog",
+      "compatibilityNote": "已通过 Tako 模型目录同步与超级 MCP 注入验收。"
     }
   }
 }

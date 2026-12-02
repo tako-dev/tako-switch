@@ -75,6 +75,9 @@ fn main() {
         let args: Vec<String> = std::env::args().skip(2).collect();
         let mut app_arg: Option<String> = None;
         let mut action_arg: Option<String> = None;
+        let mut target_dir_arg: Option<String> = None;
+        let mut sandbox_home_arg: Option<String> = None;
+        let mut json_out = false;
         let mut idx = 0usize;
         while idx < args.len() {
             match args[idx].as_str() {
@@ -92,32 +95,89 @@ fn main() {
                         continue;
                     }
                 }
+                "--target-dir" => {
+                    if let Some(val) = args.get(idx + 1) {
+                        target_dir_arg = Some(val.clone());
+                        idx += 2;
+                        continue;
+                    }
+                }
+                "--sandbox-home" => {
+                    if let Some(val) = args.get(idx + 1) {
+                        sandbox_home_arg = Some(val.clone());
+                        idx += 2;
+                        continue;
+                    }
+                }
+                "--json" => {
+                    json_out = true;
+                    idx += 1;
+                    continue;
+                }
                 _ => {}
             }
             idx += 1;
         }
-        let Ok(paths) = tako_switch_lib::config::AppPaths::detect() else {
-            eprintln!("tako-switch ui-patch-worker error: failed to detect AppPaths");
-            std::process::exit(1);
+        let mut paths = if let Some(ref sb_home) = sandbox_home_arg {
+            tako_switch_lib::config::AppPaths::for_sandbox(std::path::Path::new(sb_home))
+        } else {
+            let Ok(detected) = tako_switch_lib::config::AppPaths::detect() else {
+                eprintln!("tako-switch ui-patch-worker error: failed to detect AppPaths");
+                std::process::exit(1);
+            };
+            detected
         };
+        if let Some(ref target_dir) = target_dir_arg {
+            let target_path = std::path::PathBuf::from(target_dir);
+            match app_arg.as_deref() {
+                Some("claude") => paths.claude_app_override_dir = Some(target_path),
+                Some("antigravity") => paths.agy_app_override_dir = Some(target_path),
+                _ => {}
+            }
+        }
         let res = match (app_arg.as_deref(), action_arg.as_deref()) {
             (Some("claude"), Some("patch")) => {
-                tako_switch_lib::adapters::patch_claude_ui_for_paths(&paths).map(|_| ())
+                tako_switch_lib::adapters::patch_claude_ui_for_paths(&paths)
             }
             (Some("claude"), Some("restore")) => {
-                tako_switch_lib::adapters::restore_claude_ui_for_paths(&paths).map(|_| ())
+                tako_switch_lib::adapters::restore_claude_ui_for_paths(&paths)
+            }
+            (Some("claude"), Some("inspect")) => {
+                Ok(tako_switch_lib::adapters::inspect_claude_ui_patch(&paths))
             }
             (Some("antigravity"), Some("patch")) => {
-                tako_switch_lib::adapters::patch_antigravity_ui_for_paths(&paths).map(|_| ())
+                tako_switch_lib::adapters::patch_antigravity_ui_for_paths(&paths)
             }
             (Some("antigravity"), Some("restore")) => {
-                tako_switch_lib::adapters::restore_antigravity_ui_for_paths(&paths).map(|_| ())
+                tako_switch_lib::adapters::restore_antigravity_ui_for_paths(&paths)
             }
-            _ => Err("invalid arguments; expected --app <claude|antigravity> --action <patch|restore>".to_string()),
+            (Some("antigravity"), Some("inspect")) => {
+                Ok(tako_switch_lib::adapters::inspect_antigravity_ui_patch(&paths))
+            }
+            _ => Err(
+                "invalid arguments; expected --app <claude|antigravity> --action <patch|restore|inspect> [--target-dir <path>] [--sandbox-home <path>] [--json]"
+                    .to_string(),
+            ),
         };
-        if let Err(err) = res {
-            eprintln!("tako-switch ui-patch-worker error: {err}");
-            std::process::exit(1);
+        match res {
+            Ok(info) => {
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&info).unwrap_or_else(|_| "{}".to_string())
+                    );
+                }
+            }
+            Err(err) => {
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::json!({ "ok": false, "error": err })
+                    );
+                }
+                eprintln!("tako-switch ui-patch-worker error: {err}");
+                std::process::exit(1);
+            }
         }
         return;
     }

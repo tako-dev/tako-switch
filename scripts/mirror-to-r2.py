@@ -398,6 +398,7 @@ def mirror_manifest_to_r2(
     key_prefix: str = DEFAULT_KEY_PREFIX,
     keep_versions: int = DEFAULT_KEEP_VERSIONS,
     dry_run: bool = False,
+    skip_prune: bool = False,
 ) -> dict:
     apps = manifest.get("apps") or {}
     for app_id, app_entry in apps.items():
@@ -483,7 +484,7 @@ def mirror_manifest_to_r2(
                     else:
                         art["fallbackUrl"] = official_url
 
-                if not dry_run:
+                if not dry_run and not skip_prune:
                     clean_prefix = key_prefix.strip("/")
                     list_prefix = f"{clean_prefix}/{app_id}/{plat}/" if clean_prefix else f"{app_id}/{plat}/"
                     existing_objs = s3.list_objects(list_prefix)
@@ -807,7 +808,17 @@ def mirror_agy_cli_manifests_to_r2(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Mirror Tako Switch installers into Cloudflare R2")
-    parser.add_argument("--manifest", default="manifest/manifest.json", help="Path to manifest.json")
+    parser.add_argument(
+        "--channel",
+        choices=("stable", "canary"),
+        default=os.environ.get("TAKO_RELEASE_CHANNEL", "stable"),
+        help="Release channel to mirror: stable (manifest.json) or canary (manifest-canary.json, never prunes stable)",
+    )
+    parser.add_argument(
+        "--manifest",
+        default=None,
+        help="Path to manifest JSON (default: manifest/manifest.json for stable, manifest/manifest-canary.json for canary)",
+    )
     parser.add_argument("--bucket", default=os.environ.get("R2_BUCKET", ""), help="R2 bucket name")
     parser.add_argument("--endpoint-url", default=os.environ.get("R2_ENDPOINT_URL", ""), help="R2 S3 endpoint URL")
     parser.add_argument(
@@ -833,8 +844,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--upload-manifest-key",
-        default=os.environ.get("R2_MANIFEST_KEY", "tako-switch/manifest.json"),
-        help="Optional bucket key to also upload updated manifest.json",
+        default=None,
+        help="Optional bucket key to also upload updated manifest JSON (default depends on --channel)",
     )
     parser.add_argument(
         "--prev-manifest",
@@ -868,6 +879,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--dry-run", action="store_true", help="Plan actions without uploading/pruning")
     args = parser.parse_args(argv)
+    is_canary = args.channel == "canary"
+    if args.manifest is None:
+        args.manifest = "manifest/manifest-canary.json" if is_canary else "manifest/manifest.json"
+    if args.upload_manifest_key is None:
+        args.upload_manifest_key = (
+            os.environ.get("R2_CANARY_MANIFEST_KEY", "tako-switch/manifest-canary.json")
+            if is_canary
+            else os.environ.get("R2_MANIFEST_KEY", "tako-switch/manifest.json")
+        )
 
     doge_ak = os.environ.get("DOGE_ACCESS_KEY", "").strip()
     doge_sk = os.environ.get("DOGE_SECRET_KEY", "").strip()
@@ -931,6 +951,7 @@ def main(argv: list[str] | None = None) -> int:
             key_prefix=args.key_prefix,
             keep_versions=args.keep_versions,
             dry_run=args.dry_run,
+            skip_prune=is_canary,
         )
 
         if args.pinned:

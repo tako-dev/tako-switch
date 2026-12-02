@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
+  ArrowRight,
   Check,
   ChevronDown,
   ExternalLink,
+  Gift,
   KeyRound,
   Loader2,
   LogOut,
@@ -11,15 +13,31 @@ import {
   Plus,
   RefreshCw,
   Settings,
+  Sparkles,
   Sun,
+  Terminal,
   Trash2,
   Wallet,
 } from "lucide-react";
-import { api, type AccountStatus } from "../lib/api";
+import {
+  api,
+  type AccountStatus,
+  type GrowthSnapshot,
+  type UiMode,
+} from "../lib/api";
+import {
+  formatRebatePercent,
+  formatTrialUsd,
+  formatUsd,
+  normalizeOrigin,
+} from "../lib/growth";
 import { TakoBrandMark } from "./BrandIcons";
 import {
   APP_DISPLAY_NAMES,
+  CLI_TOOL_DISPLAY_NAMES,
   calcPercent,
+  extractCliToolId,
+  isCliDetailRoute,
   type NavRoute,
 } from "./UiPrimitives";
 import { WindowsCaptionControls } from "./WindowChrome";
@@ -32,7 +50,11 @@ interface TopHeaderBarProps {
   isMaximized?: boolean;
   appVersion: string;
   activeRoute: NavRoute;
+  uiMode: UiMode;
+  onChangeUiMode: (mode: UiMode) => void;
+  onReopenModeGuide?: () => void;
   account?: AccountStatus;
+  growthSummary?: GrowthSnapshot | null;
   isDark: boolean;
   hasPendingUpdates: boolean;
   refreshing: boolean;
@@ -40,6 +62,7 @@ interface TopHeaderBarProps {
   loggingIn: boolean;
   switchingKeyId: string | null;
   onGoHome: () => void;
+  onOpenGrowth: () => void;
   onToggleTheme: () => void;
   onRefresh: () => void;
   onOAuthLogin: () => void;
@@ -52,14 +75,6 @@ interface TopHeaderBarProps {
   onToggleMaximizeWindow?: () => void;
   onCloseWindow?: () => void;
   onTitleBarContextMenu?: () => void;
-}
-
-const DEFAULT_TAKO_ORIGIN = "https://tako.shiroha.tech";
-
-function normalizeOrigin(baseUrl?: string | null): string {
-  const trimmed = (baseUrl ?? "").trim().replace(/\/+$/, "");
-  if (!trimmed) return DEFAULT_TAKO_ORIGIN;
-  return trimmed.endsWith("/v1") ? trimmed.slice(0, -3) : trimmed;
 }
 
 function resolvePrimaryKeyLabel(account?: AccountStatus): string {
@@ -78,7 +93,14 @@ function subpageTitle(route: NavRoute): string {
   if (route === "mcp") return "MCP 能力中心";
   if (route === "webpage") return "网站托管 · Tako Web Page";
   if (route === "extensions") return "通用扩展中心";
+  if (route === "growth") return "用量与邀请";
+  if (route === "ide-plugins") return "IDE 插件管理";
+  if (route === "model-square") return "模型广场";
   if (route === "overview") return "首页";
+  if (isCliDetailRoute(route)) {
+    const cliId = extractCliToolId(route);
+    return cliId ? `${CLI_TOOL_DISPLAY_NAMES[cliId]} 配置` : "终端 CLI 配置";
+  }
   return `${APP_DISPLAY_NAMES[route]} 设置`;
 }
 
@@ -99,7 +121,11 @@ export function TopHeaderBar({
   isMaximized = false,
   appVersion,
   activeRoute,
+  uiMode,
+  onChangeUiMode,
+  onReopenModeGuide,
   account,
+  growthSummary,
   isDark,
   hasPendingUpdates,
   refreshing,
@@ -107,6 +133,7 @@ export function TopHeaderBar({
   loggingIn,
   switchingKeyId,
   onGoHome,
+  onOpenGrowth,
   onToggleTheme,
   onRefresh,
   onOAuthLogin,
@@ -165,6 +192,7 @@ export function TopHeaderBar({
       : "var(--text-primary)";
 
   const isSubpage = activeRoute !== "overview";
+  const isSimpleHome = !isSubpage && uiMode === "simple";
   const paddingClass = isMac
     ? "tako-titlebar-mac pl-[82px] pr-3.5"
     : isWindows
@@ -184,14 +212,14 @@ export function TopHeaderBar({
       onContextMenu={handleContextMenu}
       className={`tako-titlebar ${paddingClass} ${
         scrolled ? "tako-titlebar-scrolled" : "tako-titlebar-merged"
-      } shrink-0 flex items-center justify-between gap-2 select-none z-20`}
+      } shrink-0 flex items-center justify-between gap-1.5 min-[860px]:gap-2 select-none z-20`}
     >
       {/* Left: Brand on Home, Prominent Back + Title on Subpages */}
       <div
         data-tauri-drag-region="deep"
-        className={`flex items-center gap-2.5 min-w-0 max-w-[54%] transition-opacity ${
-          !windowFocused ? "opacity-80" : ""
-        }`}
+        className={`flex items-center gap-1.5 min-[820px]:gap-2 min-w-0 shrink-0 transition-opacity ${
+          isSubpage ? "max-w-[54%]" : ""
+        } ${!windowFocused ? "opacity-80" : ""}`}
       >
         {isSubpage ? (
           <>
@@ -215,24 +243,80 @@ export function TopHeaderBar({
             <div className="pointer-events-none shrink-0 flex items-center">
               <TakoBrandMark className="h-[24px] w-[24px]" />
             </div>
-            <span className="text-[13.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] truncate">
+            <span
+              data-testid="topbar-brand-title"
+              className="text-[13.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] whitespace-nowrap shrink-0"
+            >
               Tako Switch
             </span>
-            <span className="tabular-nums text-[11px] font-medium text-[var(--text-muted)] bg-[var(--bg-subtle)] border border-[var(--border)] rounded-full px-2 py-0.5 shrink-0">
-              v{appVersion}
-            </span>
+            {!isSimpleHome && (
+              <span className="hidden min-[940px]:inline-flex tabular-nums text-[11px] font-medium text-[var(--text-muted)] bg-[var(--bg-subtle)] border border-[var(--border)] rounded-full px-2 py-0.5 shrink-0">
+                v{appVersion}
+              </span>
+            )}
           </>
         )}
       </div>
 
-      {/* Flexible Drag Spacer (Drag + Double-Click Maximize) */}
-      <div data-tauri-drag-region className="flex-1 h-full min-w-[16px]" />
+      {/* Left Flexible Drag Spacer */}
+      <div data-tauri-drag-region className="flex-1 h-full min-w-[4px]" />
+
+      {/* Center L1 Redesigned Sliding Mode Switcher with Dual Icons (Home only) */}
+      {!isSubpage && (
+        <div
+          data-tauri-drag-region="false"
+          data-testid="topbar-mode-switcher"
+          data-mode={uiMode}
+          role="tablist"
+          aria-label="工作台模式"
+          className="tako-mode-switch"
+        >
+          <span aria-hidden="true" className="tako-mode-thumb" />
+          <button
+            type="button"
+            role="tab"
+            aria-selected={uiMode === "simple"}
+            data-testid="topbar-mode-simple"
+            data-active={uiMode === "simple" ? "true" : "false"}
+            onClick={() => onChangeUiMode("simple")}
+            title="简洁模式 · 聚焦日常最常用的客户端与精选主力模型"
+            className="tako-mode-btn"
+          >
+            <Sparkles
+              className="h-3.5 w-3.5 shrink-0 tako-mode-icon tako-mode-icon-simple"
+              strokeWidth={2}
+            />
+            <span>简洁</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={uiMode === "developer"}
+            data-testid="topbar-mode-developer"
+            data-active={uiMode === "developer" ? "true" : "false"}
+            onClick={() => onChangeUiMode("developer")}
+            title="开发者模式 · 完整桌面端、终端 CLI、IDE 插件与全量模型广场"
+            className="tako-mode-btn"
+          >
+            <Terminal
+              className="h-3.5 w-3.5 shrink-0 tako-mode-icon tako-mode-icon-dev"
+              strokeWidth={2}
+            />
+            <span>开发者</span>
+          </button>
+        </div>
+      )}
+
+      {/* Right Flexible Drag Spacer */}
+      {!isSubpage && (
+        <div data-tauri-drag-region className="flex-1 h-full min-w-[4px]" />
+      )}
 
       {/* Right App Actions + Native Windows Caption Controls */}
       <div className="flex items-center h-full min-w-0">
         <div
           data-tauri-drag-region="false"
-          className={`flex items-center gap-1.5 min-w-0 ${
+          className={`flex items-center gap-1 min-[800px]:gap-1.5 min-w-0 ${
             isWindows ? "pr-1.5" : ""
           }`}
         >
@@ -243,9 +327,9 @@ export function TopHeaderBar({
                 data-testid="topbar-recharge"
                 onClick={() => void api.openUrl(walletUrl)}
                 title="前往 Tako 钱包充值"
-                className="h-8 px-2.5 rounded-[9px] border border-[var(--accent)]/30 bg-[var(--accent-soft)] hover:bg-[var(--accent)] hover:text-white text-[var(--accent)] text-[12px] font-medium inline-flex items-center gap-1.5 transition cursor-pointer shrink-0"
+                className="h-8 px-2 min-[800px]:px-2.5 rounded-[9px] border border-[var(--accent)]/30 bg-[var(--accent-soft)] hover:bg-[var(--accent)] hover:text-white text-[var(--accent)] text-[12px] font-medium inline-flex items-center gap-1 min-[800px]:gap-1.5 transition cursor-pointer shrink-0 whitespace-nowrap"
               >
-                <Wallet className="h-3.5 w-3.5" />
+                <Wallet className="h-3.5 w-3.5 shrink-0" />
                 <span>充值</span>
               </button>
 
@@ -255,16 +339,18 @@ export function TopHeaderBar({
                   data-testid="topbar-key-switcher"
                   onClick={() => setAccountOpen((prev) => !prev)}
                   title={`${primaryKeyLabel}${account.activeKeyAlias ? ` [${account.activeKeyAlias}]` : ""}${account.maskedKey ? ` · ${account.maskedKey}` : ""}（点击切换密钥或查看余额）`}
-                  className="h-8 w-full px-2.5 rounded-[9px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] shadow-[var(--shadow-card)] inline-flex items-center gap-1.5 transition cursor-pointer"
+                  className="h-8 w-full px-2 min-[800px]:px-2.5 rounded-[9px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] shadow-[var(--shadow-card)] inline-flex items-center gap-1.5 transition cursor-pointer"
                 >
                   {account.activeKeyAlias && (
-                    <span className="text-[10.5px] font-semibold px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] shrink-0 max-w-[54px] truncate">
+                    <span className="hidden min-[840px]:inline-flex text-[10.5px] font-semibold px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] shrink-0 max-w-[54px] truncate">
                       {account.activeKeyAlias}
                     </span>
                   )}
                   <span
                     className={`text-[12px] font-medium text-[var(--text-primary)] truncate ${
-                      isWindows ? "max-w-[136px]" : "max-w-[168px]"
+                      isWindows
+                        ? "max-w-[56px] min-[820px]:max-w-[96px] min-[920px]:max-w-[136px]"
+                        : "max-w-[66px] min-[790px]:max-w-[100px] min-[880px]:max-w-[132px] min-[980px]:max-w-[168px]"
                     }`}
                   >
                     {primaryKeyLabel}
@@ -293,7 +379,7 @@ export function TopHeaderBar({
                 </button>
 
                 {accountOpen && (
-                  <div className="absolute right-0 mt-1.5 w-[320px] rounded-[13px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-modal)] p-3.5 z-40 flex flex-col gap-3">
+                  <div className="tako-popover-enter absolute right-0 mt-1.5 w-[320px] rounded-[13px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-modal)] p-3.5 z-40 flex flex-col gap-3">
                     <div className="flex items-start gap-2.5 min-w-0">
                       <span className="h-9 w-9 rounded-[10px] bg-gradient-to-br from-[#6a61eb] to-[#4539ca] text-white text-[13px] font-bold inline-flex items-center justify-center shrink-0">
                         {avatarChar}
@@ -342,6 +428,57 @@ export function TopHeaderBar({
                         </div>
                       </div>
                     )}
+
+                    {growthSummary?.supported && growthSummary.referral && (() => {
+                      const refData = growthSummary.referral;
+                      const trialText = formatTrialUsd(refData.program);
+                      const rebatePct = formatRebatePercent(refData.program.rebateRateBps);
+                      const lowBalance =
+                        remainUsd !== null && remainUsd !== undefined && remainUsd < 2.0;
+                      const subCopy = lowBalance
+                        ? "余额不多了？邀请好友付费，返利直接进钱包"
+                        : trialText
+                          ? `已邀 ${refData.stats.inviteeTotal} 人 · 新人领 ${trialText}`
+                          : refData.program.rebateRateBps > 0
+                            ? `已邀 ${refData.stats.inviteeTotal} 人 · 付费返 ${rebatePct}`
+                            : `已邀 ${refData.stats.inviteeTotal} 人 · 查看用量与邀请`;
+                      return (
+                        <button
+                          type="button"
+                          data-testid="popover-growth-strip"
+                          onClick={() => {
+                            setAccountOpen(false);
+                            onOpenGrowth();
+                          }}
+                          className={`w-full rounded-[9px] border px-2.5 py-2 text-left flex items-center justify-between gap-2 transition cursor-pointer ${
+                            lowBalance
+                              ? "border-[var(--warning-border)] bg-[var(--warning-soft)]/80 hover:bg-[var(--warning-soft)]"
+                              : "border-[var(--accent-border)] bg-[var(--accent-soft)]/60 hover:bg-[var(--accent-soft)]"
+                          }`}
+                        >
+                          <div className="flex items-start gap-2 min-w-0">
+                            <Gift
+                              className={`h-3.5 w-3.5 mt-0.5 shrink-0 ${
+                                lowBalance ? "text-[var(--warning)]" : "text-[var(--accent)]"
+                              }`}
+                            />
+                            <div className="min-w-0">
+                              <div className="text-[11.5px] font-semibold text-[var(--text-primary)] truncate tabular-nums">
+                                邀请好友 · 本月返利{" "}
+                                {formatUsd(refData.stats.currentMonthRebateUsd)}
+                              </div>
+                              <div className="text-[10.5px] text-[var(--text-secondary)] truncate mt-0.5">
+                                {subCopy}
+                              </div>
+                            </div>
+                          </div>
+                          <span className="inline-flex items-center gap-0.5 text-[11px] font-medium text-[var(--accent)] shrink-0">
+                            <span>查看</span>
+                            <ArrowRight className="h-3 w-3" />
+                          </span>
+                        </button>
+                      );
+                    })()}
 
                     {hasSubQuota && (
                       <div className="flex flex-col gap-1.5 px-0.5 text-[11px] text-[var(--text-secondary)]">
@@ -501,6 +638,19 @@ export function TopHeaderBar({
                           <Settings className="h-3 w-3" />
                           <span>设置</span>
                         </button>
+                        {onReopenModeGuide && (
+                          <button
+                            type="button"
+                            data-testid="popover-reopen-mode-guide"
+                            onClick={() => {
+                              setAccountOpen(false);
+                              onReopenModeGuide();
+                            }}
+                            className="inline-flex items-center gap-1 text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--accent)] cursor-pointer"
+                          >
+                            <span>模式引导</span>
+                          </button>
+                        )}
                       </div>
                       <button
                         type="button"
@@ -619,50 +769,58 @@ export function TopHeaderBar({
             </div>
           )}
 
-          <button
-            type="button"
-            onClick={onRefresh}
-            disabled={refreshing || checkingUpdates}
-            title="刷新状态与版本"
-            aria-label="刷新状态与版本"
-            className="h-8 w-8 shrink-0 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center transition cursor-pointer disabled:opacity-50"
-          >
-            <RefreshCw
-              className={`h-3.5 w-3.5 ${
-                refreshing || checkingUpdates ? "animate-spin" : ""
-              }`}
-            />
-          </button>
+          {!isSimpleHome && (
+            <button
+              type="button"
+              onClick={onRefresh}
+              disabled={refreshing || checkingUpdates}
+              title="刷新状态与版本"
+              aria-label="刷新状态与版本"
+              className="h-8 w-8 shrink-0 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center transition cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${
+                  refreshing || checkingUpdates ? "animate-spin" : ""
+                }`}
+              />
+            </button>
+          )}
 
           <button
             type="button"
             onClick={onToggleTheme}
             title={isDark ? "切换浅色模式" : "切换深色模式"}
             aria-label={isDark ? "切换浅色模式" : "切换深色模式"}
-            className="h-8 w-8 shrink-0 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center transition cursor-pointer"
+            className="group tako-btn-press h-8 w-8 shrink-0 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer"
           >
-            {isDark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
-          </button>
-
-          <button
-            type="button"
-            data-testid="topbar-general-settings"
-            onClick={() =>
-              activeRoute === "general" ? onGoHome() : onOpenGeneralSettings()
-            }
-            title={activeRoute === "general" ? "返回首页" : "通用设置与更新"}
-            aria-label="通用设置与更新"
-            className={`relative h-8 w-8 shrink-0 rounded-[8px] border inline-flex items-center justify-center transition cursor-pointer ${
-              activeRoute === "general"
-                ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                : "border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            <Settings className="h-3.5 w-3.5" />
-            {hasPendingUpdates && (
-              <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-[var(--accent)] ring-2 ring-[var(--bg-canvas)]" />
+            {isDark ? (
+              <Sun className="h-3.5 w-3.5 transition-transform duration-300 group-hover:rotate-45" />
+            ) : (
+              <Moon className="h-3.5 w-3.5 transition-transform duration-300 group-hover:-rotate-12" />
             )}
           </button>
+
+          {!isSimpleHome && (
+            <button
+              type="button"
+              data-testid="topbar-general-settings"
+              onClick={() =>
+                activeRoute === "general" ? onGoHome() : onOpenGeneralSettings()
+              }
+              title={activeRoute === "general" ? "返回首页" : "通用设置与更新"}
+              aria-label="通用设置与更新"
+              className={`group tako-btn-press relative h-8 w-8 shrink-0 rounded-[8px] border inline-flex items-center justify-center cursor-pointer ${
+                activeRoute === "general"
+                  ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                  : "border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              <Settings className="h-3.5 w-3.5 transition-transform duration-300 group-hover:rotate-45" />
+              {hasPendingUpdates && (
+                <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-[var(--accent)] ring-2 ring-[var(--bg-canvas)] animate-pulse" />
+              )}
+            </button>
+          )}
         </div>
 
         {isWindows && onMinimizeWindow && onToggleMaximizeWindow && onCloseWindow && (

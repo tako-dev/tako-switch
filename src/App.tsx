@@ -11,36 +11,60 @@ import {
   type AppMode,
   type AppSnapshot,
   type AppUpdateStatus,
+  type CliToolId,
+  type CliToolsSnapshot,
   type CodexLoginProbe,
   type DashboardPayload,
   type EdgeOneSiteRecord,
   type EdgeOneStatus,
   type ExtensionsSummary,
+  type GrowthSnapshot,
+  type IdeEditorId,
+  type IdePluginId,
+  type IdePluginsSnapshot,
   type InstallProgressEvent,
   type McpToolsConfig,
   type SavedKeySummary,
   type SelfUpdateCheckResult,
   type SelfUpdateProgressEvent,
   type SettingsPatch,
+  type UiMode,
   type UiPatchPermissionPrompt,
   type UiPatchProgressEvent,
 } from "./lib/api";
 import { CHANGELOG_RELEASES, parseReleaseNotesLines } from "./lib/changelog";
 import { ClientSettingsPanel } from "./components/ClientSettingsPanel";
+import { CliToolDetailPanel } from "./components/CliToolDetailPanel";
 import { FeedbackModal } from "./components/FeedbackModal";
 import { GeneralSettingsPanel } from "./components/GeneralSettingsPanel";
+import { GrowthPanel } from "./components/GrowthPanel";
+import { IdePluginsPanel } from "./components/IdePluginsPanel";
 import { ExtensionsHubPanel } from "./components/ExtensionsHubPanel";
 import type { ExtensionNavigationGuard } from "./components/extensions/ExtensionPrimitives";
 import { McpCenterPanel } from "./components/McpCenterPanel";
 import type { McpToolKey } from "./components/McpInlineTheater";
-import { ModelPickerModal } from "./components/ModelPickerModal";
+import {
+  ModelPickerModal,
+  type ModelSquareTarget,
+} from "./components/ModelPickerModal";
+import { ModeOnboardingModal } from "./components/ModeOnboardingModal";
 import { OverviewPanel } from "./components/OverviewPanel";
+import {
+  SimpleOverviewPanel,
+  type SimpleModelTier,
+} from "./components/SimpleOverviewPanel";
 import { WebPagePanel } from "./components/WebPagePanel";
 import { TopHeaderBar } from "./components/TopHeaderBar";
 import { UiPatchPermissionModal } from "./components/UiPatchPermissionModal";
 import {
+  UpdatePreviewModal,
+  type UpdatePreviewTarget,
+} from "./components/UpdatePreviewModal";
+import {
   APP_DISPLAY_NAMES,
+  extractCliToolId,
   formatTimeHHMM,
+  isCliDetailRoute,
   type ExtensionTab,
   type NavRoute,
   type ThemePref,
@@ -236,6 +260,7 @@ export default function App() {
   const [codexAuthLoading, setCodexAuthLoading] = useState(false);
   const [codexSwitchError, setCodexSwitchError] = useState<string | null>(null);
   const [modelModalApp, setModelModalApp] = useState<AppId | null>(null);
+  const [modelSquareTarget, setModelSquareTarget] = useState<ModelSquareTarget>("dsh-tako");
 
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -274,6 +299,8 @@ export default function App() {
   const [switchingKeyId, setSwitchingKeyId] = useState<string | null>(null);
   const [pendingRemoveKey, setPendingRemoveKey] = useState<SavedKeySummary | null>(null);
   const [showChangelogModal, setShowChangelogModal] = useState(false);
+  const [updatePreviewTarget, setUpdatePreviewTarget] =
+    useState<UpdatePreviewTarget | null>(null);
   const [showFeedbackModal, setShowFeedbackModal] = useState(false);
   const [mcpInitialTab, setMcpInitialTab] = useState<McpToolKey | null>(null);
   const [edgeOneStatus, setEdgeOneStatus] = useState<EdgeOneStatus | null>(null);
@@ -281,6 +308,21 @@ export default function App() {
   const [webPageAutoDeploy, setWebPageAutoDeploy] = useState(false);
   const [extensionTab, setExtensionTab] = useState<ExtensionTab>("mcp");
   const [extensionsSummary, setExtensionsSummary] = useState<ExtensionsSummary | null>(null);
+  const [growthSummary, setGrowthSummary] = useState<GrowthSnapshot | null>(null);
+  const [growthRefreshNonce, setGrowthRefreshNonce] = useState(0);
+  const [growthAutoOpenPoster, setGrowthAutoOpenPoster] = useState(false);
+  const growthSummarySeqRef = useRef(0);
+  const [ideSnapshot, setIdeSnapshot] = useState<IdePluginsSnapshot | null>(null);
+  const [ideLoading, setIdeLoading] = useState(false);
+  const [busyIdeKey, setBusyIdeKey] = useState<string | null>(null);
+  const [needsIdeRestart, setNeedsIdeRestart] = useState<Partial<Record<IdeEditorId, boolean>>>({});
+  const [ideFocusPluginId, setIdeFocusPluginId] = useState<IdePluginId | null>(null);
+  const [cliSnapshot, setCliSnapshot] = useState<CliToolsSnapshot | null>(null);
+  const [cliLoading, setCliLoading] = useState(false);
+  const [busyCliKey, setBusyCliKey] = useState<string | null>(null);
+  const [showModeGuide, setShowModeGuide] = useState(false);
+  const [dismissedInitialGuide, setDismissedInitialGuide] = useState(false);
+  const layoutSaveSeqRef = useRef(0);
   const extensionNavigationGuardRef = useRef<ExtensionNavigationGuard | null>(null);
   const onExtensionNavigationGuardChange = useCallback((guard: ExtensionNavigationGuard | null) => {
     extensionNavigationGuardRef.current = guard;
@@ -348,6 +390,7 @@ export default function App() {
       if (
         showKeyModal ||
         showChangelogModal ||
+        updatePreviewTarget !== null ||
         modelModalApp !== null ||
         permissionPrompts.length > 0
       ) {
@@ -361,7 +404,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeRoute, showKeyModal, showChangelogModal, modelModalApp, permissionPrompts.length, navigate]);
+  }, [activeRoute, showKeyModal, showChangelogModal, updatePreviewTarget, modelModalApp, permissionPrompts.length, navigate]);
 
   const selfUpdateNoteLines = useMemo(
     () => parseReleaseNotesLines(selfUpdate?.notes),
@@ -534,6 +577,32 @@ export default function App() {
     [],
   );
 
+  const loadIdePlugins = useCallback(async () => {
+    setIdeLoading(true);
+    try {
+      const snap = await api.getIdePluginsSnapshot();
+      setIdeSnapshot(snap);
+      return snap;
+    } catch {
+      return null;
+    } finally {
+      setIdeLoading(false);
+    }
+  }, []);
+
+  const loadCliTools = useCallback(async () => {
+    setCliLoading(true);
+    try {
+      const snap = await api.getCliToolsSnapshot();
+      setCliSnapshot(snap);
+      return snap;
+    } catch {
+      return null;
+    } finally {
+      setCliLoading(false);
+    }
+  }, []);
+
   const loadDashboard = useCallback(async (refreshAccount: boolean) => {
     try {
       const data = await api.getDashboard(refreshAccount);
@@ -664,6 +733,23 @@ export default function App() {
 
         lastCheckTsRef.current = Date.now();
         setLastCheckedAt(formatTimeHHMM());
+        if (!silent) {
+          const selfAvail =
+            selfRes.status === "fulfilled" && Boolean(selfRes.value.available);
+          const appUpdCount =
+            manifestRes.status === "fulfilled"
+              ? manifestRes.value.updates.filter((u) => u.installed && u.hasUpdate).length
+              : 0;
+          const totalAvail = (selfAvail ? 1 : 0) + appUpdCount;
+          if (totalAvail > 0) {
+            showTransientNote(`检测到 ${totalAvail} 项可用更新`);
+          } else if (
+            manifestRes.status === "fulfilled" &&
+            selfRes.status === "fulfilled"
+          ) {
+            showTransientNote("当前已是最新版本");
+          }
+        }
       } finally {
         setCheckingUpdates(false);
       }
@@ -674,6 +760,8 @@ export default function App() {
   useEffect(() => {
     let disposed = false;
 
+    void loadIdePlugins();
+    void loadCliTools();
     void loadDashboard(false).then((data) => {
       if (disposed || !data) return;
       if (data.account.loggedIn) {
@@ -755,6 +843,7 @@ export default function App() {
 
     const unlistenStatePromise = listen("state-changed", () => {
       void loadDashboard(false);
+      void loadIdePlugins();
     });
 
     const unlistenUpdatesPromise = listen("request-check-updates", () => {
@@ -830,7 +919,13 @@ export default function App() {
       void unlistenUiPatchProgressPromise.then((fn) => fn());
       void unlistenUiPatchAutoSyncedPromise.then((fn) => fn());
     };
-  }, [applySelfUpdateCheckResult, loadDashboard, runUpdateChecks, showTransientNote]);
+  }, [
+    applySelfUpdateCheckResult,
+    loadDashboard,
+    loadIdePlugins,
+    runUpdateChecks,
+    showTransientNote,
+  ]);
 
   // Smoothly advance visual progress between Rust milestones so ASAR repack & codesign never feel frozen
   useEffect(() => {
@@ -925,9 +1020,56 @@ export default function App() {
     };
   }, [dashboard?.state.autoCheckUpdates, runUpdateChecks, syncRunningStates]);
 
+  const growthAccountIdentity = dashboard?.account.loggedIn
+    ? `${dashboard.account.activeKeyId ?? ""}|${dashboard.account.maskedKey ?? ""}|${dashboard.account.growthSupported === false ? "0" : "1"}`
+    : "logged_out";
+
+  const refreshGrowthSummary = useCallback(async () => {
+    const seq = ++growthSummarySeqRef.current;
+    if (!dashboard?.account.loggedIn) {
+      setGrowthSummary(null);
+      return;
+    }
+    if (dashboard.account.growthSupported === false) {
+      setGrowthSummary({
+        supported: false,
+        accountKey: null,
+        fetchedAtUnix: 0,
+        stale: false,
+        usage: null,
+        referral: null,
+        error: null,
+      });
+      return;
+    }
+    try {
+      const snap = await api.getGrowthSummary();
+      if (growthSummarySeqRef.current !== seq) return;
+      setGrowthSummary(snap);
+    } catch {
+      // Keep topbar/overview clean if summary fails silently
+    }
+  }, [dashboard?.account.loggedIn, dashboard?.account.growthSupported]);
+
+  useEffect(() => {
+    setGrowthSummary(null);
+    void refreshGrowthSummary();
+  }, [growthAccountIdentity, refreshGrowthSummary]);
+
   const handleRefresh = async () => {
     setRefreshing(true);
-    await Promise.all([loadDashboard(true), runUpdateChecks(false)]);
+    const tasks: Promise<unknown>[] = [
+      loadDashboard(true),
+      loadIdePlugins(),
+      loadCliTools(),
+      runUpdateChecks(false),
+    ];
+    if (activeRoute === "growth") {
+      setGrowthRefreshNonce((n) => n + 1);
+    } else if (dashboard?.account.loggedIn) {
+      tasks.push(refreshGrowthSummary());
+    }
+    await Promise.all(tasks);
     setRefreshing(false);
     showTransientNote("状态与版本信息已刷新");
   };
@@ -937,7 +1079,7 @@ export default function App() {
     setFixingGateway(true);
     try {
       const ok = await api.ensureLocalGateway();
-      await loadDashboard(false);
+      await Promise.all([loadDashboard(false), loadIdePlugins(), loadCliTools()]);
       if (ok) {
         showTransientNote("本地统一网关已就绪");
       } else {
@@ -1073,6 +1215,8 @@ export default function App() {
 
   const handleLogout = async () => {
     try {
+      growthSummarySeqRef.current += 1;
+      setGrowthSummary(null);
       const updatedAccount = await api.logoutAccount();
       setDashboard((prev) => (prev ? { ...prev, account: updatedAccount } : prev));
       await loadDashboard(false);
@@ -1087,12 +1231,12 @@ export default function App() {
     }
   };
 
-  const handleSetMode = async (app: AppSnapshot, mode: AppMode) => {
+  const handleSetMode = async (app: AppSnapshot, mode: AppMode): Promise<boolean> => {
     const pendingAutoTako =
       Boolean(dashboard?.account.loggedIn) &&
       app.mode === "official" &&
       !(dashboard?.state.explicitOfficialApps ?? []).includes(app.id);
-    if ((app.mode === mode && !pendingAutoTako) || busyApp === app.id) return;
+    if ((app.mode === mode && !pendingAutoTako) || busyApp === app.id) return true;
     setBusyApp(app.id);
     setErrorMsg(null);
     if (app.id === "codex") setCodexSwitchError(null);
@@ -1119,6 +1263,9 @@ export default function App() {
           apps: prev.apps.map((item) => (item.id === app.id ? updated : item)),
         };
       });
+      if (app.id === "codex" || app.id === "antigravity") {
+        void loadIdePlugins();
+      }
       if (mode === "official" && pendingAutoTako) {
         showTransientNote(`${APP_DISPLAY_NAMES[app.id]} 已固定为官方模式`);
       } else if (updated.running) {
@@ -1127,6 +1274,7 @@ export default function App() {
       } else {
         showTransientNote(`${APP_DISPLAY_NAMES[app.id]} 模式已切换`);
       }
+      return true;
     } catch (err) {
       const message = String(err);
       if (app.id === "codex") {
@@ -1134,6 +1282,7 @@ export default function App() {
       } else {
         setErrorMsg(message);
       }
+      return false;
     } finally {
       setBusyApp(null);
     }
@@ -1299,6 +1448,10 @@ export default function App() {
       activeRoute !== "mcp" &&
       activeRoute !== "webpage" &&
       activeRoute !== "extensions" &&
+      activeRoute !== "growth" &&
+      activeRoute !== "ide-plugins" &&
+      activeRoute !== "model-square" &&
+      !isCliDetailRoute(activeRoute) &&
       hiddenAppsSet.has(activeRoute)
     ) {
       setActiveRoute("overview");
@@ -1556,6 +1709,405 @@ export default function App() {
     }
   };
 
+  const handleSaveLayoutPatch = useCallback(
+    (patch: SettingsPatch, note?: string) => {
+      const seq = ++layoutSaveSeqRef.current;
+      setDashboard((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          state: {
+            ...prev.state,
+            ...(patch.homeEntryView !== undefined ? { homeEntryView: patch.homeEntryView } : {}),
+            ...(patch.homeEntryOrder !== undefined
+              ? { homeEntryOrder: patch.homeEntryOrder }
+              : {}),
+            ...(patch.desktopAppOrder !== undefined
+              ? { desktopAppOrder: patch.desktopAppOrder }
+              : {}),
+            ...(patch.idePluginOrder !== undefined
+              ? { idePluginOrder: patch.idePluginOrder }
+              : {}),
+            ...(patch.selectedIdeEditor !== undefined
+              ? { selectedIdeEditor: patch.selectedIdeEditor }
+              : {}),
+            ...(patch.uiMode !== undefined ? { uiMode: patch.uiMode } : {}),
+            ...(patch.uiModeSelected !== undefined
+              ? { uiModeSelected: patch.uiModeSelected }
+              : {}),
+            ...(patch.preferredTerminal !== undefined
+              ? { preferredTerminal: patch.preferredTerminal }
+              : {}),
+            ...(patch.cliWorkDir !== undefined ? { cliWorkDir: patch.cliWorkDir } : {}),
+          },
+        };
+      });
+      if (note) showTransientNote(note);
+      void api
+        .saveSettings(patch)
+        .then((saved) => {
+          if (layoutSaveSeqRef.current !== seq) return;
+          setDashboard((prev) => (prev ? { ...prev, state: saved } : prev));
+        })
+        .catch((err) => {
+          if (layoutSaveSeqRef.current !== seq) return;
+          setErrorMsg(`保存首页布局失败：${String(err)}`);
+        });
+    },
+    [showTransientNote],
+  );
+
+  const handleSetIdePluginMode = async (
+    editorId: IdeEditorId,
+    pluginId: IdePluginId,
+    mode: AppMode,
+  ) => {
+    const key = `${editorId}:${pluginId}:mode`;
+    if (busyIdeKey) return;
+    setBusyIdeKey(key);
+    setErrorMsg(null);
+    try {
+      const outcome = await api.setIdePluginMode(editorId, pluginId, mode);
+      setIdeSnapshot(outcome.snapshot);
+      if (outcome.needsEditorRestart) {
+        setNeedsIdeRestart((prev) => ({ ...prev, [editorId]: true }));
+      }
+      if (pluginId === "codex" || pluginId === "antigravity" || outcome.snapshot.localGatewayHealthy) {
+        void loadDashboard(false);
+      }
+      showTransientNote(outcome.message);
+    } catch (err) {
+      setErrorMsg(`切换 IDE 插件模式失败：${String(err)}`);
+    } finally {
+      setBusyIdeKey(null);
+    }
+  };
+
+  const handleBatchClaudeCodeMode = async (mode: AppMode) => {
+    if (busyIdeKey) return;
+    setBusyIdeKey("batch:claude-code");
+    setErrorMsg(null);
+    try {
+      const res = await api.applyIdeClaudeCodeAllEditors(mode);
+      setIdeSnapshot(res.snapshot);
+      const runningApplied = res.snapshot.editors
+        .filter((ed) => res.appliedEditors.includes(ed.id) && ed.running)
+        .map((ed) => ed.id);
+      if (runningApplied.length > 0) {
+        setNeedsIdeRestart((prev) => {
+          const next = { ...prev };
+          for (const id of runningApplied) next[id] = true;
+          return next;
+        });
+      }
+      void loadDashboard(false);
+      showTransientNote(res.message);
+    } catch (err) {
+      setErrorMsg(`批量配置失败：${String(err)}`);
+    } finally {
+      setBusyIdeKey(null);
+    }
+  };
+
+  const handleInstallIdePlugin = async (editorId: IdeEditorId, pluginId: IdePluginId) => {
+    if (busyIdeKey) return;
+    setBusyIdeKey(`${editorId}:${pluginId}:install`);
+    setErrorMsg(null);
+    try {
+      const outcome = await api.installIdePlugin(editorId, pluginId);
+      setIdeSnapshot(outcome.snapshot);
+      if (outcome.needsEditorRestart) {
+        setNeedsIdeRestart((prev) => ({ ...prev, [editorId]: true }));
+      }
+      showTransientNote(outcome.message);
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusyIdeKey(null);
+    }
+  };
+
+  const handleUninstallIdePlugin = async (editorId: IdeEditorId, pluginId: IdePluginId) => {
+    if (busyIdeKey) return;
+    setBusyIdeKey(`${editorId}:${pluginId}:uninstall`);
+    setErrorMsg(null);
+    try {
+      const outcome = await api.uninstallIdePlugin(editorId, pluginId);
+      setIdeSnapshot(outcome.snapshot);
+      if (outcome.needsEditorRestart) {
+        setNeedsIdeRestart((prev) => ({ ...prev, [editorId]: true }));
+      }
+      showTransientNote(outcome.message);
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusyIdeKey(null);
+    }
+  };
+
+  const handleLaunchIdeEditor = async (editorId: IdeEditorId) => {
+    if (busyIdeKey) return;
+    setBusyIdeKey(`${editorId}:launch`);
+    setErrorMsg(null);
+    try {
+      const outcome = await api.launchIdeEditor(editorId);
+      setIdeSnapshot(outcome.snapshot);
+      showTransientNote(outcome.message);
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusyIdeKey(null);
+    }
+  };
+
+  const handleRestartIdeEditor = async (editorId: IdeEditorId) => {
+    if (busyIdeKey) return;
+    setBusyIdeKey(`${editorId}:restart`);
+    setErrorMsg(null);
+    try {
+      const outcome = await api.restartIdeEditor(editorId);
+      setIdeSnapshot(outcome.snapshot);
+      setNeedsIdeRestart((prev) => ({ ...prev, [editorId]: false }));
+      showTransientNote(outcome.message);
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusyIdeKey(null);
+    }
+  };
+
+  const handleRestoreIdeEditorBackup = async (editorId: IdeEditorId) => {
+    if (busyIdeKey) return;
+    setBusyIdeKey(`${editorId}:restore`);
+    setErrorMsg(null);
+    try {
+      const outcome = await api.restoreIdeEditorBackup(editorId);
+      setIdeSnapshot(outcome.snapshot);
+      setNeedsIdeRestart((prev) => ({ ...prev, [editorId]: true }));
+      void loadDashboard(false);
+      showTransientNote(outcome.message);
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusyIdeKey(null);
+    }
+  };
+
+  const handleOpenIdePlugins = (editorId?: IdeEditorId, pluginId?: IdePluginId) => {
+    if (editorId) {
+      handleSaveLayoutPatch({ selectedIdeEditor: editorId });
+    }
+    setIdeFocusPluginId(pluginId ?? null);
+    void loadIdePlugins();
+    navigate("ide-plugins");
+  };
+
+  const handleSetCliToolMode = async (toolId: CliToolId, mode: AppMode) => {
+    if (busyCliKey) return;
+    setBusyCliKey(`${toolId}:mode`);
+    setErrorMsg(null);
+    try {
+      const outcome = await api.setCliToolMode(toolId, mode);
+      setCliSnapshot(outcome.snapshot);
+      void loadDashboard(false);
+      showTransientNote(outcome.message);
+    } catch (err) {
+      setErrorMsg(`切换 CLI 模式失败：${String(err)}`);
+    } finally {
+      setBusyCliKey(null);
+    }
+  };
+
+  const handleUpdateCliToolConfig = async (
+    toolId: CliToolId,
+    patch: { model?: string; effort?: string; skipPermissions?: boolean },
+  ) => {
+    if (busyCliKey) return;
+    setBusyCliKey(`${toolId}:config`);
+    setErrorMsg(null);
+    try {
+      const outcome = await api.updateCliToolConfig(
+        toolId,
+        patch.model,
+        patch.effort,
+        patch.skipPermissions,
+      );
+      setCliSnapshot(outcome.snapshot);
+      showTransientNote(outcome.message);
+    } catch (err) {
+      setErrorMsg(`更新 CLI 配置失败：${String(err)}`);
+    } finally {
+      setBusyCliKey(null);
+    }
+  };
+
+  const handleInstallTakoCli = async () => {
+    if (busyCliKey) return;
+    setBusyCliKey("tako-cli:install");
+    setErrorMsg(null);
+    try {
+      const outcome = await api.installOrUpdateTakoCli();
+      setCliSnapshot(outcome.snapshot);
+      showTransientNote(outcome.message);
+    } catch (err) {
+      setErrorMsg(`安装/更新 Tako CLI 失败：${String(err)}`);
+    } finally {
+      setBusyCliKey(null);
+    }
+  };
+
+  const handleInstallCliTool = async (toolId: CliToolId) => {
+    if (busyCliKey) return;
+    setBusyCliKey(`${toolId}:install`);
+    setErrorMsg(null);
+    try {
+      const outcome = await api.installOrUpdateCliTool(toolId);
+      setCliSnapshot(outcome.snapshot);
+      showTransientNote(outcome.message);
+    } catch (err) {
+      setErrorMsg(`安装 CLI 工具失败：${String(err)}`);
+    } finally {
+      setBusyCliKey(null);
+    }
+  };
+
+  const handleSyncTakoCliAuth = async () => {
+    if (busyCliKey) return;
+    setBusyCliKey("tako-cli:sync-auth");
+    setErrorMsg(null);
+    try {
+      const outcome = await api.syncTakoCliAuth();
+      setCliSnapshot(outcome.snapshot);
+      showTransientNote(outcome.message);
+    } catch (err) {
+      setErrorMsg(`同步 Tako CLI 密钥失败：${String(err)}`);
+    } finally {
+      setBusyCliKey(null);
+    }
+  };
+
+  const handleLaunchCliInTerminal = async (
+    toolId: CliToolId,
+    terminalId?: string | null,
+    workDir?: string | null,
+    overrideModel?: string | null,
+    useSecondary?: boolean | null,
+  ) => {
+    if (busyCliKey) return;
+    setBusyCliKey(`${toolId}:launch`);
+    setErrorMsg(null);
+    try {
+      const outcome = await api.launchCliInTerminal(
+        toolId,
+        terminalId,
+        workDir,
+        overrideModel,
+        useSecondary,
+      );
+      setCliSnapshot(outcome.snapshot);
+      showTransientNote(outcome.message);
+    } catch (err) {
+      setErrorMsg(`拉起终端失败：${String(err)}`);
+    } finally {
+      setBusyCliKey(null);
+    }
+  };
+
+  const openModelSquarePage = useCallback(
+    (target: ModelSquareTarget = "dsh-tako") => {
+      setModelSquareTarget(target);
+      navigate("model-square");
+    },
+    [navigate],
+  );
+
+  const uiMode: UiMode = dashboard?.state.uiMode ?? "developer";
+
+  const handleChangeUiMode = useCallback(
+    (nextMode: UiMode, note?: string) => {
+      setShowModeGuide(false);
+      setDismissedInitialGuide(true);
+      if (mainScrollRef.current) {
+        mainScrollRef.current.scrollTop = 0;
+      }
+      handleSaveLayoutPatch(
+        { uiMode: nextMode, uiModeSelected: true },
+        note,
+      );
+    },
+    [handleSaveLayoutPatch],
+  );
+
+  const handleDismissModeGuide = useCallback(() => {
+    setShowModeGuide(false);
+    setDismissedInitialGuide(true);
+    if (dashboard && dashboard.state.uiModeSelected === false) {
+      handleSaveLayoutPatch({ uiModeSelected: true });
+    }
+  }, [dashboard, handleSaveLayoutPatch]);
+
+  const handleLaunchSimpleApp = useCallback(
+    async (appId: AppId) => {
+      if (!dashboard) return;
+      if (!dashboard.account.loggedIn) {
+        await handleOAuthLogin();
+        return;
+      }
+      const app = dashboard.apps.find((a) => a.id === appId);
+      if (!app) return;
+      if (!app.install.installed) {
+        await handleInstallOrUpgrade(appId);
+        return;
+      }
+      if (appId !== "dsh-tako" && app.mode === "official") {
+        const targetMode: AppMode = appId === "codex" ? "fusion" : "tako";
+        const ok = await handleSetMode(app, targetMode);
+        if (!ok) return;
+      }
+      await handleLaunchApp(appId);
+    },
+    [dashboard, handleOAuthLogin, handleInstallOrUpgrade, handleSetMode, handleLaunchApp],
+  );
+
+  const handleLaunchSimpleModelClient = useCallback(
+    async (tier: SimpleModelTier) => {
+      const appId: AppId =
+        tier === "gemini" ? "antigravity" : tier === "claude" ? "claude" : "codex";
+      await handleLaunchSimpleApp(appId);
+    },
+    [handleLaunchSimpleApp],
+  );
+
+  const handleToggleSimpleMcp = async () => {
+    if (!dashboard || savingMcp) return;
+    const currentMcp = dashboard.state.mcp;
+    const nextEnabled = mcpEnabledCount === 0;
+    const nextMcp: McpToolsConfig = {
+      ...currentMcp,
+      image: nextEnabled,
+      video: nextEnabled,
+      audio: nextEnabled,
+      search: nextEnabled,
+      consult: nextEnabled,
+    };
+    setSavingMcp(true);
+    setDashboard((prev) =>
+      prev ? { ...prev, state: { ...prev.state, mcp: nextMcp } } : prev,
+    );
+    try {
+      const saved = await api.saveSettings({ mcp: nextMcp });
+      setDashboard((prev) => (prev ? { ...prev, state: saved } : prev));
+      showTransientNote(nextEnabled ? "已开启画图、视频与联网搜索能力" : "已关闭画图与联网能力");
+    } catch (err) {
+      setDashboard((prev) =>
+        prev ? { ...prev, state: { ...prev.state, mcp: currentMcp } } : prev,
+      );
+      setErrorMsg(`更新 MCP 开关失败：${String(err)}`);
+    } finally {
+      setSavingMcp(false);
+    }
+  };
+
   const handleToggleMcpTool = async (key: McpToolKey) => {
     if (!dashboard || savingMcp) return;
     const currentMcp = dashboard.state.mcp;
@@ -1674,6 +2226,52 @@ export default function App() {
     }
   };
 
+  const requestInstallOrUpgrade = (appId: AppId) => {
+    const app = dashboard?.apps.find((a) => a.id === appId);
+    const update = updatesMap[appId];
+    if (app?.install.installed && update?.hasUpdate) {
+      setUpdatePreviewTarget({
+        kind: "app",
+        appId,
+        currentVersion: app.install.version,
+        running: app.running,
+        preferChineseUi: Boolean(dashboard?.state.preferChineseUi),
+        update,
+      });
+      return;
+    }
+    void handleInstallOrUpgrade(appId);
+  };
+
+  const requestSelfUpdate = () => {
+    if (
+      selfUpdate?.version &&
+      selfUpdateStatus !== "downloading" &&
+      selfUpdateStatus !== "installing"
+    ) {
+      setUpdatePreviewTarget({
+        kind: "self",
+        currentVersion: dashboard?.appVersion ?? "当前版本",
+        targetVersion: selfUpdate.version,
+        source: selfUpdate.source,
+        notes: selfUpdate.notes,
+      });
+      return;
+    }
+    void handleInstallSelfUpdate();
+  };
+
+  const handleConfirmUpdatePreview = () => {
+    const pending = updatePreviewTarget;
+    if (!pending) return;
+    setUpdatePreviewTarget(null);
+    if (pending.kind === "self") {
+      void handleInstallSelfUpdate();
+    } else {
+      void handleInstallOrUpgrade(pending.appId);
+    }
+  };
+
   const isMac = useMemo(() => {
     if (dashboard?.os) return dashboard.os === "macos";
     return typeof navigator !== "undefined" && navigator.platform.toLowerCase().includes("mac");
@@ -1702,9 +2300,38 @@ export default function App() {
   }, [dashboard]);
 
   const anyTakoMode = useMemo(
-    () => Boolean(dashboard?.apps.some((a) => a.id !== "dsh-tako" && a.mode === "tako")),
-    [dashboard?.apps],
+    () =>
+      Boolean(dashboard?.apps.some((a) => a.id !== "dsh-tako" && a.mode !== "official")) ||
+      Boolean(
+        ideSnapshot?.editors.some((ed) => ed.plugins.some((p) => p.mode !== "official")),
+      ) ||
+      Boolean(cliSnapshot?.tools.some((t) => t.mode !== "official")),
+    [dashboard?.apps, ideSnapshot, cliSnapshot],
   );
+
+  const detectedDevHints = useMemo(() => {
+    const hints: string[] = [];
+    const traex = cliSnapshot?.tools.find((t) => t.id === "traex" && t.installed);
+    if (traex) {
+      hints.push(traex.version ? `TraeX CLI (v${traex.version})` : "TraeX CLI");
+    }
+    const traeCn = ideSnapshot?.editors.find((e) => e.id === "trae-cn" && e.installed);
+    if (traeCn) {
+      hints.push("Trae CN IDE");
+    } else {
+      const anyIde = ideSnapshot?.editors.find((e) => e.installed);
+      if (anyIde) hints.push(anyIde.name);
+    }
+    return hints;
+  }, [cliSnapshot, ideSnapshot]);
+
+  const shouldShowModeGuide =
+    showModeGuide ||
+    (Boolean(dashboard) &&
+      dashboard?.state.uiModeSelected === false &&
+      !dismissedInitialGuide);
+
+  const selectedCliToolId = extractCliToolId(activeRoute);
 
   const selectedClientApp = useMemo(() => {
     if (
@@ -1713,7 +2340,11 @@ export default function App() {
       activeRoute === "general" ||
       activeRoute === "mcp" ||
       activeRoute === "webpage" ||
-      activeRoute === "extensions"
+      activeRoute === "extensions" ||
+      activeRoute === "growth" ||
+      activeRoute === "ide-plugins" ||
+      activeRoute === "model-square" ||
+      isCliDetailRoute(activeRoute)
     ) {
       return null;
     }
@@ -1739,7 +2370,11 @@ export default function App() {
         isMaximized={nativeWindow.isMaximized}
         appVersion={dashboard?.appVersion ?? packageJson.version}
         activeRoute={activeRoute}
+        uiMode={uiMode}
+        onChangeUiMode={(mode) => handleChangeUiMode(mode)}
+        onReopenModeGuide={() => setShowModeGuide(true)}
         account={dashboard?.account}
+        growthSummary={growthSummary}
         isDark={isDark}
         hasPendingUpdates={hasPendingUpdates}
         refreshing={refreshing}
@@ -1747,6 +2382,10 @@ export default function App() {
         loggingIn={loggingIn}
         switchingKeyId={switchingKeyId}
         onGoHome={() => navigate("overview")}
+        onOpenGrowth={() => {
+          setGrowthAutoOpenPoster(false);
+          navigate("growth");
+        }}
         onToggleTheme={toggleThemeQuick}
         onRefresh={() => void handleRefresh()}
         onOAuthLogin={() => void handleOAuthLogin()}
@@ -1772,7 +2411,11 @@ export default function App() {
             setHeaderScrolled(nextScrolled);
           }
         }}
-        className="flex-1 min-h-0 overflow-y-auto subtle-scroll relative"
+        className={
+          activeRoute === "model-square"
+            ? "flex-1 min-h-0 overflow-hidden relative flex flex-col"
+            : "flex-1 min-h-0 overflow-y-auto subtle-scroll relative"
+        }
       >
         {/* Inline Error Strip (dismissible) */}
         {errorMsg && (
@@ -1801,7 +2444,60 @@ export default function App() {
           </div>
         )}
 
-        {activeRoute === "overview" && (
+        <div key={`${activeRoute}:${uiMode}`} className="tako-view-enter w-full">
+        {activeRoute === "overview" && uiMode === "simple" && (
+          <SimpleOverviewPanel
+            dashboard={dashboard}
+            loading={loading}
+            busyApp={busyApp}
+            cancellingApp={cancellingApp}
+            needsRestart={needsRestart}
+            updatesMap={updatesMap}
+            installProgress={installProgress}
+            checkingUpdates={checkingUpdates}
+            selfUpdateSummary={{
+              status: selfUpdateStatus,
+              version: selfUpdate?.version,
+              source: selfUpdate?.source,
+              percent: selfUpdateProgress?.percent,
+            }}
+            togglingChineseUi={togglingChineseUi}
+            savingMcp={savingMcp}
+            mcpEnabledCount={mcpEnabledCount}
+            edgeOneSites={edgeOneSites}
+            growthSummary={growthSummary}
+            onLaunchModelClient={(tier) => void handleLaunchSimpleModelClient(tier)}
+            onLaunchApp={(id) => void handleLaunchSimpleApp(id)}
+            onCloseApp={(id) => void handleCloseApp(id)}
+            onRestartApp={(id) => void handleRestartApp(id)}
+            onInstallApp={requestInstallOrUpgrade}
+            onCancelInstall={(id) => void handleCancelAppInstall(id)}
+            onCheckUpdates={() => void runUpdateChecks(false)}
+            onInstallSelfUpdate={requestSelfUpdate}
+            onOpenChangelog={() => setShowChangelogModal(true)}
+            onToggleSimpleMcp={() => void handleToggleSimpleMcp()}
+            onToggleMainChineseUi={() => void handleToggleMainChineseUi()}
+            onOpenWebPage={() => {
+              setWebPageAutoDeploy(false);
+              navigate("webpage");
+            }}
+            onOpenGrowth={(openPoster = false) => {
+              setGrowthAutoOpenPoster(Boolean(openPoster));
+              navigate("growth");
+            }}
+            onHideGrowthCard={() =>
+              void handleSaveSettingsPatch(
+                { hideGrowthCard: true },
+                "已隐藏用量与邀请条，可在通用设置中恢复",
+              )
+            }
+            onOpenModelSquare={() => openModelSquarePage("dsh-tako")}
+            onOAuthLogin={() => void handleOAuthLogin()}
+            onNotify={showTransientNote}
+          />
+        )}
+
+        {activeRoute === "overview" && uiMode === "developer" && (
           <OverviewPanel
             dashboard={dashboard}
             loading={loading}
@@ -1837,18 +2533,50 @@ export default function App() {
               if (tab) setExtensionTab(tab);
               setActiveRoute("extensions");
             }}
+            growthSummary={growthSummary}
+            onOpenGrowth={(openPoster = false) => {
+              setGrowthAutoOpenPoster(Boolean(openPoster));
+              navigate("growth");
+            }}
+            onNotify={showTransientNote}
             onSetMode={(app, mode) => void handleSetMode(app, mode)}
             onLaunchApp={(id) => void handleLaunchApp(id)}
             onRestartApp={(id) => void handleRestartApp(id)}
             onCloseApp={(id) => void handleCloseApp(id)}
-            onInstallOrUpgrade={(id) => void handleInstallOrUpgrade(id)}
+            onInstallOrUpgrade={requestInstallOrUpgrade}
             onCancelInstall={(id) => void handleCancelAppInstall(id)}
             onToggleMainChineseUi={() => void handleToggleMainChineseUi()}
             onToggleCoreMcp={(key) => void handleToggleMcpTool(key)}
             onToggleWebPageMcp={(next) => void handleToggleWebPage(next)}
-            onOpenModelSquare={() => setModelModalApp("dsh-tako")}
-            onInstallSelfUpdate={() => void handleInstallSelfUpdate()}
+            onOpenModelSquare={(targetApp) => openModelSquarePage(targetApp ?? "dsh-tako")}
+            onInstallSelfUpdate={requestSelfUpdate}
             onOpenChangelog={() => setShowChangelogModal(true)}
+            ideSnapshot={ideSnapshot}
+            ideLoading={ideLoading}
+            busyIdeKey={busyIdeKey}
+            needsIdeRestart={needsIdeRestart}
+            onSaveLayoutPatch={handleSaveLayoutPatch}
+            onSetIdePluginMode={(editorId, pluginId, mode) =>
+              void handleSetIdePluginMode(editorId, pluginId, mode)
+            }
+            onInstallIdePlugin={(editorId, pluginId) =>
+              void handleInstallIdePlugin(editorId, pluginId)
+            }
+            onLaunchIdeEditor={(editorId) => void handleLaunchIdeEditor(editorId)}
+            onRestartIdeEditor={(editorId) => void handleRestartIdeEditor(editorId)}
+            onOpenIdePlugins={handleOpenIdePlugins}
+            cliSnapshot={cliSnapshot}
+            cliLoading={cliLoading}
+            busyCliKey={busyCliKey}
+            onOpenCliDetail={(toolId) => navigate(`cli:${toolId}`)}
+            onSetCliToolMode={(toolId, mode) => void handleSetCliToolMode(toolId, mode)}
+            onInstallTakoCli={() => void handleInstallTakoCli()}
+            onInstallCliTool={(toolId) => void handleInstallCliTool(toolId)}
+            onSyncTakoCliAuth={() => void handleSyncTakoCliAuth()}
+            onLaunchCliInTerminal={(toolId, terminalId, workDir) =>
+              void handleLaunchCliInTerminal(toolId, terminalId, workDir)
+            }
+            onRefreshCliTools={() => void loadCliTools()}
           />
         )}
 
@@ -1890,8 +2618,8 @@ export default function App() {
             onRefreshAccount={() => void loadDashboard(true)}
             onSavePatch={handleSaveSettingsPatch}
             onCheckUpdates={() => void runUpdateChecks(false)}
-            onInstallSelfUpdate={() => void handleInstallSelfUpdate()}
-            onInstallOrUpgrade={(id) => void handleInstallOrUpgrade(id)}
+            onInstallSelfUpdate={requestSelfUpdate}
+            onInstallOrUpgrade={requestInstallOrUpgrade}
             onCancelInstall={(id) => void handleCancelAppInstall(id)}
             onOpenChangelog={() => setShowChangelogModal(true)}
             onOpenFeedback={() => setShowFeedbackModal(true)}
@@ -1952,6 +2680,180 @@ export default function App() {
           />
         )}
 
+        {activeRoute === "growth" && (
+          <GrowthPanel
+            account={dashboard?.account}
+            baseUrl={dashboard?.state.baseUrl}
+            refreshNonce={growthRefreshNonce}
+            autoOpenPoster={growthAutoOpenPoster}
+            onAutoOpenPosterHandled={() => setGrowthAutoOpenPoster(false)}
+            loggingIn={loggingIn}
+            switchingKeyId={switchingKeyId}
+            onOAuthLogin={() => void handleOAuthLogin()}
+            onOpenKeyModal={handleOpenKeyModal}
+            onSwitchKey={(keyId) => void handleSwitchSavedKey(keyId)}
+            onGoHome={() => navigate("overview")}
+            onSummaryUpdated={setGrowthSummary}
+            onToast={showTransientNote}
+          />
+        )}
+
+        {activeRoute === "ide-plugins" && (
+          <IdePluginsPanel
+            dashboard={dashboard}
+            snapshot={ideSnapshot}
+            loading={ideLoading}
+            busyIdeKey={busyIdeKey}
+            fixingGateway={fixingGateway}
+            needsIdeRestart={needsIdeRestart}
+            focusedPluginId={ideFocusPluginId}
+            onConsumeFocusPlugin={() => setIdeFocusPluginId(null)}
+            onRefresh={() => void loadIdePlugins()}
+            onSaveLayoutPatch={handleSaveLayoutPatch}
+            onSetIdePluginMode={(editorId, pluginId, mode) =>
+              void handleSetIdePluginMode(editorId, pluginId, mode)
+            }
+            onBatchClaudeCodeMode={(mode) => void handleBatchClaudeCodeMode(mode)}
+            onInstallIdePlugin={(editorId, pluginId) =>
+              void handleInstallIdePlugin(editorId, pluginId)
+            }
+            onUninstallIdePlugin={(editorId, pluginId) =>
+              void handleUninstallIdePlugin(editorId, pluginId)
+            }
+            onLaunchIdeEditor={(editorId) => void handleLaunchIdeEditor(editorId)}
+            onRestartIdeEditor={(editorId) => void handleRestartIdeEditor(editorId)}
+            onRestoreEditorBackup={(editorId) => void handleRestoreIdeEditorBackup(editorId)}
+            onEnsureGateway={() => void handleEnsureGateway()}
+            onNavigate={navigate}
+            onOpenModelSquare={(targetApp) => openModelSquarePage(targetApp)}
+            onNotify={showTransientNote}
+          />
+        )}
+
+        {activeRoute === "model-square" && (
+          <div className="flex-1 min-h-0 flex flex-col">
+            <ModelPickerModal
+              appId={
+                modelSquareTarget.startsWith("cli:")
+                  ? "dsh-tako"
+                  : (modelSquareTarget as AppId)
+              }
+              target={modelSquareTarget}
+              presentation="page"
+              uiMode={uiMode}
+              onSwitchToDeveloperMode={() =>
+                handleChangeUiMode(
+                  "developer",
+                  "已切换到开发者模式，已恢复完整模型目录与原自定义配置",
+                )
+              }
+              appName={
+                modelSquareTarget.startsWith("cli:")
+                  ? ""
+                  : APP_DISPLAY_NAMES[modelSquareTarget as AppId]
+              }
+              appRunning={
+                !modelSquareTarget.startsWith("cli:") &&
+                Boolean(
+                  dashboard?.apps.find((a) => a.id === modelSquareTarget)?.running,
+                )
+              }
+              loggedIn={Boolean(dashboard?.account.loggedIn)}
+              apps={dashboard?.apps}
+              cliSnapshot={cliSnapshot}
+              busyCliKey={busyCliKey}
+              onSelectCliModel={(toolId, modelId) =>
+                void handleUpdateCliToolConfig(toolId, { model: modelId })
+              }
+              onLaunchCliWithModel={(toolId, modelId) =>
+                void handleLaunchCliInTerminal(
+                  toolId,
+                  dashboard?.state.preferredTerminal,
+                  dashboard?.state.cliWorkDir,
+                  modelId,
+                )
+              }
+              onInstallCliTool={(toolId) => void handleInstallCliTool(toolId)}
+              onOpenCliDetail={(toolId) => navigate(`cli:${toolId}`)}
+              onClose={() => navigate("overview")}
+              onSaved={(savedAppId, nextState, restarted) => {
+                const wasRunning = Boolean(
+                  dashboard?.apps.find((a) => a.id === savedAppId)?.running,
+                );
+                setDashboard((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        state: nextState,
+                        apps: restarted
+                          ? prev.apps.map((a) =>
+                              a.id === savedAppId ? { ...a, running: true } : a,
+                            )
+                          : prev.apps,
+                      }
+                    : prev,
+                );
+                if (restarted) {
+                  setNeedsRestart((prev) => ({ ...prev, [savedAppId]: false }));
+                  void loadDashboard(false);
+                  showTransientNote(
+                    `${APP_DISPLAY_NAMES[savedAppId]} 模型列表已保存并重启生效`,
+                  );
+                } else if (wasRunning) {
+                  setNeedsRestart((prev) => ({ ...prev, [savedAppId]: true }));
+                  showTransientNote(
+                    `${APP_DISPLAY_NAMES[savedAppId]} 模型设置已保存，重启应用后生效`,
+                  );
+                } else {
+                  showTransientNote(`${APP_DISPLAY_NAMES[savedAppId]} 模型设置已保存`);
+                }
+              }}
+            />
+          </div>
+        )}
+
+        {selectedCliToolId && (
+          <div className="w-full px-[var(--density-page-px)] py-4">
+            <CliToolDetailPanel
+              toolId={selectedCliToolId}
+              snapshot={cliSnapshot}
+              loading={cliLoading}
+              loggedIn={Boolean(dashboard?.account.loggedIn)}
+              busyCliKey={busyCliKey}
+              preferredTerminal={dashboard?.state.preferredTerminal}
+              cliWorkDir={dashboard?.state.cliWorkDir}
+              onSelectTool={(id) => navigate(`cli:${id}`)}
+              onSetMode={(toolId, mode) => void handleSetCliToolMode(toolId, mode)}
+              onUpdateConfig={(toolId, patch) =>
+                void handleUpdateCliToolConfig(toolId, patch)
+              }
+              onInstallTakoCli={() => void handleInstallTakoCli()}
+              onInstallCliTool={(toolId) => void handleInstallCliTool(toolId)}
+              onSyncTakoCliAuth={() => void handleSyncTakoCliAuth()}
+              onLaunchInTerminal={(toolId, terminalId, workDir, overrideModel, useSecondary) =>
+                void handleLaunchCliInTerminal(
+                  toolId,
+                  terminalId,
+                  workDir,
+                  overrideModel,
+                  useSecondary,
+                )
+              }
+              onSelectTerminal={(terminalId) =>
+                handleSaveLayoutPatch(
+                  { preferredTerminal: terminalId },
+                  "已更新默认启动终端",
+                )
+              }
+              onChangeWorkDir={(workDir) =>
+                handleSaveLayoutPatch({ cliWorkDir: workDir }, "已更新默认工作目录")
+              }
+              onRefresh={() => void loadCliTools()}
+              onNotify={showTransientNote}
+            />
+          </div>
+        )}
+
         {selectedClientApp && dashboard && (
           <ClientSettingsPanel
             app={selectedClientApp}
@@ -1978,12 +2880,12 @@ export default function App() {
             onLaunchApp={(id) => void handleLaunchApp(id)}
             onRestartApp={(id) => void handleRestartApp(id)}
             onCloseApp={(id) => void handleCloseApp(id)}
-            onInstallOrUpgrade={(id) => void handleInstallOrUpgrade(id)}
+            onInstallOrUpgrade={requestInstallOrUpgrade}
             onCancelInstall={(id) => void handleCancelAppInstall(id)}
             onRediagnose={(id) => void handleRediagnose(id)}
             onPatchAppUi={(app) => void handlePatchAppUi(app)}
             onRestoreAppUi={(app) => void handleRestoreAppUi(app)}
-            onOpenModelPicker={(id) => setModelModalApp(id)}
+            onOpenModelPicker={(id) => openModelSquarePage(id)}
             onSaveInlineSettings={handleSaveSettingsPatch}
           />
         )}
@@ -1993,11 +2895,16 @@ export default function App() {
           activeRoute !== "mcp" &&
           activeRoute !== "webpage" &&
           activeRoute !== "extensions" &&
+          activeRoute !== "growth" &&
+          activeRoute !== "ide-plugins" &&
+          activeRoute !== "model-square" &&
+          !selectedCliToolId &&
           !selectedClientApp && (
             <div className="w-full px-5 py-12 text-center text-[13px] text-[var(--text-muted)]">
               {loading ? "正在读取客户端状态..." : "未找到该客户端配置"}
             </div>
           )}
+        </div>
       </main>
 
       {/* Slim Bottom Status Bar */}
@@ -2010,7 +2917,7 @@ export default function App() {
             </span>
           ) : dashboard?.localGatewayHealthy ? (
             <span className="inline-flex items-center gap-1.5 text-[var(--text-secondary)] tabular-nums min-w-0">
-              <span className="h-1.5 w-1.5 rounded-full bg-[var(--success)] shrink-0" />
+              <span className="tako-live-dot" />
               <span className="truncate">本地网关 127.0.0.1:18419</span>
               <span className="text-[var(--success)] font-medium shrink-0">· 运行中</span>
             </span>
@@ -2029,11 +2936,11 @@ export default function App() {
           )}
         </div>
 
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex items-center gap-2 min-[820px]:gap-2.5 shrink-0 whitespace-nowrap">
           <button
             type="button"
             onClick={() => navigate("general")}
-            className="text-[var(--text-muted)] hover:text-[var(--text-primary)] tabular-nums transition cursor-pointer"
+            className="text-[var(--text-muted)] hover:text-[var(--text-primary)] tabular-nums transition cursor-pointer whitespace-nowrap"
           >
             {checkingUpdates
               ? "检查更新中..."
@@ -2062,8 +2969,36 @@ export default function App() {
             <MessageSquare className="h-3 w-3" />
             <span>问题反馈</span>
           </button>
+          <span className="h-3 w-px bg-[var(--border)]" />
+          <button
+            type="button"
+            data-testid="statusbar-toggle-mode"
+            onClick={() => {
+              const next: UiMode = uiMode === "simple" ? "developer" : "simple";
+              handleChangeUiMode(next);
+              if (activeRoute !== "overview") navigate("overview");
+            }}
+            className="text-[var(--text-muted)] hover:text-[var(--accent)] transition cursor-pointer"
+          >
+            {uiMode === "simple" ? "切换到开发者模式" : "切换到简洁模式"}
+          </button>
         </div>
       </footer>
+
+      {/* First-Run / On-Demand Workbench Mode Chooser */}
+      {shouldShowModeGuide && (
+        <ModeOnboardingModal
+          initialMode={uiMode}
+          detectedDevHints={detectedDevHints}
+          onSelectMode={(mode) =>
+            handleChangeUiMode(
+              mode,
+              mode === "simple" ? "已进入简洁模式" : "已进入开发者模式",
+            )
+          }
+          onDismiss={handleDismissModeGuide}
+        />
+      )}
 
       {/* Transient Floating Toast */}
       {statusNote && (
@@ -2489,6 +3424,15 @@ export default function App() {
         </div>
       )}
 
+      {/* Update Preview & Changelog Confirmation Modal */}
+      <UpdatePreviewModal
+        target={updatePreviewTarget}
+        confirming={busyApp !== null || selfUpdateStatus === "downloading"}
+        onConfirm={handleConfirmUpdatePreview}
+        onCancel={() => setUpdatePreviewTarget(null)}
+        onOpenFullChangelog={() => setShowChangelogModal(true)}
+      />
+
       {/* UI Patch Permission Modal */}
       <UiPatchPermissionModal
         prompts={permissionPrompts}
@@ -2501,6 +3445,13 @@ export default function App() {
       {/* Model Picker & Plaza Modal */}
       <ModelPickerModal
         appId={modelModalApp}
+        uiMode={uiMode}
+        onSwitchToDeveloperMode={() =>
+          handleChangeUiMode(
+            "developer",
+            "已切换到开发者模式，已恢复完整模型目录与原自定义配置",
+          )
+        }
         appName={modelModalApp ? APP_DISPLAY_NAMES[modelModalApp] : ""}
         appRunning={
           modelModalApp
