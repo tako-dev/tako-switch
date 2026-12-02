@@ -939,7 +939,7 @@ export function GeneralSettingsPanel({
                   { id: "simple", label: "简洁" },
                   { id: "developer", label: "开发者" },
                 ]}
-                value={dashboard?.state.uiMode ?? "developer"}
+                value={dashboard?.state.uiMode ?? "simple"}
                 onChange={(next) =>
                   void onSavePatch(
                     { uiMode: next, uiModeSelected: true },

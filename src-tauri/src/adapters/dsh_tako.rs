@@ -385,7 +385,7 @@ impl DesktopAppAdapter for DshTakoAdapter {
             launch_windows_dsh_tako(paths)
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        Err("当前操作系统不支持拉起 DSH Tako".to_string())
+        Err("当前操作系统不支持拉起 DeepSeek 客户端".to_string())
     }
 
     fn read_mode(&self, paths: &AppPaths) -> AppMode {
@@ -415,7 +415,7 @@ impl DesktopAppAdapter for DshTakoAdapter {
         match mode {
             AppMode::Tako => {
                 let api_key = read_main_api_key(paths).ok_or_else(|| {
-                    "请先在顶部登录 Tako 账号，再同步密钥至 DSH Tako".to_string()
+                    "请先在顶部登录 Tako 账号，再同步密钥至 DeepSeek 客户端".to_string()
                 })?;
                 backup_file_once(paths, "dsh-tako", "credentials.yaml", &cred_path)?;
                 let existing = fs::read_to_string(&cred_path).unwrap_or_default();
@@ -454,7 +454,7 @@ impl DesktopAppAdapter for DshTakoAdapter {
         if let Some(path) = install.install_path {
             notes.push(format!("应用路径: {path}"));
         } else {
-            notes.push("未检测到 DSH Tako 安装包，可点击「一键安装」下载并配置".to_string());
+            notes.push("未检测到 DeepSeek 客户端安装包，可点击「一键安装」下载并配置".to_string());
         }
 
         if cred_path.exists() {
@@ -487,13 +487,13 @@ impl DesktopAppAdapter for DshTakoAdapter {
         } else if self.read_mode(paths) == AppMode::Tako {
             issues.push("缺少 .credentials.yaml，重新切换「同步」可自动生成".to_string());
         } else {
-            notes.push("尚无本地凭据文件：切换「同步」或在 DSH Tako 内登录即可写入".to_string());
+            notes.push("尚无本地凭据文件：切换「同步」或在 DeepSeek 内登录即可写入".to_string());
         }
 
-        notes.push("DSH Tako 原生内置 Tako 模型目录与联网工具，无需占用本地网关端口".to_string());
+        notes.push("DeepSeek 客户端原生内置 Tako 模型目录与联网工具，无需占用本地网关端口".to_string());
         if crate::config::read_switch_state(paths).mcp.web_page {
             notes.push(
-                "网站上线 MCP (EdgeOne): DSH Tako 当前不读取外部 mcpServers JSON，已保持配置文件无改动"
+                "网站上线 MCP (EdgeOne): DeepSeek 客户端当前不读取外部 mcpServers JSON，已保持配置文件无改动"
                     .to_string(),
             );
         }
@@ -625,10 +625,10 @@ fn quit_windows_dsh_tako() -> Result<(), String> {
 #[cfg(target_os = "windows")]
 fn launch_windows_dsh_tako(paths: &AppPaths) -> Result<(), String> {
     let (_, exe_opt) = find_windows_dsh_tako_exe(paths);
-    let exe = exe_opt.ok_or_else(|| "未找到 DSH Tako.exe 安装路径".to_string())?;
+    let exe = exe_opt.ok_or_else(|| "未找到 DeepSeek（DSH Tako.exe）安装路径".to_string())?;
     std::process::Command::new(&exe)
         .spawn()
-        .map_err(|e| format!("启动 DSH Tako 失败: {e}"))?;
+        .map_err(|e| format!("启动 DeepSeek 失败: {e}"))?;
     Ok(())
 }
 

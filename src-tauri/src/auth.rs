@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 
 pub const TAKO_QUOTA_PER_USD: f64 = 500_000.0;
 pub const DESKTOP_OAUTH_CLIENT_ID: &str = "takoswitch";
@@ -532,6 +532,152 @@ pub fn build_oauth_authorize_url(
     )
 }
 
+const OAUTH_CALLBACK_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const OAUTH_CALLBACK_MAX_HEADER_BYTES: usize = 16 * 1024;
+
+async fn read_http_request_head(stream: &mut TcpStream) -> Option<String> {
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 1024];
+    let read_res = tokio::time::timeout(OAUTH_CALLBACK_HEADER_READ_TIMEOUT, async {
+        while buf.len() < OAUTH_CALLBACK_MAX_HEADER_BYTES {
+            match stream.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+        Some(())
+    })
+    .await;
+
+    if read_res.is_err() || buf.is_empty() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+async fn write_http_close_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: Option<&str>,
+    body: &str,
+) {
+    let resp = match content_type {
+        Some(ct) => format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+        None => format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    };
+    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = stream.flush().await;
+    let _ = stream.shutdown().await;
+    let mut drain = [0u8; 64];
+    let _ = tokio::time::timeout(Duration::from_millis(150), stream.read(&mut drain)).await;
+}
+
+async fn handle_oauth_callback_connection(
+    mut stream: TcpStream,
+    expected_state: &str,
+    tx: tokio::sync::mpsc::Sender<Result<String, String>>,
+) {
+    let Some(req) = read_http_request_head(&mut stream).await else {
+        return;
+    };
+    let first_line = req.lines().next().unwrap_or("");
+    let path_part = first_line.split_whitespace().nth(1).unwrap_or("");
+    if !path_part.starts_with("/tako/callback") {
+        write_http_close_response(&mut stream, "404 Not Found", None, "").await;
+        return;
+    }
+    let query = path_part.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let params = parse_query_params(query);
+    if params.get("state").map(String::as_str) != Some(expected_state) {
+        let html = "<!doctype html><html><head><meta charset='utf-8'><link rel='icon' href='data:,'><title>Tako Switch</title></head><body style='font-family:-apple-system,sans-serif;text-align:center;padding:48px'><h3>授权校验失败（state 不匹配）</h3><p>请回到 Tako Switch 重试。</p></body></html>";
+        write_http_close_response(
+            &mut stream,
+            "400 Bad Request",
+            Some("text/html; charset=utf-8"),
+            html,
+        )
+        .await;
+        let _ = tx
+            .send(Err("OAuth 回调 state 校验失败".to_string()))
+            .await;
+        return;
+    }
+    if let Some(err) = params.get("error") {
+        let html = "<!doctype html><html><head><meta charset='utf-8'><link rel='icon' href='data:,'><title>Tako Switch</title></head><body style='font-family:-apple-system,sans-serif;text-align:center;padding:48px'><h3>授权已取消或失败</h3><p>可以关闭此页面并回到 Tako Switch。</p></body></html>";
+        write_http_close_response(
+            &mut stream,
+            "400 Bad Request",
+            Some("text/html; charset=utf-8"),
+            html,
+        )
+        .await;
+        let _ = tx.send(Err(format!("浏览器授权返回错误: {err}"))).await;
+        return;
+    }
+    if let Some(code) = params.get("code").filter(|c| !c.trim().is_empty()) {
+        let html = "<!doctype html><html><head><meta charset='utf-8'><link rel='icon' href='data:,'><title>Tako 授权成功</title></head><body style='font-family:-apple-system,sans-serif;text-align:center;padding:48px'><h2>Tako 授权成功</h2><p>已同步设备凭据，可以关闭本窗口回到 Tako Switch。</p><script>window.close()</script></body></html>";
+        write_http_close_response(
+            &mut stream,
+            "200 OK",
+            Some("text/html; charset=utf-8"),
+            html,
+        )
+        .await;
+        let _ = tx.send(Ok(code.clone())).await;
+        return;
+    }
+    let html = "<!doctype html><html><head><meta charset='utf-8'><link rel='icon' href='data:,'><title>Tako Switch</title></head><body style='font-family:-apple-system,sans-serif;text-align:center;padding:48px'><h3>回调缺少授权码</h3><p>请回到 Tako Switch 重新发起登录。</p></body></html>";
+    write_http_close_response(
+        &mut stream,
+        "400 Bad Request",
+        Some("text/html; charset=utf-8"),
+        html,
+    )
+    .await;
+}
+
+async fn await_oauth_callback(
+    listener: TcpListener,
+    oauth_state: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<String, String>>(4);
+    let expected_state = oauth_state.to_string();
+    let accept_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let tx_conn = tx.clone();
+            let expected = expected_state.clone();
+            tokio::spawn(async move {
+                handle_oauth_callback_connection(stream, &expected, tx_conn).await;
+            });
+        }
+    });
+
+    let wait_res = tokio::time::timeout(timeout, rx.recv()).await;
+    accept_task.abort();
+
+    match wait_res {
+        Ok(Some(outcome)) => outcome,
+        Ok(None) => Err("本地 OAuth 回调监听意外中断，请重试".to_string()),
+        Err(_) => Err("等待浏览器授权超时（180s），请重试或改用手动粘贴 API Key".to_string()),
+    }
+}
+
 pub async fn start_oauth_login(paths: &AppPaths) -> Result<AccountStatus, String> {
     let state_cfg = read_switch_state(paths);
     let base_url = state_cfg.normalized_base_url();
@@ -560,58 +706,7 @@ pub async fn start_oauth_login(paths: &AppPaths) -> Result<AccountStatus, String
 
     open_external_url(&auth_url)?;
 
-    let code = tokio::time::timeout(Duration::from_secs(180), async {
-        loop {
-            let (mut stream, _) = listener
-                .accept()
-                .await
-                .map_err(|e| format!("接收回调失败: {e}"))?;
-            let mut buf = vec![0u8; 4096];
-            let n = stream.read(&mut buf).await.unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let first_line = req.lines().next().unwrap_or("");
-            let path_part = first_line.split_whitespace().nth(1).unwrap_or("");
-            if !path_part.starts_with("/tako/callback") {
-                let _ = stream
-                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
-                    .await;
-                continue;
-            }
-            let query = path_part.split_once('?').map(|(_, q)| q).unwrap_or("");
-            let params = parse_query_params(query);
-            if params.get("state").map(String::as_str) != Some(oauth_state.as_str()) {
-                let html = "<html><body><h3>授权校验失败（state 不匹配）</h3><p>请回到 Tako Switch 重试。</p></body></html>";
-                let resp = format!(
-                    "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
-                    html.len()
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-                return Err("OAuth 回调 state 校验失败".to_string());
-            }
-            if let Some(err) = params.get("error") {
-                let html = "<html><body><h3>授权已取消或失败</h3><p>可以关闭此页面并回到 Tako Switch。</p></body></html>";
-                let resp = format!(
-                    "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
-                    html.len()
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-                return Err(format!("浏览器授权返回错误: {err}"));
-            }
-            if let Some(code) = params.get("code").filter(|c| !c.trim().is_empty()) {
-                let html = "<html><body style='font-family:-apple-system,sans-serif;text-align:center;padding:48px'><h2>Tako 授权成功</h2><p>已同步设备凭据，可以关闭本窗口回到 Tako Switch。</p><script>window.close()</script></body></html>";
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
-                    html.len()
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-                let _ = stream.flush().await;
-                let _ = stream.shutdown().await;
-                return Ok(code.clone());
-            }
-        }
-    })
-    .await
-    .map_err(|_| "等待浏览器授权超时（180s），请重试或改用手动粘贴 API Key".to_string())??;
+    let code = await_oauth_callback(listener, &oauth_state, Duration::from_secs(180)).await?;
 
     exchange_desktop_token(paths, &base_url, &code, &code_verifier, &redirect_uri).await?;
     Ok(fetch_account_status(paths).await)
@@ -1471,5 +1566,45 @@ mod tests {
         assert_eq!(list_saved_key_summaries(&paths).len(), 1);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn oauth_callback_handles_idle_preconnect_favicon_and_split_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let callback_task = tokio::spawn(async move {
+            await_oauth_callback(listener, "state_xyz", Duration::from_secs(5)).await
+        });
+
+        // 1. Open an idle speculative preconnect socket (like Chrome/Edge) that sends nothing
+        let _idle_preconnect = TcpStream::connect(addr).await.unwrap();
+
+        // 2. Send a /favicon.ico request -> should receive 404 without interrupting wait
+        let mut fav = TcpStream::connect(addr).await.unwrap();
+        fav.write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut fav_resp = String::new();
+        fav.read_to_string(&mut fav_resp).await.unwrap();
+        assert!(fav_resp.starts_with("HTTP/1.1 404 Not Found"));
+
+        // 3. Send real callback split across multiple TCP writes -> must return 200 OK cleanly
+        let mut cb = TcpStream::connect(addr).await.unwrap();
+        cb.write_all(b"GET /tako/callback?code=code_987&state=state_xyz HTTP/1.1\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        cb.write_all(b"Host: 127.0.0.1\r\nUser-Agent: TestBrowser\r\n\r\n")
+            .await
+            .unwrap();
+        let mut cb_resp = String::new();
+        cb.read_to_string(&mut cb_resp).await.unwrap();
+        assert!(cb_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(cb_resp.contains("Tako 授权成功"));
+        assert!(cb_resp.contains("Connection: close"));
+
+        let code = callback_task.await.unwrap().unwrap();
+        assert_eq!(code, "code_987");
     }
 }

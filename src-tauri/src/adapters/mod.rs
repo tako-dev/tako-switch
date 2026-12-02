@@ -72,7 +72,7 @@ impl AppId {
 
     pub fn display_name(&self) -> &'static str {
         match self {
-            AppId::DshTako => "DSH Tako",
+            AppId::DshTako => "DeepSeek",
             AppId::Codex => "Codex Desktop",
             AppId::Claude => "Claude Desktop",
             AppId::Antigravity => "Google Antigravity",

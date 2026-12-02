@@ -4142,14 +4142,27 @@ pub fn load_workbuddy_model_catalog(
     if selected.is_empty() {
         return None;
     }
-    // Order recommended models first when using Recommended mode so default model is deterministic.
-    if filter.mode == ModelFilterMode::Recommended {
-        let rec = ClientModelFilter::recommended_ids_for(AppId::WorkBuddy);
-        selected.sort_by_key(|item| {
-            rec.iter()
-                .position(|r| r.eq_ignore_ascii_case(&item.id))
-                .unwrap_or(usize::MAX)
-        });
+    // Order recommended/custom models deterministically so WorkBuddy's default selected model
+    // always matches the curated order (e.g. `gemini-4-neon` first in Simple Mode).
+    match filter.mode {
+        ModelFilterMode::Recommended => {
+            let rec = ClientModelFilter::recommended_ids_for(AppId::WorkBuddy);
+            selected.sort_by_key(|item| {
+                rec.iter()
+                    .position(|r| r.eq_ignore_ascii_case(&item.id))
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        ModelFilterMode::Custom if !filter.enabled_ids.is_empty() => {
+            selected.sort_by_key(|item| {
+                filter
+                    .enabled_ids
+                    .iter()
+                    .position(|r| r.eq_ignore_ascii_case(&item.id))
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        _ => {}
     }
     Some(selected)
 }
@@ -8323,7 +8336,7 @@ mod tests {
         assert!(ids.contains(&"claude-haiku-4-5"));
         assert!(!ids.contains(&"gemini-3.1-flash-image"));
         assert!(!ids.contains(&"text-embedding-3-large"));
-        assert_eq!(resp.visible_count, 3);
+        assert_eq!(resp.visible_count, 4);
 
         let by_id = |target: &str| {
             resp.models

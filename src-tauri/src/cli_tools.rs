@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use toml_edit::{DocumentMut, Item, Table};
 
-const DEFAULT_CLAUDE_CLI_MODEL: &str = "claude-sonnet-5-5";
+const DEFAULT_CLAUDE_CLI_MODEL: &str = "claude-opus-5-5";
 const DEFAULT_CODEX_CLI_MODEL: &str = "gpt-6.2-sol";
 const DEFAULT_AGY_CLI_MODEL: &str = "gemini-4-neon";
 const DEFAULT_TRAEX_MODEL: &str = "gemini-4-neon";

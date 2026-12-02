@@ -12,11 +12,11 @@
   "updatedAt": "2026-12-02T06:42:12Z",
   "apps": {
     "dsh-tako": {
-      "displayName": "DSH Tako",
+      "displayName": "DeepSeek",
       "version": "0.1.59",
       "status": "approved",
       "approvedAt": "2026-11-25T03:14:43Z",
-      "changelogSummary": "DSH Tako 原生桌面端当前稳定版本。",
+      "changelogSummary": "DeepSeek（原 DSH Tako）原生桌面端当前稳定版本。",
       "gates": {
         "localization": "pass",
         "injection": "pass",
@@ -44,7 +44,7 @@
           ]
         }
       },
-      "releaseNotes": "DSH Tako 0.1.59 稳定版本，支持与 Tako Switch 一键同步账号凭据。",
+      "releaseNotes": "DeepSeek（原 DSH Tako）0.1.59 稳定版本，支持与 Tako Switch 一键同步账号凭据。",
       "highlights": [
         "原生集成 Tako 账号与多模型对话工作台",
         "国内镜像直连下载，安装后自动同步当前 Key"

@@ -105,7 +105,7 @@ fn ui_patch_app_label(app_id: AppId) -> &'static str {
         AppId::Claude => "Claude Desktop",
         AppId::Codex => "Codex",
         AppId::Antigravity => "Antigravity",
-        AppId::DshTako => "DSH Tako",
+        AppId::DshTako => "DeepSeek",
         AppId::WorkBuddy => "WorkBuddy",
     }
 }

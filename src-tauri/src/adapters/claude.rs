@@ -300,6 +300,7 @@ impl ClaudeAdapter {
     fn sync_claude_code_model_settings(paths: &AppPaths, enable: bool) -> Result<(), String> {
         const CLAUDE_MODEL_SETTINGS_KEY_CAP: usize = 60;
         const TAKO_WIRE_PREFIX: &str = "claude-tako-";
+        const DEFAULT_CLAUDE_TAKO_MODEL: &str = "claude-opus-5-5";
 
         let path = Self::claude_code_settings_path(paths);
         if !enable && !path.exists() {
@@ -309,6 +310,19 @@ impl ClaudeAdapter {
         let mut root = read_json_object_or_empty(&path)?;
 
         if enable {
+            // Default Claude Code / Desktop Code sessions to Opus 5.5 when user has not pinned a model.
+            let has_explicit_model = root
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if !has_explicit_model {
+                root.insert(
+                    "model".to_string(),
+                    Value::String(DEFAULT_CLAUDE_TAKO_MODEL.to_string()),
+                );
+            }
+
             let state = read_switch_state(paths);
             let claude_filter = state.effective_model_filter_for(AppId::Claude);
             let windows = crate::agy_proxy::load_claude_model_context_windows(
@@ -364,10 +378,21 @@ impl ClaudeAdapter {
                 }
             }
         } else {
-            let backup_had_model_settings = read_backup(paths, "claude", "claude_code_settings.json")
+            let backup_obj = read_backup(paths, "claude", "claude_code_settings.json")
                 .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                .and_then(|v| v.as_object().cloned())
+                .and_then(|v| v.as_object().cloned());
+            let backup_had_model_settings = backup_obj
+                .as_ref()
                 .is_some_and(|o| o.contains_key("modelSettings"));
+            let backup_had_model = backup_obj
+                .as_ref()
+                .is_some_and(|o| o.contains_key("model"));
+
+            if !backup_had_model
+                && root.get("model").and_then(Value::as_str) == Some(DEFAULT_CLAUDE_TAKO_MODEL)
+            {
+                root.remove("model");
+            }
 
             if let Some(ms_obj) = root.get_mut("modelSettings").and_then(Value::as_object_mut) {
                 let tako_keys: Vec<String> = ms_obj
@@ -1984,5 +2009,25 @@ mod tests {
             Some("xhigh")
         );
         assert!(!ms_off.contains_key(&grok_wire));
+    }
+
+    #[test]
+    fn claude_tako_defaults_model_to_opus_when_absent_and_cleans_up_on_official() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_claude_default_opus"), Some("1"), Some("oauth")).unwrap();
+        let adapter = ClaudeAdapter;
+
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        let cc_settings = ClaudeAdapter::claude_code_settings_path(&paths);
+        let cc_tako = read_json_object_or_empty(&cc_settings).unwrap();
+        assert_eq!(
+            cc_tako.get("model").and_then(Value::as_str),
+            Some("claude-opus-5-5")
+        );
+
+        adapter.apply_mode(&paths, AppMode::Official).unwrap();
+        let cc_off = read_json_object_or_empty(&cc_settings).unwrap();
+        assert!(cc_off.get("model").is_none());
     }
 }

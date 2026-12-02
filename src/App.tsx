@@ -218,7 +218,7 @@ function browserPreviewDashboard(): DashboardPayload {
       app("codex", "Codex", "fusion"),
       app("antigravity", "Antigravity", "tako"),
       app("workbuddy", "WorkBuddy", "official"),
-      app("dsh-tako", "DSH Tako", "tako"),
+      app("dsh-tako", "DeepSeek", "tako"),
     ],
     cachedManifest: null,
     localGatewayHealthy: true,
@@ -2021,7 +2021,7 @@ export default function App() {
     [navigate],
   );
 
-  const uiMode: UiMode = dashboard?.state.uiMode ?? "developer";
+  const uiMode: UiMode = dashboard?.state.uiMode ?? "simple";
 
   const handleChangeUiMode = useCallback(
     (nextMode: UiMode, note?: string) => {
