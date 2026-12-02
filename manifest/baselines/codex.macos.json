@@ -1,11 +1,11 @@
 {
   "appId": "codex",
-  "capturedAt": "2026-11-25T12:58:08Z",
+  "capturedAt": "2026-12-02T04:56:41Z",
   "profile": {
     "bundleName": "ChatGPT.app",
     "bundleId": "com.openai.codex",
-    "shortVersion": "26.1117.41037",
-    "bundleVersion": "29803",
+    "shortVersion": "26.1123.91003",
+    "bundleVersion": "32706",
     "minSystemVersion": "13.0",
     "urlSchemes": [
       "codex",
@@ -30,12 +30,13 @@
     "helpers": [],
     "loginItems": [],
     "electronAsarIntegrityKeys": [
-      "Resources/app.asar"
+      "Resources/app.asar",
+      "Resources/webview.asar"
     ]
   },
   "extraAudit": {
-    "owlAppIni": "[Owl]\nUserDataDirectoryName=Codex\nAppVersion=26.1117.41037",
-    "codexCliVersion": "0.171.0-alpha.13",
+    "owlAppIni": "[Owl]\nUserDataDirectoryName=Codex\nAppVersion=26.1123.91003",
+    "codexCliVersion": "0.173.0-alpha.4.1",
     "masqueProxyOrigins": "https://codex-portals.api.openai.com"
   }
 }
