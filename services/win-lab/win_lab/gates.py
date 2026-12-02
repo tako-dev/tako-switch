@@ -10,6 +10,7 @@ mutating host user configs:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import importlib.util
@@ -20,6 +21,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import tempfile
@@ -620,6 +622,58 @@ def _recursive_7z_extract(seven_z: str, root_dir: Path, log: Callable[[str], Non
             return
 
 
+
+def _win_long_path(p: str) -> str:
+    if platform.system().lower() != "windows":
+        return p
+    abs_p = os.path.abspath(p)
+    if abs_p.startswith("\\\\?\\"):
+        return abs_p
+    if abs_p.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + abs_p[2:]
+    return "\\\\?\\" + abs_p
+
+
+def _rmtree_longpath(path: Path) -> None:
+    if not path.exists():
+        return
+    is_win = platform.system().lower() == "windows"
+    target = _win_long_path(str(path)) if is_win else str(path)
+
+    def _on_err(func: Any, fpath: str, _exc: Any) -> None:
+        lp = _win_long_path(fpath) if is_win else fpath
+        try:
+            os.chmod(lp, stat.S_IWRITE | 0o700 if is_win else 0o700)
+            func(lp)
+        except Exception:
+            pass
+
+    for _ in range(3):
+        try:
+            shutil.rmtree(target, onerror=_on_err)
+            if not os.path.exists(target):
+                return
+        except Exception:
+            pass
+        if is_win and os.path.exists(target):
+            try:
+                subprocess.run(["cmd", "/c", "rd", "/s", "/q", target], capture_output=True, timeout=60)
+                if not os.path.exists(target):
+                    return
+            except Exception:
+                pass
+        time.sleep(0.25)
+
+
+@contextmanager
+def _longpath_tempdir(prefix: str, dir: str):
+    td = tempfile.mkdtemp(prefix=prefix, dir=dir)
+    try:
+        yield td
+    finally:
+        _rmtree_longpath(Path(td))
+
+
 def _silent_sandbox_install(
     installer_path: Path,
     sandbox_dir: Path,
@@ -723,7 +777,7 @@ def _extract_windows_installer_sandbox(
         except Exception as exc:
             if log:
                 log(f"[unpack] bsdtar extraction failed: {exc}")
-        shutil.rmtree(tar_dir, ignore_errors=True)
+        _rmtree_longpath(tar_dir)
 
     # Try 7z if installed (handles Inno Setup + NSIS shells; electron-builder NSIS nests app-64.7z!)
     seven_z = shutil.which("7z") or shutil.which("7za") or shutil.which("7zz") or (
@@ -776,7 +830,7 @@ def _extract_windows_installer_sandbox(
                 log(f"[unpack] {method} exited {rc} but sandbox is empty")
             for child in list(sandbox_dir.iterdir()):
                 if child.is_dir():
-                    shutil.rmtree(child, ignore_errors=True)
+                    _rmtree_longpath(child)
                 else:
                     child.unlink(missing_ok=True)
 
@@ -1013,7 +1067,7 @@ def verify_windows_artifact(
         "appxApplications": [],
     }
 
-    with tempfile.TemporaryDirectory(prefix=f"win-gate-{app_id}-", dir=str(cfg.work_dir)) as td:
+    with _longpath_tempdir(prefix=f"wg-{app_id[:8]}-", dir=str(cfg.work_dir)) as td:
         tmp_root = Path(td)
         unpack_dir, unpack_method = _extract_windows_installer_sandbox(app_id, artifact_path, tmp_root, log=log)
         profile["unpackMethod"] = unpack_method

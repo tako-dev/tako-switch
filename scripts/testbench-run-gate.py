@@ -395,7 +395,7 @@ def main(argv: list[str] | None = None) -> int:
 
     lab_work = os.environ.get("LAB_WORK")
     if lab_work:
-        data_dir = Path(lab_work).resolve() / "tako-gate-data"
+        data_dir = Path(lab_work).resolve() / "g"
         cleanup_tmp = None
     else:
         tmp_dir = tempfile.mkdtemp(prefix="tb-tako-gate-")
