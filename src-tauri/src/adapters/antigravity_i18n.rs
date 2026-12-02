@@ -25,7 +25,7 @@ pub const PATCH_MARKER_FILE: &str = "__tako_i18n_patch.json";
 pub const PATCH_GUARD_COMMENT: &str = "/* __TAKO_AGY_ZH_PATCH_V1__ */";
 /// Bump this only when Antigravity's patch engine / injected script logic changes
 /// independently of `antigravity_zh_dict.json` (dictionary edits auto-bump via content hash).
-pub const ANTIGRAVITY_UI_PATCH_ENGINE_REV: u32 = 1;
+pub const ANTIGRAVITY_UI_PATCH_ENGINE_REV: u32 = 2;
 pub const ANTIGRAVITY_ZH_DICT_JSON: &str = include_str!("antigravity_zh_dict.json");
 const ASAR_INTEGRITY_BLOCK_SIZE: usize = 4 * 1024 * 1024;
 
@@ -974,7 +974,7 @@ fn build_preload_iife_with_dict(dict_json: &str) -> String {
       'script, style, code, pre, kbd, samp, svg, math, noscript, [data-monaco-editor], .monaco-editor, .xterm, [data-no-i18n]';
     var CHAT_BODY_SELECTOR =
       '.markdown-body, .prose, [data-message-role], [data-testid*="message-content"], [data-testid*="markdown"], .message-content, .chat-markdown';
-    var ATTRS = ["placeholder", "title", "aria-label"];
+    var ATTRS = ["placeholder", "data-placeholder", "title", "aria-label"];
     var MAX_RAW_LEN = 560;
     var MAX_TRIMMED_LEN = 520;
     // Ultra-short single words that frequently collide with split React text nodes
@@ -1287,6 +1287,98 @@ fn build_preload_iife_with_dict(dict_json: &str) -> String {
       [/^Send\s+all\s+\((\d+)\)$/i, function (m) {
         return "全部发送（" + m[1] + "）";
       }],
+      // Tool group summaries (Explored ..., ran command(s), edited ...) & step action titles
+      [/^(Explored(?:\s+(?:files?|artifacts?))?)(?:,\s*(ran\s+commands?))?(?:,\s*(edited\s+(?:files?|artifacts?)))?$/i, function (m) {
+        var parts = [];
+        var p1 = m[1].toLowerCase();
+        if (p1 === "explored") parts.push("已探索");
+        else if (p1.indexOf("artifact") >= 0) parts.push("已探索产物");
+        else parts.push("已探索文件");
+        if (m[2]) parts.push("运行了命令");
+        if (m[3]) parts.push(m[3].toLowerCase().indexOf("artifact") >= 0 ? "编辑了产物" : "编辑了文件");
+        return parts.join("，");
+      }],
+      [/^(Ran\s+commands?)(?:,\s*(edited\s+(?:files?|artifacts?)))$/i, function (m) {
+        return "已运行命令，" + (m[2].toLowerCase().indexOf("artifact") >= 0 ? "编辑了产物" : "编辑了文件");
+      }],
+      [/^Ran\s+(?:run\s+command|command|commands)$/i, function () { return "已运行命令"; }],
+      [/^Running\s+(?:run\s+command|command|commands)$/i, function () { return "正在运行命令"; }],
+      [/^Ran\s+([^\n]{1,64})$/, function (m) {
+        var body = m[1].trim();
+        if (!body || looksLikeCodeOrPath(body)) return null;
+        return "已运行 " + translateShortNoun(body);
+      }],
+      [/^Running\s+([^\n]{1,64})$/, function (m) {
+        var body = m[1].trim();
+        if (!body || looksLikeCodeOrPath(body)) return null;
+        return "正在运行 " + translateShortNoun(body);
+      }],
+      [/^Reading\s+([^\n]{1,80})$/, function (m) { return "正在读取 " + m[1].trim(); }],
+      [/^Editing\s+([^\n]{1,80})$/, function (m) { return "正在编辑 " + m[1].trim(); }],
+      [/^Listing\s+([^\n]{1,80})$/, function (m) { return "正在列出 " + m[1].trim(); }],
+      [/^Searching\s+([^\n]{1,80})$/, function (m) { return "正在搜索 " + m[1].trim(); }],
+
+      // Permission prompts & approval scopes
+      [/^Allow\s+([^\n]{1,100})\?$/i, function (m) {
+        var raw = m[1].trim();
+        if (!raw || looksLikeCodeOrPath(raw)) return null;
+        var tr = translateShortNoun(raw);
+        return hasCjk(tr) ? "允许" + tr + "吗？" : "允许 " + tr + " 吗？";
+      }],
+      [/^Yes,\s*allow\s+downloads\s+from\s+([^\n]{1,80})\s+for\s+this\s+run$/i, function (m) {
+        return "允许本次运行从 " + m[1].trim() + " 下载";
+      }],
+      [/^Yes,\s*allow\s+downloads\s+from\s+([^\n]{1,80})\s+in\s+this\s+conversation$/i, function (m) {
+        return "允许在当前对话中从 " + m[1].trim() + " 下载";
+      }],
+      [/^Yes,\s*always\s+allow\s+downloads\s+from\s+([^\n]{1,80})$/i, function (m) {
+        return "始终允许从 " + m[1].trim() + " 下载";
+      }],
+      [/^Yes,\s*allow\s+([^\n]{1,80})\s+in\s+this\s+conversation$/i, function (m) {
+        return "允许在当前对话中访问 " + m[1].trim();
+      }],
+      [/^Yes,\s*always\s+allow\s+([^\n]{1,80})$/i, function (m) {
+        return "始终允许访问 " + m[1].trim();
+      }],
+      [/^Yes,\s*save\s+rule\s+for\s+'([^'\n]{1,80})'\s+in\s+this\s+conversation$/i, function (m) {
+        return "允许，并在当前对话中保存“" + m[1] + "”的规则";
+      }],
+      [/^Yes,\s*save\s+rule\s+for\s+'([^'\n]{1,80})'\s+globally$/i, function (m) {
+        return "允许，并全局保存“" + m[1] + "”的规则";
+      }],
+      [/^Yes,\s*and\s+always\s+allow\s+'([^'\n]{1,80})'\s+in\s+this\s+conversation$/i, function (m) {
+        return "允许，并在当前对话中始终放行“" + m[1] + "”";
+      }],
+      [/^Yes,\s*and\s+always\s+allow\s+'([^'\n]{1,80})'$/i, function (m) {
+        return "允许，并始终放行“" + m[1] + "”";
+      }],
+      [/^Conflicts\s+with\s+your\s+configured\s+Ask\s+permission:\s*([^\n]{1,100})$/i, function (m) {
+        return "与已配置的询问权限冲突：" + m[1].trim();
+      }],
+      [/^Requires\s+manual\s+confirmation:\s*([^\n]{1,100})$/i, function (m) {
+        return "需要手动确认：" + m[1].trim();
+      }],
+      [/^Requesting\s+permission\s+to\s+([^\n]{1,100})$/i, function (m) {
+        return "正在请求权限：" + m[1].trim();
+      }],
+
+      // Shortcut tooltips & plan summary
+      [/^(Submit|Continue|Skip|Next|Previous|Cancel|Confirm|Approve)\s*\(([^)\n]{1,24})\)$/, function (m) {
+        var map = { Submit: "提交", Continue: "继续", Skip: "跳过", Next: "下一步", Previous: "上一步", Cancel: "取消", Confirm: "确认", Approve: "允许" };
+        return (map[m[1]] || m[1]) + " (" + m[2] + ")";
+      }],
+      [/^Skip\s*\(([^)\n]{1,20})\),\s*Skip\s+All\s*\(([^)\n]{1,20})\)$/i, function (m) {
+        return "跳过 (" + m[1] + ")，全部跳过 (" + m[2] + ")";
+      }],
+      [/^Cancel\s+Questionnaire\s+and\s+Stop\s+the\s+Agent\s*\(([^)\n]{1,24})\)$/i, function (m) {
+        return "取消问卷并停止智能体 (" + m[1] + ")";
+      }],
+      [/^(\d+)\/(\d+)\s+steps(?:,\s*(\d+)\s+failed)?(?:,\s*(\d+)\s+skipped)?$/i, function (m) {
+        var out = m[1] + "/" + m[2] + " 步";
+        if (m[3]) out += "，" + m[3] + " 步失败";
+        if (m[4]) out += "，" + m[4] + " 步已跳过";
+        return out;
+      }],
       [/^Show\s+(\d+)\s+More$/i, function (m) {
         return "展开另外 " + m[1] + " 项";
       }]
@@ -1554,7 +1646,12 @@ fn build_preload_iife_with_dict(dict_json: &str) -> String {
               if (
                 n.getAttribute("contenteditable") === "true" ||
                 n.getAttribute("contenteditable") === "" ||
-                n.getAttribute("role") === "textbox" ||
+                n.getAttribute("role") === "textbox"
+              ) {
+                translateElementAttrs(n);
+                return NodeFilter.FILTER_REJECT;
+              }
+              if (
                 n.hasAttribute("data-monaco-editor") ||
                 n.hasAttribute("data-no-i18n") ||
                 (n.classList &&

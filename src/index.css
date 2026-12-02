@@ -1049,6 +1049,34 @@ pre,
   }
 }
 
+.tako-simple-split-t {
+  box-shadow: inset 0 1px 0 0 var(--simple-hairline);
+}
+
+.tako-simple-grid-tr {
+  box-shadow: inset 0 1px 0 0 var(--simple-hairline);
+}
+
+.tako-simple-grid-bl {
+  box-shadow: inset 0 1px 0 0 var(--simple-hairline);
+}
+
+.tako-simple-grid-br {
+  box-shadow: inset 0 1px 0 0 var(--simple-hairline);
+}
+
+@media (min-width: 580px) {
+  .tako-simple-grid-tr {
+    box-shadow: inset 1px 0 0 0 var(--simple-hairline);
+  }
+
+  .tako-simple-grid-br {
+    box-shadow:
+      inset 1px 0 0 0 var(--simple-hairline),
+      inset 0 1px 0 0 var(--simple-hairline);
+  }
+}
+
 .tako-simple-cap-tile {
   background-color: var(--simple-cap-tile);
   box-shadow: var(--simple-cap-tile-shadow);

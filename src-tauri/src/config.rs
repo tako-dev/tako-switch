@@ -57,6 +57,9 @@ pub const DEFAULT_ANTIGRAVITY_RECOMMENDED_MODELS: &[&str] = &[
     "gemini-3.1-flash-image",
 ];
 pub const DEFAULT_WORKBUDDY_RECOMMENDED_MODELS: &[&str] = &[
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+    "gemini-4-carbon",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
     "gpt-6.2-sol",
@@ -67,32 +70,40 @@ pub const DEFAULT_WORKBUDDY_RECOMMENDED_MODELS: &[&str] = &[
 
 /// Curated Simple Mode default models per desktop client:
 /// - Antigravity: Gemini 4 series (Neon / Hydrogen / Carbon) + Claude 5.5 duo + image
-/// - Claude Desktop: Claude flagship/workhorse/light tiers
-/// - Codex: GPT flagship models (research-focused)
-/// - WorkBuddy: Balanced flagship roster across Gemini 4 + Claude 5.5 + GPT 6.2
+/// - Claude Desktop: Claude flagship/workhorse/light tiers (Opus 5.5 default)
+/// - Codex: GPT-6.2 flagship default + broader GPT-6 / GPT-5.6 lineup
+/// - WorkBuddy: Balanced flagship roster led by Gemini 4 Neon (default) + Claude 5.5 + GPT 6.2
 pub const SIMPLE_MODE_ANTIGRAVITY_MODELS: &[&str] = &[
     "gemini-4-neon",
     "gemini-4-hydrogen",
     "gemini-4-carbon",
-    "claude-sonnet-5-5",
     "claude-opus-5-5",
+    "claude-sonnet-5-5",
     "gemini-3.1-flash-image",
 ];
 pub const SIMPLE_MODE_CLAUDE_MODELS: &[&str] = &[
-    "claude-sonnet-5-5",
     "claude-opus-5-5",
+    "claude-sonnet-5-5",
     "claude-fable-5-2",
 ];
 pub const SIMPLE_MODE_CODEX_MODELS: &[&str] = &[
     "gpt-6.2-sol",
     "gpt-6.2-astra",
+    "gpt-6.1-sol",
+    "gpt-6.1-terra",
+    "gpt-6-sol",
+    "gpt-6-astra",
+    "gpt-6-luna",
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+    "gpt-5.6-luna",
 ];
 pub const SIMPLE_MODE_WORKBUDDY_MODELS: &[&str] = &[
     "gemini-4-neon",
     "gemini-4-hydrogen",
     "gemini-4-carbon",
-    "claude-sonnet-5-5",
     "claude-opus-5-5",
+    "claude-sonnet-5-5",
     "gpt-6.2-sol",
     "gpt-6.2-astra",
 ];
@@ -598,12 +609,12 @@ impl ClaudeWorkspaceMode {
     }
 }
 
-/// Workbench presentation mode (`simple` = 6:2:1 model-first quick launch, `developer` = full workbench).
+/// Workbench presentation mode (`simple` = 2x2 client quick launch, `developer` = full workbench).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum UiMode {
-    Simple,
     #[default]
+    Simple,
     Developer,
 }
 
@@ -879,8 +890,8 @@ impl SwitchState {
             desktop_app_order: Vec::new(),
             ide_plugin_order: Vec::new(),
             selected_ide_editor: None,
-            ui_mode: UiMode::Developer,
-            ui_mode_selected: false,
+            ui_mode: UiMode::Simple,
+            ui_mode_selected: true,
             preferred_terminal: None,
             cli_work_dir: None,
             cli_tool_prefs: BTreeMap::new(),
@@ -1681,6 +1692,13 @@ pub fn read_switch_state(paths: &AppPaths) -> SwitchState {
     if state.mcp.consult_model.trim().is_empty() {
         state.mcp.consult_model = default.mcp.consult_model;
     }
+    // Migrate legacy installs that never explicitly picked a mode (v2.4.0/v2.4.1 default
+    // was Developer with ui_mode_selected=false) into Simple Mode without showing an onboarding modal.
+    // Users who explicitly selected Developer (ui_mode_selected=true) keep Developer untouched.
+    if !state.ui_mode_selected {
+        state.ui_mode = UiMode::Simple;
+        state.ui_mode_selected = true;
+    }
     state.mcp.normalize();
     state.normalize_hidden_apps();
     state.normalize_layout_preferences();
@@ -2217,15 +2235,15 @@ mod tests {
         assert!(state.desktop_app_order.is_empty());
         assert!(state.ide_plugin_order.is_empty());
         assert_eq!(state.selected_ide_editor, None);
-        assert_eq!(state.ui_mode, UiMode::Developer);
-        assert!(!state.ui_mode_selected);
+        assert_eq!(state.ui_mode, UiMode::Simple);
+        assert!(state.ui_mode_selected);
 
         state.home_entry_view = HomeEntryView::Cli;
         state.home_entry_order = vec![HomeEntryGroup::Ide, HomeEntryGroup::Ide];
         state.desktop_app_order = vec![AppId::Antigravity, AppId::Codex, AppId::Codex];
         state.ide_plugin_order = vec![IdePluginId::Antigravity, IdePluginId::ClaudeCode];
         state.selected_ide_editor = Some(IdeEditorId::TraeCn);
-        state.ui_mode = UiMode::Simple;
+        state.ui_mode = UiMode::Developer;
         state.ui_mode_selected = true;
         save_switch_state(&paths, &state).unwrap();
 
@@ -2258,8 +2276,38 @@ mod tests {
             ]
         );
         assert_eq!(reloaded.selected_ide_editor, Some(IdeEditorId::TraeCn));
-        assert_eq!(reloaded.ui_mode, UiMode::Simple);
+        assert_eq!(reloaded.ui_mode, UiMode::Developer);
         assert!(reloaded.ui_mode_selected);
+    }
+
+    #[test]
+    fn legacy_unselected_developer_mode_migrates_to_simple_while_explicit_developer_is_preserved() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+
+        // Legacy v2.4.1 state where user never explicitly picked a mode -> migrates to Simple
+        let mut legacy = SwitchState::default_for(&paths);
+        legacy.base_url = "https://custom.tako.example".to_string();
+        legacy.ui_mode = UiMode::Developer;
+        legacy.ui_mode_selected = false;
+        save_switch_state(&paths, &legacy).unwrap();
+
+        let migrated = read_switch_state(&paths);
+        assert_eq!(migrated.base_url, "https://custom.tako.example");
+        assert_eq!(migrated.ui_mode, UiMode::Simple);
+        assert!(migrated.ui_mode_selected);
+
+        // User who explicitly picked Developer -> preserved
+        let mut explicit_dev = SwitchState::default_for(&paths);
+        explicit_dev.base_url = "https://custom.tako.example".to_string();
+        explicit_dev.ui_mode = UiMode::Developer;
+        explicit_dev.ui_mode_selected = true;
+        save_switch_state(&paths, &explicit_dev).unwrap();
+
+        let preserved = read_switch_state(&paths);
+        assert_eq!(preserved.base_url, "https://custom.tako.example");
+        assert_eq!(preserved.ui_mode, UiMode::Developer);
+        assert!(preserved.ui_mode_selected);
     }
 
     #[test]
@@ -2290,12 +2338,22 @@ mod tests {
         assert!(!DEFAULT_ANTIGRAVITY_RECOMMENDED_MODELS.contains(&"gemini-3.8-flash"));
 
         let claude_simple = state.effective_model_filter_for(AppId::Claude);
-        assert!(claude_simple.enabled_ids.iter().all(|id| id.starts_with("claude-")));
+        assert_eq!(
+            claude_simple.enabled_ids,
+            vec![
+                "claude-opus-5-5".to_string(),
+                "claude-sonnet-5-5".to_string(),
+                "claude-fable-5-2".to_string(),
+            ]
+        );
 
         let codex_simple = state.effective_model_filter_for(AppId::Codex);
+        assert_eq!(codex_simple.enabled_ids.first().map(String::as_str), Some("gpt-6.2-sol"));
+        assert!(codex_simple.enabled_ids.len() >= 6);
         assert!(codex_simple.enabled_ids.iter().all(|id| id.starts_with("gpt-")));
 
         let wb_simple = state.effective_model_filter_for(AppId::WorkBuddy);
+        assert_eq!(wb_simple.enabled_ids.first().map(String::as_str), Some("gemini-4-neon"));
         assert!(wb_simple.enabled_ids.iter().any(|id| id.starts_with("gemini-4-")));
         assert!(!wb_simple.enabled_ids.iter().any(|id| id == "gemini-3.8-flash"));
         assert!(wb_simple.enabled_ids.iter().any(|id| id.starts_with("claude-")));

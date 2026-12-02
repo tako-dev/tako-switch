@@ -111,7 +111,7 @@ export const APP_DISPLAY_NAMES: Record<AppId, string> = {
   codex: "Codex",
   antigravity: "Antigravity",
   workbuddy: "WorkBuddy",
-  "dsh-tako": "DSH Tako",
+  "dsh-tako": "DeepSeek",
 };
 
 export const APP_FULL_NAMES: Record<AppId, string> = {
@@ -119,7 +119,7 @@ export const APP_FULL_NAMES: Record<AppId, string> = {
   codex: "Codex Desktop",
   antigravity: "Google Antigravity",
   workbuddy: "WorkBuddy",
-  "dsh-tako": "DSH Tako",
+  "dsh-tako": "DeepSeek",
 };
 
 export const APP_SUBTITLES: Record<AppId, string> = {
@@ -127,7 +127,7 @@ export const APP_SUBTITLES: Record<AppId, string> = {
   codex: "模型目录与使用方式，仅影响 Codex。官方登录由融合模式保留。",
   antigravity: "32 个自定义模型槽位、专用 Key 与界面简体中文，仅影响 Antigravity。",
   workbuddy: "国内 COS 源一键安装、Tako 自定义模型网关与 MCP 注入，仅影响 WorkBuddy。",
-  "dsh-tako": "密钥同步与独立登录，仅影响 DSH Tako 原生客户端。",
+  "dsh-tako": "密钥同步与独立登录，仅影响 DeepSeek（原 DSH Tako）原生客户端。",
 };
 
 export function formatVersion(version?: string | null): string {

@@ -584,6 +584,8 @@ function installGrowthMock(config) {
     autoLaunchAtLogin: true,
     themePref: config.theme ?? "light",
     uiDensity: config.density ?? "compact",
+    uiMode: config.uiMode ?? "developer",
+    uiModeSelected: true,
     hideGrowthCard: Boolean(config.hideGrowthCard),
     mcp: {
       image: true,
@@ -1152,7 +1154,53 @@ try {
     await context.close();
   }
 
-  console.log("PASS: All Growth UI E2E checks (E1-E8) succeeded!");
+  // =========================================================================
+  // E9: Simple Mode Bottom Growth Strip (Normal + Unsupported Fallback)
+  // =========================================================================
+  {
+    const { context, page, pageErrors } = await openPage({
+      scenario: "normal",
+      uiMode: "simple",
+      theme: "light",
+      density: "compact",
+    });
+
+    const strip = page.getByTestId("simple-growth-strip");
+    await strip.waitFor({ state: "visible" });
+    const text = await strip.innerText();
+    assert.ok(text.includes("$0.84"), `E9 simple strip must display today consume $0.84, got: ${text}`);
+    assert.ok(text.includes("邀请好友"), `E9 simple strip must show 邀请好友 CTA, got: ${text}`);
+    await page.getByTestId("simple-growth-detail-btn").click();
+    await page.getByTestId("growth-panel").waitFor({ state: "visible" });
+
+    assert.deepEqual(pageErrors, [], `Unexpected E9 normal errors: ${pageErrors.join("; ")}`);
+    await context.close();
+  }
+
+  {
+    const { context, page, pageErrors } = await openPage({
+      scenario: "unsupported",
+      uiMode: "simple",
+      theme: "light",
+      density: "compact",
+    });
+
+    const strip = page.getByTestId("simple-growth-strip");
+    await strip.waitFor({ state: "visible" });
+    const text = await strip.innerText();
+    assert.ok(
+      text.includes("Web 返利页") && text.includes("Web 钱包"),
+      `E9 unsupported simple strip must show Web fallback buttons, got: ${text}`,
+    );
+    await page.getByTestId("simple-growth-detail-btn").click();
+    const opened = await page.evaluate(() => window.__OPEN_URLS__.at(-1));
+    assert.equal(opened, "https://tako.shiroha.tech/wallet");
+
+    assert.deepEqual(pageErrors, [], `Unexpected E9 unsupported errors: ${pageErrors.join("; ")}`);
+    await context.close();
+  }
+
+  console.log("PASS: All Growth UI E2E checks (E1-E9) succeeded!");
 } finally {
   if (browser) await browser.close();
   await server.close();

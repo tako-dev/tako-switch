@@ -2385,7 +2385,7 @@ mod tests {
         let written_settings: Value =
             serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
         assert_eq!(written_settings["theme"], "dark");
-        assert_eq!(written_settings["model"], "claude-opus-5-5");
+        assert_eq!(written_settings["model"], "gemini-4-neon");
 
         // Switch back to Official: removes Tako entries, preserves user model/MCP/settings.
         adapter.apply_mode(&paths, AppMode::Official).unwrap();
@@ -2414,6 +2414,7 @@ mod tests {
         let (_dir, paths) = test_paths();
         save_switch_auth(&paths, Some("sk-tako-test-key"), None, Some("test")).unwrap();
         let mut st = read_switch_state(&paths);
+        st.ui_mode = crate::config::UiMode::Developer;
         st.model_filters.workbuddy = ClientModelFilter {
             mode: ModelFilterMode::Custom,
             enabled_ids: vec!["gpt-6.2-sol".to_string(), "swe-2".to_string()],
@@ -2894,13 +2895,13 @@ mod tests {
         let adapter = WorkBuddyAdapter;
         adapter.apply_mode(&paths, AppMode::Tako).unwrap();
 
-        // Both UID-scoped and unscoped keys should now default to custom-local:claude-opus-5-5.
+        // Both UID-scoped and unscoped keys should now default to custom-local:gemini-4-neon.
         let scoped: Value = serde_json::from_str(
             &read_leveldb_str(&paths, &format!("{WORKBUDDY_NEWTASK_MODEL_KEY_PREFIX}:{uid}"))
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(scoped["id"], "custom-local:claude-opus-5-5");
+        assert_eq!(scoped["id"], "custom-local:gemini-4-neon");
         assert_eq!(scoped["isThinking"], true);
         assert_eq!(scoped["reasoningEffort"], "medium");
 
@@ -2908,7 +2909,7 @@ mod tests {
             &read_leveldb_str(&paths, WORKBUDDY_NEWTASK_MODEL_KEY_PREFIX).unwrap(),
         )
         .unwrap();
-        assert_eq!(unscoped["id"], "custom-local:claude-opus-5-5");
+        assert_eq!(unscoped["id"], "custom-local:gemini-4-neon");
 
         // Effort and thinking caches should also be seeded for the UID.
         let effort_map: Value = serde_json::from_str(
@@ -2919,9 +2920,9 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(effort_map["custom-local:claude-opus-5-5"], "medium");
+        assert_eq!(effort_map["custom-local:gemini-4-neon"], "medium");
 
-        // Simulate user manually switching inside WorkBuddy to another enabled Tako model (`swe-2-1`).
+        // Simulate user manually switching inside WorkBuddy to another enabled Tako model (`claude-opus-5-5`).
         {
             let opts = LevelDbOptions {
                 create_if_missing: false,
@@ -2931,7 +2932,7 @@ mod tests {
             db.put(
                 &encode_chromium_ls_key(&format!("{WORKBUDDY_NEWTASK_MODEL_KEY_PREFIX}:{uid}")),
                 &encode_chromium_ls_string(
-                    r#"{"id":"custom-local:swe-2-1","isThinking":true,"reasoningEffort":"max"}"#,
+                    r#"{"id":"custom-local:claude-opus-5-5","isThinking":true,"reasoningEffort":"max"}"#,
                 ),
             )
             .unwrap();
@@ -2945,7 +2946,7 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(kept["id"], "custom-local:swe-2-1");
+        assert_eq!(kept["id"], "custom-local:claude-opus-5-5");
         assert_eq!(kept["reasoningEffort"], "max");
 
         // Explicit preference override forces BOTH settings.json and LevelDB immediately.
@@ -3010,7 +3011,7 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(synced["id"], "custom-local:claude-opus-5-5");
+        assert_eq!(synced["id"], "custom-local:gemini-4-neon");
         assert_eq!(synced["isThinking"], true);
     }
 

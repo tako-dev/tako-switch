@@ -734,6 +734,9 @@ export function ClientSettingsPanel({
           {/* WorkBuddy-only: Default Selected Model */}
           {app.id === "workbuddy" && (() => {
             const fallbackDefaults: { id: string; displayName: string }[] = [
+              { id: "gemini-4-neon", displayName: "Gemini 4 Neon" },
+              { id: "gemini-4-hydrogen", displayName: "Gemini 4 Hydrogen" },
+              { id: "gemini-4-carbon", displayName: "Gemini 4 Carbon" },
               { id: "claude-opus-5-5", displayName: "Claude Opus 5.5" },
               { id: "claude-sonnet-5-5", displayName: "Claude Sonnet 5.5" },
               { id: "gpt-6.2-sol", displayName: "GPT-6.2 Sol" },

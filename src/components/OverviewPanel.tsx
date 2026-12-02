@@ -265,51 +265,6 @@ function idePluginModeTooltip(pluginId: IdePluginId, mode: AppMode): string {
     : "清除 AGY 本地网关环境变量并恢复官方直连。";
 }
 
-function briefClientSummary(
-  app: AppSnapshot,
-  update?: AppUpdateStatus,
-  pendingAutoTako?: boolean,
-): string {
-  if (!app.install.installed) return "本机尚未安装 · 点击右侧安装或进设置查看引导";
-  const parts: string[] = [];
-  if (pendingAutoTako) {
-    if (app.id === "dsh-tako") {
-      parts.push(app.running ? "独立账号运行中 · 重启时自动同步" : "默认同步账号 · 启动时自动切换");
-    } else {
-      parts.push(app.running ? "官方运行中 · 重启时自动切至 Tako" : "默认 Tako · 启动时自动切换");
-    }
-  } else if (app.id === "dsh-tako") {
-    parts.push(app.mode === "tako" ? "已同步当前账号密钥" : "使用独立账号登录");
-  } else if (app.id === "codex") {
-    parts.push(
-      app.mode === "fusion"
-        ? "融合 · 官方账号与 Tako 模型同列表"
-        : app.mode === "tako"
-          ? "Tako 全托管 · 免官方登录"
-          : "官方原版直连",
-    );
-  } else if (app.id === "workbuddy") {
-    parts.push(
-      app.mode === "tako" ? "已接入 Tako 网关 · 自动默认选中主力模型" : "官方原版直连",
-    );
-  } else {
-    parts.push(app.mode === "tako" ? "免官方登录直连 Tako" : "官方原版直连");
-  }
-  if (app.id === "claude" || app.id === "antigravity") {
-    if (app.uiPatch.status === "patched") {
-      parts.push("界面简体中文已开启");
-    } else if (app.uiPatch.status === "outdated_after_upgrade") {
-      parts.push("升级后需重新汉化");
-    }
-  } else if (app.id === "codex" && app.chineseConfigured) {
-    parts.push("中文回复已配置");
-  }
-  if (update?.hasUpdate && update.remoteVersion) {
-    parts.push(`可升级 ${formatVersion(update.remoteVersion)}`);
-  }
-  return parts.join(" · ");
-}
-
 function modeOptionTooltip(appId: AppId, mode: AppMode): string {
   if (appId === "codex") {
     return mode === "fusion"
@@ -907,47 +862,47 @@ export function OverviewPanel({
                       className="w-full sm:w-auto sm:flex-1 min-w-0 flex items-center gap-3 text-left group cursor-pointer"
                     >
                       <AppBrandIcon appId={app.id} className="tako-brand-size" />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="text-[13.5px] font-semibold tracking-[-0.01em] text-[var(--text-primary)] group-hover:text-[var(--accent)] transition truncate">
-                            {APP_DISPLAY_NAMES[app.id]}
+                      <div className="min-w-0 flex-1 flex items-center gap-1.5">
+                        <span className="text-[13.5px] font-semibold tracking-[-0.01em] text-[var(--text-primary)] group-hover:text-[var(--accent)] transition truncate">
+                          {APP_DISPLAY_NAMES[app.id]}
+                        </span>
+                        {app.install.installed && app.install.version && (
+                          <span className="text-[11px] text-[var(--text-muted)] tabular-nums shrink-0">
+                            {formatVersion(app.install.version)}
                           </span>
-                          {app.install.installed && app.install.version && (
-                            <span className="text-[11px] text-[var(--text-muted)] tabular-nums shrink-0">
-                              {formatVersion(app.install.version)}
-                            </span>
-                          )}
-                          {app.running && (
-                            <span
-                              className="inline-flex items-center gap-1 text-[11px] text-[var(--success)] shrink-0"
-                              title="正在运行"
-                            >
-                              <span className="tako-live-dot" />
-                              <span>运行中</span>
-                            </span>
-                          )}
-                          {update?.hasUpdate && (
-                            <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] shrink-0">
-                              有更新
-                            </span>
-                          )}
-                          {preferZh && app.uiPatch.updateAvailable && !update?.hasUpdate && (
-                            <span
-                              className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] shrink-0"
-                              title="检测到新版汉化词典，关闭客户端后将自动同步，或点顶部「更新三端汉化」立即应用"
-                            >
-                              汉化可更新
-                            </span>
-                          )}
-                          {hasIssue && (
-                            <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[var(--warning-soft)] text-[var(--warning)] shrink-0">
-                              需检查
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-[11.5px] text-[var(--text-muted)] truncate mt-0.5">
-                          {briefClientSummary(app, update, pendingAutoTako)}
-                        </div>
+                        )}
+                        {!app.install.installed && (
+                          <span className="text-[10.5px] font-medium px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--text-muted)] shrink-0">
+                            未安装
+                          </span>
+                        )}
+                        {app.running && (
+                          <span
+                            className="inline-flex items-center gap-1 text-[11px] text-[var(--success)] shrink-0"
+                            title="正在运行"
+                          >
+                            <span className="tako-live-dot" />
+                            <span>运行中</span>
+                          </span>
+                        )}
+                        {update?.hasUpdate && (
+                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] shrink-0">
+                            有更新
+                          </span>
+                        )}
+                        {preferZh && app.uiPatch.updateAvailable && !update?.hasUpdate && (
+                          <span
+                            className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] shrink-0"
+                            title="检测到新版汉化词典，关闭客户端后将自动同步，或点顶部「更新三端汉化」立即应用"
+                          >
+                            汉化可更新
+                          </span>
+                        )}
+                        {hasIssue && (
+                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[var(--warning-soft)] text-[var(--warning)] shrink-0">
+                            需检查
+                          </span>
+                        )}
                       </div>
                     </button>
 

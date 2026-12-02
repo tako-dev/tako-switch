@@ -26,6 +26,8 @@ pub struct CodexAdapter;
 
 pub const FUSION_CATALOG_FILE_NAME: &str = "tako-switch-model-catalog.json";
 pub const TAKO_MODEL_PREFIX: &str = "tako-";
+pub const DEFAULT_CODEX_TAKO_MODEL: &str = "gpt-6.2-sol";
+pub const DEFAULT_CODEX_FUSION_MODEL: &str = "tako-gpt-6.2-sol";
 
 /// Read-only probe of the Codex login posture used to pick the default mode
 /// and to drive the affected-user recovery flow. Never writes any file.
@@ -384,6 +386,108 @@ impl CodexAdapter {
         }
     }
 
+    fn ensure_default_tako_model(doc: &mut DocumentMut) {
+        match doc
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        {
+            None => {
+                doc["model"] = toml_edit::value(DEFAULT_CODEX_TAKO_MODEL);
+            }
+            Some(cur) if cur.to_ascii_lowercase().starts_with(TAKO_MODEL_PREFIX) => {
+                let stripped = cur[TAKO_MODEL_PREFIX.len()..].trim();
+                let next = if stripped.is_empty() {
+                    DEFAULT_CODEX_TAKO_MODEL
+                } else {
+                    stripped
+                };
+                doc["model"] = toml_edit::value(next);
+            }
+            Some(_) => {}
+        }
+    }
+
+    fn ensure_default_fusion_model(doc: &mut DocumentMut, merged_catalog: Option<&JsonValue>) {
+        let has_model = doc
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if has_model {
+            return;
+        }
+        let chosen = merged_catalog
+            .and_then(|cat| cat.get("models").and_then(JsonValue::as_array))
+            .and_then(|models| {
+                let has_default = models.iter().any(|r| {
+                    r.get("slug")
+                        .and_then(JsonValue::as_str)
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case(DEFAULT_CODEX_FUSION_MODEL))
+                });
+                if has_default {
+                    return Some(DEFAULT_CODEX_FUSION_MODEL.to_string());
+                }
+                models.iter().find_map(|r| {
+                    let slug = r.get("slug").and_then(JsonValue::as_str)?.trim();
+                    if slug.to_ascii_lowercase().starts_with(TAKO_MODEL_PREFIX) {
+                        Some(slug.to_string())
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or_else(|| DEFAULT_CODEX_FUSION_MODEL.to_string());
+        doc["model"] = toml_edit::value(chosen);
+    }
+
+    fn restore_backup_model(doc: &mut DocumentMut, paths: &AppPaths) {
+        let backup_doc = read_backup(paths, "codex", "config.toml")
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .and_then(|s| s.parse::<DocumentMut>().ok());
+        let orig_model = backup_doc
+            .as_ref()
+            .and_then(|b| b.get("model"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let Some(cur_model) = doc
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            return;
+        };
+
+        let cur_lower = cur_model.to_ascii_lowercase();
+        let is_tako_prefixed = cur_lower.starts_with(TAKO_MODEL_PREFIX);
+        let is_injected_default =
+            cur_lower == DEFAULT_CODEX_TAKO_MODEL || cur_lower == DEFAULT_CODEX_FUSION_MODEL;
+
+        match orig_model {
+            None => {
+                if is_tako_prefixed || is_injected_default {
+                    doc.remove("model");
+                }
+            }
+            Some(orig) => {
+                if is_tako_prefixed {
+                    if !orig.to_ascii_lowercase().starts_with(TAKO_MODEL_PREFIX) {
+                        doc["model"] = toml_edit::value(orig);
+                    } else {
+                        doc.remove("model");
+                    }
+                }
+            }
+        }
+    }
+
     fn set_desktop_locale_zh_cn(doc: &mut DocumentMut) {
         if doc
             .get("desktop")
@@ -721,6 +825,7 @@ impl DesktopAppAdapter for CodexAdapter {
                 Self::restore_official_auth(paths)?;
                 Self::remove_fusion_keys(&mut doc, paths);
                 Self::restore_backup_provider(&mut doc, paths);
+                Self::restore_backup_model(&mut doc, paths);
                 Self::restore_backup_desktop_locale(&mut doc, paths);
                 Self::set_mcp_server(&mut doc, paths, false);
                 Self::remove_legacy_edgeone_mcp_server(&mut doc);
@@ -760,6 +865,7 @@ impl DesktopAppAdapter for CodexAdapter {
                 tako["wire_api"] = toml_edit::value("responses");
 
                 Self::remove_fusion_keys(&mut doc, paths);
+                Self::ensure_default_tako_model(&mut doc);
                 Self::apply_chinese_ui_state(paths, &mut doc, state.prefer_chinese_ui)?;
 
                 if state.codex_preserve_official_auth {
@@ -830,11 +936,13 @@ impl DesktopAppAdapter for CodexAdapter {
                 // before config points at it.
                 Self::ensure_fusion_catalog_file(paths)?;
                 let catalog_file = Self::fusion_catalog_path(paths);
-                if let Ok(bytes) = fs::read(&catalog_file) {
-                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                        crate::agy_proxy::migrate_codex_fusion_model_in_doc(&mut doc, &val);
-                    }
+                let parsed_catalog = fs::read(&catalog_file)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+                if let Some(ref val) = parsed_catalog {
+                    crate::agy_proxy::migrate_codex_fusion_model_in_doc(&mut doc, val);
                 }
+                Self::ensure_default_fusion_model(&mut doc, parsed_catalog.as_ref());
                 let catalog_path = catalog_file.to_string_lossy().to_string();
                 doc["model_catalog_json"] = toml_edit::value(catalog_path);
 
@@ -1662,5 +1770,65 @@ model_provider = "openai"
             oauth
         );
         assert!(absent.exists(), "official OAuth login must not consume the absent marker");
+    }
+
+    #[test]
+    fn codex_default_model_applies_in_tako_and_fusion_and_cleans_up_on_official() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_codex_default"), Some("1"), Some("oauth")).unwrap();
+        let adapter = CodexAdapter;
+
+        // Fresh install -> Tako mode injects gpt-6.2-sol
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        let tako_raw = fs::read_to_string(paths.codex_dir.join("config.toml")).unwrap();
+        assert!(tako_raw.contains("model = \"gpt-6.2-sol\""));
+
+        // Switching back to Official removes injected default and temporary config.toml
+        adapter.apply_mode(&paths, AppMode::Official).unwrap();
+        assert!(!paths.codex_dir.join("config.toml").exists());
+
+        // Fresh install -> Fusion mode injects tako-gpt-6.2-sol
+        adapter.apply_mode(&paths, AppMode::Fusion).unwrap();
+        let fusion_raw = fs::read_to_string(paths.codex_dir.join("config.toml")).unwrap();
+        assert!(fusion_raw.contains("model = \"tako-gpt-6.2-sol\""));
+
+        // Switching Fusion -> Tako strips tako- prefix cleanly
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        let tako_after_fusion = fs::read_to_string(paths.codex_dir.join("config.toml")).unwrap();
+        assert!(tako_after_fusion.contains("model = \"gpt-6.2-sol\""));
+        assert!(!tako_after_fusion.contains("tako-gpt-6.2-sol"));
+
+        // Switching back to Official removes injected default again
+        adapter.apply_mode(&paths, AppMode::Official).unwrap();
+        assert!(!paths.codex_dir.join("config.toml").exists());
+    }
+
+    #[test]
+    fn codex_official_restores_original_model_when_leaving_fusion_tako_slug() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        fs::write(
+            paths.codex_dir.join("config.toml"),
+            "model = \"gpt-5.4\"\nmodel_provider = \"openai\"\n",
+        )
+        .unwrap();
+        save_switch_auth(&paths, Some("cr_codex_restore"), Some("1"), Some("oauth")).unwrap();
+        let adapter = CodexAdapter;
+
+        adapter.apply_mode(&paths, AppMode::Fusion).unwrap();
+        // Simulate user selecting a Tako model inside Fusion
+        let mut doc = fs::read_to_string(paths.codex_dir.join("config.toml"))
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap();
+        doc["model"] = toml_edit::value("tako-gpt-6.2-sol");
+        fs::write(paths.codex_dir.join("config.toml"), doc.to_string()).unwrap();
+
+        adapter.apply_mode(&paths, AppMode::Official).unwrap();
+        let off_raw = fs::read_to_string(paths.codex_dir.join("config.toml")).unwrap();
+        assert!(off_raw.contains("model = \"gpt-5.4\""));
+        assert!(!off_raw.contains("tako-gpt-6.2-sol"));
     }
 }

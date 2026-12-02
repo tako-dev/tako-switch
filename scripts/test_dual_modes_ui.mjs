@@ -1255,26 +1255,26 @@ try {
     await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
     assert.equal(
       await page.getByTestId("simple-overview-panel").getAttribute("data-layout"),
-      "dual-hero",
-      "Simple Mode with WorkBuddy installed should render dual-hero Bento layout",
+      "grid-2x2",
+      "Simple Mode should render unified 2x2 client matrix layout",
     );
-    await page.getByTestId("simple-dual-hero-grid").waitFor({ state: "visible" });
+    await page.getByTestId("simple-client-grid").waitFor({ state: "visible" });
     await page.getByTestId("simple-hero-gemini").waitFor({ state: "visible" });
     await page.getByTestId("simple-workbuddy-bar").waitFor({ state: "visible" });
-    await page.getByTestId("simple-specialty-dock").waitFor({ state: "visible" });
-    await page.getByTestId("simple-specialty-dock").getByTestId("simple-secondary-claude").waitFor({ state: "visible" });
-    await page.getByTestId("simple-specialty-dock").getByTestId("simple-tertiary-gpt").waitFor({ state: "visible" });
-    await page.getByTestId("simple-mcp-card").waitFor({ state: "visible" });
-    await page.getByTestId("simple-mcp-cap-image").waitFor({ state: "visible" });
-    await page.getByTestId("simple-mcp-cap-video").waitFor({ state: "visible" });
-    await page.getByTestId("simple-mcp-cap-audio").waitFor({ state: "visible" });
-    await page.getByTestId("simple-mcp-cap-search").waitFor({ state: "visible" });
-    await page.getByTestId("simple-mcp-cap-consult").waitFor({ state: "visible" });
+    await page.getByTestId("simple-secondary-claude").waitFor({ state: "visible" });
+    await page.getByTestId("simple-tertiary-gpt").waitFor({ state: "visible" });
+    assert.equal(await page.getByTestId("simple-mcp-card").count(), 0, "Simple Mode should not clutter with MCP block");
+    assert.equal(await page.getByTestId("simple-bottom-row").count(), 0, "Simple Mode should not clutter with Chinese/WebPage utility cards");
+    await page.getByTestId("simple-growth-strip").waitFor({ state: "visible" });
     assert.equal(
       await page.getByTestId("simple-client-row-dsh-tako").count(),
       0,
-      "DSH Tako should not be promoted in primary Simple Mode list even when installed",
+      "DeepSeek (former DSH Tako) should be collapsed by default in Simple Mode",
     );
+    await page.getByTestId("simple-toggle-more-apps").click();
+    await page.getByTestId("simple-client-row-dsh-tako").waitFor({ state: "visible" });
+    await page.getByTestId("simple-client-row-dsh-tako").getByText("DeepSeek", { exact: true }).waitFor({ state: "visible" });
+    await page.getByTestId("simple-toggle-more-apps").click();
     await page.screenshot({ path: path.join(outputDir, "03-simple-light-wb.png") });
 
     // Open model guide modal & assert backdrop spans full viewport (no transform trap!)
@@ -1370,7 +1370,7 @@ try {
     await context.close();
   }
 
-  // 4a. Simple Mode Light (no WorkBuddy) -> Single Spotlight Hero layout
+  // 4a. Simple Mode Light (no WorkBuddy installed -> hides WorkBuddy completely and replaces slot 2 with DeepSeek)
   {
     const { context, page, pageErrors } = await openPage({
       uiMode: "simple",
@@ -1381,20 +1381,31 @@ try {
     await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
     assert.equal(
       await page.getByTestId("simple-overview-panel").getAttribute("data-layout"),
-      "single-hero",
-      "Simple Mode without WorkBuddy should render single-hero Spotlight layout",
+      "grid-2x2",
+      "Simple Mode should render 2x2 client matrix with DeepSeek replacing uninstalled WorkBuddy",
     );
-    assert.equal(await page.getByTestId("simple-dual-hero-grid").count(), 0);
-    assert.equal(await page.getByTestId("simple-workbuddy-bar").count(), 0);
+    await page.getByTestId("simple-client-grid").waitFor({ state: "visible" });
     await page.getByTestId("simple-hero-gemini").waitFor({ state: "visible" });
-    await page.getByTestId("simple-specialty-dock").getByTestId("simple-secondary-claude").waitFor({ state: "visible" });
-    await page.getByTestId("simple-specialty-dock").getByTestId("simple-tertiary-gpt").waitFor({ state: "visible" });
+    assert.equal(
+      await page.getByTestId("simple-workbuddy-bar").count(),
+      0,
+      "Uninstalled WorkBuddy must not be shown in Simple Mode",
+    );
+    assert.equal(
+      await page.getByTestId("simple-toggle-more-apps").count(),
+      0,
+      "No extra collapsed strip when DeepSeek occupies slot 2 and WorkBuddy is hidden",
+    );
+    await page.getByTestId("simple-client-card-dsh-tako").waitFor({ state: "visible" });
+    await page.getByTestId("simple-client-card-dsh-tako").getByText("DeepSeek", { exact: true }).waitFor({ state: "visible" });
+    await page.getByTestId("simple-secondary-claude").waitFor({ state: "visible" });
+    await page.getByTestId("simple-tertiary-gpt").waitFor({ state: "visible" });
     await page.screenshot({ path: path.join(outputDir, "05a-simple-light-nowb.png") });
     assert.deepEqual(pageErrors, []);
     await context.close();
   }
 
-  // 4b. Simple Mode Dark (no WorkBuddy)
+  // 4b. Simple Mode Dark (no WorkBuddy installed -> DeepSeek replaces WorkBuddy in slot 2)
   {
     const { context, page, pageErrors } = await openPage({
       uiMode: "simple",
@@ -1405,15 +1416,16 @@ try {
     await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
     assert.equal(
       await page.getByTestId("simple-overview-panel").getAttribute("data-layout"),
-      "single-hero",
+      "grid-2x2",
     );
     assert.equal(await page.getByTestId("simple-workbuddy-bar").count(), 0);
+    await page.getByTestId("simple-client-card-dsh-tako").waitFor({ state: "visible" });
     await page.screenshot({ path: path.join(outputDir, "05-simple-dark-nowb.png") });
     assert.deepEqual(pageErrors, []);
     await context.close();
   }
 
-  // 4c. Simple Mode Dark & Light (WorkBuddy installed, default 820x650, zero scroll + 5-axis pixel alignment check)
+  // 4c. Simple Mode Dark & Light (WorkBuddy installed, default 820x650, zero scroll + 2x2 pixel alignment check)
   for (const theme of ["dark", "light"]) {
     const { context, page, pageErrors } = await openPage(
       {
@@ -1424,50 +1436,44 @@ try {
       },
       { width: 820, height: 650 },
     );
-    await page.getByTestId("simple-dual-hero-grid").waitFor({ state: "visible" });
+    await page.getByTestId("simple-client-grid").waitFor({ state: "visible" });
     const geom = await page.evaluate(() => {
       const m = document.querySelector("main");
       const r = (sel) => document.querySelector(sel)?.getBoundingClientRect() ?? null;
-      const hero = r('[data-testid="simple-dual-hero-grid"]');
-      const mid = r('[data-testid="simple-middle-well"]');
-      const bot = r('[data-testid="simple-bottom-row"]');
-      const wb = r('[data-testid="simple-workbuddy-bar"]');
-      const spec = r('[data-testid="simple-specialty-dock"]');
+      const grid = r('[data-testid="simple-client-grid"]');
       const growth = r('[data-testid="simple-growth-strip"]');
-      const mcpFirst = r('[data-testid="simple-mcp-cap-image"]');
-      const mcpLast = r('[data-testid="simple-mcp-cap-consult"]');
-      const mcpSwitch = r('button[role="switch"][aria-label="画图与联网开关"]');
-      const mcpTitle = document.querySelector('[data-testid="simple-mcp-card"] h2')?.parentElement?.getBoundingClientRect() ?? null;
-      const agyLaunch = r('[data-testid="simple-launch-gemini"]');
-      const claudeLaunch = r('[data-testid="simple-launch-claude"]');
-      const growthDetail = r('[data-testid="simple-growth-detail-btn"]');
+      const agy = r('[data-testid="simple-hero-gemini"]');
+      const wb = r('[data-testid="simple-workbuddy-bar"]');
+      const claude = r('[data-testid="simple-secondary-claude"]');
+      const codex = r('[data-testid="simple-tertiary-gpt"]');
       return {
         mainScroll: m ? m.scrollHeight - m.clientHeight : -1,
-        outerLeftDeltaMid: hero && mid ? Math.abs(hero.left - mid.left) : 99,
-        outerLeftDeltaBot: hero && bot ? Math.abs(hero.left - bot.left) : 99,
-        outerRightDeltaMid: hero && mid ? Math.abs(hero.right - mid.right) : 99,
-        outerRightDeltaBot: hero && bot ? Math.abs(hero.right - bot.right) : 99,
-        axisDeltaMid: wb && spec ? Math.abs(wb.left - spec.left) : 99,
-        axisDeltaBot: wb && growth ? Math.abs(wb.left - growth.left) : 99,
-        innerLeftDeltaMcp: agyLaunch && mcpFirst ? Math.abs(agyLaunch.left - mcpFirst.left) : 99,
-        mcpTileTitleLeftDelta: mcpTitle && mcpFirst ? Math.abs(mcpTitle.left - mcpFirst.left) : 99,
-        mcpTileSwitchRightDelta: mcpSwitch && mcpLast ? Math.abs(mcpSwitch.right - mcpLast.right) : 99,
-        innerRightDeltaClientsGrowth:
-          claudeLaunch && growthDetail ? Math.abs(claudeLaunch.right - growthDetail.right) : 99,
-        midToBotGap: mid && bot ? Math.round(bot.top - mid.bottom) : 999,
+        gridWidth: grid ? Math.round(grid.width) : 0,
+        outerLeftDeltaGrowth: grid && growth ? Math.abs(grid.left - growth.left) : 99,
+        outerRightDeltaGrowth: grid && growth ? Math.abs(grid.right - growth.right) : 99,
+        gridTopRowDelta: agy && wb ? Math.abs(agy.top - wb.top) : 99,
+        gridBottomRowDelta: claude && codex ? Math.abs(claude.top - codex.top) : 99,
+        gridLeftColDelta: agy && claude ? Math.abs(agy.left - claude.left) : 99,
+        gridRightColDelta: wb && codex ? Math.abs(wb.left - codex.left) : 99,
+        gridToGrowthGap: grid && growth ? Math.round(growth.top - grid.bottom) : 999,
       };
     });
     assert.ok(
       geom.mainScroll >= 0 && geom.mainScroll <= 2,
       `Simple Mode ${theme} 820x650 must fit without vertical scroll (got ${JSON.stringify(geom)})`,
     );
-    assert.ok(geom.outerLeftDeltaMid <= 1 && geom.outerLeftDeltaBot <= 1, `Outer left edges misaligned: ${JSON.stringify(geom)}`);
-    assert.ok(geom.outerRightDeltaMid <= 1 && geom.outerRightDeltaBot <= 1, `Outer right edges misaligned: ${JSON.stringify(geom)}`);
-    assert.ok(geom.axisDeltaMid <= 1 && geom.axisDeltaBot <= 1, `Center right-column axis misaligned: ${JSON.stringify(geom)}`);
-    assert.ok(geom.innerLeftDeltaMcp <= 1 && geom.mcpTileTitleLeftDelta <= 1, `Inner left line misaligned: ${JSON.stringify(geom)}`);
-    assert.ok(geom.mcpTileSwitchRightDelta <= 1, `MCP last tile must flush-align with switch right edge: ${JSON.stringify(geom)}`);
-    assert.ok(geom.innerRightDeltaClientsGrowth <= 1, `Right inner action edge misaligned: ${JSON.stringify(geom)}`);
-    assert.ok(geom.midToBotGap >= 10 && geom.midToBotGap <= 24, `Mid-to-bottom gap must stay compact (no dead chasm): ${JSON.stringify(geom)}`);
+    assert.ok(
+      geom.outerLeftDeltaGrowth <= 1 && geom.outerRightDeltaGrowth <= 1,
+      `Growth strip outer edges misaligned with 2x2 grid: ${JSON.stringify(geom)}`,
+    );
+    assert.ok(
+      geom.gridToGrowthGap >= 10 && geom.gridToGrowthGap <= 20,
+      `Grid-to-growth gap should stay compact: ${JSON.stringify(geom)}`,
+    );
+    assert.ok(
+      geom.gridTopRowDelta <= 1 && geom.gridBottomRowDelta <= 1 && geom.gridLeftColDelta <= 1 && geom.gridRightColDelta <= 1,
+      `2x2 grid axes misaligned: ${JSON.stringify(geom)}`,
+    );
     await page.screenshot({
       path: path.join(outputDir, theme === "dark" ? "03b-simple-dark-wb-820.png" : "03c-simple-light-wb-820.png"),
     });
@@ -2075,14 +2081,14 @@ try {
   {
     const { context, page, pageErrors } = await openPage(
       {
-        uiMode: "simple",
+        uiMode: "developer",
         uiModeSelected: true,
         theme: "light",
         workbuddyInstalled: true,
       },
       { width: 820, height: 650 },
     );
-    await page.getByRole("button", { name: /网页托管/ }).click();
+    await page.getByTestId("open-webpage").click();
     const siteRow = page.getByTestId("webpage-site-row-portfolio");
     await siteRow.waitFor({ state: "visible" });
     await page.getByRole("button", { name: "portfolio 更多操作" }).click();

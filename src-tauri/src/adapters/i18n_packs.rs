@@ -468,7 +468,8 @@ mod tests {
         assert_ne!(claude_ver, agy_ver);
         assert!(claude_ver.starts_with("2."));
         assert_ne!(claude_ver, LEGACY_CLAUDE_E1_BASELINE);
-        assert_eq!(agy_ver, LEGACY_ANTIGRAVITY_E1_BASELINE);
+        assert!(agy_ver.starts_with("2."));
+        assert_ne!(agy_ver, LEGACY_ANTIGRAVITY_E1_BASELINE);
 
         // CRLF normalization must yield identical fingerprint across OS line endings
         assert_eq!(
@@ -495,9 +496,31 @@ mod tests {
         ));
         assert!(!is_ui_patch_version_current(AppId::Claude, Some("2.3.10"), claude_ver));
 
-        assert!(is_ui_patch_version_current(AppId::Antigravity, Some("2.3.5"), agy_ver));
-        assert!(is_ui_patch_version_current(AppId::Antigravity, Some("2.3.10"), agy_ver));
-        assert!(!is_ui_patch_version_current(AppId::Antigravity, Some("2.3.4"), agy_ver));
+        assert!(is_ui_patch_version_current(
+            AppId::Antigravity,
+            Some("2.3.5"),
+            LEGACY_ANTIGRAVITY_E1_BASELINE
+        ));
+        assert!(is_ui_patch_version_current(
+            AppId::Antigravity,
+            Some("2.3.10"),
+            LEGACY_ANTIGRAVITY_E1_BASELINE
+        ));
+        assert!(!is_ui_patch_version_current(
+            AppId::Antigravity,
+            Some("2.3.4"),
+            LEGACY_ANTIGRAVITY_E1_BASELINE
+        ));
+        assert!(!is_ui_patch_version_current(
+            AppId::Antigravity,
+            Some("2.3.10"),
+            agy_ver
+        ));
+        assert!(!is_ui_patch_version_current(
+            AppId::Antigravity,
+            Some(LEGACY_ANTIGRAVITY_E1_BASELINE),
+            agy_ver
+        ));
 
         // Cloud pack update must invalidate legacy install without matching pack suffix
         let claude_with_pack = format!("{LEGACY_CLAUDE_E1_BASELINE}+pack.20261128.1");
