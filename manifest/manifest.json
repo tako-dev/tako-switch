@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-01T23:28:27Z",
+  "generatedAt": "2026-12-02T06:42:12Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DSH Tako",
@@ -30,21 +30,21 @@
     },
     "codex": {
       "displayName": "Codex Desktop",
-      "version": "26.1120.50957",
+      "version": "26.1123.91003",
       "platforms": {
         "macos-arm64": {
-          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1120.50957.zip",
-          "version": "26.1120.50957",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1123.91003.zip",
+          "version": "26.1123.91003",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 662370089
+          "size": 654174868
         },
         "macos-x64": {
-          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1120.50957.zip",
-          "version": "26.1120.50957",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1123.91003.zip",
+          "version": "26.1123.91003",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 690152572
+          "size": 672583058
         },
         "windows-x64": {
           "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix",

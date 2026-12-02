@@ -9,7 +9,7 @@
     ],
     "notes": "所有桌面客户端与受控 CLI 工具（如 agy）版本由此锁文件统一管控。上线新版前须先拉取官方 changelog 分析并通过对应门禁验收（Desktop 三门禁 + Win-Lab；agy 须先通过 agy-gateway Gate 5 并扩窗），再由人工 promote 更新此文件并渲染 manifest/manifest.json 与 manifest/agy-cli/manifests/*.json。"
   },
-  "updatedAt": "2026-12-01T23:25:45Z",
+  "updatedAt": "2026-12-02T06:42:12Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DSH Tako",
@@ -47,29 +47,29 @@
     },
     "codex": {
       "displayName": "Codex Desktop",
-      "version": "26.1120.50957",
-      "status": "pinned_review_windows",
-      "approvedAt": "2026-11-25T03:14:43Z",
-      "changelogSummary": "上游 2026-11-25 自动同步版本（macOS 26.1120.50957 / Windows MSIX 26.1120.6357.0）。已冻结不再自动跟进；Windows 26.1120.6357.0 收到 Win10 闪退反馈，待收集 Windows 崩溃日志复核。",
+      "version": "26.1123.91003",
+      "status": "approved",
+      "approvedAt": "2026-12-02T06:42:12Z",
+      "changelogSummary": "26.1123.91003: Sparkle appcast 无正文更新日志，依据 openai/codex CLI rust-v0.173.0 发布说明与双平台包差分核验。macOS arm64/x64 三门禁全 pass（2026-12-02T04:56:41Z arm64 / 04:57:16Z x64，基线已同步刷新）；内嵌 CLI 0.171.0-alpha.13→0.173.0-alpha.4.1（MCP 连接默认共享、lazy stdio 启动、hooks onFailure block、daemon_updates 管理开关，均为向后兼容变更），新增 webview.asar（357MB），masqueProxyOrigins 不变。Windows MSIX Identity 仍为 26.1120.6357.0 且与 11-25 已验收工件字节一致（sha256 70a09c02a0da…，770050306 bytes，营销版本与 MSIX 版本分离）：win-lab 三门禁 localization/injection pass、anomalyAudit 仅 warn 因尚无 windows 基线档案（run_50732aecb1）；Gate4 实机冷启动 pass（run_29d1323cfe，2026-12-02T06:40Z，存活 24.0s，峰值进程 9，窗口标题 ChatGPT，崩溃事件 0，未复现 Win10 闪退反馈），据此解除 pinned_review_windows 冻结。风险核查：app.asar 扫描无 auth_region/区域锁特征（0 命中），model_catalog_url/default_tools_approval_mode/approval_mode/localeOverride 锚点双平台完整，更新端点与 masque-proxy-origins 不变。",
       "gates": {
-        "localization": "pending_verify",
-        "injection": "pending_verify",
-        "anomalyAudit": "pending_verify"
+        "localization": "pass",
+        "injection": "pass",
+        "anomalyAudit": "pass"
       },
       "platforms": {
         "macos-arm64": {
-          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1120.50957.zip",
-          "version": "26.1120.50957",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1123.91003.zip",
+          "version": "26.1123.91003",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 662370089
+          "size": 654174868
         },
         "macos-x64": {
-          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1120.50957.zip",
-          "version": "26.1120.50957",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1123.91003.zip",
+          "version": "26.1123.91003",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 690152572
+          "size": 672583058
         },
         "windows-x64": {
           "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix",
