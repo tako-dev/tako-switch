@@ -73,9 +73,11 @@ const LEGACY_AGY_PROXY_PLIST_LABEL: &str = "tech.shiroha.tako-switch.agy-proxy";
 
 const PRICING_CACHE_TTL: Duration = Duration::from_secs(300);
 const PERF_CACHE_TTL: Duration = Duration::from_secs(300);
+const AIHOT_CACHE_TTL: Duration = Duration::from_secs(900);
 const UI_MODELS_CACHE_TTL: Duration = Duration::from_secs(120);
 const PRICING_FETCH_TIMEOUT: Duration = Duration::from_secs(12);
 const PERF_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+const AIHOT_FETCH_TIMEOUT: Duration = Duration::from_secs(6);
 const MODELS_FETCH_TIMEOUT: Duration = Duration::from_secs(12);
 const ALLOWED_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 const AGY_MAX_CUSTOM_PLACEHOLDERS: usize = 32;
@@ -184,6 +186,12 @@ pub struct ClientModelOption {
     pub avg_tps: Option<f64>,
     pub avg_latency_ms: Option<f64>,
     pub success_rate: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aihot_rank: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aihot_score: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aihot_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -276,6 +284,21 @@ struct CachedPerfSnapshot {
     data: HashMap<String, ModelPerfInfo>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct AihotRankInfo {
+    pub rank: u32,
+    pub score: Option<f64>,
+    pub slug: String,
+    pub url: String,
+}
+
+#[derive(Clone)]
+struct CachedAihotSnapshot {
+    base_url: String,
+    fetched_at: Instant,
+    data: HashMap<String, AihotRankInfo>,
+}
+
 #[derive(Clone)]
 struct CachedModelsSnapshot {
     base_url: String,
@@ -289,6 +312,8 @@ struct SharedCatalogCache {
     pricing_fetch_lock: Mutex<()>,
     perf: RwLock<Option<CachedPerfSnapshot>>,
     perf_fetch_lock: Mutex<()>,
+    aihot: RwLock<Option<CachedAihotSnapshot>>,
+    aihot_fetch_lock: Mutex<()>,
     v1_models: RwLock<Option<CachedModelsSnapshot>>,
     v1_models_fetch_lock: Mutex<()>,
     v1beta_models: RwLock<Option<CachedModelsSnapshot>>,
@@ -345,6 +370,8 @@ impl SharedCatalogCache {
             pricing_fetch_lock: Mutex::new(()),
             perf: RwLock::new(None),
             perf_fetch_lock: Mutex::new(()),
+            aihot: RwLock::new(None),
+            aihot_fetch_lock: Mutex::new(()),
             v1_models: RwLock::new(None),
             v1_models_fetch_lock: Mutex::new(()),
             v1beta_models: RwLock::new(None),
@@ -519,6 +546,73 @@ impl SharedCatalogCache {
         }
 
         self.read_stale_perf(base_url).await.unwrap_or_default()
+    }
+
+    async fn read_fresh_aihot(&self, base_url: &str) -> Option<HashMap<String, AihotRankInfo>> {
+        let guard = self.aihot.read().await;
+        guard.as_ref().and_then(|snap| {
+            if snap.base_url == base_url
+                && snap.fetched_at.elapsed() < AIHOT_CACHE_TTL
+                && !snap.data.is_empty()
+            {
+                Some(snap.data.clone())
+            } else {
+                None
+            }
+        })
+    }
+
+    async fn read_stale_aihot(&self, base_url: &str) -> Option<HashMap<String, AihotRankInfo>> {
+        let guard = self.aihot.read().await;
+        guard.as_ref().and_then(|snap| {
+            if snap.base_url == base_url && !snap.data.is_empty() {
+                Some(snap.data.clone())
+            } else {
+                None
+            }
+        })
+    }
+
+    async fn get_or_fetch_aihot(
+        &self,
+        base_url: &str,
+        bypass_system_proxy: bool,
+        force_refresh: bool,
+    ) -> HashMap<String, AihotRankInfo> {
+        if !force_refresh {
+            if let Some(cached) = self.read_fresh_aihot(base_url).await {
+                return cached;
+            }
+        }
+
+        let _fetch_guard = self.aihot_fetch_lock.lock().await;
+        if !force_refresh {
+            if let Some(cached) = self.read_fresh_aihot(base_url).await {
+                return cached;
+            }
+        }
+
+        if let Ok(client) = shared_metadata_client(bypass_system_proxy) {
+            let aihot_url = format!("{base_url}/api/pricing/aihot-leaderboard");
+            if let Ok(resp) = client.get(&aihot_url).timeout(AIHOT_FETCH_TIMEOUT).send().await {
+                if resp.status().is_success() {
+                    if let Ok(v) = resp.json::<Value>().await {
+                        let parsed = parse_aihot_leaderboard(&v);
+                        if !parsed.is_empty() {
+                            let mut guard = self.aihot.write().await;
+                            *guard = Some(CachedAihotSnapshot {
+                                base_url: base_url.to_string(),
+                                fetched_at: Instant::now(),
+                                data: parsed.clone(),
+                            });
+                            return parsed;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.read_stale_aihot(base_url).await.unwrap_or_default()
     }
 
     async fn get_or_fetch_models_list(
@@ -3938,6 +4032,9 @@ pub fn build_workbuddy_model_options(
                 avg_tps: perf_info.avg_tps,
                 avg_latency_ms: perf_info.avg_latency_ms,
                 success_rate: perf_info.success_rate,
+                aihot_rank: None,
+                aihot_score: None,
+                aihot_url: None,
             };
             is_workbuddy_chat_capable(&opt).then_some(opt)
         })
@@ -4469,6 +4566,9 @@ pub fn build_claude_model_options(
                         avg_tps: perf_info.avg_tps,
                         avg_latency_ms: perf_info.avg_latency_ms,
                         success_rate: perf_info.success_rate,
+                aihot_rank: None,
+                aihot_score: None,
+                aihot_url: None,
                     })
                 })
                 .collect()
@@ -4592,6 +4692,9 @@ pub fn build_codex_model_options(
                         avg_tps: perf_info.avg_tps,
                         avg_latency_ms: perf_info.avg_latency_ms,
                         success_rate: perf_info.success_rate,
+                aihot_rank: None,
+                aihot_score: None,
+                aihot_url: None,
                     })
                 })
                 .collect()
@@ -4682,6 +4785,9 @@ pub fn build_antigravity_model_options(
                 avg_tps: perf_info.avg_tps,
                 avg_latency_ms: perf_info.avg_latency_ms,
                 success_rate: perf_info.success_rate,
+                aihot_rank: None,
+                aihot_score: None,
+                aihot_url: None,
             }
         })
         .collect();
@@ -4843,6 +4949,9 @@ pub fn build_plaza_model_options(
             avg_tps: perf_info.avg_tps,
             avg_latency_ms: perf_info.avg_latency_ms,
             success_rate: perf_info.success_rate,
+                aihot_rank: None,
+                aihot_score: None,
+                aihot_url: None,
         });
     }
 
@@ -4865,6 +4974,201 @@ pub async fn fetch_plaza_models_for_ui(paths: &AppPaths) -> Result<ClientModelsR
     fetch_plaza_models_for_ui_with_refresh(paths, false).await
 }
 
+const AIHOT_LEADERBOARD_BASE_URL: &str = "https://aihot.news/leaderboard";
+
+fn normalize_aihot_model_name(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let tail = trimmed
+        .rsplit_once('/')
+        .map(|(_, right)| right)
+        .unwrap_or(trimmed.as_str());
+
+    // Step 1: replace [._\s]+ with '-'
+    let mut step1 = String::with_capacity(tail.len() + 4);
+    for ch in tail.chars() {
+        if ch == '.' || ch == '_' || ch.is_whitespace() {
+            step1.push('-');
+        } else {
+            step1.push(ch);
+        }
+    }
+
+    // Step 2: insert '-' at letter<->digit boundaries (matches aihot-rank.ts)
+    let mut step2 = String::with_capacity(step1.len() + 4);
+    let mut prev: Option<char> = None;
+    for ch in step1.chars() {
+        if let Some(p) = prev {
+            let boundary = (p.is_ascii_lowercase() && ch.is_ascii_digit())
+                || (p.is_ascii_digit() && ch.is_ascii_lowercase());
+            if boundary {
+                step2.push('-');
+            }
+        }
+        step2.push(ch);
+        prev = Some(ch);
+    }
+
+    // Step 3: collapse repeated '-' and trim leading/trailing '-'
+    let mut out = String::with_capacity(step2.len());
+    let mut last_dash = false;
+    for ch in step2.chars() {
+        if ch == '-' {
+            if !out.is_empty() && !last_dash {
+                out.push('-');
+                last_dash = true;
+            }
+        } else {
+            out.push(ch);
+            last_dash = false;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+fn strip_aihot_effort_suffix(name: &str) -> Option<&str> {
+    let (head, tail) = name.rsplit_once('-')?;
+    if head.is_empty() {
+        return None;
+    }
+    if matches!(
+        tail,
+        "thinking" | "max" | "xhigh" | "high" | "medium" | "low" | "minimal" | "none"
+    ) {
+        Some(head)
+    } else {
+        None
+    }
+}
+
+fn strip_aihot_date_suffix(slug: &str) -> Option<&str> {
+    let (head, tail) = slug.rsplit_once('-')?;
+    if !head.is_empty() && tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_digit()) {
+        Some(head)
+    } else {
+        None
+    }
+}
+
+fn prefer_aihot_entry(current: Option<&AihotRankInfo>, next: &AihotRankInfo) -> bool {
+    match current {
+        None => true,
+        Some(cur) => {
+            next.slug.len() > cur.slug.len()
+                || (next.slug.len() == cur.slug.len() && next.rank < cur.rank)
+        }
+    }
+}
+
+pub fn parse_aihot_leaderboard(body: &Value) -> HashMap<String, AihotRankInfo> {
+    let entries = body
+        .get("data")
+        .and_then(|d| d.get("entries"))
+        .or_else(|| body.get("entries"))
+        .and_then(Value::as_array);
+    let Some(entries) = entries else {
+        return HashMap::new();
+    };
+
+    let mut index: HashMap<String, AihotRankInfo> = HashMap::new();
+    let mut dated: Vec<(String, AihotRankInfo)> = Vec::new();
+
+    for item in entries {
+        let rank_u64 = item
+            .get("rank")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                item.get("rank")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .map(|v| v.round() as u64)
+            });
+        let Some(rank) = rank_u64.filter(|r| *r > 0 && *r <= u32::MAX as u64).map(|r| r as u32) else {
+            continue;
+        };
+        let Some(slug_raw) = item
+            .get("slug")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let score = item
+            .get("score")
+            .and_then(Value::as_f64)
+            .filter(|s| s.is_finite() && *s > 0.0);
+        let url = item
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{AIHOT_LEADERBOARD_BASE_URL}/{slug_raw}"));
+
+        let info = AihotRankInfo {
+            rank,
+            score,
+            slug: slug_raw.to_string(),
+            url,
+        };
+
+        let norm_slug = normalize_aihot_model_name(slug_raw);
+        if !norm_slug.is_empty() && prefer_aihot_entry(index.get(&norm_slug), &info) {
+            index.insert(norm_slug.clone(), info.clone());
+        }
+        if let Some(name_raw) = item.get("name").and_then(Value::as_str) {
+            let norm_name = normalize_aihot_model_name(name_raw);
+            if !norm_name.is_empty() && prefer_aihot_entry(index.get(&norm_name), &info) {
+                index.insert(norm_name, info.clone());
+            }
+        }
+        if let Some(short) = strip_aihot_date_suffix(&norm_slug) {
+            dated.push((short.to_string(), info));
+        }
+    }
+
+    for (short, info) in dated {
+        index.entry(short).or_insert(info);
+    }
+
+    index
+}
+
+pub fn lookup_aihot_rank<'a>(
+    model_id: &str,
+    index: &'a HashMap<String, AihotRankInfo>,
+) -> Option<&'a AihotRankInfo> {
+    let key = normalize_aihot_model_name(model_id);
+    if key.is_empty() {
+        return None;
+    }
+    if let Some(hit) = index.get(&key) {
+        return Some(hit);
+    }
+    strip_aihot_effort_suffix(&key).and_then(|stripped| index.get(stripped))
+}
+
+pub fn attach_aihot_ranks(
+    models: &mut [ClientModelOption],
+    index: &HashMap<String, AihotRankInfo>,
+) {
+    if index.is_empty() {
+        return;
+    }
+    for model in models.iter_mut() {
+        if let Some(hit) = lookup_aihot_rank(&model.id, index)
+            .or_else(|| lookup_aihot_rank(&model.display_name, index))
+        {
+            model.aihot_rank = Some(hit.rank);
+            model.aihot_score = hit.score;
+            model.aihot_url = Some(hit.url.clone());
+        }
+    }
+}
+
 pub async fn fetch_plaza_models_for_ui_with_refresh(
     paths: &AppPaths,
     force_refresh: bool,
@@ -4873,18 +5177,21 @@ pub async fn fetch_plaza_models_for_ui_with_refresh(
     let base_url = switch_state.normalized_base_url();
     let cache = shared_catalog_cache();
 
-    let (pricing_res, perf) = tokio::join!(
+    let (pricing_res, perf, aihot) = tokio::join!(
         cache.get_or_fetch_pricing(
             &base_url,
             switch_state.bypass_system_proxy,
             force_refresh,
             !force_refresh,
         ),
-        cache.get_or_fetch_perf(&base_url, switch_state.bypass_system_proxy, force_refresh)
+        cache.get_or_fetch_perf(&base_url, switch_state.bypass_system_proxy, force_refresh),
+        cache.get_or_fetch_aihot(&base_url, switch_state.bypass_system_proxy, force_refresh)
     );
 
     let pricing_snap = pricing_res?;
-    Ok(build_plaza_model_options(&pricing_snap.raw_body, &perf))
+    let mut resp = build_plaza_model_options(&pricing_snap.raw_body, &perf);
+    attach_aihot_ranks(&mut resp.models, &aihot);
+    Ok(resp)
 }
 
 pub async fn fetch_client_models_for_ui(
@@ -4923,7 +5230,7 @@ pub async fn fetch_client_models_for_ui_with_refresh(
         }
     };
 
-    let (models_res, pricing_res, perf) = tokio::join!(
+    let (models_res, pricing_res, perf, aihot) = tokio::join!(
         cache.get_or_fetch_models_list(
             is_v1beta,
             &base_url,
@@ -4937,7 +5244,8 @@ pub async fn fetch_client_models_for_ui_with_refresh(
             force_refresh,
             true,
         ),
-        cache.get_or_fetch_perf(&base_url, switch_state.bypass_system_proxy, force_refresh)
+        cache.get_or_fetch_perf(&base_url, switch_state.bypass_system_proxy, force_refresh),
+        cache.get_or_fetch_aihot(&base_url, switch_state.bypass_system_proxy, force_refresh)
     );
 
     let pricing = pricing_res.map(|s| s.parsed).unwrap_or_default();
@@ -4952,7 +5260,7 @@ pub async fn fetch_client_models_for_ui_with_refresh(
         }
     }
 
-    Ok(match app_id {
+    let mut resp = match app_id {
         AppId::DshTako => unreachable!(),
         AppId::Claude => {
             let filter = switch_state.effective_model_filter_for(AppId::Claude);
@@ -4972,7 +5280,9 @@ pub async fn fetch_client_models_for_ui_with_refresh(
             write_workbuddy_catalog_cache(paths, &resp);
             resp
         }
-    })
+    };
+    attach_aihot_ranks(&mut resp.models, &aihot);
+    Ok(resp)
 }
 
 async fn handle_models_list(
@@ -9054,6 +9364,30 @@ mod tests {
 
         proxy_task.abort();
         backend_task.abort();
+    }
+
+    #[test]
+    fn parse_and_attach_aihot_leaderboard_matches_dots_and_effort_suffixes() {
+        let payload = json!({
+            "data": {
+                "board": "overall",
+                "entries": [
+                    {"rank": 1, "score": 78.3, "slug": "claude-fable-5-2", "name": "Claude Fable 5.2", "url": "https://aihot.news/leaderboard/claude-fable-5-2"},
+                    {"rank": 2, "score": 77.3, "slug": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                    {"rank": 3, "score": 76.6, "slug": "gemini-4-carbon", "name": "Gemini 4 Carbon"},
+                    {"rank": 8, "score": 72.8, "slug": "gpt-6-2-sol", "name": "GPT-6.2 Sol"}
+                ]
+            }
+        });
+        let index = parse_aihot_leaderboard(&payload);
+        assert_eq!(lookup_aihot_rank("gemini-4-neon", &index).map(|r| r.rank), Some(2));
+        assert_eq!(lookup_aihot_rank("gemini-4-neon-high", &index).map(|r| r.rank), Some(2));
+        assert_eq!(lookup_aihot_rank("gemini-4-carbon", &index).map(|r| r.rank), Some(3));
+        assert_eq!(lookup_aihot_rank("gpt-6.2-sol", &index).map(|r| r.rank), Some(8));
+        assert_eq!(
+            lookup_aihot_rank("claude-fable-5-2", &index).and_then(|r| r.score),
+            Some(78.3)
+        );
     }
 
 }

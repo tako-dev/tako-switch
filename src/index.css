@@ -67,8 +67,43 @@
   --backdrop: rgba(15, 23, 42, 0.34);
   --language-grad: linear-gradient(120deg, #f3f2ff 0%, #fff7f4 100%);
   --webpage-grad: linear-gradient(125deg, #ffffff 42%, #f2f0ff 100%);
-  --hero-grad: linear-gradient(125deg, #ffffff 42%, #f2f0ff 100%);
-  --shadow-hero: 0 1px 2px rgba(21, 25, 39, 0.04), 0 10px 28px -10px rgba(81, 71, 229, 0.14);
+  --hero-grad: linear-gradient(132deg, #ffffff 34%, #f2f0ff 100%);
+  --wb-hero-grad: linear-gradient(132deg, #ffffff 36%, #ebfaf3 100%);
+  --shadow-hero: 0 1px 2px rgba(21, 25, 39, 0.04), 0 12px 30px -12px rgba(81, 71, 229, 0.16);
+  --shadow-wb-hero: 0 1px 2px rgba(21, 25, 39, 0.04), 0 12px 28px -12px rgba(20, 133, 99, 0.14);
+
+  /* Simple Mode 4-Layer Elevation Tokens (L0 Canvas -> L1 Stage -> L2/L3 Soft Well) */
+  --simple-canvas: #f0f2f6;
+  --simple-stage: #ffffff;
+  --simple-well: rgba(255, 255, 255, 0.58);
+  --simple-well-hover: rgba(255, 255, 255, 0.86);
+  --simple-well-border: rgba(15, 23, 42, 0.062);
+  --simple-cap-tile: rgba(255, 255, 255, 0.86);
+  --simple-cap-tile-hover: #ffffff;
+  --simple-cap-tile-shadow:
+    0 0 0 1px rgba(15, 23, 42, 0.048),
+    0 1px 2px rgba(15, 23, 42, 0.038);
+  --simple-cap-tile-shadow-hover:
+    0 0 0 1px rgba(81, 71, 229, 0.16),
+    0 4px 10px -4px rgba(15, 23, 42, 0.09);
+  --simple-inset: rgba(15, 23, 42, 0.048);
+  --simple-inset-hover: rgba(15, 23, 42, 0.085);
+  --simple-hover: rgba(15, 23, 42, 0.045);
+  --simple-press: rgba(15, 23, 42, 0.085);
+  --simple-hairline: rgba(15, 23, 42, 0.075);
+  --simple-shadow-stage:
+    0 0 0 1px rgba(15, 23, 42, 0.06),
+    0 1px 2px rgba(15, 23, 42, 0.04),
+    0 10px 28px -10px rgba(15, 23, 42, 0.11);
+  --simple-shadow-primary:
+    0 1px 0 rgba(255, 255, 255, 0.2) inset,
+    0 2px 6px -1px rgba(81, 71, 229, 0.34);
+  --simple-ink-1: #0f172a;
+  --simple-ink-2: #4b5567;
+  --simple-ink-3: #6e788a;
+  --simple-accent-soft: rgba(81, 71, 229, 0.085);
+  --simple-accent-text: #4a40d4;
+  --simple-accent-glow: rgba(81, 71, 229, 0.075);
 
   /* Dual-Density Design Tokens — Default: Compact ("compact") */
   --density-font-base: 13px;
@@ -190,8 +225,43 @@
     --backdrop: rgba(2, 6, 23, 0.62);
     --language-grad: linear-gradient(120deg, rgba(108, 100, 242, 0.14) 0%, rgba(240, 118, 102, 0.08) 100%);
     --webpage-grad: linear-gradient(125deg, #181d2a 42%, rgba(108, 100, 242, 0.16) 100%);
-    --hero-grad: linear-gradient(125deg, #181d2a 42%, rgba(108, 100, 242, 0.16) 100%);
-    --shadow-hero: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 12px 32px -10px rgba(0, 0, 0, 0.50);
+    --hero-grad: linear-gradient(132deg, #181d2a 36%, rgba(108, 100, 242, 0.18) 100%);
+    --wb-hero-grad: linear-gradient(132deg, #181d2a 36%, rgba(52, 211, 153, 0.14) 100%);
+    --shadow-hero: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 14px 34px -10px rgba(0, 0, 0, 0.52);
+    --shadow-wb-hero: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 14px 32px -10px rgba(0, 0, 0, 0.48);
+
+    /* Simple Mode Dark Elevation Tokens */
+    --simple-canvas: #0c0f16;
+    --simple-stage: #171c28;
+    --simple-well: rgba(255, 255, 255, 0.032);
+    --simple-well-hover: rgba(255, 255, 255, 0.056);
+    --simple-well-border: rgba(255, 255, 255, 0.068);
+    --simple-cap-tile: rgba(255, 255, 255, 0.042);
+    --simple-cap-tile-hover: rgba(255, 255, 255, 0.078);
+    --simple-cap-tile-shadow:
+      0 0 0 1px rgba(255, 255, 255, 0.055),
+      inset 0 1px 0 rgba(255, 255, 255, 0.04);
+    --simple-cap-tile-shadow-hover:
+      0 0 0 1px rgba(163, 157, 255, 0.28),
+      0 4px 12px -4px rgba(0, 0, 0, 0.35);
+    --simple-inset: rgba(255, 255, 255, 0.05);
+    --simple-inset-hover: rgba(255, 255, 255, 0.085);
+    --simple-hover: rgba(255, 255, 255, 0.055);
+    --simple-press: rgba(255, 255, 255, 0.09);
+    --simple-hairline: rgba(255, 255, 255, 0.075);
+    --simple-shadow-stage:
+      0 0 0 1px rgba(255, 255, 255, 0.065),
+      inset 0 1px 0 rgba(255, 255, 255, 0.055),
+      0 14px 34px -12px rgba(0, 0, 0, 0.62);
+    --simple-shadow-primary:
+      0 1px 0 rgba(255, 255, 255, 0.14) inset,
+      0 2px 10px -2px rgba(108, 100, 242, 0.45);
+    --simple-ink-1: #e8eaf0;
+    --simple-ink-2: #a3aab8;
+    --simple-ink-3: #767f93;
+    --simple-accent-soft: rgba(124, 116, 255, 0.14);
+    --simple-accent-text: #a39dff;
+    --simple-accent-glow: rgba(108, 100, 242, 0.14);
   }
 }
 
@@ -260,8 +330,43 @@
   --backdrop: rgba(2, 6, 23, 0.62);
   --language-grad: linear-gradient(120deg, rgba(108, 100, 242, 0.14) 0%, rgba(240, 118, 102, 0.08) 100%);
   --webpage-grad: linear-gradient(125deg, #181d2a 42%, rgba(108, 100, 242, 0.16) 100%);
-  --hero-grad: linear-gradient(125deg, #181d2a 42%, rgba(108, 100, 242, 0.16) 100%);
-  --shadow-hero: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 12px 32px -10px rgba(0, 0, 0, 0.50);
+  --hero-grad: linear-gradient(132deg, #181d2a 36%, rgba(108, 100, 242, 0.18) 100%);
+  --wb-hero-grad: linear-gradient(132deg, #181d2a 36%, rgba(52, 211, 153, 0.14) 100%);
+  --shadow-hero: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 14px 34px -10px rgba(0, 0, 0, 0.52);
+  --shadow-wb-hero: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 14px 32px -10px rgba(0, 0, 0, 0.48);
+
+  /* Simple Mode Explicit Dark Elevation Tokens */
+  --simple-canvas: #0c0f16;
+  --simple-stage: #171c28;
+  --simple-well: rgba(255, 255, 255, 0.032);
+  --simple-well-hover: rgba(255, 255, 255, 0.056);
+  --simple-well-border: rgba(255, 255, 255, 0.068);
+  --simple-cap-tile: rgba(255, 255, 255, 0.042);
+  --simple-cap-tile-hover: rgba(255, 255, 255, 0.078);
+  --simple-cap-tile-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.055),
+    inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  --simple-cap-tile-shadow-hover:
+    0 0 0 1px rgba(163, 157, 255, 0.28),
+    0 4px 12px -4px rgba(0, 0, 0, 0.35);
+  --simple-inset: rgba(255, 255, 255, 0.05);
+  --simple-inset-hover: rgba(255, 255, 255, 0.085);
+  --simple-hover: rgba(255, 255, 255, 0.055);
+  --simple-press: rgba(255, 255, 255, 0.09);
+  --simple-hairline: rgba(255, 255, 255, 0.075);
+  --simple-shadow-stage:
+    0 0 0 1px rgba(255, 255, 255, 0.065),
+    inset 0 1px 0 rgba(255, 255, 255, 0.055),
+    0 14px 34px -12px rgba(0, 0, 0, 0.62);
+  --simple-shadow-primary:
+    0 1px 0 rgba(255, 255, 255, 0.14) inset,
+    0 2px 10px -2px rgba(108, 100, 242, 0.45);
+  --simple-ink-1: #e8eaf0;
+  --simple-ink-2: #a3aab8;
+  --simple-ink-3: #767f93;
+  --simple-accent-soft: rgba(124, 116, 255, 0.14);
+  --simple-accent-text: #a39dff;
+  --simple-accent-glow: rgba(108, 100, 242, 0.14);
 }
 
 html,
@@ -297,6 +402,10 @@ body,
 .tako-titlebar-merged {
   background-color: var(--bg-canvas);
   border-bottom: 1px solid transparent;
+}
+
+[data-simple-canvas="true"] .tako-titlebar-merged {
+  background-color: var(--simple-canvas);
 }
 
 .tako-titlebar-scrolled {
@@ -794,23 +903,23 @@ pre,
   }
 }
 
-/* Smooth view / mode transition */
+/* Smooth view / mode transition (use `backwards` so no persistent transform traps fixed modals) */
 @keyframes tako-view-fade-up {
   from {
     opacity: 0;
-    transform: translateY(7px) scale(0.996);
+    transform: translateY(7px);
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: translateY(0);
   }
 }
 
 .tako-view-enter {
-  animation: tako-view-fade-up 230ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: tako-view-fade-up 220ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
-/* Staggered card entrance (fast wave, capped at 168ms) */
+/* Staggered card entrance (fast wave, capped at 168ms; `backwards` keeps stacking contexts clean) */
 @keyframes tako-card-fade-up {
   from {
     opacity: 0;
@@ -823,7 +932,7 @@ pre,
 }
 
 .tako-stagger-list > * {
-  animation: tako-card-fade-up 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: tako-card-fade-up 230ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 .tako-stagger-list > *:nth-child(1) { animation-delay: 0ms; }
@@ -910,6 +1019,92 @@ pre,
   animation: tako-popover-pop 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+/* Simple Mode Launchpad Elevation & Restrained Micro-Interactions */
+.tako-simple-stage {
+  position: relative;
+  overflow: hidden;
+  background-color: var(--simple-stage);
+  box-shadow: var(--simple-shadow-stage);
+}
+
+.tako-simple-well {
+  background-color: var(--simple-well);
+  box-shadow: inset 0 0 0 1px var(--simple-well-border);
+  transition:
+    background-color 140ms cubic-bezier(0.2, 0, 0, 1),
+    box-shadow 140ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.tako-simple-well-interactive:hover {
+  background-color: var(--simple-well-hover);
+}
+
+.tako-simple-split-l {
+  box-shadow: inset 0 1px 0 0 var(--simple-hairline);
+}
+
+@media (min-width: 640px) {
+  .tako-simple-split-l {
+    box-shadow: inset 1px 0 0 0 var(--simple-hairline);
+  }
+}
+
+.tako-simple-cap-tile {
+  background-color: var(--simple-cap-tile);
+  box-shadow: var(--simple-cap-tile-shadow);
+  transition:
+    background-color 140ms cubic-bezier(0.2, 0, 0, 1),
+    box-shadow 140ms cubic-bezier(0.2, 0, 0, 1),
+    transform 140ms cubic-bezier(0.2, 0, 0, 1),
+    opacity 200ms cubic-bezier(0.2, 0, 0, 1),
+    filter 200ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.tako-simple-cap-tile:hover {
+  background-color: var(--simple-cap-tile-hover);
+  box-shadow: var(--simple-cap-tile-shadow-hover);
+  transform: translateY(-1px);
+}
+
+.tako-simple-cap-tile:active {
+  transform: translateY(0);
+}
+
+.tako-simple-primary-btn {
+  box-shadow: var(--simple-shadow-primary);
+  transition:
+    transform 80ms cubic-bezier(0.2, 0, 0, 1),
+    background-color 140ms cubic-bezier(0.2, 0, 0, 1),
+    box-shadow 140ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.tako-simple-primary-btn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.tako-simple-row {
+  transition: background-color 120ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.tako-simple-row:hover {
+  background-color: var(--simple-hover);
+}
+
+@keyframes tako-status-ring-once {
+  0% {
+    transform: scale(1);
+    opacity: 0.55;
+  }
+  100% {
+    transform: scale(2.3);
+    opacity: 0;
+  }
+}
+
+.tako-status-ping-once {
+  animation: tako-status-ring-once 600ms cubic-bezier(0.2, 0, 0, 1) 1 forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .tako-live-dot,
   .drawer-enter,
@@ -924,7 +1119,12 @@ pre,
   .tako-btn-press,
   .tako-backdrop-enter,
   .tako-modal-enter,
-  .tako-popover-enter {
+  .tako-popover-enter,
+  .tako-simple-primary-btn,
+  .tako-simple-well,
+  .tako-simple-cap-tile,
+  .tako-simple-row,
+  .tako-status-ping-once {
     animation: none !important;
     transition: none !important;
   }

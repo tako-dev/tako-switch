@@ -743,11 +743,51 @@ function installDualModesMock(config) {
         case "list_client_models":
           return clone({
             appId: args.appId ?? "dsh-tako",
-            filter: { mode: "recommended", enabledIds: ["gemini-4-neon", "claude-sonnet-5-5"] },
-            recommendedIds: ["gemini-4-neon", "claude-sonnet-5-5", "gpt-6.2-sol"],
-            totalCount: 4,
-            visibleCount: 4,
+            filter: {
+              mode: "recommended",
+              enabledIds: ["gemini-4-neon", "gemini-4-carbon", "claude-sonnet-5-5"],
+            },
+            recommendedIds: [
+              "gemini-4-neon",
+              "gemini-4-carbon",
+              "claude-sonnet-5-5",
+              "gpt-6.2-sol",
+            ],
+            totalCount: 7,
+            visibleCount: 7,
             models: [
+              {
+                id: "claude-fable-5-2",
+                displayName: "Claude Fable 5.2",
+                family: "Anthropic",
+                vendorName: "Anthropic",
+                description: "旗舰级深度推理与长文档架构模型，AIHOT 榜首。",
+                recommended: true,
+                visible: true,
+                isFree: false,
+                quotaType: 0,
+                inputUsdPerM: 6.0,
+                cacheUsdPerM: 0.6,
+                outputUsdPerM: 28.0,
+                realizedUsdPerM: 8.4,
+                standardLoadUsdPerM: 9.6,
+                requestUsd: null,
+                officialMultiplier: 0.9,
+                promoEndsOn: null,
+                isDynamicPricing: false,
+                cacheHitRate: 0.78,
+                contextWindow: 1000000,
+                effortLevels: ["medium", "high", "max"],
+                capabilities: ["chat", "reason", "vision", "code"],
+                tags: ["旗舰", "编程"],
+                avgTps: 76,
+                avgLatencyMs: 2400,
+                successRate: 99.5,
+                aihotRank: 1,
+                aihotScore: 78.3,
+                aihotUrl: "https://aihot.news/leaderboard/claude-fable-5-2",
+                channels: [{ name: "Claude 1P", ratio: 0.9, standardLoadUsdPerM: 9.6 }],
+              },
               {
                 id: "gemini-4-neon",
                 displayName: "Gemini 4 Neon",
@@ -775,7 +815,74 @@ function installDualModesMock(config) {
                 avgTps: 182,
                 avgLatencyMs: 1400,
                 successRate: 99.6,
+                aihotRank: 2,
+                aihotScore: 77.3,
+                aihotUrl: "https://aihot.news/leaderboard/gemini-4-neon",
                 channels: [{ name: "Gemini Pro", ratio: 0.7, standardLoadUsdPerM: 2.1 }],
+              },
+              {
+                id: "gemini-4-carbon",
+                displayName: "Gemini 4 Carbon",
+                family: "Google",
+                vendorName: "Google",
+                description: "Gemini 4 系列长上下文高阶推理模型，2M 窗口。",
+                recommended: true,
+                visible: true,
+                isFree: false,
+                quotaType: 0,
+                inputUsdPerM: 2.0,
+                cacheUsdPerM: 0.3,
+                outputUsdPerM: 8.0,
+                realizedUsdPerM: 2.4,
+                standardLoadUsdPerM: 2.8,
+                requestUsd: null,
+                officialMultiplier: 0.06,
+                promoEndsOn: null,
+                isDynamicPricing: false,
+                cacheHitRate: 0.76,
+                contextWindow: 2000000,
+                effortLevels: ["low", "medium", "high"],
+                capabilities: ["chat", "reason", "vision", "code"],
+                tags: ["推荐", "编程"],
+                avgTps: 165,
+                avgLatencyMs: 1700,
+                successRate: 99.7,
+                aihotRank: 3,
+                aihotScore: 76.6,
+                aihotUrl: "https://aihot.news/leaderboard/gemini-4-carbon",
+                channels: [{ name: "Gemini Pro", ratio: 0.06, standardLoadUsdPerM: 2.8 }],
+              },
+              {
+                id: "gemini-4-hydrogen",
+                displayName: "Gemini 4 Hydrogen",
+                family: "Google",
+                vendorName: "Google",
+                description: "轻量高速 Gemini 4 模型，日常高频问答与脚本首选。",
+                recommended: true,
+                visible: true,
+                isFree: false,
+                quotaType: 0,
+                inputUsdPerM: 0.6,
+                cacheUsdPerM: 0.12,
+                outputUsdPerM: 2.4,
+                realizedUsdPerM: 0.85,
+                standardLoadUsdPerM: 1.0,
+                requestUsd: null,
+                officialMultiplier: 0.55,
+                promoEndsOn: null,
+                isDynamicPricing: false,
+                cacheHitRate: 0.74,
+                contextWindow: 1000000,
+                effortLevels: ["low", "medium"],
+                capabilities: ["chat", "reason", "vision", "code"],
+                tags: ["推荐", "快速"],
+                avgTps: 215,
+                avgLatencyMs: 950,
+                successRate: 99.8,
+                aihotRank: 7,
+                aihotScore: 73.1,
+                aihotUrl: "https://aihot.news/leaderboard/gemini-4-hydrogen",
+                channels: [{ name: "Gemini Pro", ratio: 0.55, standardLoadUsdPerM: 1.0 }],
               },
               {
                 id: "claude-sonnet-5-5",
@@ -804,6 +911,9 @@ function installDualModesMock(config) {
                 avgTps: 94,
                 avgLatencyMs: 2100,
                 successRate: 99.4,
+                aihotRank: 11,
+                aihotScore: 71.7,
+                aihotUrl: "https://aihot.news/leaderboard/claude-sonnet-5-5",
                 channels: [{ name: "Claude 1P", ratio: 0.85, standardLoadUsdPerM: 5.0 }],
               },
               {
@@ -833,6 +943,9 @@ function installDualModesMock(config) {
                 avgTps: 112,
                 avgLatencyMs: 1900,
                 successRate: 99.5,
+                aihotRank: 8,
+                aihotScore: 72.8,
+                aihotUrl: "https://aihot.news/leaderboard/gpt-6-2-sol",
                 channels: [{ name: "OpenAI Direct", ratio: 0.9, standardLoadUsdPerM: 3.8 }],
               },
               {
@@ -862,6 +975,9 @@ function installDualModesMock(config) {
                 avgTps: 165,
                 avgLatencyMs: 900,
                 successRate: 99.7,
+                aihotRank: 18,
+                aihotScore: 67.4,
+                aihotUrl: "https://aihot.news/leaderboard/deepseek-v4-1-flash",
                 channels: [{ name: "DeepSeek CN", ratio: 0.5, standardLoadUsdPerM: 0.25 }],
               },
             ],
@@ -922,9 +1038,32 @@ function installDualModesMock(config) {
           return [
             {
               id: "site-1",
-              name: "portfolio",
+              projectName: "portfolio",
+              projectId: "pages-demo-1",
               url: "https://portfolio.edgeone.app",
-              updatedAt: "2026-12-01",
+              consoleUrl: "https://console.cloud.tencent.com/edgeone/pages",
+              environment: "production",
+              area: "global",
+              source: "manual",
+              workspaceId: "ws-1",
+              workspaceName: "makers-workspace",
+              localSourcePath: "/Users/demo/.tako/switch/edgeone/samples/portfolio",
+              localSourceExists: true,
+              pinned: false,
+              note: null,
+              deployedAt: Date.now() - 4 * 24 * 3600 * 1000,
+              deployCount: 2,
+              history: [
+                {
+                  id: "dep-1",
+                  url: "https://portfolio.edgeone.app",
+                  environment: "production",
+                  area: "global",
+                  source: "manual",
+                  deployedAt: Date.now() - 4 * 24 * 3600 * 1000,
+                  durationMs: 3200,
+                },
+              ],
             },
           ];
         case "get_extensions_summary":
@@ -1114,10 +1253,23 @@ try {
       initialCodexMode: "official",
     });
     await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
+    assert.equal(
+      await page.getByTestId("simple-overview-panel").getAttribute("data-layout"),
+      "dual-hero",
+      "Simple Mode with WorkBuddy installed should render dual-hero Bento layout",
+    );
+    await page.getByTestId("simple-dual-hero-grid").waitFor({ state: "visible" });
     await page.getByTestId("simple-hero-gemini").waitFor({ state: "visible" });
-    await page.getByTestId("simple-secondary-claude").waitFor({ state: "visible" });
-    await page.getByTestId("simple-tertiary-gpt").waitFor({ state: "visible" });
     await page.getByTestId("simple-workbuddy-bar").waitFor({ state: "visible" });
+    await page.getByTestId("simple-specialty-dock").waitFor({ state: "visible" });
+    await page.getByTestId("simple-specialty-dock").getByTestId("simple-secondary-claude").waitFor({ state: "visible" });
+    await page.getByTestId("simple-specialty-dock").getByTestId("simple-tertiary-gpt").waitFor({ state: "visible" });
+    await page.getByTestId("simple-mcp-card").waitFor({ state: "visible" });
+    await page.getByTestId("simple-mcp-cap-image").waitFor({ state: "visible" });
+    await page.getByTestId("simple-mcp-cap-video").waitFor({ state: "visible" });
+    await page.getByTestId("simple-mcp-cap-audio").waitFor({ state: "visible" });
+    await page.getByTestId("simple-mcp-cap-search").waitFor({ state: "visible" });
+    await page.getByTestId("simple-mcp-cap-consult").waitFor({ state: "visible" });
     assert.equal(
       await page.getByTestId("simple-client-row-dsh-tako").count(),
       0,
@@ -1125,11 +1277,48 @@ try {
     );
     await page.screenshot({ path: path.join(outputDir, "03-simple-light-wb.png") });
 
-    // Open model guide modal
+    // Open model guide modal & assert backdrop spans full viewport (no transform trap!)
     await page.getByTestId("simple-open-guide").click();
     await page.getByText("怎么选 · 费用说明").waitFor({ state: "visible" });
+    await page.waitForTimeout(260);
+    const guideBackdropRect = await page.evaluate(() => {
+      const el = document.querySelector('[data-testid="simple-guide-modal"]');
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return {
+        top: Math.round(r.top),
+        left: Math.round(r.left),
+        width: Math.round(r.width),
+        height: Math.round(r.height),
+        vw: window.innerWidth,
+        vh: window.innerHeight,
+      };
+    });
+    assert.ok(guideBackdropRect, "simple-guide-modal backdrop must exist");
+    assert.equal(guideBackdropRect.top, 0, "guide modal backdrop must start at viewport top=0");
+    assert.equal(guideBackdropRect.width, guideBackdropRect.vw, "guide modal backdrop must cover full viewport width");
+    assert.equal(guideBackdropRect.height, guideBackdropRect.vh, "guide modal backdrop must cover full viewport height");
     await page.screenshot({ path: path.join(outputDir, "04-simple-guide-modal.png") });
     await page.keyboard.press("Escape");
+
+    // Assert zero horizontal shift of topbar mode switcher when toggling Simple <-> Developer
+    const switcherSimpleX = await page.evaluate(() => {
+      const r = document.querySelector('[data-testid="topbar-mode-switcher"]')?.getBoundingClientRect();
+      return r ? Math.round(r.x) : -1;
+    });
+    await page.getByTestId("topbar-mode-developer").click();
+    await page.waitForTimeout(100);
+    const switcherDevX = await page.evaluate(() => {
+      const r = document.querySelector('[data-testid="topbar-mode-switcher"]')?.getBoundingClientRect();
+      return r ? Math.round(r.x) : -1;
+    });
+    assert.equal(
+      switcherSimpleX,
+      switcherDevX,
+      `topbar-mode-switcher must NOT shift horizontally between Simple (${switcherSimpleX}) and Developer (${switcherDevX})`,
+    );
+    await page.getByTestId("topbar-mode-simple").click();
+    await page.waitForTimeout(100);
 
     // Launch Gemini (official -> auto switches to tako -> launches antigravity)
     await page.getByTestId("simple-launch-gemini").click();
@@ -1181,7 +1370,31 @@ try {
     await context.close();
   }
 
-  // 4. Simple Mode Dark (no WorkBuddy) + Guest state
+  // 4a. Simple Mode Light (no WorkBuddy) -> Single Spotlight Hero layout
+  {
+    const { context, page, pageErrors } = await openPage({
+      uiMode: "simple",
+      uiModeSelected: true,
+      theme: "light",
+      workbuddyInstalled: false,
+    });
+    await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
+    assert.equal(
+      await page.getByTestId("simple-overview-panel").getAttribute("data-layout"),
+      "single-hero",
+      "Simple Mode without WorkBuddy should render single-hero Spotlight layout",
+    );
+    assert.equal(await page.getByTestId("simple-dual-hero-grid").count(), 0);
+    assert.equal(await page.getByTestId("simple-workbuddy-bar").count(), 0);
+    await page.getByTestId("simple-hero-gemini").waitFor({ state: "visible" });
+    await page.getByTestId("simple-specialty-dock").getByTestId("simple-secondary-claude").waitFor({ state: "visible" });
+    await page.getByTestId("simple-specialty-dock").getByTestId("simple-tertiary-gpt").waitFor({ state: "visible" });
+    await page.screenshot({ path: path.join(outputDir, "05a-simple-light-nowb.png") });
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+  }
+
+  // 4b. Simple Mode Dark (no WorkBuddy)
   {
     const { context, page, pageErrors } = await openPage({
       uiMode: "simple",
@@ -1190,8 +1403,74 @@ try {
       workbuddyInstalled: false,
     });
     await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
+    assert.equal(
+      await page.getByTestId("simple-overview-panel").getAttribute("data-layout"),
+      "single-hero",
+    );
     assert.equal(await page.getByTestId("simple-workbuddy-bar").count(), 0);
     await page.screenshot({ path: path.join(outputDir, "05-simple-dark-nowb.png") });
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+  }
+
+  // 4c. Simple Mode Dark & Light (WorkBuddy installed, default 820x650, zero scroll + 5-axis pixel alignment check)
+  for (const theme of ["dark", "light"]) {
+    const { context, page, pageErrors } = await openPage(
+      {
+        uiMode: "simple",
+        uiModeSelected: true,
+        theme,
+        workbuddyInstalled: true,
+      },
+      { width: 820, height: 650 },
+    );
+    await page.getByTestId("simple-dual-hero-grid").waitFor({ state: "visible" });
+    const geom = await page.evaluate(() => {
+      const m = document.querySelector("main");
+      const r = (sel) => document.querySelector(sel)?.getBoundingClientRect() ?? null;
+      const hero = r('[data-testid="simple-dual-hero-grid"]');
+      const mid = r('[data-testid="simple-middle-well"]');
+      const bot = r('[data-testid="simple-bottom-row"]');
+      const wb = r('[data-testid="simple-workbuddy-bar"]');
+      const spec = r('[data-testid="simple-specialty-dock"]');
+      const growth = r('[data-testid="simple-growth-strip"]');
+      const mcpFirst = r('[data-testid="simple-mcp-cap-image"]');
+      const mcpLast = r('[data-testid="simple-mcp-cap-consult"]');
+      const mcpSwitch = r('button[role="switch"][aria-label="画图与联网开关"]');
+      const mcpTitle = document.querySelector('[data-testid="simple-mcp-card"] h2')?.parentElement?.getBoundingClientRect() ?? null;
+      const agyLaunch = r('[data-testid="simple-launch-gemini"]');
+      const claudeLaunch = r('[data-testid="simple-launch-claude"]');
+      const growthDetail = r('[data-testid="simple-growth-detail-btn"]');
+      return {
+        mainScroll: m ? m.scrollHeight - m.clientHeight : -1,
+        outerLeftDeltaMid: hero && mid ? Math.abs(hero.left - mid.left) : 99,
+        outerLeftDeltaBot: hero && bot ? Math.abs(hero.left - bot.left) : 99,
+        outerRightDeltaMid: hero && mid ? Math.abs(hero.right - mid.right) : 99,
+        outerRightDeltaBot: hero && bot ? Math.abs(hero.right - bot.right) : 99,
+        axisDeltaMid: wb && spec ? Math.abs(wb.left - spec.left) : 99,
+        axisDeltaBot: wb && growth ? Math.abs(wb.left - growth.left) : 99,
+        innerLeftDeltaMcp: agyLaunch && mcpFirst ? Math.abs(agyLaunch.left - mcpFirst.left) : 99,
+        mcpTileTitleLeftDelta: mcpTitle && mcpFirst ? Math.abs(mcpTitle.left - mcpFirst.left) : 99,
+        mcpTileSwitchRightDelta: mcpSwitch && mcpLast ? Math.abs(mcpSwitch.right - mcpLast.right) : 99,
+        innerRightDeltaClientsGrowth:
+          claudeLaunch && growthDetail ? Math.abs(claudeLaunch.right - growthDetail.right) : 99,
+        midToBotGap: mid && bot ? Math.round(bot.top - mid.bottom) : 999,
+      };
+    });
+    assert.ok(
+      geom.mainScroll >= 0 && geom.mainScroll <= 2,
+      `Simple Mode ${theme} 820x650 must fit without vertical scroll (got ${JSON.stringify(geom)})`,
+    );
+    assert.ok(geom.outerLeftDeltaMid <= 1 && geom.outerLeftDeltaBot <= 1, `Outer left edges misaligned: ${JSON.stringify(geom)}`);
+    assert.ok(geom.outerRightDeltaMid <= 1 && geom.outerRightDeltaBot <= 1, `Outer right edges misaligned: ${JSON.stringify(geom)}`);
+    assert.ok(geom.axisDeltaMid <= 1 && geom.axisDeltaBot <= 1, `Center right-column axis misaligned: ${JSON.stringify(geom)}`);
+    assert.ok(geom.innerLeftDeltaMcp <= 1 && geom.mcpTileTitleLeftDelta <= 1, `Inner left line misaligned: ${JSON.stringify(geom)}`);
+    assert.ok(geom.mcpTileSwitchRightDelta <= 1, `MCP last tile must flush-align with switch right edge: ${JSON.stringify(geom)}`);
+    assert.ok(geom.innerRightDeltaClientsGrowth <= 1, `Right inner action edge misaligned: ${JSON.stringify(geom)}`);
+    assert.ok(geom.midToBotGap >= 10 && geom.midToBotGap <= 24, `Mid-to-bottom gap must stay compact (no dead chasm): ${JSON.stringify(geom)}`);
+    await page.screenshot({
+      path: path.join(outputDir, theme === "dark" ? "03b-simple-dark-wb-820.png" : "03c-simple-light-wb-820.png"),
+    });
     assert.deepEqual(pageErrors, []);
     await context.close();
   }
@@ -1587,9 +1866,39 @@ try {
     await page.getByTestId("model-square-surface").waitFor({ state: "visible" });
     await assertCleanLayoutAndIcons(page, "820-model-square-plaza");
 
-    // Expand first model row accordion detail
+    // Expand first model row accordion detail & verify scroll container is properly height-bounded and scrollable
     await page.getByRole("button", { name: "展开详情" }).first().click();
     await page.getByText("价格明细").waitFor({ state: "visible" });
+    const scrollCheck = await page.evaluate(() => {
+      const surface = document.querySelector('[data-testid="model-square-surface"]');
+      const list = document.querySelector('[data-testid="model-square-scroll-list"]');
+      if (!surface || !list) return null;
+      const sr = surface.getBoundingClientRect();
+      const lr = list.getBoundingClientRect();
+      const before = list.scrollTop;
+      list.scrollTop = 120;
+      const after = list.scrollTop;
+      list.scrollTop = 0;
+      return {
+        vh: window.innerHeight,
+        surfaceBottom: Math.round(sr.bottom),
+        listBottom: Math.round(lr.bottom),
+        clientHeight: list.clientHeight,
+        scrollHeight: list.scrollHeight,
+        before,
+        after,
+      };
+    });
+    assert.ok(scrollCheck, "model-square-scroll-list must exist");
+    assert.ok(
+      scrollCheck.surfaceBottom <= scrollCheck.vh + 1 &&
+        scrollCheck.listBottom <= scrollCheck.vh + 1,
+      `Model Square container must stay within viewport height (got ${JSON.stringify(scrollCheck)})`,
+    );
+    assert.ok(
+      scrollCheck.scrollHeight > scrollCheck.clientHeight && scrollCheck.after > scrollCheck.before,
+      `Model Square list must actually scroll when overflowing (got ${JSON.stringify(scrollCheck)})`,
+    );
     await page.screenshot({ path: path.join(outputDir, "22-model-square-plaza-expanded-820.png") });
 
     // Switch to Desktop target (Claude)
@@ -1641,10 +1950,11 @@ try {
     await assertCleanLayoutAndIcons(page, "820-simple-model-square");
     await page.screenshot({ path: path.join(outputDir, "27-model-square-simple-820.png") });
 
-    // Check Desktop target in Simple Mode: Antigravity shows Gemini 4 + Claude 5.5 duo (no GPT/3.8 Flash), WorkBuddy shows all 3 families
+    // Check Desktop target in Simple Mode: Antigravity shows Gemini 4 (incl. Carbon) + Claude 5.5 duo (no GPT/3.8 Flash), WorkBuddy shows all 3 families
     await page.getByTestId("plaza-bucket-desktop").click();
     await page.getByTestId("plaza-target-antigravity").click();
     await page.getByText("Gemini 4 Neon").waitFor({ state: "visible" });
+    await page.getByText("Gemini 4 Carbon").waitFor({ state: "visible" });
     await page.getByText("Claude Sonnet 5.5").waitFor({ state: "visible" });
     assert.equal(
       await page.getByText("GPT-6.2 Sol").count(),
@@ -1658,6 +1968,7 @@ try {
     );
     await page.getByTestId("plaza-target-workbuddy").click();
     await page.getByText("Gemini 4 Neon").waitFor({ state: "visible" });
+    await page.getByText("Gemini 4 Carbon").waitFor({ state: "visible" });
     await page.getByText("Claude Sonnet 5.5").waitFor({ state: "visible" });
     await page.getByText("GPT-6.2 Sol").waitFor({ state: "visible" });
     assert.equal(
@@ -1674,7 +1985,139 @@ try {
     await context.close();
   }
 
-  console.log("PASS: All Dual-Mode + Tako CLI + Full-Page Model Square + 820/720 Narrow Layout & Icons E2E checks succeeded!");
+  // 12. Pareto Frontier Ranking Board (820x650 Light + Dark + Simple Mode Direct Entry)
+  {
+    const { context, page, pageErrors } = await openPage(
+      {
+        uiMode: "simple",
+        uiModeSelected: true,
+        theme: "light",
+        workbuddyInstalled: true,
+      },
+      { width: 820, height: 650 },
+    );
+
+    // Open guide modal in Simple Mode -> jump straight to Pareto ranking board
+    await page.getByTestId("simple-open-guide").click();
+    await page.getByTestId("simple-guide-open-pareto").click();
+    await page.getByTestId("pareto-board-view").waitFor({ state: "visible" });
+    await page.getByTestId("pareto-picks-strip").waitFor({ state: "visible" });
+    await page.getByTestId("pareto-pick-flagship").waitFor({ state: "visible" });
+    await page.getByTestId("pareto-pick-sweetspot").waitFor({ state: "visible" });
+    await page.getByTestId("pareto-pick-budget").waitFor({ state: "visible" });
+    await page.getByTestId("pareto-chart-card").waitFor({ state: "visible" });
+    await page.getByTestId("pareto-frontier-line").waitFor({ state: "visible" });
+    await page.getByTestId("pareto-ranking-table").waitFor({ state: "visible" });
+
+    // Verify full catalog is plotted on Pareto board even in Simple Mode (7 ranked models, 4 frontier)
+    const totalRows = await page.locator('[data-testid^="pareto-row-"]').count();
+    assert.equal(totalRows, 7, `Pareto board should plot all 7 ranked models (got ${totalRows})`);
+
+    // Filter to frontier-only -> exactly 4 frontier models remain
+    await page.getByTestId("pareto-scope-frontier").click();
+    const frontierRows = await page.locator('[data-testid^="pareto-row-"]').count();
+    assert.equal(frontierRows, 4, `Pareto frontier-only filter should show 4 frontier models (got ${frontierRows})`);
+    await page.getByTestId("pareto-scope-all").click();
+
+    // Verify Pareto board scroll container scrolls cleanly
+    const paretoScroll = await page.evaluate(() => {
+      const el = document.querySelector('[data-testid="pareto-scroll-container"]');
+      if (!el) return null;
+      const before = el.scrollTop;
+      el.scrollTop = 180;
+      const after = el.scrollTop;
+      el.scrollTop = 0;
+      return {
+        clientHeight: el.clientHeight,
+        scrollHeight: el.scrollHeight,
+        before,
+        after,
+      };
+    });
+    assert.ok(
+      paretoScroll && paretoScroll.scrollHeight > paretoScroll.clientHeight && paretoScroll.after > paretoScroll.before,
+      `Pareto board container must scroll cleanly (got ${JSON.stringify(paretoScroll)})`,
+    );
+
+    await assertCleanLayoutAndIcons(page, "820-pareto-board-light");
+    await page.screenshot({ path: path.join(outputDir, "28-pareto-board-light-820.png") });
+
+    // Switch back to Plaza list -> verify #rank chips & Pareto quick filter work
+    await page.getByTestId("plaza-bucket-plaza").click();
+    await page.getByTestId("model-rank-chip-gemini-4-neon").waitFor({ state: "visible" });
+    await page.getByTestId("plaza-quick-pareto").click();
+    await page.getByText("Gemini 4 Neon").waitFor({ state: "visible" });
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+  }
+
+  // 13. Pareto Board Dark Theme (820x650)
+  {
+    const { context, page, pageErrors } = await openPage(
+      {
+        uiMode: "developer",
+        uiModeSelected: true,
+        theme: "dark",
+      },
+      { width: 820, height: 650 },
+    );
+    await page.getByTestId("open-model-square-btn").click();
+    await page.getByTestId("plaza-bucket-pareto").click();
+    await page.getByTestId("pareto-board-view").waitFor({ state: "visible" });
+    await page.getByTestId("pareto-row-claude-fable-5-2").click();
+    await assertCleanLayoutAndIcons(page, "820-pareto-board-dark");
+    await page.screenshot({ path: path.join(outputDir, "29-pareto-board-dark-820.png") });
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+  }
+
+  // 14. WebPagePanel Site "..." More Menu Portal Unclipped Check (820x650)
+  {
+    const { context, page, pageErrors } = await openPage(
+      {
+        uiMode: "simple",
+        uiModeSelected: true,
+        theme: "light",
+        workbuddyInstalled: true,
+      },
+      { width: 820, height: 650 },
+    );
+    await page.getByRole("button", { name: /网页托管/ }).click();
+    const siteRow = page.getByTestId("webpage-site-row-portfolio");
+    await siteRow.waitFor({ state: "visible" });
+    await page.getByRole("button", { name: "portfolio 更多操作" }).click();
+    const menu = page.getByRole("menu");
+    await menu.waitFor({ state: "visible" });
+
+    const menuGeom = await page.evaluate(() => {
+      const m = document.querySelector('[role="menu"]');
+      const row = document.querySelector('[data-testid="webpage-site-row-portfolio"]');
+      if (!m || !row) return null;
+      const mr = m.getBoundingClientRect();
+      const rr = row.getBoundingClientRect();
+      const items = Array.from(m.querySelectorAll('[role="menuitem"], [role="menuitemradio"]'));
+      return {
+        isPortaledToBody: m.parentElement === document.body,
+        menuTop: Math.round(mr.top),
+        menuBottom: Math.round(mr.bottom),
+        menuHeight: Math.round(mr.height),
+        rowBottom: Math.round(rr.bottom),
+        vh: window.innerHeight,
+        itemCount: items.length,
+      };
+    });
+    assert.ok(menuGeom, "WebPage site more menu must exist");
+    assert.equal(menuGeom.isPortaledToBody, true, "ExtMoreDropdown must render via portal in document.body");
+    assert.ok(
+      menuGeom.menuHeight >= 150 && menuGeom.menuTop >= 0 && menuGeom.menuBottom <= menuGeom.vh,
+      `WebPage site more menu must be fully visible and unclipped inside viewport (got ${JSON.stringify(menuGeom)})`,
+    );
+    await page.screenshot({ path: path.join(outputDir, "30-webpage-more-menu-unclipped-820.png") });
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+  }
+
+  console.log("PASS: All Dual-Mode + Tako CLI + Full-Page Model Square + Pareto Board + WebPage Menu + 820/720 Narrow Layout & Icons E2E checks succeeded!");
 } finally {
   if (browser) await browser.close();
   await server.close();

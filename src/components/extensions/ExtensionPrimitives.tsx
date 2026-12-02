@@ -2,9 +2,11 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type ReactNode,
+  type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -108,18 +110,21 @@ export function ExtSearchInput({
   );
 }
 
-function useDismiss(open: boolean, onClose: () => void) {
+function useDismiss(
+  open: boolean,
+  onClose: () => void,
+  extraRef?: RefObject<HTMLElement | null>,
+) {
   const ref = useRef<HTMLDivElement>(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
   useEffect(() => {
     if (!open) return;
     const dismiss = (event: PointerEvent) => {
-      if (
-        ref.current &&
-        event.target instanceof Node &&
-        !ref.current.contains(event.target)
-      ) {
+      if (!(event.target instanceof Node)) return;
+      const inTrigger = Boolean(ref.current?.contains(event.target));
+      const inExtra = Boolean(extraRef?.current?.contains(event.target));
+      if (!inTrigger && !inExtra) {
         closeRef.current();
       }
     };
@@ -137,8 +142,84 @@ function useDismiss(open: boolean, onClose: () => void) {
       document.removeEventListener("pointerdown", dismiss);
       window.removeEventListener("keydown", onKey, true);
     };
-  }, [open]);
+  }, [open, extraRef]);
   return ref;
+}
+
+function useFloatingPortalPosition(
+  open: boolean,
+  anchorRef: RefObject<HTMLElement | null>,
+  panelRef: RefObject<HTMLElement | null>,
+  preferredWidth: number,
+  align: "right" | "left" = "right",
+) {
+  const [pos, setPos] = useState<{
+    top: number;
+    left: number;
+    maxHeight: number;
+    placement: "bottom" | "top";
+  } | null>(null);
+
+  const update = useCallback(() => {
+    const anchor = anchorRef.current;
+    if (!anchor) return;
+    const rect = anchor.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const margin = 10;
+    const gap = 6;
+    const panelEl = panelRef.current;
+    const width = panelEl
+      ? Math.min(panelEl.offsetWidth || preferredWidth, vw - margin * 2)
+      : Math.min(preferredWidth, vw - margin * 2);
+    const measuredHeight = panelEl?.scrollHeight || 0;
+
+    const spaceBelow = vh - rect.bottom - margin - gap;
+    const spaceAbove = rect.top - margin - gap;
+    const shouldFlipTop =
+      measuredHeight > 0
+        ? spaceBelow < measuredHeight && spaceAbove > spaceBelow
+        : spaceBelow < 220 && spaceAbove > spaceBelow;
+
+    const maxHeight = Math.max(
+      120,
+      Math.floor(shouldFlipTop ? spaceAbove : spaceBelow),
+    );
+    const effectiveHeight =
+      measuredHeight > 0 ? Math.min(measuredHeight, maxHeight) : Math.min(260, maxHeight);
+
+    const top = shouldFlipTop
+      ? Math.max(margin, rect.top - gap - effectiveHeight)
+      : Math.min(vh - margin - effectiveHeight, rect.bottom + gap);
+
+    const rawLeft = align === "right" ? rect.right - width : rect.left;
+    const left = Math.max(margin, Math.min(rawLeft, vw - width - margin));
+
+    setPos({
+      top: Math.round(top),
+      left: Math.round(left),
+      maxHeight,
+      placement: shouldFlipTop ? "top" : "bottom",
+    });
+  }, [align, anchorRef, panelRef, preferredWidth]);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setPos(null);
+      return;
+    }
+    update();
+    const rafId = window.requestAnimationFrame(update);
+    window.addEventListener("resize", update);
+    window.addEventListener("scroll", update, true);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener("resize", update);
+      window.removeEventListener("scroll", update, true);
+    };
+  }, [open, update]);
+
+  return pos;
 }
 
 export function ExtHelpPopover({
@@ -155,7 +236,9 @@ export function ExtHelpPopover({
     setHovered(false);
     setPinned(false);
   }, []);
-  const ref = useDismiss(open, close);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const ref = useDismiss(open, close, panelRef);
+  const pos = useFloatingPortalPosition(open, ref, panelRef, 320, "right");
   const id = useId();
   return (
     <div
@@ -183,15 +266,30 @@ export function ExtHelpPopover({
       >
         <CircleHelp className="h-3.5 w-3.5" />
       </button>
-      {open && (
-        <div
-          id={id}
-          role="tooltip"
-          className="selectable absolute right-0 top-full z-40 mt-1.5 w-[min(320px,calc(100vw-32px))] rounded-[12px] border border-[var(--border)] bg-[var(--bg-card)] p-3 text-[11.5px] leading-relaxed text-[var(--text-secondary)] shadow-[var(--shadow-modal)] break-words"
-        >
-          {children}
-        </div>
-      )}
+      {open &&
+        createPortal(
+          <div
+            ref={panelRef}
+            id={id}
+            role="tooltip"
+            onMouseEnter={() => setHovered(true)}
+            onMouseLeave={() => setHovered(false)}
+            style={
+              pos
+                ? {
+                    position: "fixed",
+                    top: pos.top,
+                    left: pos.left,
+                    maxHeight: pos.maxHeight,
+                  }
+                : { position: "fixed", top: -9999, left: -9999 }
+            }
+            className="selectable z-[70] w-[min(320px,calc(100vw-24px))] overflow-y-auto subtle-scroll rounded-[12px] border border-[var(--border)] bg-[var(--bg-card)] p-3 text-[11.5px] leading-relaxed text-[var(--text-secondary)] shadow-[var(--shadow-modal)] break-words"
+          >
+            {children}
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }
@@ -209,7 +307,9 @@ export function ExtMoreDropdown({
 }) {
   const [open, setOpen] = useState(false);
   const close = useCallback(() => setOpen(false), []);
-  const ref = useDismiss(open, close);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const ref = useDismiss(open, close, menuRef);
+  const pos = useFloatingPortalPosition(open, ref, menuRef, 220, "right");
   return (
     <div className="relative shrink-0" ref={ref}>
       {iconOnly ? (
@@ -239,45 +339,59 @@ export function ExtMoreDropdown({
           <ChevronDown className="h-3 w-3" />
         </button>
       )}
-      {open && (
-        <div
-          role="menu"
-          className="absolute right-0 top-full z-40 mt-1 w-[min(220px,calc(100vw-24px))] rounded-lg border border-[var(--border)] bg-[var(--bg-card)] p-1 shadow-[var(--shadow-modal)]"
-        >
-          {items.map(
-            ({
-              label: itemLabel,
-              icon: Icon,
-              onClick,
-              checked,
-              disabled: itemDisabled,
-              danger,
-            }) => {
-              const isRadio = checked !== undefined;
-              return (
-                <button
-                  key={itemLabel}
-                  role={isRadio ? "menuitemradio" : "menuitem"}
-                  aria-checked={isRadio ? checked : undefined}
-                  type="button"
-                  disabled={itemDisabled}
-                  onClick={() => {
-                    close();
-                    onClick();
-                  }}
-                  className={`flex w-full min-w-0 items-center gap-2 rounded-md px-2.5 py-2 text-left text-[12px] hover:bg-[var(--bg-subtle)] disabled:opacity-40 cursor-pointer ${danger ? "text-[var(--danger)]" : "text-[var(--text-secondary)]"}`}
-                >
-                  <Icon className="h-3.5 w-3.5 shrink-0" />
-                  <span className="min-w-0 flex-1 truncate">{itemLabel}</span>
-                  {checked && (
-                    <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
-                  )}
-                </button>
-              );
-            },
-          )}
-        </div>
-      )}
+      {open &&
+        createPortal(
+          <div
+            ref={menuRef}
+            role="menu"
+            data-placement={pos?.placement ?? "bottom"}
+            style={
+              pos
+                ? {
+                    position: "fixed",
+                    top: pos.top,
+                    left: pos.left,
+                    maxHeight: pos.maxHeight,
+                  }
+                : { position: "fixed", top: -9999, left: -9999 }
+            }
+            className="tako-modal-enter z-[70] w-[min(224px,calc(100vw-24px))] overflow-y-auto subtle-scroll rounded-[10px] border border-[var(--border)] bg-[var(--bg-card)] p-1 shadow-[var(--shadow-modal)]"
+          >
+            {items.map(
+              ({
+                label: itemLabel,
+                icon: Icon,
+                onClick,
+                checked,
+                disabled: itemDisabled,
+                danger,
+              }) => {
+                const isRadio = checked !== undefined;
+                return (
+                  <button
+                    key={itemLabel}
+                    role={isRadio ? "menuitemradio" : "menuitem"}
+                    aria-checked={isRadio ? checked : undefined}
+                    type="button"
+                    disabled={itemDisabled}
+                    onClick={() => {
+                      close();
+                      onClick();
+                    }}
+                    className={`flex w-full min-w-0 items-center gap-2 rounded-md px-2.5 py-2 text-left text-[12px] hover:bg-[var(--bg-subtle)] disabled:opacity-40 cursor-pointer ${danger ? "text-[var(--danger)]" : "text-[var(--text-secondary)]"}`}
+                  >
+                    <Icon className="h-3.5 w-3.5 shrink-0" />
+                    <span className="min-w-0 flex-1 truncate">{itemLabel}</span>
+                    {checked && (
+                      <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                    )}
+                  </button>
+                );
+              },
+            )}
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

@@ -47,6 +47,7 @@ pub const DEFAULT_CODEX_RECOMMENDED_MODELS: &[&str] = &[
 pub const DEFAULT_ANTIGRAVITY_RECOMMENDED_MODELS: &[&str] = &[
     "gemini-4-neon",
     "gemini-4-hydrogen",
+    "gemini-4-carbon",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
     "gpt-6.2-sol",
@@ -65,13 +66,14 @@ pub const DEFAULT_WORKBUDDY_RECOMMENDED_MODELS: &[&str] = &[
 ];
 
 /// Curated Simple Mode default models per desktop client:
-/// - Antigravity: Gemini 4 series + Claude 5.5 duo + image
+/// - Antigravity: Gemini 4 series (Neon / Hydrogen / Carbon) + Claude 5.5 duo + image
 /// - Claude Desktop: Claude flagship/workhorse/light tiers
 /// - Codex: GPT flagship models (research-focused)
 /// - WorkBuddy: Balanced flagship roster across Gemini 4 + Claude 5.5 + GPT 6.2
 pub const SIMPLE_MODE_ANTIGRAVITY_MODELS: &[&str] = &[
     "gemini-4-neon",
     "gemini-4-hydrogen",
+    "gemini-4-carbon",
     "claude-sonnet-5-5",
     "claude-opus-5-5",
     "gemini-3.1-flash-image",
@@ -88,6 +90,7 @@ pub const SIMPLE_MODE_CODEX_MODELS: &[&str] = &[
 pub const SIMPLE_MODE_WORKBUDDY_MODELS: &[&str] = &[
     "gemini-4-neon",
     "gemini-4-hydrogen",
+    "gemini-4-carbon",
     "claude-sonnet-5-5",
     "claude-opus-5-5",
     "gpt-6.2-sol",
@@ -2279,9 +2282,11 @@ mod tests {
         assert_eq!(agy_simple.mode, ModelFilterMode::Custom);
         assert!(agy_simple.enabled_ids.iter().any(|id| id == "gemini-4-neon"));
         assert!(agy_simple.enabled_ids.iter().any(|id| id == "gemini-4-hydrogen"));
+        assert!(agy_simple.enabled_ids.iter().any(|id| id == "gemini-4-carbon"));
         assert!(agy_simple.enabled_ids.iter().any(|id| id == "claude-sonnet-5-5"));
         assert!(agy_simple.enabled_ids.iter().any(|id| id == "claude-opus-5-5"));
         assert!(!agy_simple.enabled_ids.iter().any(|id| id == "gemini-3.8-flash"));
+        assert!(DEFAULT_ANTIGRAVITY_RECOMMENDED_MODELS.contains(&"gemini-4-carbon"));
         assert!(!DEFAULT_ANTIGRAVITY_RECOMMENDED_MODELS.contains(&"gemini-3.8-flash"));
 
         let claude_simple = state.effective_model_filter_for(AppId::Claude);

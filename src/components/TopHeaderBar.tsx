@@ -192,9 +192,8 @@ export function TopHeaderBar({
       : "var(--text-primary)";
 
   const isSubpage = activeRoute !== "overview";
-  const isSimpleHome = !isSubpage && uiMode === "simple";
   const paddingClass = isMac
-    ? "tako-titlebar-mac pl-[82px] pr-3.5"
+    ? "tako-titlebar-mac pl-[82px] pr-[var(--density-page-px)]"
     : isWindows
       ? "pl-[var(--density-page-px)] pr-0"
       : "px-[var(--density-page-px)]";
@@ -249,11 +248,9 @@ export function TopHeaderBar({
             >
               Tako Switch
             </span>
-            {!isSimpleHome && (
-              <span className="hidden min-[940px]:inline-flex tabular-nums text-[11px] font-medium text-[var(--text-muted)] bg-[var(--bg-subtle)] border border-[var(--border)] rounded-full px-2 py-0.5 shrink-0">
-                v{appVersion}
-              </span>
-            )}
+            <span className="hidden min-[940px]:inline-flex tabular-nums text-[11px] font-medium text-[var(--text-muted)] bg-[var(--bg-subtle)] border border-[var(--border)] rounded-full px-2 py-0.5 shrink-0">
+              v{appVersion}
+            </span>
           </>
         )}
       </div>
@@ -769,22 +766,20 @@ export function TopHeaderBar({
             </div>
           )}
 
-          {!isSimpleHome && (
-            <button
-              type="button"
-              onClick={onRefresh}
-              disabled={refreshing || checkingUpdates}
-              title="刷新状态与版本"
-              aria-label="刷新状态与版本"
-              className="h-8 w-8 shrink-0 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center transition cursor-pointer disabled:opacity-50"
-            >
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${
-                  refreshing || checkingUpdates ? "animate-spin" : ""
-                }`}
-              />
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={onRefresh}
+            disabled={refreshing || checkingUpdates}
+            title="刷新状态与版本"
+            aria-label="刷新状态与版本"
+            className="tako-btn-press h-8 w-8 shrink-0 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center transition cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${
+                refreshing || checkingUpdates ? "animate-spin" : ""
+              }`}
+            />
+          </button>
 
           <button
             type="button"
@@ -800,27 +795,25 @@ export function TopHeaderBar({
             )}
           </button>
 
-          {!isSimpleHome && (
-            <button
-              type="button"
-              data-testid="topbar-general-settings"
-              onClick={() =>
-                activeRoute === "general" ? onGoHome() : onOpenGeneralSettings()
-              }
-              title={activeRoute === "general" ? "返回首页" : "通用设置与更新"}
-              aria-label="通用设置与更新"
-              className={`group tako-btn-press relative h-8 w-8 shrink-0 rounded-[8px] border inline-flex items-center justify-center cursor-pointer ${
-                activeRoute === "general"
-                  ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                  : "border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-              }`}
-            >
-              <Settings className="h-3.5 w-3.5 transition-transform duration-300 group-hover:rotate-45" />
-              {hasPendingUpdates && (
-                <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-[var(--accent)] ring-2 ring-[var(--bg-canvas)] animate-pulse" />
-              )}
-            </button>
-          )}
+          <button
+            type="button"
+            data-testid="topbar-general-settings"
+            onClick={() =>
+              activeRoute === "general" ? onGoHome() : onOpenGeneralSettings()
+            }
+            title={activeRoute === "general" ? "返回首页" : "通用设置与更新"}
+            aria-label="通用设置与更新"
+            className={`group tako-btn-press relative h-8 w-8 shrink-0 rounded-[8px] border inline-flex items-center justify-center cursor-pointer ${
+              activeRoute === "general"
+                ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                : "border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <Settings className="h-3.5 w-3.5 transition-transform duration-300 group-hover:rotate-45" />
+            {hasPendingUpdates && (
+              <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-[var(--accent)] ring-2 ring-[var(--bg-canvas)] animate-pulse" />
+            )}
+          </button>
         </div>
 
         {isWindows && onMinimizeWindow && onToggleMaximizeWindow && onCloseWindow && (

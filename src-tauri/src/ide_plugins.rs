@@ -1,4 +1,6 @@
-use crate::adapters::antigravity::{AntigravityAdapter, STALE_AGY_ENV_KEYS};
+use crate::adapters::antigravity::AntigravityAdapter;
+#[cfg(target_os = "macos")]
+use crate::adapters::antigravity::STALE_AGY_ENV_KEYS;
 use crate::adapters::claude::ClaudeAdapter;
 use crate::adapters::codex::CodexAdapter;
 use crate::adapters::{
@@ -16,6 +18,7 @@ use crate::config::{
 };
 use serde::Serialize;
 use serde_json::{json, Map, Value};
+#[cfg(target_os = "macos")]
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -355,9 +358,9 @@ pub fn read_jsonc_object_or_empty(path: &Path) -> Result<Map<String, Value>, Str
 }
 
 fn find_editor_app_path(paths: &AppPaths, editor: IdeEditorId) -> Option<PathBuf> {
-    let spec = editor_spec(editor);
     #[cfg(target_os = "macos")]
     {
+        let spec = editor_spec(editor);
         let mut roots = vec![paths.home.join("Applications")];
         if !paths.is_test {
             roots.insert(0, PathBuf::from("/Applications"));
@@ -416,7 +419,7 @@ fn find_editor_app_path(paths: &AppPaths, editor: IdeEditorId) -> Option<PathBuf
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = (paths, spec);
+        let _ = (paths, editor);
         None
     }
 }
@@ -457,6 +460,8 @@ fn find_in_path(names: &[&str]) -> Option<PathBuf> {
 
 fn find_editor_cli(paths: &AppPaths, editor: IdeEditorId, app_path: Option<&Path>) -> Option<PathBuf> {
     let spec = editor_spec(editor);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = app_path;
 
     // Check embedded CLI inside app bundle first (never depends on user's shell PATH).
     #[cfg(target_os = "macos")]
@@ -1355,7 +1360,6 @@ pub fn launch_ide_editor_for_paths(
     paths: &AppPaths,
     editor: IdeEditorId,
 ) -> Result<IdeActionOutcome, String> {
-    let spec = editor_spec(editor);
     let app_path = find_editor_app_path(paths, editor);
     let gw_env = AntigravityAdapter::read_gateway_env(paths);
     if gw_env.contains_key("AGY_LLM_GATEWAY_URL") || any_ide_claude_code_in_tako_mode(paths) {
@@ -1364,6 +1368,7 @@ pub fn launch_ide_editor_for_paths(
 
     #[cfg(target_os = "macos")]
     {
+        let spec = editor_spec(editor);
         if !paths.is_test {
             launch_macos_editor_clean(app_path.as_deref(), spec.macos_bundle_id, &gw_env)?;
         }

@@ -9,6 +9,7 @@ import {
   ChevronRight,
   Copy,
   Download,
+  ExternalLink,
   Flame,
   Info,
   Layers,
@@ -23,6 +24,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Terminal,
+  TrendingUp,
   X,
 } from "lucide-react";
 import {
@@ -41,7 +43,9 @@ import {
 } from "../lib/api";
 import { AppBrandIcon, CliToolIcon } from "./BrandIcons";
 import { ModelFamilyIcon } from "./ModelIcons";
+import { ParetoBoardView } from "./ParetoBoardView";
 import { CLI_TOOL_SHORT_NAMES, type CliDetailRoute } from "./UiPrimitives";
+import { buildModelPareto } from "../lib/pareto";
 import {
   formatOfficialDiscountBadge,
   formatPlazaMoney,
@@ -60,7 +64,7 @@ import {
   type TokenUnit,
 } from "../lib/plaza-pricing";
 
-export type ModelSquareTarget = AppId | CliDetailRoute;
+export type ModelSquareTarget = AppId | CliDetailRoute | "pareto";
 
 interface ModelPickerModalProps {
   appId: AppId | null;
@@ -83,8 +87,8 @@ interface ModelPickerModalProps {
 }
 
 type CategoryFilter = "__all__" | "__selected__" | string;
-type ModelSortBy = "default" | "price" | "speed";
-type TargetBucket = "plaza" | "desktop" | "cli";
+type ModelSortBy = "default" | "rank" | "price" | "speed";
+type TargetBucket = "plaza" | "pareto" | "desktop" | "cli";
 
 const DESKTOP_TABS: { id: AppId; label: string; shortLabel: string }[] = [
   { id: "claude", label: "Claude", shortLabel: "Claude" },
@@ -94,10 +98,11 @@ const DESKTOP_TABS: { id: AppId; label: string; shortLabel: string }[] = [
 ];
 
 const SIDEBAR_QUICK_FILTERS: {
-  id: Extract<PlazaQuickFilterId, "all" | "promo" | "cheap" | "long">;
+  id: Extract<PlazaQuickFilterId, "all" | "pareto" | "promo" | "cheap" | "long">;
   label: string;
 }[] = [
   { id: "all", label: "全部" },
+  { id: "pareto", label: "帕累托前沿" },
   { id: "promo", label: "限时特惠" },
   { id: "cheap", label: "≤9折" },
   { id: "long", label: "1M+ 上下文" },
@@ -105,6 +110,7 @@ const SIDEBAR_QUICK_FILTERS: {
 
 const ALL_QUICK_FILTER_IDS: PlazaQuickFilterId[] = [
   "all",
+  "pareto",
   "promo",
   "cheap",
   "code",
@@ -147,6 +153,7 @@ function getCliIdFromTarget(t: ModelSquareTarget): CliToolId | null {
 }
 
 function getBucketForTarget(t: ModelSquareTarget): TargetBucket {
+  if (t === "pareto") return "pareto";
   if (t === "dsh-tako") return "plaza";
   if (isCliTarget(t)) return "cli";
   return "desktop";
@@ -201,6 +208,7 @@ const SIMPLE_MODE_MODELS_BY_APP: Partial<Record<AppId, string[]>> = {
   antigravity: [
     "gemini-4-neon",
     "gemini-4-hydrogen",
+    "gemini-4-carbon",
     "claude-sonnet-5-5",
     "claude-opus-5-5",
     "gemini-3.1-flash-image",
@@ -210,6 +218,7 @@ const SIMPLE_MODE_MODELS_BY_APP: Partial<Record<AppId, string[]>> = {
   workbuddy: [
     "gemini-4-neon",
     "gemini-4-hydrogen",
+    "gemini-4-carbon",
     "claude-sonnet-5-5",
     "claude-opus-5-5",
     "gpt-6.2-sol",
@@ -258,6 +267,7 @@ interface ModelRowProps {
   isCliCandidate: boolean;
   lockedLast: boolean;
   isPrimaryPick: boolean;
+  isParetoFrontier?: boolean;
   copied: boolean;
   expanded: boolean;
   saving: boolean;
@@ -282,6 +292,7 @@ const ModelRow = memo(function ModelRow({
   isCliCandidate,
   lockedLast,
   isPrimaryPick,
+  isParetoFrontier = false,
   copied,
   expanded,
   saving,
@@ -425,6 +436,36 @@ const ModelRow = memo(function ModelRow({
             <span className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
               {model.displayName}
             </span>
+
+            {model.aihotRank != null && model.aihotRank > 0 && (
+              <span
+                data-testid={`model-rank-chip-${model.id}`}
+                title={
+                  model.aihotScore != null
+                    ? `AIHOT 综合能力第 #${model.aihotRank} 名（${model.aihotScore.toFixed(1)} 分）`
+                    : `AIHOT 综合能力第 #${model.aihotRank} 名`
+                }
+                className={`h-[18px] px-1.5 rounded-[5px] border text-[10px] font-mono tabular-nums inline-flex items-center shrink-0 whitespace-nowrap ${
+                  model.aihotRank <= 3
+                    ? "bg-[var(--warning-soft)] text-[var(--warning)] border-[var(--warning)]/30 font-bold"
+                    : model.aihotRank <= 10
+                      ? "bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent-border)] font-semibold"
+                      : "bg-[var(--bg-subtle)] text-[var(--text-secondary)] border-[var(--border)] font-medium"
+                }`}
+              >
+                #{model.aihotRank}
+              </span>
+            )}
+
+            {isParetoFrontier && (
+              <span
+                title="位于帕累托最优前沿：同能力档位下实付最省"
+                className="h-[18px] px-1.5 rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--accent-border)] text-[10px] font-semibold inline-flex items-center gap-0.5 shrink-0 whitespace-nowrap"
+              >
+                <TrendingUp className="h-2.5 w-2.5 shrink-0" />
+                <span>前沿</span>
+              </span>
+            )}
 
             {isCliActiveDefault && (
               <span className="h-[18px] px-1.5 rounded-[5px] bg-[var(--accent)] text-white text-[10px] font-semibold inline-flex items-center shrink-0 whitespace-nowrap">
@@ -742,6 +783,13 @@ const ModelRow = memo(function ModelRow({
                 )}
               </div>
               <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[10.5px] text-[var(--text-secondary)] tabular-nums">
+                {model.aihotRank != null && model.aihotRank > 0 && (
+                  <span className="font-medium text-[var(--text-primary)]">
+                    AIHOT #{model.aihotRank}
+                    {model.aihotScore != null ? ` (${model.aihotScore.toFixed(1)}分)` : ""}
+                    {isParetoFrontier ? " · 帕累托前沿" : ""}
+                  </span>
+                )}
                 {ctxLabel && <span>上下文 {ctxLabel}</span>}
                 {model.effortLevels.length > 0 && (
                   <span>推理 {model.effortLevels.length} 档</span>
@@ -796,6 +844,16 @@ const ModelRow = memo(function ModelRow({
           </div>
 
           <div className="flex items-center justify-end gap-2 pt-0.5">
+            {model.aihotUrl && (
+              <button
+                type="button"
+                onClick={() => void api.openUrl(model.aihotUrl!)}
+                className="h-6 px-2 rounded-[6px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer transition"
+              >
+                <ExternalLink className="h-3 w-3" />
+                <span>AIHOT 评测</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => onCopyId(model.id)}
@@ -884,8 +942,12 @@ export function ModelPickerModal({
 
   const activeBucket = getBucketForTarget(activeTarget);
   const activeCliId = getCliIdFromTarget(activeTarget);
-  const activeFetchAppId: AppId = isCliTarget(activeTarget) ? "dsh-tako" : activeTarget;
+  const activeFetchAppId: AppId =
+    isCliTarget(activeTarget) || activeTarget === "pareto"
+      ? "dsh-tako"
+      : activeTarget;
   const isPlazaOverview = activeTarget === "dsh-tako";
+  const isParetoView = activeTarget === "pareto";
   const isDesktopTarget = activeBucket === "desktop";
   const isCliMode = activeBucket === "cli";
 
@@ -1116,9 +1178,15 @@ export function ModelPickerModal({
     return familyUnion.length > 0 ? familyUnion : data.models;
   }, [activeFetchAppId, data, isDesktopTarget, isSimpleMode]);
 
+  const paretoData = useMemo(
+    () => buildModelPareto(data?.models ?? []),
+    [data],
+  );
+
   const quickFilterCounts = useMemo(() => {
     const counts: Record<PlazaQuickFilterId, number> = {
       all: 0,
+      pareto: 0,
       promo: 0,
       cheap: 0,
       code: 0,
@@ -1128,13 +1196,17 @@ export function ModelPickerModal({
     if (!data) return counts;
     for (const m of scopedModels) {
       for (const qId of ALL_QUICK_FILTER_IDS) {
-        if (matchesPlazaQuickFilter(m, qId)) {
+        if (qId === "pareto") {
+          if (paretoData.frontierIds.has(m.id.toLowerCase())) {
+            counts.pareto += 1;
+          }
+        } else if (matchesPlazaQuickFilter(m, qId)) {
           counts[qId] += 1;
         }
       }
     }
     return counts;
-  }, [data, scopedModels]);
+  }, [data, paretoData.frontierIds, scopedModels]);
 
   const familyStats = useMemo(() => {
     if (!data) return [];
@@ -1152,7 +1224,9 @@ export function ModelPickerModal({
     if (!data) return [];
     const q = deferredSearch.trim().toLowerCase();
     const matched = scopedModels.filter((m) => {
-      if (!matchesPlazaQuickFilter(m, quickFilter)) {
+      if (quickFilter === "pareto") {
+        if (!paretoData.frontierIds.has(m.id.toLowerCase())) return false;
+      } else if (!matchesPlazaQuickFilter(m, quickFilter)) {
         return false;
       }
       if (capabilityFilter && !(m.capabilities ?? []).includes(capabilityFilter)) {
@@ -1177,7 +1251,22 @@ export function ModelPickerModal({
     if (sortBy === "default") return matched;
 
     const indexed = matched.map((item, idx) => ({ item, idx }));
-    if (sortBy === "price") {
+    if (sortBy === "rank") {
+      indexed.sort((a, b) => {
+        const ra =
+          a.item.aihotRank != null && a.item.aihotRank > 0
+            ? a.item.aihotRank
+            : null;
+        const rb =
+          b.item.aihotRank != null && b.item.aihotRank > 0
+            ? b.item.aihotRank
+            : null;
+        if (ra == null && rb == null) return a.idx - b.idx;
+        if (ra == null) return 1;
+        if (rb == null) return -1;
+        return ra !== rb ? ra - rb : a.idx - b.idx;
+      });
+    } else if (sortBy === "price") {
       indexed.sort((a, b) => {
         const pa = getEffectiveSortPrice(a.item, priceMode);
         const pb = getEffectiveSortPrice(b.item, priceMode);
@@ -1203,6 +1292,7 @@ export function ModelPickerModal({
     checkedIds,
     data,
     deferredSearch,
+    paretoData.frontierIds,
     priceMode,
     quickFilter,
     scopedModels,
@@ -1409,7 +1499,7 @@ export function ModelPickerModal({
   );
 
   const handleSelectQuickFilter = (
-    id: Extract<PlazaQuickFilterId, "all" | "promo" | "cheap" | "long">,
+    id: Extract<PlazaQuickFilterId, "all" | "pareto" | "promo" | "cheap" | "long">,
   ) => {
     if (id === "all") {
       setQuickFilter("all");
@@ -1552,7 +1642,8 @@ export function ModelPickerModal({
       error!.includes("未配置 API Key") ||
       error!.includes("API Key"));
 
-  const showBucketSwitcher = isPage || effectiveInitial === "dsh-tako";
+  const showBucketSwitcher =
+    isPage || effectiveInitial === "dsh-tako" || effectiveInitial === "pareto";
   const effectiveCliTargetModel =
     pendingCliModel ?? activeCliTool?.model ?? "";
   const hasCliCandidateChange = Boolean(
@@ -1572,7 +1663,7 @@ export function ModelPickerModal({
       onClick={(e) => e.stopPropagation()}
       className={
         isPage
-          ? "w-full h-full flex flex-col bg-[var(--bg-card)] overflow-hidden"
+          ? "w-full flex-1 min-h-0 flex flex-col bg-[var(--bg-card)] overflow-hidden"
           : "w-full max-w-[820px] h-[min(620px,90vh)] rounded-[14px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-modal)] flex flex-col overflow-hidden"
       }
     >
@@ -1598,6 +1689,19 @@ export function ModelPickerModal({
                 >
                   <Sparkles className="h-3 w-3" />
                   <span>总览</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  data-testid="plaza-bucket-pareto"
+                  data-active={activeBucket === "pareto" ? "true" : "false"}
+                  data-tone="accent"
+                  disabled={saving}
+                  onClick={() => setActiveTarget("pareto")}
+                  className="tako-tab-seg-btn"
+                >
+                  <TrendingUp className="h-3 w-3" />
+                  <span>帕累托榜</span>
                 </button>
                 <button
                   type="button"
@@ -1753,7 +1857,25 @@ export function ModelPickerModal({
         </div>
       </div>
 
-      {/* Main Split Workspace: Unified Left Filter Rail + Right Sticky Table Header & Single-Column Card Rows */}
+      {/* Main Split Workspace: Pareto Board OR Unified Left Filter Rail + Model List */}
+      {isParetoView ? (
+        <ParetoBoardView
+          models={data?.models ?? []}
+          loading={loading}
+          searchQuery={deferredSearch}
+          currency={currency}
+          tokenUnit={tokenUnit}
+          isSimpleMode={isSimpleMode}
+          simpleDefaultIds={SIMPLE_MODE_ALL_DEFAULT_IDS}
+          cliTools={isSimpleMode ? [] : cliTools}
+          copiedId={copiedId}
+          onChangeCurrency={handleSelectCurrency}
+          onChangeTokenUnit={handleSelectUnit}
+          onCopyId={handleCopyId}
+          onQuickApplyCli={handleQuickApplyCli}
+          onRefresh={() => void loadModels("dsh-tako", true)}
+        />
+      ) : (
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* Left Unified Filter Sidebar (Shortcuts · Capabilities · Vendors) */}
         <aside className="hidden min-[600px]:flex w-[142px] min-[860px]:w-[152px] shrink-0 border-r border-[var(--border)] bg-[var(--bg-canvas)]/60 p-2 overflow-y-auto subtle-scroll flex-col gap-0.5">
@@ -1787,6 +1909,8 @@ export function ModelPickerModal({
                 <span className="inline-flex items-center gap-1.5 min-w-0">
                   {qf.id === "all" ? (
                     <LayoutGrid className="h-3.5 w-3.5 text-[var(--text-muted)] shrink-0" />
+                  ) : qf.id === "pareto" ? (
+                    <TrendingUp className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
                   ) : qf.id === "promo" ? (
                     <Flame className="h-3.5 w-3.5 text-[var(--warning)] shrink-0" />
                   ) : qf.id === "cheap" ? (
@@ -1936,7 +2060,7 @@ export function ModelPickerModal({
         </aside>
 
         {/* Right List Column: Sticky List Header (~34px) + Single-Column Grouped Rows */}
-        <div className="flex-1 min-w-0 flex flex-col overflow-hidden bg-[var(--bg-canvas)]/35">
+        <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden bg-[var(--bg-canvas)]/35">
           {/* Sticky List Control Header (Sort on left, Price Column Controls on right) */}
           <div className="min-h-[36px] px-3.5 py-1.5 border-b border-[var(--border)] bg-[var(--bg-card)] flex flex-wrap items-center justify-between gap-2 shrink-0">
             <div className="flex items-center gap-2 shrink-0">
@@ -1948,6 +2072,7 @@ export function ModelPickerModal({
                 {(
                   [
                     { id: "default", label: "推荐" },
+                    { id: "rank", label: "能力榜" },
                     { id: "price", label: "价格" },
                     { id: "speed", label: "速度" },
                   ] as const
@@ -2108,7 +2233,10 @@ export function ModelPickerModal({
           )}
 
           {/* Scrollable Model List */}
-          <div className="flex-1 min-h-0 overflow-y-auto subtle-scroll px-3.5 py-3 flex flex-col gap-3">
+          <div
+            data-testid="model-square-scroll-list"
+            className="flex-1 min-h-0 overflow-y-auto subtle-scroll px-3.5 py-3 flex flex-col gap-3"
+          >
             {loading && !data ? (
               <div className="h-full flex items-center justify-center text-[13px] text-[var(--text-secondary)]">
                 正在同步网关模型目录与实付单价...
@@ -2198,7 +2326,7 @@ export function ModelPickerModal({
                         <ModelRow
                           key={model.id}
                           model={model}
-                          modeKind={activeBucket}
+                          modeKind={activeBucket === "pareto" ? "plaza" : activeBucket}
                           readOnlyDesktop={isSimpleMode}
                           desktopFilterMode={mode}
                           checked={checked}
@@ -2206,6 +2334,7 @@ export function ModelPickerModal({
                           isCliCandidate={isCliCandidate}
                           lockedLast={lockedLast}
                           isPrimaryPick={isPrimaryPick}
+                          isParetoFrontier={paretoData.frontierIds.has(key)}
                           copied={copiedId === model.id}
                           expanded={expandedId === model.id}
                           saving={saving || Boolean(busyCliKey)}
@@ -2228,6 +2357,7 @@ export function ModelPickerModal({
           </div>
         </div>
       </div>
+      )}
 
       {/* Perspective-Specific Commit Footer Bar (Hidden in Plaza Page Mode to maximize list space) */}
       {isDesktopTarget && isSimpleMode ? (

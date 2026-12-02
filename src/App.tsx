@@ -2355,7 +2355,12 @@ export default function App() {
     selfUpdateStatus === "available" || updatableApps.length > 0;
 
   return (
-    <div className="h-screen w-full flex flex-col app-surface overflow-hidden">
+    <div
+      data-simple-canvas={
+        activeRoute === "overview" && uiMode === "simple" ? "true" : undefined
+      }
+      className="h-screen w-full flex flex-col app-surface overflow-hidden"
+    >
       <WindowResizeHandles
         enabled={isWindows && !nativeWindow.isMaximized}
         onStartResize={nativeWindow.startResize}
@@ -2414,7 +2419,9 @@ export default function App() {
         className={
           activeRoute === "model-square"
             ? "flex-1 min-h-0 overflow-hidden relative flex flex-col"
-            : "flex-1 min-h-0 overflow-y-auto subtle-scroll relative"
+            : activeRoute === "overview" && uiMode === "simple"
+              ? "flex-1 min-h-0 overflow-y-auto subtle-scroll relative bg-[var(--simple-canvas)]"
+              : "flex-1 min-h-0 overflow-y-auto subtle-scroll relative"
         }
       >
         {/* Inline Error Strip (dismissible) */}
@@ -2444,7 +2451,16 @@ export default function App() {
           </div>
         )}
 
-        <div key={`${activeRoute}:${uiMode}`} className="tako-view-enter w-full">
+        <div
+          key={`${activeRoute}:${uiMode}`}
+          className={
+            activeRoute === "model-square"
+              ? "tako-view-enter w-full flex-1 min-h-0 flex flex-col overflow-hidden"
+              : activeRoute === "overview" && uiMode === "simple"
+                ? "tako-view-enter w-full min-h-full flex flex-col"
+                : "tako-view-enter w-full"
+          }
+        >
         {activeRoute === "overview" && uiMode === "simple" && (
           <SimpleOverviewPanel
             dashboard={dashboard}
@@ -2476,6 +2492,10 @@ export default function App() {
             onInstallSelfUpdate={requestSelfUpdate}
             onOpenChangelog={() => setShowChangelogModal(true)}
             onToggleSimpleMcp={() => void handleToggleSimpleMcp()}
+            onOpenMcpDetail={(tab) => {
+              setMcpInitialTab(tab ?? null);
+              setActiveRoute("mcp");
+            }}
             onToggleMainChineseUi={() => void handleToggleMainChineseUi()}
             onOpenWebPage={() => {
               setWebPageAutoDeploy(false);
@@ -2492,6 +2512,7 @@ export default function App() {
               )
             }
             onOpenModelSquare={() => openModelSquarePage("dsh-tako")}
+            onOpenParetoBoard={() => openModelSquarePage("pareto")}
             onOAuthLogin={() => void handleOAuthLogin()}
             onNotify={showTransientNote}
           />
@@ -2731,10 +2752,10 @@ export default function App() {
         )}
 
         {activeRoute === "model-square" && (
-          <div className="flex-1 min-h-0 flex flex-col">
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
             <ModelPickerModal
               appId={
-                modelSquareTarget.startsWith("cli:")
+                modelSquareTarget.startsWith("cli:") || modelSquareTarget === "pareto"
                   ? "dsh-tako"
                   : (modelSquareTarget as AppId)
               }
@@ -2748,12 +2769,13 @@ export default function App() {
                 )
               }
               appName={
-                modelSquareTarget.startsWith("cli:")
+                modelSquareTarget.startsWith("cli:") || modelSquareTarget === "pareto"
                   ? ""
                   : APP_DISPLAY_NAMES[modelSquareTarget as AppId]
               }
               appRunning={
                 !modelSquareTarget.startsWith("cli:") &&
+                modelSquareTarget !== "pareto" &&
                 Boolean(
                   dashboard?.apps.find((a) => a.id === modelSquareTarget)?.running,
                 )
@@ -2937,22 +2959,26 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-2 min-[820px]:gap-2.5 shrink-0 whitespace-nowrap">
-          <button
-            type="button"
-            onClick={() => navigate("general")}
-            className="text-[var(--text-muted)] hover:text-[var(--text-primary)] tabular-nums transition cursor-pointer whitespace-nowrap"
-          >
-            {checkingUpdates
-              ? "检查更新中..."
-              : selfUpdateStatus === "available" && selfUpdate
-                ? `Tako Switch v${selfUpdate.version} 可更新`
-                : updatableApps.length > 0
-                  ? `${updatableApps.length} 款客户端可更新`
-                  : lastCheckedAt
-                    ? `${lastCheckedAt} 已检查更新`
-                    : "检查更新"}
-          </button>
-          <span className="h-3 w-px bg-[var(--border)]" />
+          {!(activeRoute === "overview" && uiMode === "simple") && (
+            <>
+              <button
+                type="button"
+                onClick={() => navigate("general")}
+                className="text-[var(--text-muted)] hover:text-[var(--text-primary)] tabular-nums transition cursor-pointer whitespace-nowrap"
+              >
+                {checkingUpdates
+                  ? "检查更新中..."
+                  : selfUpdateStatus === "available" && selfUpdate
+                    ? `Tako Switch v${selfUpdate.version} 可更新`
+                    : updatableApps.length > 0
+                      ? `${updatableApps.length} 款客户端可更新`
+                      : lastCheckedAt
+                        ? `${lastCheckedAt} 已检查更新`
+                        : "检查更新"}
+              </button>
+              <span className="h-3 w-px bg-[var(--border)]" />
+            </>
+          )}
           <button
             type="button"
             onClick={() => setShowChangelogModal(true)}

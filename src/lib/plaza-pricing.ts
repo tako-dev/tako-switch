@@ -11,7 +11,14 @@ export const PLAZA_PRICE_MODE_STORAGE_KEY = "tako-switch-plaza-price-mode";
 export type PlazaCurrency = "cny" | "internal-usd";
 export type TokenUnit = "M" | "K";
 export type PlazaPriceMode = "detail" | "avg";
-export type PlazaQuickFilterId = "all" | "promo" | "cheap" | "code" | "long" | "image";
+export type PlazaQuickFilterId =
+  | "all"
+  | "pareto"
+  | "promo"
+  | "cheap"
+  | "code"
+  | "long"
+  | "image";
 export type ModelCapability =
   | "chat"
   | "reason"

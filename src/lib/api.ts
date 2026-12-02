@@ -412,6 +412,9 @@ export interface ClientModelOption {
   avgTps: number | null;
   avgLatencyMs: number | null;
   successRate: number | null;
+  aihotRank?: number | null;
+  aihotScore?: number | null;
+  aihotUrl?: string | null;
 }
 
 export interface ClientModelsResponse {

@@ -1863,6 +1863,8 @@ pub fn launch_cli_in_terminal_for_paths(
         work_dir.as_deref().or(state.cli_work_dir.as_deref()),
     );
     let dir_str = resolved_dir.to_string_lossy().to_string();
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = &dir_str;
 
     state.preferred_terminal = Some(term.id.clone());
     if let Some(wd) = work_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
