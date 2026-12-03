@@ -130,6 +130,7 @@ pub struct ModelPricingInfo {
     pub tags: Vec<String>,
     pub vendor_name: Option<String>,
     pub context_window: Option<u64>,
+    pub context_window_from_server: bool,
     pub channels: Vec<ModelChannelPrice>,
 }
 
@@ -1455,8 +1456,15 @@ pub fn derive_model_capabilities(
         .collect()
 }
 
-pub fn extract_pricing_context_window(
-    model_id: &str,
+fn is_media_only_capabilities(capabilities: &[String]) -> bool {
+    let is_chat_llm = capabilities.iter().any(|c| c == "chat");
+    !is_chat_llm
+        && capabilities
+            .iter()
+            .any(|c| matches!(c.as_str(), "image" | "video" | "audio" | "embed"))
+}
+
+fn extract_server_pricing_context_window(
     item: Option<&Value>,
     tags: &[String],
     desc: &str,
@@ -1464,10 +1472,10 @@ pub fn extract_pricing_context_window(
 ) -> Option<u64> {
     if let Some(obj) = item {
         for field in [
-            "context_length",
-            "contextLength",
             "context_window",
             "contextWindow",
+            "context_length",
+            "contextLength",
             "max_context_length",
             "max_input_tokens",
         ] {
@@ -1484,6 +1492,10 @@ pub fn extract_pricing_context_window(
         }
     }
 
+    if is_media_only_capabilities(capabilities) {
+        return None;
+    }
+
     for tag in tags {
         if let Some(parsed) = parse_compact_token_count(tag) {
             return Some(parsed);
@@ -1494,12 +1506,23 @@ pub fn extract_pricing_context_window(
         return Some(parsed);
     }
 
-    let is_chat_llm = capabilities.iter().any(|c| c == "chat");
-    let is_media_only = !is_chat_llm
-        && capabilities
-            .iter()
-            .any(|c| matches!(c.as_str(), "image" | "video" | "audio" | "embed"));
-    if is_media_only {
+    None
+}
+
+pub fn extract_pricing_context_window(
+    model_id: &str,
+    item: Option<&Value>,
+    tags: &[String],
+    desc: &str,
+    capabilities: &[String],
+) -> Option<u64> {
+    if let Some(server_ctx) =
+        extract_server_pricing_context_window(item, tags, desc, capabilities)
+    {
+        return Some(server_ctx);
+    }
+
+    if is_media_only_capabilities(capabilities) {
         return None;
     }
 
@@ -1824,13 +1847,22 @@ pub fn parse_pricing_metadata(body: &Value) -> PricingCache {
         let has_levels = cache.reasoning_levels.contains_key(model_name);
         let capabilities =
             derive_model_capabilities(model_name, Some(item), &tags, raw_desc, has_levels);
-        let context_window = extract_pricing_context_window(
-            model_name,
+        let server_context_window = extract_server_pricing_context_window(
             Some(item),
             &tags,
             raw_desc,
             &capabilities,
         );
+        let context_window_from_server = server_context_window.is_some();
+        let context_window = server_context_window.or_else(|| {
+            extract_pricing_context_window(
+                model_name,
+                Some(item),
+                &tags,
+                raw_desc,
+                &capabilities,
+            )
+        });
         let promo_ends_on = resolve_promo_ends_on(model_name, Some(item));
         let vendor_name = infer_vendor_name(model_name, Some(item));
 
@@ -1855,6 +1887,7 @@ pub fn parse_pricing_metadata(body: &Value) -> PricingCache {
                 tags,
                 vendor_name,
                 context_window,
+                context_window_from_server,
                 channels,
             },
         );
@@ -2256,6 +2289,16 @@ pub fn expand_models_catalog_with_filter(
             .as_ref()
             .map(|set| set.contains(&cand.base_id.to_ascii_lowercase()))
             .unwrap_or(true);
+        let fallback_input_token_limit = pricing
+            .prices
+            .get(&cand.base_id.to_ascii_lowercase())
+            .filter(|info| info.context_window_from_server)
+            .and_then(|info| info.context_window);
+        let has_upstream_input_limit = cand
+            .raw_obj
+            .get("inputTokenLimit")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0);
 
         if !cand.effort_levels.is_empty() {
             for effort in cand.effort_levels {
@@ -2277,6 +2320,11 @@ pub fn expand_models_catalog_with_filter(
                         Value::String(format!("{} ({})", cand.display_name, effort_label(&effort))),
                     );
                     variant.insert("thinking".to_string(), Value::Bool(true));
+                    if !has_upstream_input_limit {
+                        if let Some(limit) = fallback_input_token_limit {
+                            variant.insert("inputTokenLimit".to_string(), json!(limit));
+                        }
+                    }
                     entries.push(ExpandedEntry {
                         builtin: is_antigravity_builtin_model(&synth_id),
                         id: synth_id,
@@ -2287,6 +2335,11 @@ pub fn expand_models_catalog_with_filter(
         } else if keep_candidate && seen_ids.insert(cand.base_id.clone()) {
             let mut next_obj = cand.raw_obj;
             next_obj.insert("displayName".to_string(), Value::String(cand.display_name));
+            if !has_upstream_input_limit {
+                if let Some(limit) = fallback_input_token_limit {
+                    next_obj.insert("inputTokenLimit".to_string(), json!(limit));
+                }
+            }
             entries.push(ExpandedEntry {
                 builtin: is_antigravity_builtin_model(&cand.base_id),
                 id: cand.base_id,
@@ -2645,6 +2698,55 @@ pub fn model_context_window(id: &str) -> u64 {
         _ if lower.starts_with("gemma-") => 128_000,
         _ => 1_000_000,
     }
+}
+
+fn resolve_catalog_context_window(id: &str, pricing: &PricingCache) -> (u64, bool) {
+    if let Some(info) = pricing.prices.get(&id.to_ascii_lowercase()) {
+        if let Some(ctx) = info.context_window {
+            return (ctx, info.context_window_from_server);
+        }
+    }
+    (model_context_window(id), false)
+}
+
+fn format_compact_context_label(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        let m = tokens as f64 / 1_000_000.0;
+        if (m - m.round()).abs() < 0.005 {
+            format!("{}M", m.round() as u64)
+        } else {
+            let formatted = format!("{m:.2}");
+            let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+            format!("{trimmed}M")
+        }
+    } else if tokens >= 1_000 {
+        let k = tokens as f64 / 1_000.0;
+        if (k - k.round()).abs() < 0.05 {
+            format!("{}K", k.round() as u64)
+        } else {
+            format!("{k:.1}K")
+        }
+    } else {
+        tokens.to_string()
+    }
+}
+
+fn apply_server_context_prefix(base: String, price: Option<&ModelPricingInfo>) -> String {
+    let Some(info) = price else {
+        return base;
+    };
+    if !info.context_window_from_server {
+        return base;
+    }
+    let Some(ctx) = info.context_window else {
+        return base;
+    };
+    if let Some((prefix, rest)) = base.split_once(" · ") {
+        if parse_compact_token_count(prefix).is_some() {
+            return format!("{} · {rest}", format_compact_context_label(ctx));
+        }
+    }
+    base
 }
 
 fn is_boilerplate_clause(clause: &str) -> bool {
@@ -3076,7 +3178,7 @@ pub fn build_codex_models_catalog(
                 pricing.descriptions.get(&id).map(String::as_str),
                 pricing.prices.get(&id.to_ascii_lowercase()),
             );
-            let ctx_window = model_context_window(&id);
+            let (ctx_window, _) = resolve_catalog_context_window(&id, pricing);
 
             let mut obj = Map::new();
             obj.insert("slug".to_string(), Value::String(id.clone()));
@@ -3332,6 +3434,7 @@ fn encode_claude_models_response_wire_ids(mut catalog: Value) -> Value {
     if let Some(arr) = catalog.get_mut("data").and_then(Value::as_array_mut) {
         for item in arr.iter_mut() {
             if let Some(obj) = item.as_object_mut() {
+                obj.remove("context_window_source");
                 if let Some(raw_id) = obj.get("id").and_then(Value::as_str).map(str::to_string) {
                     let wire_id = encode_claude_wire_model_id(&raw_id);
                     if wire_id != raw_id {
@@ -3422,7 +3525,7 @@ fn format_model_picker_description(
     raw_desc: Option<&str>,
     price: Option<&ModelPricingInfo>,
 ) -> String {
-    let base = concise_model_description(id, raw_desc);
+    let base = apply_server_context_prefix(concise_model_description(id, raw_desc), price);
     let Some(tag) = price.and_then(format_model_price_tier_tag) else {
         return base;
     };
@@ -3527,7 +3630,8 @@ pub fn build_claude_models_catalog(upstream_models: &Value, pricing: &PricingCac
             } else {
                 false
             };
-            let max_input_tokens = model_context_window(&item.id);
+            let (max_input_tokens, context_window_from_server) =
+                resolve_catalog_context_window(&item.id, pricing);
             let display_name = pretty_model_display_name(&item.id);
             let price_info = pricing.prices.get(&item.id.to_ascii_lowercase());
             let description = format_model_picker_description(
@@ -3557,6 +3661,12 @@ pub fn build_claude_models_catalog(upstream_models: &Value, pricing: &PricingCac
             // Always set supports_1m = false so Claude Desktop does not duplicate every 1M model row.
             obj.insert("supports_1m".to_string(), Value::Bool(false));
             obj.insert("max_input_tokens".to_string(), json!(max_input_tokens));
+            if context_window_from_server {
+                obj.insert(
+                    "context_window_source".to_string(),
+                    Value::String("server".to_string()),
+                );
+            }
             obj.insert("description".to_string(), Value::String(description));
             obj.insert(
                 "max_effort_level".to_string(),
@@ -3736,6 +3846,7 @@ pub fn load_claude_model_context_windows(
 
     let mut out: Vec<(String, u64)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut server_authoritative: HashSet<String> = HashSet::new();
 
     let mut push_model = |raw_id: &str, catalog_window: Option<u64>| {
         let wire_id = encode_claude_wire_model_id(raw_id);
@@ -3758,9 +3869,23 @@ pub fn load_claude_model_context_windows(
                 if let Some(arr) = bucket.and_then(Value::as_array) {
                     for m in arr {
                         if let Some(raw_id) = m.get("id").and_then(Value::as_str) {
-                            // Prefer fresh `model_context_window(raw_id)` over stale cached
-                            // `max_input_tokens` so upgraded rules take effect immediately.
                             let cached = m.get("max_input_tokens").and_then(Value::as_u64);
+                            let from_server = m
+                                .get("context_window_source")
+                                .and_then(Value::as_str)
+                                == Some("server");
+                            if from_server {
+                                if let Some(server_ctx) = cached {
+                                    let wire_id = encode_claude_wire_model_id(raw_id);
+                                    if wire_id != raw_id {
+                                        server_authoritative.insert(wire_id);
+                                    }
+                                    push_model(raw_id, Some(server_ctx));
+                                    continue;
+                                }
+                            }
+                            // Legacy/offline cache fallback: prefer built-in rule when
+                            // server did not provide an authoritative context window.
                             let authoritative = model_context_window(raw_id);
                             let ctx = if authoritative != CLAUDE_SONNET_5_5_WINDOW {
                                 Some(authoritative)
@@ -3776,6 +3901,10 @@ pub fn load_claude_model_context_windows(
     }
 
     for &raw_id in KNOWN_NON_1M_TAKO_CLAUDE_MODELS {
+        let wire_id = encode_claude_wire_model_id(raw_id);
+        if server_authoritative.contains(&wire_id) {
+            continue;
+        }
         push_model(raw_id, Some(model_context_window(raw_id)));
     }
 
@@ -9401,6 +9530,139 @@ mod tests {
             lookup_aihot_rank("claude-fable-5-2", &index).and_then(|r| r.score),
             Some(78.3)
         );
+    }
+
+    #[test]
+    fn server_context_window_overrides_local_fallbacks_across_codex_claude_and_antigravity() {
+        let pricing = parse_pricing_metadata(&json!({
+            "data": [
+                {
+                    "model_name": "gpt-6.2-sol",
+                    "context_window": 400_000,
+                    "tags": "Vision,1M",
+                    "description": "GPT-6.2 Sol。上下文 1M。"
+                },
+                {
+                    "model_name": "swe-2-1",
+                    "context_window": 1_000_000,
+                    "tags": "262K,Vision"
+                },
+                {
+                    "model_name": "gemini-4-neon",
+                    "context_window": 400_000,
+                    "reasoning_levels": ["low", "high"],
+                    "tags": "Reasoning,Vision"
+                },
+                {
+                    "model_name": "grok-imagine-image-quality",
+                    "tags": "Vision,生图,8K",
+                    "supported_endpoint_types": ["image-generation"]
+                }
+            ]
+        }));
+
+        // Media-only model with 8K resolution tag must not produce an 8000-token context window.
+        assert_eq!(
+            pricing
+                .prices
+                .get("grok-imagine-image-quality")
+                .and_then(|p| p.context_window),
+            None
+        );
+
+        // Codex catalog honors server 400K (including rewriting curated 1M prefix) & server 1M upgrade.
+        let codex_upstream = json!({
+            "data": [
+                {"id": "gpt-6.2-sol", "supported_endpoint_types": ["openai", "openai-response"]},
+                {"id": "swe-2-1", "supported_endpoint_types": ["openai", "openai-response"]}
+            ]
+        });
+        let codex_catalog = build_codex_models_catalog(&codex_upstream, &pricing, None);
+        let codex_models = codex_catalog["models"].as_array().unwrap();
+        let codex_sol = codex_models
+            .iter()
+            .find(|m| m["slug"].as_str() == Some("gpt-6.2-sol"))
+            .unwrap();
+        assert_eq!(codex_sol["context_window"].as_u64(), Some(400_000));
+        assert!(
+            codex_sol["description"]
+                .as_str()
+                .unwrap()
+                .starts_with("400K · "),
+            "expected description prefix rewritten to 400K, got: {:?}",
+            codex_sol["description"]
+        );
+        let codex_swe = codex_models
+            .iter()
+            .find(|m| m["slug"].as_str() == Some("swe-2-1"))
+            .unwrap();
+        assert_eq!(codex_swe["context_window"].as_u64(), Some(1_000_000));
+
+        // Claude catalog honors server 400K & 1M upgrade, stamps source in cache, and strips on wire.
+        let claude_upstream = json!({
+            "data": [
+                {"id": "gpt-6.2-sol", "owned_by": "openai", "supported_endpoint_types": ["openai", "anthropic"]},
+                {"id": "swe-2-1", "owned_by": "openai", "supported_endpoint_types": ["openai", "anthropic"]}
+            ]
+        });
+        let claude_catalog = build_claude_models_catalog(&claude_upstream, &pricing);
+        let claude_data = claude_catalog["data"].as_array().unwrap();
+        let claude_sol = claude_data
+            .iter()
+            .find(|m| m["id"].as_str() == Some("gpt-6.2-sol"))
+            .unwrap();
+        assert_eq!(claude_sol["max_input_tokens"].as_u64(), Some(400_000));
+        assert_eq!(claude_sol["context_window_source"].as_str(), Some("server"));
+
+        let wire_encoded = encode_claude_models_response_wire_ids(claude_catalog.clone());
+        assert!(wire_encoded["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m.get("context_window_source").is_none()));
+
+        // load_claude_model_context_windows trusts server-authored cache: caps gpt-6.2-sol at 400K
+        // and lifts swe-2-1 (no longer capped even though it is in KNOWN_NON_1M_TAKO_CLAUDE_MODELS).
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(paths.switch_dir()).unwrap();
+        fs::write(
+            claude_catalog_cache_path(&paths),
+            serde_json::to_vec(&claude_catalog).unwrap(),
+        )
+        .unwrap();
+        let windows: HashMap<String, u64> =
+            load_claude_model_context_windows(&paths, &ClientModelFilter::default_claude())
+                .into_iter()
+                .collect();
+        assert_eq!(
+            windows.get(&encode_claude_wire_model_id("gpt-6.2-sol")),
+            Some(&400_000)
+        );
+        assert!(
+            !windows.contains_key(&encode_claude_wire_model_id("swe-2-1")),
+            "server 1M upgrade must prevent local KNOWN_NON_1M fallback from re-capping swe-2-1"
+        );
+
+        // Antigravity expansion preserves upstream inputTokenLimit and falls back to server pricing context_window.
+        let agy_upstream = json!({
+            "models": [
+                {"name": "models/gemini-4-neon", "displayName": "gemini-4-neon"},
+                {"name": "models/gemini-4-hydrogen", "displayName": "gemini-4-hydrogen", "inputTokenLimit": 400_000}
+            ]
+        });
+        let (expanded, _) = expand_models_catalog_with_filter(agy_upstream, &pricing, None);
+        let agy_models = expanded["models"].as_array().unwrap();
+        let neon_high = agy_models
+            .iter()
+            .find(|m| m["name"].as_str() == Some("models/gemini-4-neon-high"))
+            .unwrap();
+        assert_eq!(neon_high["inputTokenLimit"].as_u64(), Some(400_000));
+        let hydrogen = agy_models
+            .iter()
+            .find(|m| m["name"].as_str() == Some("models/gemini-4-hydrogen"))
+            .unwrap();
+        assert_eq!(hydrogen["inputTokenLimit"].as_u64(), Some(400_000));
     }
 
 }
