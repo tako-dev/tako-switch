@@ -193,6 +193,61 @@ def _configure_shared_cache(plat: str) -> Path | None:
     return cache_dir
 
 
+def _resolve_lab_artifact(
+    *,
+    local_artifact_arg: str,
+    candidate_url: str,
+    apps: list[str],
+    env: Any,
+) -> Path | None:
+    """Resolve pre-downloaded local artifact, reusing $LAB_ARTIFACT even when --candidate-url matches."""
+    if local_artifact_arg:
+        cand = Path(local_artifact_arg).expanduser().resolve()
+        if not cand.is_file():
+            raise SystemExit(f"local artifact not found: {cand}")
+        return cand
+    if len(apps) != 1:
+        return None
+    raw_art = str(env.get("LAB_ARTIFACT") or "").strip()
+    if not raw_art:
+        return None
+    cand = Path(raw_art)
+    if not cand.is_file() or cand.stat().st_size <= 0:
+        return None
+    cand_url = (candidate_url or "").strip()
+    if not cand_url:
+        return cand
+    lab_url = str(env.get("LAB_ARTIFACT_URL") or "").strip()
+    if lab_url:
+        return cand if lab_url == cand_url else None
+    url_name = Path(urlparse(cand_url).path).name.lower()
+    if url_name and cand.name.lower() == url_name:
+        return cand
+    return None
+
+
+def _seed_persistent_cache(local_artifact: Path, cache_path: Path, log: Any) -> None:
+    try:
+        if cache_path.is_file() and cache_path.stat().st_size > 0:
+            return
+        if cache_path.resolve() == local_artifact.resolve():
+            return
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_path.with_name(f".{cache_path.name}.seed.{os.getpid()}")
+        try:
+            try:
+                os.link(local_artifact, tmp)
+            except OSError:
+                shutil.copy2(local_artifact, tmp)
+            os.replace(tmp, cache_path)
+            log(f"[cache] seeded persistent cache {cache_path} from pre-downloaded artifact")
+        finally:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
 def _acquire_artifact(
     *,
     spec: dict[str, Any],
@@ -203,7 +258,9 @@ def _acquire_artifact(
     log: Any,
 ) -> Path:
     if local_artifact and local_artifact.is_file():
-        log(f"using pre-downloaded local artifact: {local_artifact}")
+        cache_path = Path(spec["cache_path"])
+        _seed_persistent_cache(local_artifact, cache_path, log)
+        log(f"using pre-downloaded local artifact: {local_artifact} (0B network)")
         return local_artifact
 
     cache_path = Path(spec["cache_path"])
@@ -505,16 +562,12 @@ def main(argv: list[str] | None = None) -> int:
         data_dir = Path(tmp_dir)
         cleanup_tmp = data_dir
 
-    local_artifact = None
-    if args.local_artifact:
-        cand = Path(args.local_artifact).expanduser().resolve()
-        if not cand.is_file():
-            raise SystemExit(f"local artifact not found: {cand}")
-        local_artifact = cand
-    elif not args.candidate_url and len(apps) == 1 and os.environ.get("LAB_ARTIFACT"):
-        cand = Path(os.environ["LAB_ARTIFACT"])
-        if cand.is_file():
-            local_artifact = cand
+    local_artifact = _resolve_lab_artifact(
+        local_artifact_arg=args.local_artifact,
+        candidate_url=args.candidate_url,
+        apps=apps,
+        env=os.environ,
+    )
 
     all_checks: list[dict[str, Any]] = []
     all_passed = True

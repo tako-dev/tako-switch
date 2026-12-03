@@ -108,5 +108,65 @@ class TestTestbenchRunGate(unittest.TestCase):
                     os.environ["WIN_LAB_CACHE_DIR"] = old_win
 
 
+    def test_resolve_lab_artifact_reuses_matching_candidate_url(self) -> None:
+        url = "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix"
+        with tempfile.TemporaryDirectory() as td:
+            art = Path(td) / "ChatGPT-x64.msix"
+            art.write_bytes(b"msix-bytes")
+
+            # Exact LAB_ARTIFACT_URL match -> reuse even with --candidate-url
+            got = MOD._resolve_lab_artifact(
+                local_artifact_arg="",
+                candidate_url=url,
+                apps=["codex"],
+                env={"LAB_ARTIFACT": str(art), "LAB_ARTIFACT_URL": url},
+            )
+            self.assertEqual(got, art)
+
+            # Older runner without LAB_ARTIFACT_URL -> reuse when basename matches
+            got_compat = MOD._resolve_lab_artifact(
+                local_artifact_arg="",
+                candidate_url=url,
+                apps=["codex"],
+                env={"LAB_ARTIFACT": str(art)},
+            )
+            self.assertEqual(got_compat, art)
+
+            # Mismatched LAB_ARTIFACT_URL -> do not reuse wrong artifact
+            got_diff = MOD._resolve_lab_artifact(
+                local_artifact_arg="",
+                candidate_url=url,
+                apps=["codex"],
+                env={
+                    "LAB_ARTIFACT": str(art),
+                    "LAB_ARTIFACT_URL": "https://downloads.claude.ai/releases/Claude.exe",
+                },
+            )
+            self.assertIsNone(got_diff)
+
+    def test_acquire_artifact_seeds_persistent_cache_from_local_artifact(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            art = Path(td) / "work" / "ChatGPT-x64.msix"
+            art.parent.mkdir(parents=True, exist_ok=True)
+            art.write_bytes(b"msix-payload-123")
+            cp = Path(td) / "cache" / "codex" / "ChatGPT-x64.msix"
+
+            got = MOD._acquire_artifact(
+                spec={
+                    "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix",
+                    "fallback_url": "",
+                    "cache_path": cp,
+                    "expected_sha256": "",
+                },
+                local_artifact=art,
+                allow_cdn=False,
+                download_fn=lambda *a, **kw: self.fail("should never download when LAB_ARTIFACT exists"),
+                sha256_fn=lambda _p: "abc",
+                log=lambda _m: None,
+            )
+            self.assertEqual(got, art)
+            self.assertTrue(cp.is_file())
+            self.assertEqual(cp.read_bytes(), b"msix-payload-123")
+
 if __name__ == "__main__":
     unittest.main()
