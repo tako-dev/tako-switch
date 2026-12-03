@@ -609,6 +609,38 @@ fn windows_command(cli: &Path, args: &[&str]) -> Result<Command, PluginError> {
     Ok(command)
 }
 
+#[cfg(unix)]
+async fn spawn_output_with_busy_retry(
+    command: &mut Command,
+) -> std::io::Result<std::process::Output> {
+    // Linux concurrent fork/exec can transiently return ETXTBSY (os error 26)
+    // when another thread briefly holds a writable fd to a freshly created executable.
+    const ETXTBSY: i32 = 26;
+    const MAX_RETRIES: u32 = 12;
+    let mut attempt = 0u32;
+    loop {
+        match command.spawn() {
+            Ok(child) => return child.wait_with_output().await,
+            Err(error)
+                if (error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    || error.raw_os_error() == Some(ETXTBSY))
+                    && attempt < MAX_RETRIES =>
+            {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(10 * u64::from(attempt))).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(not(unix))]
+async fn spawn_output_with_busy_retry(
+    command: &mut Command,
+) -> std::io::Result<std::process::Output> {
+    command.output().await
+}
+
 async fn run_cli(
     paths: &AppPaths,
     platform: ExtPlatform,
@@ -671,7 +703,7 @@ async fn run_cli(
             .and_then(|value| value.short_timeout)
             .unwrap_or(Duration::from_secs(60))
     };
-    let output = tokio::time::timeout(duration, command.output())
+    let output = tokio::time::timeout(duration, spawn_output_with_busy_retry(&mut command))
         .await
         .map_err(|_| {
             PluginError::new(

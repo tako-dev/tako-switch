@@ -19,6 +19,11 @@ on:
         description: "CDN repair mode: skip builds, re-download binaries from this GitHub Release tag and re-push to R2 + DogeCloud origins behind dl.lven.asia"
         required: false
         default: ""
+      skip_testbench_gate:
+        description: "Skip automated TestBench dual-platform gate (emergency bypass only)"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -228,15 +233,26 @@ jobs:
           path: ${{ runner.temp }}/dist-assets/*
           if-no-files-found: error
 
+  testbench-gate:
+    name: TestBench Dual-Platform Gate (Win11 + macOS)
+    if: ${{ inputs.resync_tag == '' && inputs.skip_testbench_gate != true }}
+    uses: ./.github/workflows/testbench-gate.yml
+    with:
+      app: claude
+      platform: both
+      mode: gate
+      ref: ${{ github.ref_name }}
+      name_prefix: release-${{ inputs.tag || github.ref_name }}
+
   publish:
     name: Publish Release, Checksums & Latest-Only Prune
-    needs: build
+    needs: [build, testbench-gate]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     concurrency:
       group: tako-switch-release-publish
       cancel-in-progress: false
-    if: ${{ inputs.resync_tag == '' && needs.build.result == 'success' }}
+    if: ${{ !cancelled() && inputs.resync_tag == '' && needs.build.result == 'success' && (needs.testbench-gate.result == 'success' || needs.testbench-gate.result == 'skipped') }}
     steps:
       - uses: actions/checkout@v4
         with:

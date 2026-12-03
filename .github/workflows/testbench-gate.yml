@@ -1,0 +1,148 @@
+name: TestBench Dual-Platform Gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      app:
+        description: "Managed desktop app to verify (default: claude — upstream source, 0B self-hosted CDN)"
+        required: true
+        default: "claude"
+        type: choice
+        options:
+          - claude
+          - codex
+          - antigravity
+          - dsh-tako
+          - workbuddy
+          - all
+      platform:
+        description: "Target TestBench sandbox platform(s)"
+        required: true
+        default: "both"
+        type: choice
+        options:
+          - both
+          - windows
+          - macos
+      mode:
+        description: "Verification mode (gate = 3 static gates; smoke = Gate-4 cold boot; both = all)"
+        required: true
+        default: "gate"
+        type: choice
+        options:
+          - gate
+          - smoke
+          - both
+      ref:
+        description: "Branch or tag for TestBench runners to clone (defaults to current branch/tag)"
+        required: false
+        default: ""
+        type: string
+      candidate_url:
+        description: "Optional upstream candidate installer URL (single-app + single-platform only)"
+        required: false
+        default: ""
+        type: string
+      version:
+        description: "Optional version override"
+        required: false
+        default: ""
+        type: string
+      strict_warn:
+        description: "Treat WARN gate status as failure"
+        required: false
+        default: false
+        type: boolean
+      name_prefix:
+        description: "Optional run name prefix displayed in TestBench"
+        required: false
+        default: "manual-gate"
+        type: string
+  workflow_call:
+    inputs:
+      app:
+        type: string
+        required: false
+        default: "claude"
+      platform:
+        type: string
+        required: false
+        default: "both"
+      mode:
+        type: string
+        required: false
+        default: "gate"
+      ref:
+        type: string
+        required: false
+        default: ""
+      candidate_url:
+        type: string
+        required: false
+        default: ""
+      version:
+        type: string
+        required: false
+        default: ""
+      strict_warn:
+        type: boolean
+        required: false
+        default: false
+      name_prefix:
+        type: string
+        required: false
+        default: "ci-gate"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: testbench-gate-${{ inputs.platform || 'both' }}-${{ inputs.app || 'claude' }}
+  cancel-in-progress: false
+
+jobs:
+  testbench-gate:
+    name: TestBench Gate (${{ inputs.platform || 'both' }} · ${{ inputs.app || 'claude' }})
+    runs-on: ${{ vars.TESTBENCH_RUNNER || vars.CDN_SYNC_RUNNER || 'tako-cdn-sync' }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref_name }}
+
+      - name: Run dual-platform TestBench gate via Hub (0B self-hosted CDN)
+        env:
+          TESTBENCH_HUB_URL: ${{ vars.TESTBENCH_HUB_URL || 'http://172.17.66.26:18797' }}
+          TESTBENCH_PUBLIC_URL: ${{ vars.TESTBENCH_PUBLIC_URL || 'https://hq.shiroha.tech/testbench' }}
+          GATE_APP: ${{ inputs.app || 'claude' }}
+          GATE_PLATFORM: ${{ inputs.platform || 'both' }}
+          GATE_MODE: ${{ inputs.mode || 'gate' }}
+          GATE_REF: ${{ inputs.ref || github.ref_name }}
+          GATE_CANDIDATE_URL: ${{ inputs.candidate_url || '' }}
+          GATE_VERSION: ${{ inputs.version || '' }}
+          GATE_STRICT_WARN: ${{ inputs.strict_warn && '1' || '' }}
+          GATE_NAME_PREFIX: ${{ inputs.name_prefix || 'manual-gate' }}
+        run: |
+          set -euo pipefail
+          args=(
+            --hub "$TESTBENCH_HUB_URL"
+            --public-url "$TESTBENCH_PUBLIC_URL"
+            --platform "$GATE_PLATFORM"
+            --app "$GATE_APP"
+            --mode "$GATE_MODE"
+            --repo "$GITHUB_REPOSITORY"
+            --ref "$GATE_REF"
+            --trigger-source ci
+            --actor "${GITHUB_ACTOR:-github-actions}"
+            --name-prefix "$GATE_NAME_PREFIX"
+          )
+          if [ -n "$GATE_CANDIDATE_URL" ]; then
+            args+=(--candidate-url "$GATE_CANDIDATE_URL")
+          fi
+          if [ -n "$GATE_VERSION" ]; then
+            args+=(--version "$GATE_VERSION")
+          fi
+          if [ -n "$GATE_STRICT_WARN" ]; then
+            args+=(--strict-warn)
+          fi
+          python3 scripts/trigger-testbench-gate.py "${args[@]}"

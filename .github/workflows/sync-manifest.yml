@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "check-candidates | mirror-pinned | mirror-canary | mirror-agy-cli | approve-agy-cli | approve-antigravity-desktop | approve-all"
+        description: "check-candidates | testbench-gate | mirror-pinned | mirror-canary | mirror-agy-cli | approve-agy-cli | approve-antigravity-desktop | approve-all"
         required: true
         default: "check-candidates"
         type: choice
@@ -19,6 +19,7 @@ on:
           - approve-agy-cli
           - approve-antigravity-desktop
           - approve-all
+          - testbench-gate
       reason:
         description: "Optional approval reason (used by approve-* modes)"
         required: false
@@ -463,3 +464,14 @@ jobs:
           if [ -d manifest/agy-cli/manifests ]; then
             aws s3 sync manifest/agy-cli/manifests "s3://${MIRROR_S3_BUCKET}/tako-switch/agy-cli/manifests" --delete
           fi
+
+  testbench-gate:
+    name: Run TestBench Dual-Platform Gate (Win11 + macOS)
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'testbench-gate'
+    uses: ./.github/workflows/testbench-gate.yml
+    with:
+      app: claude
+      platform: both
+      mode: gate
+      ref: ${{ github.ref_name }}
+      name_prefix: manifest-gate
