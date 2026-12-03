@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const MAX_VOICE_SAMPLE_BYTES: usize = 10 * 1024 * 1024;
+const MAX_REFERENCE_AUDIO_BYTES: usize = 40 * 1024 * 1024;
 const MAX_LIVE_DEMO_PREVIEW_BYTES: u64 = 15 * 1024 * 1024;
 
 pub fn build_proxy_aware_client(timeout_secs: u64, bypass_system_proxy: bool) -> Result<Client, String> {
@@ -78,8 +79,8 @@ fn detect_audio_mime(path: &Path) -> &'static str {
         .as_deref()
     {
         Some("mp3") => "audio/mpeg",
-        Some("m4a") => "audio/mp4",
-        Some("ogg") => "audio/ogg",
+        Some("m4a" | "mp4") => "audio/mp4",
+        Some("ogg" | "opus") => "audio/ogg",
         Some("flac") => "audio/flac",
         Some("aac") => "audio/aac",
         _ => "audio/wav",
@@ -103,6 +104,18 @@ fn is_valid_mp4(bytes: &[u8]) -> bool {
     bytes.len() >= 12 && &bytes[4..8] == b"ftyp"
 }
 
+fn is_valid_wav(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE"
+}
+
+fn is_valid_m4a(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 {
+        return false;
+    }
+    let head = &bytes[..bytes.len().min(32)];
+    head.windows(4).any(|w| w == b"ftyp")
+}
+
 fn resolve_target_file(
     paths: &AppPaths,
     cfg: &McpToolsConfig,
@@ -122,7 +135,7 @@ pub fn build_tools_catalog(cfg: &McpToolsConfig) -> Vec<Value> {
     if cfg.image {
         tools.push(json!({
             "name": "tako_generate_image",
-            "description": "Generate or edit an image via Tako and save it directly to local disk (per tako-skill). Supports gpt-image-2 (default), gpt-image-2.5-flare, gpt-image-2.5-sunburst, gemini-3.1-flash-image, gemini-3-pro-image, grok-imagine-image-quality, wan2.7-image, wan2.7-image-pro. Preserve the user's explicit model choice and NEVER auto-retry paid calls on failure or timeout.",
+            "description": "Generate or edit an image via Tako and save it directly to local disk (per tako-skill). Supports gpt-image-2 (default), gpt-image-2.5-flare, gpt-image-2.5-sunburst, nano-banana-2.1 (Google Flow: up to 5 references, upscale 1k/2k/4k, thinking low/medium/high), gemini-3.1-flash-image, gemini-3-pro-image, grok-imagine-image-quality, wan2.7-image, wan2.7-image-pro. Preserve the user's explicit model choice and NEVER auto-retry paid calls on failure or timeout.",
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": false,
@@ -135,7 +148,7 @@ pub fn build_tools_catalog(cfg: &McpToolsConfig) -> Vec<Value> {
                     "prompt": { "type": "string", "description": "Detailed prompt describing the image to generate or edit." },
                     "model": {
                         "type": "string",
-                        "description": "Image model ID (default: gpt-image-2). Common options: gpt-image-2, gpt-image-2.5-flare, gpt-image-2.5-sunburst, gemini-3.1-flash-image, gemini-3-pro-image, grok-imagine-image-quality, wan2.7-image, wan2.7-image-pro."
+                        "description": "Image model ID (default: gpt-image-2). Common options: gpt-image-2, gpt-image-2.5-flare, gpt-image-2.5-sunburst, nano-banana-2.1 (Google Flow), gemini-3.1-flash-image, gemini-3-pro-image, grok-imagine-image-quality, wan2.7-image, wan2.7-image-pro."
                     },
                     "size": {
                         "type": "string",
@@ -145,13 +158,23 @@ pub fn build_tools_catalog(cfg: &McpToolsConfig) -> Vec<Value> {
                     "aspect_ratio": {
                         "type": "string",
                         "enum": ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"],
-                        "description": "Target aspect ratio (mapped to Gemini aspectRatio or OpenAI size when size is omitted)."
+                        "description": "Target aspect ratio (passed directly to nano-banana-2.1 [16:9, 4:3, 1:1, 3:4, 9:16] and Gemini, or mapped to OpenAI size when size is omitted)."
+                    },
+                    "upscale": {
+                        "type": "string",
+                        "enum": ["1k", "2k", "4k"],
+                        "description": "Optional resolution tier for Google Flow nano-banana-2.1: 1k (default), 2k, or 4k."
+                    },
+                    "thinking": {
+                        "type": "string",
+                        "enum": ["low", "medium", "high"],
+                        "description": "Optional thinking level for Google Flow nano-banana-2.1: low, medium, or high."
                     },
                     "input_image_path": { "type": "string", "description": "Optional single local reference image path for image editing." },
                     "input_image_paths": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional multiple local reference image paths for multi-reference editing (Grok supports up to 3 references)."
+                        "description": "Optional multiple local reference image paths for multi-reference editing (Grok supports up to 3; Google Flow nano-banana-2.1 supports up to 5)."
                     },
                     "output_path": { "type": "string", "description": "Optional local output file path (defaults to ~/Downloads/Tako/tako-image-<ts>.<ext>)." }
                 },
@@ -162,7 +185,7 @@ pub fn build_tools_catalog(cfg: &McpToolsConfig) -> Vec<Value> {
     if cfg.video {
         tools.push(json!({
             "name": "tako_generate_video",
-            "description": "Generate a video via Tako POST /v1/videos/generations (async 3-step: JSON submit -> poll -> download verified MP4 to local disk, per tako-skill). grok-imagine-video-1.5 is the only video model (legacy grok-imagine-video maps to it). Per-second billing: NEVER auto-resubmit on timeout or failure; pass resume_task_id to recover an existing job.",
+            "description": "Generate a video via Tako POST /v1/videos/generations (async 3-step: JSON submit -> poll -> download verified MP4 to local disk, per tako-skill). Supports grok-imagine-video-1.5 (default: 1-15s default 5s, 480p/720p/1080p default 480p; legacy grok-imagine-video maps to it) and Google Flow omni-1.2-flash (audio-video sync, 3-15s default 8s, 360p/720p/1080p/4k default 720p, 16:9/9:16, start/end frames, up to 5 references). Per-second billing: NEVER auto-resubmit on timeout or failure; pass resume_task_id to recover an existing job.",
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": false,
@@ -172,14 +195,20 @@ pub fn build_tools_catalog(cfg: &McpToolsConfig) -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "prompt": { "type": "string", "description": "Video prompt (required unless resume_task_id is provided)." },
-                    "model": { "type": "string", "enum": ["grok-imagine-video-1.5", "grok-imagine-video"], "description": "Default: grok-imagine-video-1.5 (legacy grok-imagine-video maps to grok-imagine-video-1.5)." },
-                    "duration": { "type": "integer", "minimum": 1, "maximum": 15, "description": "Duration in seconds (integer 1-15, default 5)." },
-                    "resolution": { "type": "string", "enum": ["480p", "720p", "1080p"], "description": "Default: 480p (per tako-skill recommendation; also supports 720p and 1080p)." },
-                    "aspect_ratio": { "type": "string", "enum": ["16:9", "3:2", "4:3", "1:1", "3:4", "2:3", "9:16"] },
-                    "input_reference_path": { "type": "string", "description": "Optional local image path or public URL / data URI for image-to-video." },
+                    "prompt": { "type": "string", "description": "Video prompt (required unless resume_task_id is provided, or both input_reference_path and last_frame_path are provided)." },
+                    "model": { "type": "string", "enum": ["grok-imagine-video-1.5", "grok-imagine-video", "omni-1.2-flash"], "description": "Default: grok-imagine-video-1.5 (legacy grok-imagine-video maps to it); also supports omni-1.2-flash (Google Flow audio-video sync)." },
+                    "duration": { "type": "integer", "minimum": 1, "maximum": 15, "description": "Duration in seconds (grok-imagine-video-1.5: 1-15 default 5; omni-1.2-flash: 3-15 default 8)." },
+                    "resolution": { "type": "string", "enum": ["360p", "480p", "720p", "1080p", "4k"], "description": "Default: 480p for grok-imagine-video-1.5 (480p/720p/1080p); 720p for omni-1.2-flash (360p/720p/1080p/4k)." },
+                    "aspect_ratio": { "type": "string", "enum": ["16:9", "3:2", "4:3", "1:1", "3:4", "2:3", "9:16"], "description": "Optional target video aspect ratio (omni-1.2-flash supports 16:9 or 9:16)." },
+                    "input_reference_path": { "type": "string", "description": "Optional first-frame local image path, public URL, or data URI for image-to-video." },
+                    "last_frame_path": { "type": "string", "description": "Optional end-frame local image path, public URL, or data URI for first/last-frame interpolation (omni-1.2-flash requires input_reference_path)." },
+                    "reference_image_paths": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional consistency reference image paths, URLs, or data URIs (omni-1.2-flash ingredients mode supports up to 5)."
+                    },
                     "resume_task_id": { "type": "string", "description": "Existing video task ID to resume polling and download without creating a new paid job." },
-                    "wait_timeout_secs": { "type": "integer", "minimum": 5, "maximum": 300, "description": "Max seconds to poll before returning task_id (default 120)." },
+                    "wait_timeout_secs": { "type": "integer", "minimum": 5, "maximum": 600, "description": "Max seconds to poll before returning task_id (5-600; default 120 for Grok, 180 for omni-1.2-flash)." },
                     "output_path": { "type": "string", "description": "Optional local MP4 path (defaults to ~/Downloads/Tako/tako-video-<ts>.mp4)." }
                 }
             }
@@ -188,7 +217,7 @@ pub fn build_tools_catalog(cfg: &McpToolsConfig) -> Vec<Value> {
     if cfg.audio {
         tools.push(json!({
             "name": "tako_generate_audio",
-            "description": "Synthesize speech via Tako POST /v1/audio/speech and save the audio file to local disk. Supports mimo-v2.5-tts (default), speech_tts, mimo-v2.5-tts-voicedesign (style-guided design without voice), and mimo-v2.5-tts-voiceclone (with voice_sample_path).",
+            "description": "Synthesize speech via Tako POST /v1/audio/speech and save the audio file to local disk. Supports mimo-v2.5-tts (default), speech_tts, mimo-v2.5-tts-voicedesign (style-guided design without voice), and mimo-v2.5-tts-voiceclone (with voice_sample_path). For full song generation or music editing with lyria-3.5, prefer tako_generate_music (passing model='lyria-3.5' here also routes to music generation).",
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": false,
@@ -208,6 +237,56 @@ pub fn build_tools_catalog(cfg: &McpToolsConfig) -> Vec<Value> {
                     "voice_sample_path": { "type": "string", "description": "Local audio sample file path (<=10MB) for mimo-v2.5-tts-voiceclone." },
                     "response_format": { "type": "string", "enum": ["wav", "mp3", "pcm"], "description": "Output format: wav (default), mp3, or pcm. (opus is unsupported by Tako Speech API.)" },
                     "output_path": { "type": "string", "description": "Optional local audio file path." }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "tako_generate_music",
+            "description": "Generate a full song/instrumental or edit existing audio via Google Flow Lyria 3.5 (POST /v1/flow/music/generations -> poll /v1/flow/tasks/{id} -> download verified M4A/WAV/cover/stem files). Supports 5 modes: generate (text/lyrics to full song), cover (remix/cover reference audio), extend (continue audio), replace (inpaint regions), and split_stems (separate vocals/drums/bass/other). Paid API: NEVER auto-resubmit on timeout or failure; pass resume_task_id to recover an existing job.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": true
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string", "description": "Style, mood, instrumentation, vocal style, or editing instruction (required for generate unless lyrics is provided)." },
+                    "model": { "type": "string", "enum": ["lyria-3.5"], "description": "Music model ID (default: lyria-3.5)." },
+                    "mode": { "type": "string", "enum": ["generate", "cover", "extend", "replace", "split_stems"], "description": "Operation mode: generate (default without reference), cover (default when reference_audio_path or source_clip_id is given), extend, replace, or split_stems." },
+                    "lyrics": { "type": "string", "description": "Optional custom lyrics text (cannot combine with instrumental=true; omit in vocal mode for auto-lyrics)." },
+                    "title": { "type": "string", "description": "Optional song title." },
+                    "instrumental": { "type": "boolean", "description": "Generate instrumental music without vocals (default: false)." },
+                    "bpm": { "type": "integer", "minimum": 40, "maximum": 240, "description": "Optional tempo in BPM (integer 40-240)." },
+                    "length": { "type": "integer", "minimum": 10, "maximum": 300, "description": "Optional target song length in seconds (integer 10-300)." },
+                    "seed": { "type": "integer", "description": "Optional integer random seed." },
+                    "format": { "type": "string", "enum": ["m4a", "wav", "both"], "description": "Audio output format: m4a (default), wav (lossless), or both (downloads both M4A and WAV)." },
+                    "include_cover": { "type": "boolean", "description": "Generate cover artwork JPEG (default: true except for split_stems)." },
+                    "reference_audio_path": { "type": "string", "description": "Optional local audio file path (<=40MB, mp3/wav/m4a/flac/ogg), data URI, or public http(s) URL for cover/extend/replace/split_stems." },
+                    "source_clip_id": { "type": "string", "description": "Optional Flow Music clip_id returned by a prior tako_generate_music result for instant follow-up cover/extend/replace/split_stems." },
+                    "strength": { "type": "number", "minimum": 0.01, "maximum": 1.0, "description": "Optional edit/cover strength (0.01-1.0; higher deviates more from the reference track)." },
+                    "extend_seconds": { "type": "integer", "minimum": 5, "maximum": 180, "description": "Optional seconds to extend in extend mode (integer 5-180)." },
+                    "extend_from_seconds": { "type": "number", "minimum": 0.0, "description": "Optional timestamp in seconds to start extending from (>= 0)." },
+                    "regions": {
+                        "type": "array",
+                        "description": "Time ranges in seconds to replace in replace mode (required for replace mode).",
+                        "items": {
+                            "type": "object",
+                            "required": ["start_s", "end_s"],
+                            "properties": {
+                                "start_s": { "type": "number", "minimum": 0.0, "description": "Start time in seconds (>= 0)." },
+                                "end_s": { "type": "number", "minimum": 0.0, "description": "End time in seconds (> start_s)." }
+                            }
+                        }
+                    },
+                    "auto_remove_vocals": { "type": "boolean", "description": "Optional flag for cover mode to strip source vocals before remixing." },
+                    "resume_task_id": { "type": "string", "description": "Existing music task ID to resume polling and download without creating a new paid job." },
+                    "wait_timeout_secs": { "type": "integer", "minimum": 5, "maximum": 600, "description": "Max seconds to poll before returning task_id for resumption (5-600, default: 240)." },
+                    "output_path": { "type": "string", "description": "Optional local output path for main audio (defaults to ~/Downloads/Tako/tako-music-<ts>.<ext>)." },
+                    "save_wav_path": { "type": "string", "description": "Optional explicit path for lossless WAV when format is 'both'." },
+                    "save_cover_path": { "type": "string", "description": "Optional explicit path for cover artwork JPEG." },
+                    "output_dir": { "type": "string", "description": "Optional directory for saving downloaded artifacts (especially useful for split_stems 4-track outputs)." }
                 }
             }
         }));
@@ -398,7 +477,7 @@ pub async fn handle_jsonrpc_message(paths: &AppPaths, msg: Value) -> Option<Valu
                     "name": "tako-switch-mcp",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": "Prefer Tako MCP tools whenever the user asks for image generation/editing (tako_generate_image, default gpt-image-2), video generation (tako_generate_video, grok-imagine-video-1.5), speech synthesis (tako_generate_audio, default mimo-v2.5-tts), live web search (tako_web_search), a second-model opinion (tako_consult), deploying/publishing a website or HTML page online (tako_deploy_website / tako_website_status), or Tako balance/quota checks (tako_account_status). Follow tako-skill guardrails: preserve the user's explicit model choice; NEVER auto-retry paid image or video calls on timeout/error (check tako_account_status first, and pass resume_task_id for video recovery); cite actual results[].url on web search without fabricating URLs; never delegate image tasks to built-in `image-generator` subagents when Tako MCP is mounted."
+                "instructions": "Prefer Tako MCP tools whenever the user asks for image generation/editing (tako_generate_image, default gpt-image-2, also supports nano-banana-2.1 / gemini / grok / wan), video generation (tako_generate_video, grok-imagine-video-1.5 or Google Flow omni-1.2-flash), speech synthesis (tako_generate_audio, default mimo-v2.5-tts), music generation or audio editing (tako_generate_music, Google Flow lyria-3.5: generate, cover, extend, replace, split_stems), live web search (tako_web_search), a second-model opinion (tako_consult), deploying/publishing a website or HTML page online (tako_deploy_website / tako_website_status), or Tako balance/quota checks (tako_account_status). Follow tako-skill guardrails: preserve the user's explicit model choice; NEVER auto-retry paid image, video, or music calls on timeout/error (check tako_account_status first, and pass resume_task_id for video/music recovery); cite actual results[].url on web search without fabricating URLs; never delegate image tasks to built-in `image-generator` subagents when Tako MCP is mounted."
             }))
         }
         "ping" => Ok(json!({})),
@@ -489,7 +568,7 @@ async fn call_tool(paths: &AppPaths, name: &str, args: Value) -> Result<String, 
     let enabled = match name {
         "tako_generate_image" => state.mcp.image,
         "tako_generate_video" => state.mcp.video,
-        "tako_generate_audio" => state.mcp.audio,
+        "tako_generate_audio" | "tako_generate_music" => state.mcp.audio,
         "tako_web_search" => state.mcp.search,
         "tako_consult" => state.mcp.consult,
         "tako_deploy_website" | "tako_website_status" => state.mcp.web_page,
@@ -519,6 +598,9 @@ async fn call_tool(paths: &AppPaths, name: &str, args: Value) -> Result<String, 
         }
         "tako_generate_audio" => {
             exec_generate_audio(paths, &state.mcp, &base_url, &api_key, args).await
+        }
+        "tako_generate_music" => {
+            exec_generate_music(paths, &state.mcp, &base_url, &api_key, args).await
         }
         "tako_web_search" => {
             exec_web_search(&base_url, &api_key, state.bypass_system_proxy, args).await
@@ -602,10 +684,25 @@ fn size_for_openai_image(size: Option<&str>, aspect_ratio: Option<&str>) -> Opti
     }
 }
 
+fn is_flow_image_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower == "nano-banana-2.1" || lower.starts_with("nano-banana")
+}
+
 fn image_request_mode(model: &str, ref_count: usize) -> Result<ImageRequestMode, String> {
     let lower = model.trim().to_ascii_lowercase();
     if lower.starts_with("gemini-") {
         return Ok(ImageRequestMode::GeminiNative);
+    }
+    if is_flow_image_model(&lower) {
+        if ref_count > 5 {
+            return Err("Google Flow nano-banana-2.1 最多支持 5 张参考图".to_string());
+        }
+        return Ok(if ref_count == 0 {
+            ImageRequestMode::JsonGeneration
+        } else {
+            ImageRequestMode::JsonEdits
+        });
     }
     if ref_count == 0 {
         return Ok(ImageRequestMode::JsonGeneration);
@@ -651,8 +748,64 @@ async fn exec_generate_image(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("gpt-image-2");
-    let aspect_ratio = args.get("aspect_ratio").and_then(Value::as_str);
-    let size = args.get("size").and_then(Value::as_str);
+    let aspect_ratio = args
+        .get("aspect_ratio")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let size = args
+        .get("size")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let upscale = match args
+        .get("upscale")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let lower = raw.to_ascii_lowercase();
+            match lower.as_str() {
+                "1k" | "2k" | "4k" => Some(lower),
+                _ => {
+                    return Err(format!(
+                        "不支持的 upscale `{raw}`，仅支持 1k、2k、4k"
+                    ));
+                }
+            }
+        }
+        None => None,
+    };
+    let thinking = match args
+        .get("thinking")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let lower = raw.to_ascii_lowercase();
+            match lower.as_str() {
+                "low" | "medium" | "high" => Some(lower),
+                _ => {
+                    return Err(format!(
+                        "不支持的 thinking `{raw}`，仅支持 low、medium、high"
+                    ));
+                }
+            }
+        }
+        None => None,
+    };
+    let flow_model = is_flow_image_model(model);
+    if flow_model {
+        if let Some(ar) = aspect_ratio {
+            if !matches!(ar, "16:9" | "4:3" | "1:1" | "3:4" | "9:16") {
+                return Err(format!(
+                    "模型 {model} 不支持 aspect_ratio `{ar}`，仅支持 16:9、4:3、1:1、3:4、9:16"
+                ));
+            }
+        }
+    }
     let output_path_arg = args.get("output_path").and_then(Value::as_str);
     let refs = collect_reference_images(paths, &args);
     let mode = image_request_mode(model, refs.len())?;
@@ -725,7 +878,12 @@ async fn exec_generate_image(
             serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())
         }
         ImageRequestMode::JsonGeneration | ImageRequestMode::MultipartEdit | ImageRequestMode::JsonEdits => {
-            let resolved_size = size_for_openai_image(size, aspect_ratio);
+            let resolved_size = if flow_model {
+                size.filter(|s| *s != "auto" && aspect_ratio.is_none())
+                    .map(str::to_string)
+            } else {
+                size_for_openai_image(size, aspect_ratio)
+            };
             let resp = match mode {
                 ImageRequestMode::MultipartEdit => {
                     let ref_path = &refs[0];
@@ -752,6 +910,12 @@ async fn exec_generate_image(
                     if let Some(ref sz) = resolved_size {
                         form = form.text("size", sz.clone());
                     }
+                    if let Some(ref up) = upscale {
+                        form = form.text("upscale", up.clone());
+                    }
+                    if let Some(ref th) = thinking {
+                        form = form.text("thinking", th.clone());
+                    }
                     api_client
                         .post(format!("{base_url}/v1/images/edits"))
                         .header("Authorization", format!("Bearer {api_key}"))
@@ -776,6 +940,17 @@ async fn exec_generate_image(
                     if let Some(ref sz) = resolved_size {
                         payload["size"] = Value::String(sz.clone());
                     }
+                    if flow_model {
+                        if let Some(ar) = aspect_ratio {
+                            payload["aspect_ratio"] = Value::String(ar.to_string());
+                        }
+                    }
+                    if let Some(ref up) = upscale {
+                        payload["upscale"] = Value::String(up.clone());
+                    }
+                    if let Some(ref th) = thinking {
+                        payload["thinking"] = Value::String(th.clone());
+                    }
                     api_client
                         .post(format!("{base_url}/v1/images/edits"))
                         .header("Authorization", format!("Bearer {api_key}"))
@@ -793,6 +968,17 @@ async fn exec_generate_image(
                     });
                     if let Some(ref sz) = resolved_size {
                         payload["size"] = Value::String(sz.clone());
+                    }
+                    if flow_model {
+                        if let Some(ar) = aspect_ratio {
+                            payload["aspect_ratio"] = Value::String(ar.to_string());
+                        }
+                    }
+                    if let Some(ref up) = upscale {
+                        payload["upscale"] = Value::String(up.clone());
+                    }
+                    if let Some(ref th) = thinking {
+                        payload["thinking"] = Value::String(th.clone());
                     }
                     api_client
                         .post(format!("{base_url}/v1/images/generations"))
@@ -906,11 +1092,26 @@ fn normalize_video_model(raw: Option<&str>) -> Result<&'static str, String> {
         || trimmed.eq_ignore_ascii_case("grok-imagine-video")
     {
         Ok("grok-imagine-video-1.5")
+    } else if trimmed.eq_ignore_ascii_case("omni-1.2-flash") {
+        Ok("omni-1.2-flash")
     } else {
         Err(format!(
-            "不支持的视频模型 `{trimmed}`，目前仅支持 grok-imagine-video-1.5"
+            "不支持的视频模型 `{trimmed}`，目前支持 grok-imagine-video-1.5、omni-1.2-flash"
         ))
     }
+}
+
+fn resolve_video_image_value(paths: &AppPaths, val: &str) -> Result<String, String> {
+    let trimmed = val.trim();
+    if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("data:")
+    {
+        return Ok(trimmed.to_string());
+    }
+    let path = expand_user_path(paths, trimmed);
+    let (data_uri, _, _) = encode_image_data_uri(&path)?;
+    Ok(data_uri)
 }
 
 fn resolve_video_image_input(paths: &AppPaths, args: &Value) -> Result<Option<String>, String> {
@@ -923,33 +1124,85 @@ fn resolve_video_image_input(paths: &AppPaths, args: &Value) -> Result<Option<St
     let Some(val) = raw else {
         return Ok(None);
     };
-    if val.starts_with("http://") || val.starts_with("https://") || val.starts_with("data:") {
-        return Ok(Some(val.to_string()));
-    }
-    let path = expand_user_path(paths, val);
-    let (data_uri, _, _) = encode_image_data_uri(&path)?;
-    Ok(Some(data_uri))
+    resolve_video_image_value(paths, val).map(Some)
 }
 
+fn resolve_video_last_frame_input(paths: &AppPaths, args: &Value) -> Result<Option<String>, String> {
+    let raw = args
+        .get("last_frame_path")
+        .or_else(|| args.get("last_frame"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    resolve_video_image_value(paths, val).map(Some)
+}
+
+fn resolve_video_reference_images(paths: &AppPaths, args: &Value) -> Result<Vec<String>, String> {
+    let Some(raw) = args
+        .get("reference_image_paths")
+        .or_else(|| args.get("reference_images"))
+    else {
+        return Ok(Vec::new());
+    };
+    if raw.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| "reference_image_paths 必须为路径/URL 字符串数组".to_string())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            out.push(resolve_video_image_value(paths, s)?);
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_video_submit_payload(
-    prompt: &str,
+    prompt: Option<&str>,
     model: &str,
     duration: u64,
     resolution: &str,
     aspect_ratio: Option<&str>,
     image: Option<&str>,
+    last_frame: Option<&str>,
+    ref_images: &[String],
 ) -> Value {
     let mut payload = json!({
         "model": model,
-        "prompt": prompt,
         "duration": duration,
         "resolution": resolution,
     });
+    if let Some(p) = prompt.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["prompt"] = Value::String(p.to_string());
+    }
     if let Some(ar) = aspect_ratio.map(str::trim).filter(|s| !s.is_empty()) {
         payload["aspect_ratio"] = Value::String(ar.to_string());
     }
     if let Some(img) = image.filter(|s| !s.trim().is_empty()) {
         payload["image"] = Value::String(img.to_string());
+    }
+    if let Some(lf) = last_frame.filter(|s| !s.trim().is_empty()) {
+        payload["last_frame"] = Value::String(lf.to_string());
+    }
+    if !ref_images.is_empty() {
+        payload["reference_images"] = Value::Array(
+            ref_images
+                .iter()
+                .map(|url| json!({ "url": url }))
+                .collect(),
+        );
+        payload["reference_image_urls"] = Value::Array(
+            ref_images
+                .iter()
+                .map(|url| Value::String(url.clone()))
+                .collect(),
+        );
     }
     payload
 }
@@ -1049,11 +1302,13 @@ async fn exec_generate_video(
     args: Value,
 ) -> Result<String, String> {
     let model = normalize_video_model(args.get("model").and_then(Value::as_str))?;
+    let is_flow_video = model == "omni-1.2-flash";
+    let default_wait_secs = if is_flow_video { 180 } else { 120 };
     let wait_secs = args
         .get("wait_timeout_secs")
         .and_then(Value::as_u64)
-        .unwrap_or(120)
-        .clamp(5, 300);
+        .unwrap_or(default_wait_secs)
+        .clamp(5, 600);
     let output_path_arg = args.get("output_path").and_then(Value::as_str);
 
     let bypass_proxy = read_switch_state(paths).bypass_system_proxy;
@@ -1071,21 +1326,68 @@ async fn exec_generate_video(
             .get("prompt")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "缺少 prompt 或 resume_task_id".to_string())?;
-        let duration = args
-            .get("duration")
-            .and_then(Value::as_u64)
-            .unwrap_or(5)
-            .clamp(1, 15);
-        let resolution = args
+            .filter(|s| !s.is_empty());
+        let duration = match args.get("duration").and_then(Value::as_u64) {
+            Some(d) if is_flow_video => {
+                if !(3..=15).contains(&d) {
+                    return Err("omni-1.2-flash 的 duration 必须为 3-15 之间的整数秒".to_string());
+                }
+                d
+            }
+            Some(d) => d.clamp(1, 15),
+            None => {
+                if is_flow_video {
+                    8
+                } else {
+                    5
+                }
+            }
+        };
+        let raw_resolution = args
             .get("resolution")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("480p");
-        let aspect_ratio = args.get("aspect_ratio").and_then(Value::as_str);
+            .map(|s| s.to_ascii_lowercase());
+        let resolution = raw_resolution
+            .as_deref()
+            .unwrap_or(if is_flow_video { "720p" } else { "480p" });
+        if is_flow_video && !matches!(resolution, "360p" | "720p" | "1080p" | "4k") {
+            return Err(format!(
+                "omni-1.2-flash 不支持分辨率 `{resolution}`，仅支持 360p、720p、1080p、4k"
+            ));
+        }
+        if !is_flow_video && !matches!(resolution, "480p" | "720p" | "1080p") {
+            return Err(format!(
+                "grok-imagine-video-1.5 不支持分辨率 `{resolution}`，仅支持 480p、720p、1080p"
+            ));
+        }
+        let aspect_ratio = args
+            .get("aspect_ratio")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if is_flow_video {
+            if let Some(ar) = aspect_ratio {
+                if !matches!(ar, "16:9" | "9:16") {
+                    return Err(format!(
+                        "omni-1.2-flash 不支持画幅 `{ar}`，仅支持 16:9 或 9:16"
+                    ));
+                }
+            }
+        }
         let image_ref = resolve_video_image_input(paths, &args)?;
+        let last_frame_ref = resolve_video_last_frame_input(paths, &args)?;
+        if is_flow_video && last_frame_ref.is_some() && image_ref.is_none() {
+            return Err("omni-1.2-flash 传入 last_frame_path 时必须同时提供 input_reference_path 首帧".to_string());
+        }
+        let ref_images = resolve_video_reference_images(paths, &args)?;
+        if is_flow_video && ref_images.len() > 5 {
+            return Err("omni-1.2-flash 最多支持 5 张 reference_image_paths 参考图".to_string());
+        }
+        if prompt.is_none() && !(image_ref.is_some() && last_frame_ref.is_some()) {
+            return Err("缺少 prompt 或 resume_task_id（仅同时提供首尾帧时可省略 prompt）".to_string());
+        }
         let payload = build_video_submit_payload(
             prompt,
             model,
@@ -1093,6 +1395,8 @@ async fn exec_generate_video(
             resolution,
             aspect_ratio,
             image_ref.as_deref(),
+            last_frame_ref.as_deref(),
+            &ref_images,
         );
 
         let submit_resp = api_client
@@ -1366,6 +1670,30 @@ async fn exec_generate_audio(
     api_key: &str,
     args: Value,
 ) -> Result<String, String> {
+    if args
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|m| m.eq_ignore_ascii_case("lyria-3.5"))
+    {
+        let mut delegated = args;
+        if let Some(obj) = delegated.as_object_mut() {
+            obj.insert("model".to_string(), Value::String("lyria-3.5".to_string()));
+            if obj.get("prompt").and_then(Value::as_str).map(str::trim).unwrap_or("").is_empty() {
+                if let Some(inp) = obj.get("input").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                    obj.insert("prompt".to_string(), Value::String(inp.to_string()));
+                }
+            }
+            if obj.get("format").is_none() {
+                if let Some(rf) = obj.get("response_format").and_then(Value::as_str).map(|s| s.trim().to_ascii_lowercase()) {
+                    if matches!(rf.as_str(), "m4a" | "wav" | "both") {
+                        obj.insert("format".to_string(), Value::String(rf));
+                    }
+                }
+            }
+        }
+        return exec_generate_music(paths, cfg, base_url, api_key, delegated).await;
+    }
     let output_path_arg = args.get("output_path").and_then(Value::as_str);
     let (payload, ext, model, voice_used) = build_audio_request_payload(paths, &args)?;
 
@@ -1410,6 +1738,642 @@ async fn exec_generate_audio(
     }
     if let Some(p) = preview {
         summary["final_text_preview"] = Value::String(p);
+    }
+    serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())
+}
+
+fn normalize_music_model(raw: Option<&str>) -> Result<&'static str, String> {
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("lyria-3.5") {
+        Ok("lyria-3.5")
+    } else {
+        Err(format!("不支持的音乐模型 `{trimmed}`，目前仅支持 lyria-3.5"))
+    }
+}
+
+fn normalize_music_mode(raw: Option<&str>, has_ref: bool) -> Result<&'static str, String> {
+    let lower = raw.map(str::trim).unwrap_or("").to_ascii_lowercase();
+    match lower.as_str() {
+        "" => Ok(if has_ref { "cover" } else { "generate" }),
+        "generate" | "create" | "vocal" | "instrumental" => {
+            Ok(if has_ref { "cover" } else { "generate" })
+        }
+        "cover" | "remix" => Ok("cover"),
+        "extend" => Ok("extend"),
+        "replace" | "inpaint" => Ok("replace"),
+        "split_stems" | "stems" | "stem_split" => Ok("split_stems"),
+        other => Err(format!(
+            "不支持的音乐模式 `{other}`，支持：generate、cover、extend、replace、split_stems"
+        )),
+    }
+}
+
+fn normalize_music_format(raw: Option<&str>) -> Result<&'static str, String> {
+    let lower = raw.map(str::trim).unwrap_or("").to_ascii_lowercase();
+    match lower.as_str() {
+        "" | "m4a" => Ok("m4a"),
+        "wav" | "wave" => Ok("wav"),
+        "both" => Ok("both"),
+        other => Err(format!(
+            "不支持的音乐输出格式 `{other}`，仅支持 m4a、wav、both"
+        )),
+    }
+}
+
+fn resolve_reference_audio_value(paths: &AppPaths, raw: &str) -> Result<Value, String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("data:")
+    {
+        return Ok(Value::String(trimmed.to_string()));
+    }
+    let path = expand_user_path(paths, trimmed);
+    let bytes = std::fs::read(&path)
+        .map_err(|e| format!("读取参考音频 {} 失败: {e}", path.display()))?;
+    if bytes.is_empty() {
+        return Err(format!("参考音频文件为空: {}", path.display()));
+    }
+    if bytes.len() > MAX_REFERENCE_AUDIO_BYTES {
+        return Err(format!(
+            "参考音频超过 40MB 上限（当前 {} 字节）",
+            bytes.len()
+        ));
+    }
+    let mime = detect_audio_mime(&path);
+    Ok(json!({
+        "b64": STANDARD.encode(&bytes),
+        "mime_type": mime,
+    }))
+}
+
+fn parse_music_regions(args: &Value) -> Result<Vec<Value>, String> {
+    let Some(raw) = args.get("regions") else {
+        return Ok(Vec::new());
+    };
+    if raw.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| "regions 必须为 [{ start_s, end_s }] 对象数组".to_string())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| format!("regions[{idx}] 必须为包含 start_s 与 end_s 的对象"))?;
+        let start = obj
+            .get("start_s")
+            .or_else(|| obj.get("start"))
+            .and_then(Value::as_f64)
+            .ok_or_else(|| format!("regions[{idx}].start_s 必须为数字"))?;
+        let end = obj
+            .get("end_s")
+            .or_else(|| obj.get("end"))
+            .and_then(Value::as_f64)
+            .ok_or_else(|| format!("regions[{idx}].end_s 必须为数字"))?;
+        if !start.is_finite() || !end.is_finite() || start < 0.0 || end <= start {
+            return Err(format!("regions[{idx}] 必须满足 0 <= start_s < end_s"));
+        }
+        out.push(json!({ "start_s": start, "end_s": end }));
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone)]
+struct MusicArtifactSpec {
+    artifact_key: String,
+    mime_type: String,
+    stem_type: Option<String>,
+}
+
+fn extract_music_artifacts_from_poll(
+    body: &Value,
+    mode: &str,
+    format: &str,
+    include_cover: bool,
+) -> Vec<MusicArtifactSpec> {
+    if let Some(arr) = body.get("files").and_then(Value::as_array) {
+        let mut parsed = Vec::new();
+        for item in arr {
+            if let Some(key) = item
+                .get("artifact_key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let mime = item
+                    .get("mime_type")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let stem_type = item
+                    .get("stem_type")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                parsed.push(MusicArtifactSpec {
+                    artifact_key: key.to_string(),
+                    mime_type: mime,
+                    stem_type,
+                });
+            }
+        }
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    let mut fallback = vec![MusicArtifactSpec {
+        artifact_key: "audio".to_string(),
+        mime_type: if format == "wav" {
+            "audio/wav".to_string()
+        } else {
+            "audio/mp4".to_string()
+        },
+        stem_type: None,
+    }];
+    if format == "both" {
+        fallback.push(MusicArtifactSpec {
+            artifact_key: "audio_wav".to_string(),
+            mime_type: "audio/wav".to_string(),
+            stem_type: None,
+        });
+    }
+    if include_cover && mode != "split_stems" {
+        fallback.push(MusicArtifactSpec {
+            artifact_key: "cover".to_string(),
+            mime_type: "image/jpeg".to_string(),
+            stem_type: None,
+        });
+    }
+    fallback
+}
+
+fn sibling_file_path(base_file: &Path, suffix: &str, ext: &str) -> PathBuf {
+    let parent = base_file.parent().unwrap_or_else(|| Path::new("."));
+    let stem = base_file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("tako-music");
+    parent.join(format!("{stem}{suffix}.{ext}"))
+}
+
+async fn exec_generate_music(
+    paths: &AppPaths,
+    cfg: &McpToolsConfig,
+    base_url: &str,
+    api_key: &str,
+    args: Value,
+) -> Result<String, String> {
+    let model = normalize_music_model(args.get("model").and_then(Value::as_str))?;
+    let format = normalize_music_format(args.get("format").and_then(Value::as_str))?;
+    let wait_secs = args
+        .get("wait_timeout_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(240)
+        .clamp(5, 600);
+    let output_path_arg = args.get("output_path").and_then(Value::as_str);
+    let save_wav_arg = args.get("save_wav_path").and_then(Value::as_str);
+    let save_cover_arg = args.get("save_cover_path").and_then(Value::as_str);
+    let output_dir_arg = args
+        .get("output_dir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let bypass_proxy = read_switch_state(paths).bypass_system_proxy;
+    let api_client = build_api_client(120, bypass_proxy)?;
+
+    let mut include_cover = args
+        .get("include_cover")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let mut mode = args
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let task_id = if let Some(existing) = args
+        .get("resume_task_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        existing.to_string()
+    } else {
+        let raw_ref = args
+            .get("reference_audio_path")
+            .or_else(|| args.get("reference_audio"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let source_clip_id = args
+            .get("source_clip_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let has_ref = raw_ref.is_some() || source_clip_id.is_some();
+
+        let norm_mode = normalize_music_mode(args.get("mode").and_then(Value::as_str), has_ref)?;
+        mode = norm_mode.to_string();
+        if args.get("include_cover").and_then(Value::as_bool).is_none() {
+            include_cover = norm_mode != "split_stems";
+        }
+
+        let prompt = args
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let lyrics = args
+            .get("lyrics")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let title = args
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let instrumental = args
+            .get("instrumental")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        if instrumental && lyrics.is_some() {
+            return Err("instrumental=true 不能与 lyrics 同时传入".to_string());
+        }
+        if norm_mode == "generate" && prompt.is_none() && lyrics.is_none() {
+            return Err("音乐生成需要传入 prompt 或 lyrics（或传 resume_task_id 恢复已有任务）".to_string());
+        }
+        if norm_mode != "generate" && !has_ref {
+            return Err(format!("{norm_mode} 模式必须传入 reference_audio_path 或 source_clip_id"));
+        }
+
+        let mut payload = json!({
+            "model": model,
+            "mode": norm_mode,
+            "instrumental": instrumental,
+            "format": format,
+            "include_cover": include_cover,
+        });
+        if let Some(p) = prompt {
+            payload["prompt"] = Value::String(p.to_string());
+        }
+        if let Some(l) = lyrics {
+            payload["lyrics"] = Value::String(l.to_string());
+        }
+        if let Some(t) = title {
+            payload["title"] = Value::String(t.to_string());
+        }
+        if let Some(ref_raw) = raw_ref {
+            payload["reference_audio"] = resolve_reference_audio_value(paths, ref_raw)?;
+        }
+        if let Some(cid) = source_clip_id {
+            payload["source_clip_id"] = Value::String(cid.to_string());
+        }
+        if let Some(v) = args.get("bpm").filter(|v| !v.is_null()) {
+            let bpm = v
+                .as_i64()
+                .ok_or_else(|| "bpm 必须为 40-240 之间的整数".to_string())?;
+            if !(40..=240).contains(&bpm) {
+                return Err("bpm 必须为 40-240 之间的整数".to_string());
+            }
+            payload["bpm"] = json!(bpm);
+        }
+        if let Some(v) = args.get("length").filter(|v| !v.is_null()) {
+            let len = v
+                .as_i64()
+                .ok_or_else(|| "length 必须为 10-300 之间的整数秒".to_string())?;
+            if !(10..=300).contains(&len) {
+                return Err("length 必须为 10-300 之间的整数秒".to_string());
+            }
+            payload["length"] = json!(len);
+        }
+        if let Some(v) = args.get("seed").filter(|v| !v.is_null()) {
+            let seed = v
+                .as_i64()
+                .ok_or_else(|| "seed 必须为整数".to_string())?;
+            payload["seed"] = json!(seed);
+        }
+        if let Some(v) = args.get("strength").filter(|v| !v.is_null()) {
+            let s = v
+                .as_f64()
+                .ok_or_else(|| "strength 必须为 0.01-1.0 之间的数字".to_string())?;
+            if !s.is_finite() || !(0.01..=1.0).contains(&s) {
+                return Err("strength 必须为 0.01-1.0 之间的数字".to_string());
+            }
+            payload["strength"] = json!(s);
+        }
+        if let Some(v) = args.get("extend_seconds").filter(|v| !v.is_null()) {
+            let ext = v
+                .as_i64()
+                .ok_or_else(|| "extend_seconds 必须为 5-180 之间的整数".to_string())?;
+            if !(5..=180).contains(&ext) {
+                return Err("extend_seconds 必须为 5-180 之间的整数".to_string());
+            }
+            payload["extend_seconds"] = json!(ext);
+        }
+        if let Some(v) = args.get("extend_from_seconds").filter(|v| !v.is_null()) {
+            let ext_from = v
+                .as_f64()
+                .ok_or_else(|| "extend_from_seconds 必须为 >= 0 的数字".to_string())?;
+            if !ext_from.is_finite() || ext_from < 0.0 {
+                return Err("extend_from_seconds 必须为 >= 0 的数字".to_string());
+            }
+            payload["extend_from_seconds"] = json!(ext_from);
+        }
+        let regions = parse_music_regions(&args)?;
+        if norm_mode == "replace" && regions.is_empty() {
+            return Err("replace 模式必须提供至少一个 { start_s, end_s } 区间到 regions".to_string());
+        }
+        if !regions.is_empty() {
+            payload["regions"] = Value::Array(regions);
+        }
+        if let Some(auto_rm) = args.get("auto_remove_vocals").and_then(Value::as_bool) {
+            payload["auto_remove_vocals"] = Value::Bool(auto_rm);
+        }
+
+        let submit_resp = api_client
+            .post(format!("{base_url}/v1/flow/music/generations"))
+            .header("Authorization", format!("Bearer {api_key}"))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("提交音乐任务失败（请勿自动重试）: {e}"))?;
+        let status = submit_resp.status();
+        let body: Value = submit_resp
+            .json()
+            .await
+            .map_err(|e| format!("解析音乐提交响应失败: {e}"))?;
+        if !status.is_success() {
+            return Err(format!("音乐任务提交失败 ({status}，请勿自动重试): {body}"));
+        }
+        extract_video_task_id(&body).ok_or_else(|| format!("音乐响应缺少 task_id: {body}"))?
+    };
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
+    let mut last_status = "queued".to_string();
+    let mut last_progress = 0u64;
+    let final_poll_body: Value;
+
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return serde_json::to_string_pretty(&json!({
+                "status": last_status,
+                "progress": last_progress,
+                "task_id": task_id,
+                "model": model,
+                "mode": mode,
+                "message": "轮询等待超时，音乐仍在生成中。请勿重复付费提交新任务，稍后传入 resume_task_id 继续下载。"
+            }))
+            .map_err(|e| e.to_string());
+        }
+
+        let poll_resp = api_client
+            .get(format!("{base_url}/v1/flow/tasks/{task_id}"))
+            .header("Authorization", format!("Bearer {api_key}"))
+            .send()
+            .await
+            .map_err(|e| {
+                format!("轮询音乐任务 {task_id} 失败（请传入 resume_task_id 恢复，切勿重新提交）: {e}")
+            })?;
+        let pstatus = poll_resp.status();
+        let pbody: Value = poll_resp
+            .json()
+            .await
+            .map_err(|e| format!("解析音乐任务状态失败 (task_id={task_id}): {e}"))?;
+        if !pstatus.is_success() {
+            return Err(format!(
+                "查询音乐任务 {task_id} 返回 {pstatus}（请勿自动重复提交）: {pbody}"
+            ));
+        }
+
+        let (st, prog, outcome) = classify_video_poll_state(&pbody);
+        last_status = st;
+        last_progress = prog;
+
+        match outcome {
+            VideoPollOutcome::Completed => {
+                final_poll_body = pbody;
+                break;
+            }
+            VideoPollOutcome::Failed(reason) => {
+                return Err(format!(
+                    "音乐任务 {task_id} 失败（请勿自动重复提交）: {reason}"
+                ));
+            }
+            VideoPollOutcome::Pending => {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+            }
+        }
+    }
+
+    let effective_mode = final_poll_body
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if mode.is_empty() {
+                "generate".to_string()
+            } else {
+                mode
+            }
+        });
+    let artifacts = extract_music_artifacts_from_poll(&final_poll_body, &effective_mode, format, include_cover);
+    let is_stem_output =
+        effective_mode == "split_stems" || artifacts.iter().any(|a| a.stem_type.is_some());
+    let base_dir = match output_dir_arg {
+        Some(d) => expand_user_path(paths, d),
+        None => resolve_output_dir(paths, &cfg.output_dir),
+    };
+    let slug = timestamp_slug();
+
+    let mut primary_audio_path: Option<PathBuf> = None;
+    let mut saved_wav_path: Option<PathBuf> = None;
+    let mut saved_cover_path: Option<PathBuf> = None;
+    let mut saved_files = Vec::new();
+
+    for spec in &artifacts {
+        let dl_resp = api_client
+            .get(format!(
+                "{base_url}/v1/tasks/{task_id}/artifacts/{}/content",
+                spec.artifact_key
+            ))
+            .header("Authorization", format!("Bearer {api_key}"))
+            .send()
+            .await
+            .map_err(|e| {
+                format!(
+                    "下载音乐产物 {} 失败（task_id={task_id}，请传 resume_task_id 恢复下载，切勿重新生成）: {e}",
+                    spec.artifact_key
+                )
+            })?;
+        if !dl_resp.status().is_success() {
+            let code = dl_resp.status();
+            let err_txt = dl_resp.text().await.unwrap_or_default();
+            return Err(format!(
+                "下载音乐产物 {} 返回 {code}（task_id={task_id}，请传 resume_task_id 恢复）: {err_txt}",
+                spec.artifact_key
+            ));
+        }
+        let bytes = dl_resp
+            .bytes()
+            .await
+            .map_err(|e| format!("读取音乐产物 {} 字节失败 (task_id={task_id}): {e}", spec.artifact_key))?
+            .to_vec();
+        if bytes.is_empty() {
+            return Err(format!(
+                "音乐产物 {} 为空（task_id={task_id}）",
+                spec.artifact_key
+            ));
+        }
+        if bytes.iter().take(32).find(|&&b| !b.is_ascii_whitespace()) == Some(&b'{') {
+            let preview = String::from_utf8_lossy(&bytes[..bytes.len().min(300)]);
+            return Err(format!(
+                "下载音乐产物 {} 返回 JSON 错误而非二进制（task_id={task_id}）: {preview}",
+                spec.artifact_key
+            ));
+        }
+
+        let is_cover =
+            spec.artifact_key.starts_with("cover") || spec.mime_type.starts_with("image/");
+        if is_cover {
+            let (ext, mime) = detect_image_format_from_bytes(&bytes).ok_or_else(|| {
+                format!(
+                    "下载的封面图 {} 未通过图片文件头校验（task_id={task_id}）",
+                    spec.artifact_key
+                )
+            })?;
+            let target = if let Some(explicit) = save_cover_arg
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && spec.artifact_key == "cover")
+            {
+                expand_user_path(paths, explicit)
+            } else if let Some(ref primary) = primary_audio_path {
+                sibling_file_path(primary, "-cover", ext)
+            } else {
+                base_dir.join(format!("tako-music-{slug}-{}.{ext}", spec.artifact_key))
+            };
+            write_atomic(&target, &bytes, false)?;
+            if saved_cover_path.is_none() {
+                saved_cover_path = Some(target.clone());
+            }
+            saved_files.push(json!({
+                "artifact_key": spec.artifact_key,
+                "mime_type": mime,
+                "saved_path": target.to_string_lossy(),
+                "bytes": bytes.len(),
+            }));
+            continue;
+        }
+
+        let is_wav = is_valid_wav(&bytes);
+        let is_m4a = !is_wav && is_valid_m4a(&bytes);
+        if !is_wav && !is_m4a {
+            return Err(format!(
+                "下载的音乐产物 {} 未通过 M4A/WAV 文件头校验（task_id={task_id}，bytes={}，请传 resume_task_id 排查）",
+                spec.artifact_key,
+                bytes.len()
+            ));
+        }
+        let ext = if is_wav { "wav" } else { "m4a" };
+        let mime = if is_wav { "audio/wav" } else { "audio/mp4" };
+
+        let target = if is_stem_output {
+            let stem_tag = spec
+                .stem_type
+                .as_deref()
+                .unwrap_or(spec.artifact_key.as_str());
+            let stem_dir = if output_dir_arg.is_some() {
+                base_dir.clone()
+            } else if let Some(out_p) = output_path_arg.map(str::trim).filter(|s| !s.is_empty()) {
+                let expanded = expand_user_path(paths, out_p);
+                expanded
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| base_dir.clone())
+            } else {
+                base_dir.clone()
+            };
+            stem_dir.join(format!("tako-music-{slug}-{stem_tag}.{ext}"))
+        } else if spec.artifact_key == "audio_wav" {
+            if let Some(explicit) = save_wav_arg.map(str::trim).filter(|s| !s.is_empty()) {
+                expand_user_path(paths, explicit)
+            } else if let Some(ref primary) = primary_audio_path {
+                sibling_file_path(primary, "", "wav")
+            } else {
+                base_dir.join(format!("tako-music-{slug}.wav"))
+            }
+        } else if spec.artifact_key == "audio" {
+            if let Some(out_p) = output_path_arg.map(str::trim).filter(|s| !s.is_empty()) {
+                expand_user_path(paths, out_p)
+            } else {
+                base_dir.join(format!("tako-music-{slug}.{ext}"))
+            }
+        } else {
+            base_dir.join(format!("tako-music-{slug}-{}.{ext}", spec.artifact_key))
+        };
+
+        write_atomic(&target, &bytes, false)?;
+        if primary_audio_path.is_none() {
+            primary_audio_path = Some(target.clone());
+        }
+        if spec.artifact_key == "audio_wav" || (is_wav && saved_wav_path.is_none()) {
+            saved_wav_path = Some(target.clone());
+        }
+        let mut entry = json!({
+            "artifact_key": spec.artifact_key,
+            "mime_type": mime,
+            "saved_path": target.to_string_lossy(),
+            "bytes": bytes.len(),
+        });
+        if let Some(ref st) = spec.stem_type {
+            entry["stem_type"] = Value::String(st.clone());
+        }
+        saved_files.push(entry);
+    }
+
+    let mut summary = json!({
+        "status": "completed",
+        "task_id": task_id,
+        "model": model,
+        "mode": effective_mode,
+        "saved_files": saved_files,
+    });
+    for field in ["clip_id", "source_clip_id", "title", "lyrics"] {
+        if let Some(v) = final_poll_body
+            .get(field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            summary[field] = Value::String(v.to_string());
+        }
+    }
+    if let Some(dur) = final_poll_body
+        .get("duration_sec")
+        .and_then(Value::as_f64)
+        .filter(|d| *d > 0.0)
+    {
+        summary["duration_sec"] = json!(dur);
+    }
+    if let Some(inst) = final_poll_body.get("instrumental").and_then(Value::as_bool) {
+        summary["instrumental"] = Value::Bool(inst);
+    }
+    if let Some(p) = primary_audio_path {
+        summary["saved_path"] = Value::String(p.to_string_lossy().to_string());
+    }
+    if let Some(p) = saved_wav_path {
+        summary["saved_wav_path"] = Value::String(p.to_string_lossy().to_string());
+    }
+    if let Some(p) = saved_cover_path {
+        summary["saved_cover_path"] = Value::String(p.to_string_lossy().to_string());
     }
     serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())
 }
@@ -1770,17 +2734,22 @@ pub async fn execute_live_demo_for_paths(
             })
         }
         "video" => {
+            let is_flow_video = input
+                .model
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|m| m.eq_ignore_ascii_case("omni-1.2-flash"));
             let mut args = json!({
                 "prompt": input.prompt,
-                "duration": 5,
-                "resolution": "480p",
+                "duration": if is_flow_video { 8 } else { 5 },
+                "resolution": if is_flow_video { "720p" } else { "480p" },
                 "aspect_ratio": input
                     .aspect_ratio
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("1:1"),
-                "wait_timeout_secs": 90,
+                    .unwrap_or(if is_flow_video { "16:9" } else { "1:1" }),
+                "wait_timeout_secs": if is_flow_video { 180 } else { 90 },
             });
             if let Some(m) = input
                 .model
@@ -2169,18 +3138,28 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names_all.len(), 6);
+        assert_eq!(names_all.len(), 7);
 
         let img_tool = tools.iter().find(|t| t["name"] == "tako_generate_image").unwrap();
         assert!(img_tool["description"].as_str().unwrap().contains("gpt-image-2"));
+        assert!(img_tool["description"].as_str().unwrap().contains("nano-banana-2.1"));
         assert!(img_tool["inputSchema"]["properties"].get("input_image_paths").is_some());
         assert!(img_tool["inputSchema"]["properties"].get("size").is_some());
+        assert!(img_tool["inputSchema"]["properties"].get("upscale").is_some());
+        assert!(img_tool["inputSchema"]["properties"].get("thinking").is_some());
 
         let vid_tool = tools.iter().find(|t| t["name"] == "tako_generate_video").unwrap();
         assert!(vid_tool["inputSchema"]["properties"]["resolution"]["description"]
             .as_str()
             .unwrap()
             .contains("480p"));
+        assert!(vid_tool["inputSchema"]["properties"]["model"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("omni-1.2-flash")));
+        assert!(vid_tool["inputSchema"]["properties"].get("last_frame_path").is_some());
+        assert!(vid_tool["inputSchema"]["properties"].get("reference_image_paths").is_some());
 
         let audio_tool = tools.iter().find(|t| t["name"] == "tako_generate_audio").unwrap();
         let audio_formats: Vec<&str> = audio_tool["inputSchema"]["properties"]["response_format"]
@@ -2194,6 +3173,22 @@ mod tests {
         assert!(audio_tool["inputSchema"]["properties"].get("speed").is_none());
         assert!(audio_tool["inputSchema"]["properties"].get("instructions").is_some());
         assert!(audio_tool["inputSchema"]["properties"].get("voice_sample_path").is_some());
+
+        let music_tool = tools.iter().find(|t| t["name"] == "tako_generate_music").unwrap();
+        let music_modes: Vec<&str> = music_tool["inputSchema"]["properties"]["mode"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            music_modes,
+            vec!["generate", "cover", "extend", "replace", "split_stems"]
+        );
+        assert!(music_tool["inputSchema"]["properties"].get("reference_audio_path").is_some());
+        assert!(music_tool["inputSchema"]["properties"].get("source_clip_id").is_some());
+        assert!(music_tool["inputSchema"]["properties"].get("regions").is_some());
+        assert!(music_tool["inputSchema"]["properties"].get("resume_task_id").is_some());
 
         let search_tool = tools.iter().find(|t| t["name"] == "tako_web_search").unwrap();
         let providers: Vec<&str> = search_tool["inputSchema"]["properties"]["provider"]["enum"]
@@ -2226,6 +3221,7 @@ mod tests {
             vec![
                 "tako_generate_image",
                 "tako_generate_audio",
+                "tako_generate_music",
                 "tako_web_search",
                 "tako_account_status"
             ]
@@ -2301,20 +3297,35 @@ mod tests {
             normalize_video_model(Some("grok-imagine-video")).unwrap(),
             "grok-imagine-video-1.5"
         );
+        assert_eq!(
+            normalize_video_model(Some("omni-1.2-flash")).unwrap(),
+            "omni-1.2-flash"
+        );
         assert!(normalize_video_model(Some("sora-2")).is_err());
 
         let payload = build_video_submit_payload(
-            "a red apple spinning",
+            Some("a red apple spinning"),
             "grok-imagine-video-1.5",
             5,
             "480p",
             Some("16:9"),
             Some("data:image/png;base64,AAAA"),
+            Some("data:image/png;base64,BBBB"),
+            &["https://example.com/ref1.png".to_string()],
         );
         assert_eq!(payload["model"], json!("grok-imagine-video-1.5"));
         assert_eq!(payload["resolution"], json!("480p"));
         assert_eq!(payload["duration"], json!(5));
         assert_eq!(payload["image"], json!("data:image/png;base64,AAAA"));
+        assert_eq!(payload["last_frame"], json!("data:image/png;base64,BBBB"));
+        assert_eq!(
+            payload["reference_images"],
+            json!([{"url": "https://example.com/ref1.png"}])
+        );
+        assert_eq!(
+            payload["reference_image_urls"],
+            json!(["https://example.com/ref1.png"])
+        );
 
         assert_eq!(extract_video_task_id(&json!({"id": "vid_1"})), Some("vid_1".to_string()));
         assert_eq!(
@@ -2362,6 +3373,15 @@ mod tests {
             ImageRequestMode::JsonEdits
         );
         assert!(image_request_mode("grok-imagine-image-quality", 4).is_err());
+        assert_eq!(
+            image_request_mode("nano-banana-2.1", 0).unwrap(),
+            ImageRequestMode::JsonGeneration
+        );
+        assert_eq!(
+            image_request_mode("nano-banana-2.1", 5).unwrap(),
+            ImageRequestMode::JsonEdits
+        );
+        assert!(image_request_mode("nano-banana-2.1", 6).is_err());
         assert_eq!(
             image_request_mode("gemini-3.1-flash-image", 2).unwrap(),
             ImageRequestMode::GeminiNative
@@ -2614,6 +3634,251 @@ mod tests {
         assert_eq!(consult_res.status, "completed");
         assert_eq!(consult_res.model, "claude-opus-5-5");
         assert_eq!(consult_res.text_output.as_deref(), Some("Second opinion body"));
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn flow_models_and_lyria_music_end_to_end_via_mcp_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let png_bytes: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+        ];
+        let png_b64 = STANDARD.encode(&png_bytes);
+        let mp4_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00flowvid".to_vec();
+        let m4a_bytes = b"\x00\x00\x00\x20ftypM4A \x00\x00\x00\x00flowmus".to_vec();
+        let wav_bytes = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00".to_vec();
+        let jpg_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let png_b64_srv = png_b64.clone();
+        let mp4_srv = mp4_bytes.clone();
+        let m4a_srv = m4a_bytes.clone();
+        let wav_srv = wav_bytes.clone();
+        let jpg_srv = jpg_bytes.clone();
+
+        let server = tokio::spawn(async move {
+            // Expect 16 HTTP requests across:
+            // 1. nano-banana-2.1 image (1)
+            // 2. omni-1.2-flash video submit+poll+download (3)
+            // 3. lyria-3.5 generate submit+poll+3 artifacts (5)
+            // 4. split_stems submit+poll+2 stems (4)
+            // 5. tako_generate_audio -> music delegation submit+poll+1 artifact (3)
+            for _ in 0..16 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let mut header_end: Option<usize> = None;
+                let mut content_len: usize = 0;
+                loop {
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let head_str = String::from_utf8_lossy(&raw[..pos + 4]);
+                            for line in head_str.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(hend) = header_end {
+                        if raw.len() >= hend + content_len {
+                            break;
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw).to_string();
+                let first_line = req.lines().next().unwrap_or("");
+                let (ctype, body_bytes): (&str, Vec<u8>) = if first_line.starts_with("POST /v1/images/generations ") {
+                    assert!(req.contains("\"model\":\"nano-banana-2.1\""));
+                    assert!(req.contains("\"aspect_ratio\":\"16:9\""));
+                    assert!(req.contains("\"upscale\":\"4k\""));
+                    assert!(req.contains("\"thinking\":\"high\""));
+                    (
+                        "application/json",
+                        format!(r#"{{"data":[{{"b64_json":"{png_b64_srv}"}}]}}"#).into_bytes(),
+                    )
+                } else if first_line.starts_with("POST /v1/videos/generations ") {
+                    assert!(req.contains("\"model\":\"omni-1.2-flash\""));
+                    assert!(req.contains("\"duration\":8"));
+                    assert!(req.contains("\"resolution\":\"720p\""));
+                    ("application/json", br#"{"id":"omni_1"}"#.to_vec())
+                } else if first_line.starts_with("GET /v1/videos/omni_1 ") {
+                    (
+                        "application/json",
+                        br#"{"status":"completed","progress":100}"#.to_vec(),
+                    )
+                } else if first_line.starts_with("GET /v1/videos/omni_1/content ") {
+                    ("video/mp4", mp4_srv.clone())
+                } else if first_line.starts_with("POST /v1/flow/music/generations ") {
+                    if req.contains("\"mode\":\"split_stems\"") {
+                        ("application/json", br#"{"task_id":"m_stems","status":"queued"}"#.to_vec())
+                    } else if req.contains("Delegated chill beat") {
+                        ("application/json", br#"{"task_id":"m_del","status":"queued"}"#.to_vec())
+                    } else {
+                        assert!(req.contains("\"model\":\"lyria-3.5\""));
+                        assert!(req.contains("\"format\":\"both\""));
+                        ("application/json", br#"{"task_id":"m_gen","status":"queued"}"#.to_vec())
+                    }
+                } else if first_line.starts_with("GET /v1/flow/tasks/m_gen ") {
+                    (
+                        "application/json",
+                        br#"{"task_id":"m_gen","status":"completed","mode":"generate","clip_id":"clip_gen_1","title":"Seoul Night","duration_sec":118,"files":[{"artifact_key":"audio","mime_type":"audio/mp4"},{"artifact_key":"audio_wav","mime_type":"audio/wav"},{"artifact_key":"cover","mime_type":"image/jpeg"}]}"#.to_vec(),
+                    )
+                } else if first_line.starts_with("GET /v1/flow/tasks/m_stems ") {
+                    (
+                        "application/json",
+                        br#"{"task_id":"m_stems","status":"completed","mode":"split_stems","source_clip_id":"clip_gen_1","files":[{"artifact_key":"audio","mime_type":"audio/mp4","stem_type":"vocals"},{"artifact_key":"audio_1","mime_type":"audio/mp4","stem_type":"drums"}]}"#.to_vec(),
+                    )
+                } else if first_line.starts_with("GET /v1/flow/tasks/m_del ") {
+                    (
+                        "application/json",
+                        br#"{"task_id":"m_del","status":"completed","mode":"generate","clip_id":"clip_del_1","files":[{"artifact_key":"audio","mime_type":"audio/mp4"}]}"#.to_vec(),
+                    )
+                } else if first_line.contains("/artifacts/audio_wav/content ") {
+                    ("audio/wav", wav_srv.clone())
+                } else if first_line.contains("/artifacts/cover/content ") {
+                    ("image/jpeg", jpg_srv.clone())
+                } else if first_line.contains("/artifacts/audio") {
+                    ("audio/mp4", m4a_srv.clone())
+                } else {
+                    panic!("unexpected request: {first_line}");
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body_bytes.len()
+                );
+                sock.write_all(head.as_bytes()).await.unwrap();
+                sock.write_all(&body_bytes).await.unwrap();
+            }
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        crate::config::save_switch_auth(&paths, Some("cr_flow_key"), None, None).unwrap();
+        let mut st = read_switch_state(&paths);
+        st.base_url = format!("http://{addr}");
+        save_switch_state(&paths, &st).unwrap();
+
+        let out_dir = tmp.path().join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        // 1. nano-banana-2.1 image
+        let img_out = out_dir.join("nb.png");
+        let img_raw = call_tool(
+            &paths,
+            "tako_generate_image",
+            json!({
+                "prompt": "minimalist studio desk",
+                "model": "nano-banana-2.1",
+                "aspect_ratio": "16:9",
+                "upscale": "4k",
+                "thinking": "high",
+                "output_path": img_out.to_string_lossy()
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(img_raw.contains("nano-banana-2.1"));
+        assert_eq!(std::fs::read(&img_out).unwrap(), png_bytes);
+
+        // 2. omni-1.2-flash video with default 8s / 720p
+        let vid_out = out_dir.join("omni.mp4");
+        let vid_raw = call_tool(
+            &paths,
+            "tako_generate_video",
+            json!({
+                "prompt": "ocean drone shot",
+                "model": "omni-1.2-flash",
+                "aspect_ratio": "16:9",
+                "output_path": vid_out.to_string_lossy()
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(vid_raw.contains("omni-1.2-flash"));
+        assert_eq!(std::fs::read(&vid_out).unwrap(), mp4_bytes);
+
+        // 3. tako_generate_music generate (m4a + wav + cover)
+        let song_out = out_dir.join("seoul.m4a");
+        let song_raw = call_tool(
+            &paths,
+            "tako_generate_music",
+            json!({
+                "prompt": "K-pop Mandarin dance song",
+                "title": "Seoul Night",
+                "format": "both",
+                "output_path": song_out.to_string_lossy()
+            }),
+        )
+        .await
+        .unwrap();
+        let song_json: Value = serde_json::from_str(&song_raw).unwrap();
+        assert_eq!(song_json["clip_id"], json!("clip_gen_1"));
+        assert_eq!(std::fs::read(&song_out).unwrap(), m4a_bytes);
+        assert_eq!(std::fs::read(out_dir.join("seoul.wav")).unwrap(), wav_bytes);
+        assert_eq!(std::fs::read(out_dir.join("seoul-cover.jpg")).unwrap(), jpg_bytes);
+
+        // 4. tako_generate_music split_stems
+        let stems_dir = out_dir.join("stems");
+        let stems_raw = call_tool(
+            &paths,
+            "tako_generate_music",
+            json!({
+                "mode": "split_stems",
+                "source_clip_id": "clip_gen_1",
+                "output_dir": stems_dir.to_string_lossy()
+            }),
+        )
+        .await
+        .unwrap();
+        let stems_json: Value = serde_json::from_str(&stems_raw).unwrap();
+        assert_eq!(stems_json["saved_files"].as_array().unwrap().len(), 2);
+
+        // 5. tako_generate_audio with model="lyria-3.5" delegates to music tool
+        let del_out = out_dir.join("delegated.m4a");
+        let del_raw = call_tool(
+            &paths,
+            "tako_generate_audio",
+            json!({
+                "model": "lyria-3.5",
+                "input": "Delegated chill beat",
+                "instrumental": true,
+                "output_path": del_out.to_string_lossy()
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(del_raw.contains("clip_del_1"));
+        assert_eq!(std::fs::read(&del_out).unwrap(), m4a_bytes);
+
+        // Validation guards
+        assert!(call_tool(
+            &paths,
+            "tako_generate_music",
+            json!({"mode": "replace", "source_clip_id": "clip_1"})
+        )
+        .await
+        .is_err());
+        assert!(call_tool(
+            &paths,
+            "tako_generate_video",
+            json!({"model": "omni-1.2-flash", "prompt": "x", "duration": 2})
+        )
+        .await
+        .is_err());
 
         server.await.unwrap();
     }

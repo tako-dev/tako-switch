@@ -26,6 +26,7 @@ INTERNAL_MCP_TOOL_NAMES = [
     "tako_generate_image",
     "tako_generate_video",
     "tako_generate_audio",
+    "tako_generate_music",
     "tako_web_search",
     "tako_consult",
     "tako_account_status",
