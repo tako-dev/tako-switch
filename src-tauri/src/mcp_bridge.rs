@@ -909,20 +909,16 @@ fn validate_magic_bytes(bytes: &[u8], check: Option<&str>) -> Result<(), String>
         return Err("下载到的产物文件为空".to_string());
     }
     match check {
-        Some("image") => {
-            if detect_image_format_from_bytes(bytes).is_none() {
-                return Err(format!("图片产物文件头校验失败（{} 字节）", bytes.len()));
-            }
+        Some("image") if detect_image_format_from_bytes(bytes).is_none() => {
+            return Err(format!("图片产物文件头校验失败（{} 字节）", bytes.len()));
         }
-        Some("mp4") => {
-            if !(bytes.len() >= 12 && &bytes[4..8] == b"ftyp") {
-                return Err(format!("MP4 产物文件头校验失败（{} 字节）", bytes.len()));
-            }
+        Some("mp4") if !(bytes.len() >= 12 && &bytes[4..8] == b"ftyp") => {
+            return Err(format!("MP4 产物文件头校验失败（{} 字节）", bytes.len()));
         }
-        Some("wav") => {
-            if !(bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE") {
-                return Err(format!("WAV 产物文件头校验失败（{} 字节）", bytes.len()));
-            }
+        Some("wav")
+            if !(bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE") =>
+        {
+            return Err(format!("WAV 产物文件头校验失败（{} 字节）", bytes.len()));
         }
         Some("audio") => {
             let prefix = String::from_utf8_lossy(&bytes[..bytes.len().min(32)]);
