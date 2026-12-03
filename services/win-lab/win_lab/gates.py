@@ -257,6 +257,7 @@ def _download_once(
         cmd = [
             curl_bin,
             "-fSL",
+            "--no-progress-meter",
             "--retry",
             "5",
             "--retry-all-errors",
@@ -280,7 +281,10 @@ def _download_once(
         cmd += ["-o", str(tmp), candidate]
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=_DOWNLOAD_ATTEMPT_KILL)
         if proc.returncode != 0:
-            raise RuntimeError(f"curl exit {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:300]}")
+            # curl prints its fatal error (e.g. "curl: (22) ... error: 403") on
+            # the final stderr lines, so keep the tail, not the head.
+            err = (proc.stderr or proc.stdout).strip()[-300:]
+            raise RuntimeError(f"curl exit {proc.returncode}: {err}")
         return
 
     headers = {"User-Agent": "tako-win-lab/0.1"}

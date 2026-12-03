@@ -579,6 +579,20 @@ class TestWinLabCore(unittest.TestCase):
         # Both attempts appended; nothing was unlinked between them.
         self.assertEqual(kept.stat().st_size, len(partial) * 2)
 
+    def test_download_once_curl_error_keeps_stderr_tail_with_status_code(self) -> None:
+        warnings = "".join(
+            f"Warning: Problem : HTTP error. Will retry in 3 seconds. {n} retries left.\n" for n in range(5, 0, -1)
+        )
+        stderr = warnings + "curl: (22) The requested URL returned error: 403\n"
+        self.assertGreater(len(stderr.strip()), 300)
+        fake = subprocess.CompletedProcess(args=[], returncode=22, stdout="", stderr=stderr)
+        with mock.patch.object(gates.subprocess, "run", return_value=fake) as run_mock:
+            with self.assertRaises(RuntimeError) as ctx:
+                gates._download_once("curl", "https://example.invalid/pkg.msix", self.tmp / "pkg.part", None)
+        cmd = run_mock.call_args.args[0]
+        self.assertIn("--no-progress-meter", cmd)
+        self.assertIn("curl: (22) The requested URL returned error: 403", str(ctx.exception))
+
     def test_hq_reporter_delivery_and_cooldown_dedupe(self) -> None:
         sent_calls: list[tuple[str, dict]] = []
 
