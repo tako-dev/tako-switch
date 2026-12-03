@@ -30,7 +30,10 @@ from win_lab.gates import (  # noqa: E402
     ELECTRON_FUSE_SENTINEL,
     ELECTRON_INTEGRITY_SLOT,
     _extract_windows_installer_sandbox,
+    _extract_zip_longpath,
     _recursive_7z_extract,
+    _rglob_any,
+    _zip_entry_target,
     detect_installer_type,
     verify_windows_artifact,
 )
@@ -200,6 +203,42 @@ class TestWinLabCore(unittest.TestCase):
         plain_exe = self.tmp / "plain.exe"
         plain_exe.write_bytes(b"MZ" + b"\x00" * 4096)
         self.assertEqual(detect_installer_type(plain_exe), "unknown")
+
+    def test_long_path_zip_extract_and_rglob_find_deep_asar(self) -> None:
+        tail = "resources/app.asar"
+        dest = self.tmp / "out"
+        dest.mkdir()
+        # Keep the assertion independent of how deep the temp directory is.
+        pad = max(1, 280 - len(str(dest)) - len(tail) - 2)
+        deep = ("p" * pad) + "/" + tail
+        archive = self.tmp / "deep.zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr(deep, b"asar-bytes")
+            zf.writestr("../escape.txt", b"nope")
+            zf.writestr("/tmp/abs.txt", b"nope")
+        target = _zip_entry_target(dest, deep)
+        self.assertIsNotNone(target)
+        self.assertGreater(len(str(target)), 260)
+        self.assertTrue(str(target).endswith(deep.replace("/", os.sep)))
+        self.assertIsNone(_zip_entry_target(dest, "../escape.txt"))
+        self.assertIsNone(_zip_entry_target(dest, "/tmp/abs.txt"))
+        self.assertIsNone(_zip_entry_target(dest, "C:/Windows/abs.txt"))
+
+        with zipfile.ZipFile(archive) as zf:
+            _extract_zip_longpath(zf, dest)
+        created = list(dest.rglob("app.asar"))
+        self.assertEqual([p.name for p in created], ["app.asar"])
+        self.assertFalse((self.tmp / "escape.txt").exists())
+
+        def fake_walk(start: str):
+            yield str(created[0].parent), [], [created[0].name]
+
+        with mock.patch.object(gates, "_is_windows", return_value=True), mock.patch.object(
+            gates.os, "walk", side_effect=fake_walk
+        ):
+            found = _rglob_any(dest, "app.asar")
+        self.assertEqual([p.name for p in found], ["app.asar"])
+        self.assertFalse(str(found[0]).startswith("\\\\?\\"))
 
     def test_recursive_7z_extract_unwraps_nested_archives(self) -> None:
         # Fake 7z binary: a shell script that copies the archive into a zip-extracted form.

@@ -623,8 +623,12 @@ def _recursive_7z_extract(seven_z: str, root_dir: Path, log: Callable[[str], Non
 
 
 
+def _is_windows() -> bool:
+    return platform.system().lower() == "windows"
+
+
 def _win_long_path(p: str) -> str:
-    if platform.system().lower() != "windows":
+    if not _is_windows():
         return p
     abs_p = os.path.abspath(p)
     if abs_p.startswith("\\\\?\\"):
@@ -634,10 +638,73 @@ def _win_long_path(p: str) -> str:
     return "\\\\?\\" + abs_p
 
 
+def _strip_win_long_prefix(p: str) -> str:
+    if p.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + p[8:]
+    if p.startswith("\\\\?\\"):
+        return p[4:]
+    return p
+
+
+def _rglob_any(root: Path, pattern: str) -> list[Path]:
+    """Recursive glob that survives Windows MAX_PATH (>260) unpacked trees.
+
+    ``Path.rglob`` raises ``FileNotFoundError`` as soon as it descends into a
+    directory whose path exceeds the legacy limit. On Windows the walk goes
+    through the ``\\\\?\\`` prefix and returned paths stay unprefixed so the
+    rest of the verifier can keep using ordinary ``Path`` operations.
+    """
+    if not _is_windows():
+        return list(root.rglob(pattern))
+    if not root.exists():
+        return []
+    matched: list[Path] = []
+    start = _win_long_path(str(root))
+    for dirpath, _dirnames, filenames in os.walk(start):
+        plain_dir = _strip_win_long_prefix(dirpath)
+        for name in filenames:
+            candidate = Path(plain_dir) / name
+            if candidate.match(pattern):
+                matched.append(candidate)
+    return matched
+
+
+def _zip_entry_target(dest: Path, name: str) -> Path | None:
+    """Join a zip entry onto dest, rejecting absolute paths and `..` escapes.
+
+    Avoids ``Path.resolve()``, which on Windows fails for entries longer than
+    MAX_PATH before the file has been created.
+    """
+    raw = name.replace("\\", "/").strip()
+    if not raw or raw.endswith("/"):
+        return None
+    if raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
+        return None
+    parts = [part for part in raw.split("/") if part not in ("", ".")]
+    if not parts or any(part == ".." for part in parts):
+        return None
+    return Path(os.path.abspath(dest)).joinpath(*parts)
+
+
+def _extract_zip_longpath(zf: zipfile.ZipFile, dest: Path) -> None:
+    """Extract a zip/MSIX without failing on Windows paths longer than 260 chars."""
+    if not _is_windows():
+        zf.extractall(dest)
+        return
+    for info in zf.infolist():
+        target = _zip_entry_target(dest, info.filename)
+        if target is None:
+            continue
+        out = Path(_win_long_path(str(target)))
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with zf.open(info, "r") as src, open(out, "wb") as dst:
+            shutil.copyfileobj(src, dst)
+
+
 def _rmtree_longpath(path: Path) -> None:
     if not path.exists():
         return
-    is_win = platform.system().lower() == "windows"
+    is_win = _is_windows()
     target = _win_long_path(str(path)) if is_win else str(path)
 
     def _on_err(func: Any, fpath: str, _exc: Any) -> None:
@@ -734,7 +801,7 @@ def _extract_windows_installer_sandbox(
         out_dir = work_dir / "unpacked"
         out_dir.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(installer_path, "r") as zf:
-            zf.extractall(out_dir)
+            _extract_zip_longpath(zf, out_dir)
         if log:
             log(f"[unpack] zipfile extracted {installer_path.name} -> {out_dir}")
         return out_dir, suffix.lstrip(".")
@@ -1073,7 +1140,7 @@ def verify_windows_artifact(
         profile["unpackMethod"] = unpack_method
 
         # Collect top-level & app executables (relative names, deduplicated)
-        exes = sorted({p.name for p in unpack_dir.rglob("*.exe")})
+        exes = sorted({p.name for p in _rglob_any(unpack_dir, "*.exe")})
         profile["executables"] = exes[:60]
 
         # Run isolated config injection dry-run
@@ -1085,7 +1152,7 @@ def verify_windows_artifact(
             inj_status = "fail"
 
         if app_id == "codex":
-            manifest_files = list(unpack_dir.rglob("AppxManifest.xml"))
+            manifest_files = _rglob_any(unpack_dir, "AppxManifest.xml")
             if not manifest_files:
                 inj_status = "fail"
                 inj_details.append("MSIX 中未找到 AppxManifest.xml")
@@ -1123,14 +1190,18 @@ def verify_windows_artifact(
                         inj_details.append(f"后台辅助入口已识别（须在启动器中过滤）: {hid_desc}")
 
             # Check zh-CN locale pack
-            zh_paks = [p for p in unpack_dir.rglob("*") if "zh-cn" in p.name.lower() or "zh_cn" in p.name.lower()]
+            zh_paks = [
+                p
+                for p in _rglob_any(unpack_dir, "*")
+                if "zh-cn" in p.name.lower() or "zh_cn" in p.name.lower()
+            ]
             if zh_paks:
                 loc_details.append(f"检测到简体中文语言资源: {', '.join(sorted({p.name for p in zh_paks})[:5])}")
             else:
                 loc_status = "warn"
                 loc_details.append("未找到显式 zh-CN/zh_CN 语言资源文件，依赖 desktop.localeOverride")
 
-            asar_candidates = [p for p in unpack_dir.rglob("app.asar") if p.is_file()]
+            asar_candidates = [p for p in _rglob_any(unpack_dir, "app.asar") if p.is_file()]
             if not asar_candidates:
                 loc_status = "fail"
                 inj_status = "fail"
@@ -1155,7 +1226,7 @@ def verify_windows_artifact(
                 else:
                     inj_details.append("model_catalog_url / default_tools_approval_mode / approval_mode 锚点完整")
 
-            owl_files = list(unpack_dir.rglob("owl-app.ini"))
+            owl_files = _rglob_any(unpack_dir, "owl-app.ini")
             if owl_files:
                 owl_txt = owl_files[0].read_text(encoding="utf-8", errors="replace").strip()
                 extra_audit["owlAppIni"] = owl_txt
@@ -1163,7 +1234,7 @@ def verify_windows_artifact(
                     inj_status = "warn"
                     inj_details.append(f"owl-app.ini 目录名变化: {owl_txt}")
 
-            cli_pkgs = list(unpack_dir.rglob("codex-package.json"))
+            cli_pkgs = _rglob_any(unpack_dir, "codex-package.json")
             if cli_pkgs:
                 try:
                     pkg_obj = json.loads(cli_pkgs[0].read_text(encoding="utf-8"))
@@ -1173,7 +1244,7 @@ def verify_windows_artifact(
                     pass
 
             for main_name in ("ChatGPT.exe", "Codex.exe"):
-                found_pe = list(unpack_dir.rglob(main_name))
+                found_pe = _rglob_any(unpack_dir, main_name)
                 if found_pe:
                     extra_audit[f"pe_{main_name}"] = scan_pe_electron_markers(found_pe[0])
 
