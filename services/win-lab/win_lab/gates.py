@@ -673,7 +673,11 @@ def _zip_entry_target(dest: Path, name: str) -> Path | None:
     """Join a zip entry onto dest, rejecting absolute paths and `..` escapes.
 
     Avoids ``Path.resolve()``, which on Windows fails for entries longer than
-    MAX_PATH before the file has been created.
+    MAX_PATH before the file has been created. Path segments containing a
+    colon (drive-relative prefixes such as ``C:`` and NTFS alternate data
+    streams) or a NUL byte are also rejected: ``os.path.join``/``abspath``
+    treat a ``C:`` segment as resetting the path on Windows, which would
+    otherwise let entries like ``./C:../evil.txt`` slip outside ``dest``.
     """
     raw = name.replace("\\", "/").strip()
     if not raw or raw.endswith("/"):
@@ -681,9 +685,18 @@ def _zip_entry_target(dest: Path, name: str) -> Path | None:
     if raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
         return None
     parts = [part for part in raw.split("/") if part not in ("", ".")]
-    if not parts or any(part == ".." for part in parts):
+    if not parts or any(part == ".." or ":" in part or "\x00" in part for part in parts):
         return None
-    return Path(os.path.abspath(dest)).joinpath(*parts)
+    base_abs = os.path.abspath(dest)
+    target = os.path.abspath(os.path.join(base_abs, *parts))
+    try:
+        if os.path.commonpath([base_abs, target]) != base_abs:
+            return None
+    except ValueError:
+        # Windows raises when paths sit on different drives; unequal drives
+        # mean the entry escapes dest either way.
+        return None
+    return Path(target)
 
 
 def _extract_zip_longpath(zf: zipfile.ZipFile, dest: Path) -> None:

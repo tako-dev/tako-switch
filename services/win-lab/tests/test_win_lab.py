@@ -240,6 +240,115 @@ class TestWinLabCore(unittest.TestCase):
         self.assertEqual([p.name for p in found], ["app.asar"])
         self.assertFalse(str(found[0]).startswith("\\\\?\\"))
 
+    def test_zip_entry_target_rejects_colon_nul_and_dotdot_segments(self) -> None:
+        dest = self.tmp / "dest_colon"
+        dest.mkdir()
+        # Legit relative entries still pass and stay inside dest.
+        ok = _zip_entry_target(dest, "a/b/c.txt")
+        self.assertIsNotNone(ok)
+        base_abs = os.path.abspath(dest)
+        self.assertTrue(str(ok).startswith(base_abs))
+
+        # Drive-relative / drive-absolute prefixes behind leading dots or dirs:
+        # os.path.join on Windows resets the path on `C:` segments, so these
+        # used to slip past the leading-only regex check.
+        for evil in (
+            "./C:../evil.txt",
+            "a/C:../evil.txt",
+            "./D:/evil.txt",
+            "a/D:../evil.txt",
+            "C:drive-relative.txt",
+            "C:/abs.txt",
+        ):
+            self.assertIsNone(_zip_entry_target(dest, evil), evil)
+
+        # Colon inside any segment (NTFS ADS included) and NUL bytes.
+        for evil in (
+            "stream.txt:hidden",
+            "dir/file\x00.txt",
+            "dir\x00/file.txt",
+            "\x00evil.txt",
+        ):
+            self.assertIsNone(_zip_entry_target(dest, evil), evil)
+
+        # `..` escapes and absolute entries are still rejected; no filesystem
+        # escapes may appear next to dest.
+        self.assertIsNone(_zip_entry_target(dest, "a/../../evil.txt"))
+        self.assertIsNone(_zip_entry_target(dest, "/etc/passwd"))
+        self.assertFalse((self.tmp / "evil.txt").exists())
+
+    def test_windows_mocked_zip_extract_and_rglob_long_prefix(self) -> None:
+        # Forces the Windows-only branches (long-path extraction loop in
+        # _extract_zip_longpath and the \\?\ stripping in _rglob_any) to run on
+        # any host by mocking _is_windows()=True and pass-through _win_long_path.
+        tail = "resources/app.asar"
+        dest = self.tmp / "win_out"
+        dest.mkdir()
+        pad = max(1, 280 - len(str(dest)) - len(tail) - 2)
+        deep = ("p" * pad) + "/" + tail
+        archive = self.tmp / "win_deep.zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr(deep, b"win-asar-bytes")
+            zf.writestr("./C:../escape.txt", b"evil")
+            zf.writestr("a/D:/escape.txt", b"evil")
+            zf.writestr("stream.txt:hidden", b"evil")
+            zf.writestr("dir/file\x00.txt", b"evil")
+            zf.writestr("../escape.txt", b"evil")
+
+        long_calls: list[str] = []
+
+        def passthrough_long_path(p: str) -> str:
+            long_calls.append(p)
+            return p
+
+        with zipfile.ZipFile(archive) as zf, mock.patch.object(
+            gates, "_is_windows", return_value=True
+        ), mock.patch.object(gates, "_win_long_path", side_effect=passthrough_long_path):
+            # gates.py:694-701 must really execute per-entry extraction now.
+            _extract_zip_longpath(zf, dest)
+
+        # Only the deep entry plus the NUL-truncated entry are routed through
+        # _win_long_path — every colon/drive/dotdot entry must be filtered.
+        # (zipfile itself truncates the NUL filename to `dir/file` on the way
+        # in, so that one survives as a benign relative path; direct NUL
+        # rejection of untruncated names is covered in the unit test above.)
+        deep_target = os.path.abspath(dest) + os.sep + deep.replace("/", os.sep)
+        self.assertIn(deep_target, long_calls)
+        self.assertTrue(any(len(c) > 260 for c in long_calls))
+        self.assertEqual(len(long_calls), 2, f"malicious entries must be filtered: {long_calls}")
+        self.assertTrue(all(c.startswith(os.path.abspath(dest) + os.sep) for c in long_calls))
+
+        # Only the deep entry exists; nothing leaked outside dest.
+        created = list(dest.rglob("app.asar"))
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0].read_bytes(), b"win-asar-bytes")
+        self.assertFalse((self.tmp / "escape.txt").exists())
+        self.assertFalse((dest / "escape.txt").exists())
+        self.assertFalse((dest / "stream.txt").exists())
+
+        # _rglob_any on Windows walks the \\?\ prefixed start and strips the
+        # prefix from both regular and UNC \\?\UNC\ forms.
+        entries = ["app.asar"]
+        walk_calls: list[str] = []
+
+        def fake_walk(start: str):
+            walk_calls.append(start)
+            assert start.startswith("\\\\?\\"), f"walk start missing extended prefix: {start!r}"
+            yield "\\\\?\\C:\\deep\\x", [], entries
+            yield "\\\\?\\UNC\\server\\share\\deep", [], entries
+
+        with mock.patch.object(gates, "_is_windows", return_value=True), mock.patch.object(
+            gates.os, "walk", side_effect=fake_walk
+        ):
+            found = _rglob_any(dest, "app.asar")
+
+        self.assertTrue(walk_calls and walk_calls[0].startswith("\\\\?\\"))
+        self.assertEqual(len(found), 2)
+        strs = [str(p) for p in found]
+        self.assertTrue(any("C:\\deep\\x" in s for s in strs), strs)
+        self.assertTrue(any("server" in s and "share" in s for s in strs), strs)
+        self.assertFalse(any(s.startswith("\\\\?\\") for s in strs))
+
     def test_recursive_7z_extract_unwraps_nested_archives(self) -> None:
         # Fake 7z binary: a shell script that copies the archive into a zip-extracted form.
         # We simulate electron-builder NSIS layout: outer dir contains app-64.7z which itself is
