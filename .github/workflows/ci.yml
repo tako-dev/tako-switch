@@ -34,6 +34,7 @@ jobs:
           python3 -m unittest -v scripts/test_sync_release_cdn.py
           python3 -m unittest -v scripts/test_extract_release_notes.py
           python3 -m unittest -v scripts/test_manage_releases.py
+          python3 -m unittest -v scripts/test_testbench_run_gate.py
           WIN_LAB_QUIET_LOG=1 python3 -m unittest discover -s services/win-lab/tests -p 'test_*.py' -v
           python3 scripts/extract_release_notes.py --changelog CHANGELOG.md --check-package-json package.json
 

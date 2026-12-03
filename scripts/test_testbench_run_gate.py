@@ -1,64 +1,111 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/testbench-run-gate.py ($LAB_OUT mapping & helpers)."""
+"""Unit tests for scripts/testbench-run-gate.py (LAB_CACHE reuse & CDN guard)."""
 
 from __future__ import annotations
 
 import importlib.util
+import os
 from pathlib import Path
 import tempfile
 import unittest
 
-
-SCRIPT_PATH = Path(__file__).resolve().parent / "testbench-run-gate.py"
+SCRIPT_PATH = Path(__file__).resolve().with_name("testbench-run-gate.py")
 SPEC = importlib.util.spec_from_file_location("testbench_run_gate", SCRIPT_PATH)
 assert SPEC and SPEC.loader
 MOD = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MOD)
 
 
-class TestBenchRunGateTests(unittest.TestCase):
-    def test_gate_result_to_checks_maps_statuses(self) -> None:
-        gate_res = {
-            "version": "0.1.59",
-            "overall": "warn",
-            "gates": {
-                "localization": {"status": "pass", "details": ["词典覆盖 100%"]},
-                "injection": {"status": "warn", "details": ["可选伴随镜像跳过"]},
-                "anomalyAudit": {"status": "fail", "details": ["新增未备案 helper"]},
-            },
-        }
-        checks = MOD._gate_result_to_checks("dsh-tako", "macos", gate_res, strict_warn=False)
-        self.assertEqual(len(checks), 3)
-        self.assertTrue(checks[0]["ok"])
-        self.assertTrue(checks[1]["ok"])
-        self.assertFalse(checks[2]["ok"])
-        self.assertIn("[WARN]", checks[1]["detail"])
+class TestTestbenchRunGate(unittest.TestCase):
+    def test_blocked_cdn_detection(self) -> None:
+        self.assertTrue(MOD._is_blocked_cdn_url("https://dl.lven.asia/apps/dsh-tako/a.exe"))
+        self.assertTrue(MOD._is_blocked_cdn_url("https://dsh-tako-dl.oss-cn-shanghai.aliyuncs.com/releases/a.exe"))
+        self.assertFalse(MOD._is_blocked_cdn_url("https://storage.googleapis.com/antigravity/a.exe"))
+        self.assertFalse(MOD._is_blocked_cdn_url("https://downloads.claude.ai/releases/Claude.zip"))
 
-        strict_checks = MOD._gate_result_to_checks("dsh-tako", "macos", gate_res, strict_warn=True)
-        self.assertFalse(strict_checks[1]["ok"])
-
-    def test_smoke_result_to_check(self) -> None:
-        chk = MOD._smoke_result_to_check(
-            "dsh-tako",
-            "windows",
-            "0.1.59",
-            "pass",
-            {"survived_sec": 12, "peak_processes": 3, "crash_events": []},
-            strict_warn=False,
-        )
-        self.assertTrue(chk["ok"])
-        self.assertIn("存活 12s", chk["detail"])
-
-    def test_copy_artifacts_prefixes_and_copies(self) -> None:
+    def test_blocks_self_hosted_cdn_on_cache_miss_by_default(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            src = Path(td) / "src"
-            dst = Path(td) / "out"
-            src.mkdir()
-            dst.mkdir()
-            (src / "smoke.png").write_bytes(b"PNG")
-            copied = MOD._copy_artifacts(src, dst, "macos-dsh-tako")
-            self.assertEqual(copied, ["macos-dsh-tako-smoke.png"])
-            self.assertTrue((dst / "macos-dsh-tako-smoke.png").is_file())
+            cp = Path(td) / "DSH-Tako.exe"
+            with self.assertRaises(RuntimeError) as ctx:
+                MOD._acquire_artifact(
+                    spec={
+                        "url": "https://dl.lven.asia/apps/dsh-tako/DSH-Tako.exe",
+                        "fallback_url": "https://dsh-tako-dl.oss-cn-shanghai.aliyuncs.com/DSH-Tako.exe",
+                        "cache_path": cp,
+                        "expected_sha256": "",
+                    },
+                    local_artifact=None,
+                    allow_cdn=False,
+                    download_fn=lambda *a, **kw: self.fail("should never invoke download for blocked CDN"),
+                    sha256_fn=lambda _p: "deadbeef",
+                    log=lambda _m: None,
+                )
+            self.assertIn("已拦截自建 CDN", str(ctx.exception))
+
+    def test_reuses_persistent_cache_with_zero_network(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cp = Path(td) / "DSH-Tako.exe"
+            cp.write_bytes(b"cached-installer")
+            got = MOD._acquire_artifact(
+                spec={
+                    "url": "https://dl.lven.asia/apps/dsh-tako/DSH-Tako.exe",
+                    "fallback_url": "",
+                    "cache_path": cp,
+                    "expected_sha256": "deadbeef",
+                },
+                local_artifact=None,
+                allow_cdn=False,
+                download_fn=lambda *a, **kw: self.fail("should reuse cache without downloading"),
+                sha256_fn=lambda _p: "deadbeef",
+                log=lambda _m: None,
+            )
+            self.assertEqual(got, cp)
+
+    def test_skips_cdn_primary_when_non_cdn_fallback_exists(self) -> None:
+        seen: list[tuple[str, str]] = []
+        with tempfile.TemporaryDirectory() as td:
+            cp = Path(td) / "app.zip"
+
+            def _fake_dl(url: str, dest: Path, *, expected_sha256: str = "", fallback_url: str = "", log=None):
+                seen.append((url, fallback_url))
+                dest.write_bytes(b"ok")
+                return {"path": dest}
+
+            got = MOD._acquire_artifact(
+                spec={
+                    "url": "https://dl.lven.asia/apps/foo/app.zip",
+                    "fallback_url": "https://github.com/example/repo/releases/download/v1/app.zip",
+                    "cache_path": cp,
+                    "expected_sha256": "",
+                },
+                local_artifact=None,
+                allow_cdn=False,
+                download_fn=_fake_dl,
+                sha256_fn=lambda _p: "abc",
+                log=lambda _m: None,
+            )
+            self.assertEqual(got, cp)
+            self.assertEqual(seen, [("https://github.com/example/repo/releases/download/v1/app.zip", "")])
+
+    def test_configure_shared_cache_from_lab_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            old_lab = os.environ.get("LAB_CACHE")
+            old_win = os.environ.get("WIN_LAB_CACHE_DIR")
+            try:
+                os.environ["LAB_CACHE"] = td
+                os.environ.pop("WIN_LAB_CACHE_DIR", None)
+                got = MOD._configure_shared_cache("windows")
+                self.assertEqual(got, Path(td).resolve() / "tako-switch")
+                self.assertEqual(os.environ.get("WIN_LAB_CACHE_DIR"), str(Path(td).resolve() / "tako-switch"))
+            finally:
+                if old_lab is None:
+                    os.environ.pop("LAB_CACHE", None)
+                else:
+                    os.environ["LAB_CACHE"] = old_lab
+                if old_win is None:
+                    os.environ.pop("WIN_LAB_CACHE_DIR", None)
+                else:
+                    os.environ["WIN_LAB_CACHE_DIR"] = old_win
 
 
 if __name__ == "__main__":
