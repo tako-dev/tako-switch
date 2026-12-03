@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+from urllib.parse import urlparse
 import shutil
 import sys
 import tempfile
@@ -149,6 +150,100 @@ def _copy_artifacts(src_dir: Path, lab_out: Path, prefix: str) -> list[str]:
     return copied
 
 
+DEFAULT_BLOCKED_CDN_HOSTS = (
+    "dl.lven.asia",
+    "dsh-tako-dl.oss-cn-shanghai.aliyuncs.com",
+)
+
+
+def _blocked_cdn_hosts() -> tuple[str, ...]:
+    raw = os.environ.get("TAKO_CDN_BLOCKLIST", "").strip()
+    if not raw:
+        return DEFAULT_BLOCKED_CDN_HOSTS
+    return tuple(h.strip().lower() for h in raw.split(",") if h.strip())
+
+
+def _is_blocked_cdn_url(url: str) -> bool:
+    if not url:
+        return False
+    host = (urlparse(url).hostname or "").lower()
+    if not host:
+        return False
+    return any(host == b or host.endswith("." + b) for b in _blocked_cdn_hosts())
+
+
+def _configure_shared_cache(plat: str) -> Path | None:
+    """Route installer cache to persistent $LAB_CACHE/tako-switch when available.
+
+    Keeps unpack/work/artifacts 100% ephemeral inside $LAB_WORK while eliminating
+    repeated 160-735 MB downloads and paid CDN traffic across runs.
+    """
+    env_key = "WIN_LAB_CACHE_DIR" if plat == "windows" else "MAC_LAB_CACHE_DIR"
+    existing = os.environ.get(env_key, "").strip()
+    if existing:
+        cache_dir = Path(existing).resolve()
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        return cache_dir
+    lab_cache = os.environ.get("LAB_CACHE", "").strip()
+    if not lab_cache:
+        return None
+    cache_dir = (Path(lab_cache).resolve() / "tako-switch")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    os.environ[env_key] = str(cache_dir)
+    return cache_dir
+
+
+def _acquire_artifact(
+    *,
+    spec: dict[str, Any],
+    local_artifact: Path | None,
+    allow_cdn: bool,
+    download_fn: Any,
+    sha256_fn: Any,
+    log: Any,
+) -> Path:
+    if local_artifact and local_artifact.is_file():
+        log(f"using pre-downloaded local artifact: {local_artifact}")
+        return local_artifact
+
+    cache_path = Path(spec["cache_path"])
+    expected_sha = str(spec.get("expected_sha256") or "").strip().lower()
+    if cache_path.is_file() and cache_path.stat().st_size > 0:
+        actual = str(sha256_fn(cache_path)).lower()
+        if not expected_sha or actual == expected_sha:
+            try:
+                os.utime(cache_path, None)
+            except Exception:
+                pass
+            log(f"[cache] reusing persistent artifact {cache_path} ({cache_path.stat().st_size} bytes, sha256={actual[:12]}, 0B network)")
+            return cache_path
+        log(f"[cache] hash mismatch on {cache_path.name} (got {actual[:12]} != {expected_sha[:12]})")
+
+    urls = [u for u in (str(spec.get("url") or "").strip(), str(spec.get("fallback_url") or "").strip()) if u]
+    if not allow_cdn:
+        allowed = [u for u in urls if not _is_blocked_cdn_url(u)]
+        blocked = [u for u in urls if _is_blocked_cdn_url(u)]
+        if blocked and not allowed:
+            raise RuntimeError(
+                f"已拦截自建 CDN 下载以节省流量 ({', '.join(blocked)})；"
+                f"请先将安装包放入本地缓存 {cache_path}、传 --local-artifact，或显式加 --allow-cdn"
+            )
+        if blocked:
+            log(f"[cdn-guard] skipped self-hosted CDN URL(s): {', '.join(blocked)}; using {allowed[0]}")
+        urls = allowed
+
+    primary = urls[0] if urls else ""
+    fallback = urls[1] if len(urls) > 1 else ""
+    dl = download_fn(
+        primary,
+        cache_path,
+        expected_sha256=expected_sha,
+        fallback_url=fallback,
+        log=log,
+    )
+    return Path(dl["path"])
+
+
 def _run_windows_app(
     *,
     app_id: str,
@@ -161,12 +256,14 @@ def _run_windows_app(
     hold_seconds: int,
     update_baseline: bool,
     strict_warn: bool,
+    allow_cdn: bool = False,
 ) -> tuple[bool, list[dict[str, Any]], dict[str, Any]]:
     sys.path.insert(0, str(REPO_ROOT / "services" / "win-lab"))
     from win_lab.config import LabConfig  # type: ignore
     from win_lab.gates import (  # type: ignore
         download_artifact,
         resolve_windows_artifact_spec,
+        sha256_file,
         verify_windows_artifact,
     )
     from win_lab.smoke import run_windows_runtime_smoke  # type: ignore
@@ -183,18 +280,14 @@ def _run_windows_app(
         candidate_url=candidate_url,
         version_override=version_override,
     )
-    if local_artifact and local_artifact.is_file():
-        artifact_path = local_artifact
-        _log(f"using pre-downloaded local artifact: {artifact_path}")
-    else:
-        dl = download_artifact(
-            spec["url"],
-            spec["cache_path"],
-            expected_sha256=spec["expected_sha256"],
-            fallback_url=spec["fallback_url"],
-            log=_log,
-        )
-        artifact_path = dl["path"]
+    artifact_path = _acquire_artifact(
+        spec=spec,
+        local_artifact=local_artifact,
+        allow_cdn=allow_cdn,
+        download_fn=download_artifact,
+        sha256_fn=sha256_file,
+        log=_log,
+    )
 
     checks: list[dict[str, Any]] = []
     report: dict[str, Any] = {
@@ -213,6 +306,7 @@ def _run_windows_app(
             version_hint=spec["version"],
             pinned=spec["pinned"],
             update_baseline=update_baseline,
+            check_remote_mirrors=allow_cdn,
             log=_log,
         )
         report["gate"] = gate_res
@@ -262,12 +356,14 @@ def _run_macos_app(
     apply_real_patch: bool,
     update_baseline: bool,
     strict_warn: bool,
+    allow_cdn: bool = False,
 ) -> tuple[bool, list[dict[str, Any]], dict[str, Any]]:
     sys.path.insert(0, str(REPO_ROOT / "services" / "mac-lab"))
     from mac_lab.config import LabConfig  # type: ignore
     from mac_lab.gates import (  # type: ignore
         download_artifact,
         resolve_macos_artifact_spec,
+        sha256_file,
         verify_macos_artifact,
     )
     from mac_lab.smoke import run_macos_runtime_smoke  # type: ignore
@@ -284,18 +380,14 @@ def _run_macos_app(
         candidate_url=candidate_url,
         version_override=version_override,
     )
-    if local_artifact and local_artifact.is_file():
-        artifact_path = local_artifact
-        _log(f"using pre-downloaded local artifact: {artifact_path}")
-    else:
-        dl = download_artifact(
-            spec["url"],
-            spec["cache_path"],
-            expected_sha256=spec["expected_sha256"],
-            fallback_url=spec["fallback_url"],
-            log=_log,
-        )
-        artifact_path = dl["path"]
+    artifact_path = _acquire_artifact(
+        spec=spec,
+        local_artifact=local_artifact,
+        allow_cdn=allow_cdn,
+        download_fn=download_artifact,
+        sha256_fn=sha256_file,
+        log=_log,
+    )
 
     art_dir = cfg.run_artifacts_dir(f"tb-{app_id}")
     checks: list[dict[str, Any]] = []
@@ -317,6 +409,7 @@ def _run_macos_app(
             pinned=spec["pinned"],
             update_baseline=update_baseline,
             apply_real_patch=apply_real_patch,
+            check_remote_mirrors=allow_cdn,
             artifacts_out_dir=art_dir,
             log=_log,
         )
@@ -384,10 +477,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-real-patch", action="store_true", help="Disable real tako-switch patcher on macOS")
     parser.add_argument("--update-baseline", action="store_true")
     parser.add_argument("--strict-warn", action="store_true", help="Treat warn status as failure")
+    parser.add_argument("--local-artifact", default="", help="Optional path to pre-downloaded local installer")
+    parser.add_argument(
+        "--allow-cdn",
+        action="store_true",
+        default=os.environ.get("TAKO_ALLOW_CDN", "").strip().lower() in ("1", "true", "yes"),
+        help="Explicitly allow downloading from self-hosted CDN (default: blocked to save CDN traffic)",
+    )
     args = parser.parse_args(argv)
 
     plat = _detect_platform(args.platform)
     _prepare_proxy_env(plat)
+    shared_cache = _configure_shared_cache(plat)
+    if shared_cache:
+        print(f"[{_utc_now()}] [cache] persistent cache dir: {shared_cache}", flush=True)
     apps = _resolve_apps(args.app, plat)
 
     lab_out = Path(os.environ.get("LAB_OUT") or (Path.cwd() / "lab-out")).resolve()
@@ -403,7 +506,12 @@ def main(argv: list[str] | None = None) -> int:
         cleanup_tmp = data_dir
 
     local_artifact = None
-    if not args.candidate_url and len(apps) == 1 and os.environ.get("LAB_ARTIFACT"):
+    if args.local_artifact:
+        cand = Path(args.local_artifact).expanduser().resolve()
+        if not cand.is_file():
+            raise SystemExit(f"local artifact not found: {cand}")
+        local_artifact = cand
+    elif not args.candidate_url and len(apps) == 1 and os.environ.get("LAB_ARTIFACT"):
         cand = Path(os.environ["LAB_ARTIFACT"])
         if cand.is_file():
             local_artifact = cand
@@ -427,6 +535,7 @@ def main(argv: list[str] | None = None) -> int:
                         hold_seconds=args.hold_seconds,
                         update_baseline=args.update_baseline,
                         strict_warn=args.strict_warn,
+                        allow_cdn=args.allow_cdn,
                     )
                 else:
                     ok, checks, _ = _run_macos_app(
@@ -441,6 +550,7 @@ def main(argv: list[str] | None = None) -> int:
                         apply_real_patch=(not args.no_real_patch),
                         update_baseline=args.update_baseline,
                         strict_warn=args.strict_warn,
+                        allow_cdn=args.allow_cdn,
                     )
                 all_checks.extend(checks)
                 if not ok:
