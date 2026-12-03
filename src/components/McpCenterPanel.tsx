@@ -45,7 +45,7 @@ const CORE_MCP_CARDS: McpCardSpec[] = [
     key: "audio",
     mcpToolAttr: "tako_generate_audio",
     title: "声音生成",
-    description: "多角色、多情绪自然语音旁白。",
+    description: "自然语音旁白、声音克隆与 Lyria 3.5 音乐创作编辑。",
     Icon: Headphones,
   },
   {
