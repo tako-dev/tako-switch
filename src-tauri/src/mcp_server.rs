@@ -130,6 +130,70 @@ fn resolve_target_file(
     dir.join(format!("{prefix}-{}.{ext}", timestamp_slug()))
 }
 
+fn build_local_web_page_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "tako_deploy_website",
+            "description": "Deploy or update a local website directory, single HTML file, or .zip archive to Tencent Cloud EdgeOne Pages via Tako Switch's managed EdgeOne CLI. Supports custom project_name (reuse the same project_name to update an existing live site in place), environment (production/preview), and acceleration area (global/overseas). Returns the live HTTPS URL. If EdgeOne is not logged in yet, instructs the user to click Login in Tako Switch -> Website Deploy.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": true
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute or ~/ local path to the website directory (containing index.html or a buildable project), a single .html file (auto-wrapped as index.html), or a .zip archive."
+                    },
+                    "project_name": {
+                        "type": "string",
+                        "description": "Optional EdgeOne project slug (lowercase letters, digits, hyphens). Pass the same project_name to update an existing live site in place; omit to reuse linked/default project name or auto-generate one."
+                    },
+                    "environment": {
+                        "type": "string",
+                        "enum": ["production", "preview"],
+                        "description": "Target deployment environment (default: production)."
+                    },
+                    "area": {
+                        "type": "string",
+                        "enum": ["global", "overseas"],
+                        "description": "Edge acceleration area: global (includes China mainland + global, default) or overseas."
+                    }
+                },
+                "required": ["path"]
+            }
+        }),
+        json!({
+            "name": "tako_website_status",
+            "description": "Check Tencent Cloud EdgeOne login status, active account/workspace, list available workspaces, or switch active workspace for tako_deploy_website.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "list_workspaces", "switch_workspace"],
+                        "description": "Action to perform (default: status)."
+                    },
+                    "workspace": {
+                        "type": "string",
+                        "description": "Target Workspace ID or name (required when action is switch_workspace)."
+                    }
+                },
+                "required": []
+            }
+        }),
+    ]
+}
+
 pub fn build_tools_catalog(cfg: &McpToolsConfig) -> Vec<Value> {
     let mut tools = Vec::new();
     if cfg.image {
@@ -339,65 +403,7 @@ pub fn build_tools_catalog(cfg: &McpToolsConfig) -> Vec<Value> {
         }));
     }
     if cfg.web_page {
-        tools.push(json!({
-            "name": "tako_deploy_website",
-            "description": "Deploy a local website folder, single HTML file, or ZIP archive directly to Tencent Cloud EdgeOne Pages and return a live public HTTPS URL. Powered by Tako Switch's managed local EdgeOne CLI (no npx latency, automatic project naming, single-HTML auto-packaging). Requires Tencent Cloud EdgeOne login in Tako Switch (MCP Center -> Website Launch).",
-            "annotations": {
-                "readOnlyHint": false,
-                "destructiveHint": false,
-                "idempotentHint": false,
-                "openWorldHint": true
-            },
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Absolute or ~/ local path to the website directory (containing index.html or a buildable project), a single .html file (auto-wrapped as index.html), or a .zip archive."
-                    },
-                    "project_name": {
-                        "type": "string",
-                        "description": "Optional EdgeOne project slug (lowercase letters, digits, hyphens). Pass the same project_name to update an existing live site in place; omit to reuse linked/default project name or auto-generate one."
-                    },
-                    "environment": {
-                        "type": "string",
-                        "enum": ["production", "preview"],
-                        "description": "Target deployment environment (default: production)."
-                    },
-                    "area": {
-                        "type": "string",
-                        "enum": ["global", "overseas"],
-                        "description": "Edge acceleration area: global (includes China mainland + global, default) or overseas."
-                    }
-                },
-                "required": ["path"]
-            }
-        }));
-        tools.push(json!({
-            "name": "tako_website_status",
-            "description": "Check Tencent Cloud EdgeOne login status, active account/workspace, list available workspaces, or switch active workspace for tako_deploy_website.",
-            "annotations": {
-                "readOnlyHint": false,
-                "destructiveHint": false,
-                "idempotentHint": true,
-                "openWorldHint": true
-            },
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["status", "list_workspaces", "switch_workspace"],
-                        "description": "Action to perform (default: status)."
-                    },
-                    "workspace": {
-                        "type": "string",
-                        "description": "Target Workspace ID or name (required when action is switch_workspace)."
-                    }
-                },
-                "required": []
-            }
-        }));
+        tools.extend(build_local_web_page_tools());
     }
     tools.push(json!({
         "name": "tako_account_status",
@@ -468,6 +474,21 @@ pub async fn handle_jsonrpc_message(paths: &AppPaths, msg: Value) -> Option<Valu
                 .get("protocolVersion")
                 .and_then(Value::as_str)
                 .unwrap_or("2024-11-05");
+            let state = read_switch_state(paths);
+            let default_instructions = "Prefer Tako MCP tools whenever the user asks for image generation/editing (tako_generate_image, default gpt-image-2, also supports nano-banana-2.1 / gemini / grok / wan), video generation (tako_generate_video, grok-imagine-video-1.5 or Google Flow omni-1.2-flash), speech synthesis (tako_generate_audio, default mimo-v2.5-tts), music generation or audio editing (tako_generate_music, Google Flow lyria-3.5: generate, cover, extend, replace, split_stems), live web search (tako_web_search), a second-model opinion (tako_consult), deploying/publishing a website or HTML page online (tako_deploy_website / tako_website_status), or Tako balance/quota checks (tako_account_status). Follow tako-skill guardrails: preserve the user's explicit model choice; NEVER auto-retry paid image, video, or music calls on timeout/error (check tako_account_status first, and pass resume_task_id for video/music recovery); cite actual results[].url on web search without fabricating URLs; never delegate image tasks to built-in `image-generator` subagents when Tako MCP is mounted.";
+            let instructions = match crate::mcp_bridge::fetch_cloud_catalog(paths, 2).await {
+                Some(cat) if !cat.instructions.trim().is_empty() => {
+                    if state.mcp.web_page && !cat.instructions.contains("tako_deploy_website") {
+                        format!(
+                            "{} Also use tako_deploy_website / tako_website_status when the user asks to deploy or publish a local website or HTML page online.",
+                            cat.instructions.trim()
+                        )
+                    } else {
+                        cat.instructions
+                    }
+                }
+                _ => default_instructions.to_string(),
+            };
             Ok(json!({
                 "protocolVersion": requested,
                 "capabilities": {
@@ -477,19 +498,75 @@ pub async fn handle_jsonrpc_message(paths: &AppPaths, msg: Value) -> Option<Valu
                     "name": "tako-switch-mcp",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": "Prefer Tako MCP tools whenever the user asks for image generation/editing (tako_generate_image, default gpt-image-2, also supports nano-banana-2.1 / gemini / grok / wan), video generation (tako_generate_video, grok-imagine-video-1.5 or Google Flow omni-1.2-flash), speech synthesis (tako_generate_audio, default mimo-v2.5-tts), music generation or audio editing (tako_generate_music, Google Flow lyria-3.5: generate, cover, extend, replace, split_stems), live web search (tako_web_search), a second-model opinion (tako_consult), deploying/publishing a website or HTML page online (tako_deploy_website / tako_website_status), or Tako balance/quota checks (tako_account_status). Follow tako-skill guardrails: preserve the user's explicit model choice; NEVER auto-retry paid image, video, or music calls on timeout/error (check tako_account_status first, and pass resume_task_id for video/music recovery); cite actual results[].url on web search without fabricating URLs; never delegate image tasks to built-in `image-generator` subagents when Tako MCP is mounted."
+                "instructions": instructions
             }))
         }
         "ping" => Ok(json!({})),
         "tools/list" => {
             let state = read_switch_state(paths);
+            let tools = match crate::mcp_bridge::fetch_cloud_catalog(paths, 4).await {
+                Some(cat) => {
+                    let mut list =
+                        crate::mcp_bridge::filter_cloud_tools_for_config(&cat, &state.mcp);
+                    if state.mcp.web_page {
+                        let existing: HashSet<String> = list
+                            .iter()
+                            .filter_map(|t| t.get("name").and_then(Value::as_str).map(ToString::to_string))
+                            .collect();
+                        for local_tool in build_local_web_page_tools() {
+                            if let Some(n) = local_tool.get("name").and_then(Value::as_str) {
+                                if !existing.contains(n) {
+                                    list.push(local_tool);
+                                }
+                            }
+                        }
+                    }
+                    list
+                }
+                None => build_tools_catalog(&state.mcp),
+            };
             Ok(json!({
-                "tools": build_tools_catalog(&state.mcp)
+                "tools": tools
             }))
         }
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = normalize_tool_arguments(params.get("arguments"));
+            if !crate::mcp_bridge::is_local_only_tool(name) {
+                if let Some(cat) = crate::mcp_bridge::fetch_cloud_catalog(paths, 4).await {
+                    if cat.has_tool(name) {
+                        let state = read_switch_state(paths);
+                        if !crate::mcp_bridge::is_cloud_tool_enabled_by_name(
+                            &cat,
+                            name,
+                            &state.mcp,
+                        ) {
+                            return Some(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": format!("Error: 工具 `{name}` 当前已在 Tako Switch 中关闭") }],
+                                    "isError": true
+                                }
+                            }));
+                        }
+                        if let crate::mcp_bridge::CloudBridgeOutcome::Handled {
+                            content,
+                            is_error,
+                        } = crate::mcp_bridge::execute_cloud_tool(paths, name, &args, &cat).await
+                        {
+                            return Some(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": content,
+                                    "isError": is_error
+                                }
+                            }));
+                        }
+                    }
+                }
+            }
             match call_tool(paths, name, args).await {
                 Ok(text) => Ok(json!({
                     "content": [{ "type": "text", "text": text }],

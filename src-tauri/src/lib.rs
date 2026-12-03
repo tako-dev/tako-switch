@@ -11,6 +11,7 @@ pub mod growth;
 pub mod ide_plugins;
 pub mod installer;
 pub mod manifest;
+pub mod mcp_bridge;
 pub mod mcp_server;
 pub mod telemetry;
 
