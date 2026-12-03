@@ -1464,32 +1464,72 @@ fn is_media_only_capabilities(capabilities: &[String]) -> bool {
             .any(|c| matches!(c.as_str(), "image" | "video" | "audio" | "embed"))
 }
 
+fn extract_explicit_context_window_from_map(obj: &Map<String, Value>) -> Option<u64> {
+    for field in [
+        "context_window",
+        "contextWindow",
+        "context_length",
+        "contextLength",
+        "max_context_length",
+        "max_input_tokens",
+        "maxInputTokens",
+        "inputTokenLimit",
+        "input_token_limit",
+    ] {
+        if let Some(n) = obj.get(field).and_then(Value::as_u64) {
+            if n >= 1_000 {
+                return Some(n);
+            }
+        }
+        if let Some(s) = obj.get(field).and_then(Value::as_str) {
+            if let Some(parsed) = parse_compact_token_count(s) {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
+fn extract_explicit_context_window(item: &Value) -> Option<u64> {
+    item.as_object()
+        .and_then(extract_explicit_context_window_from_map)
+}
+
+fn collect_upstream_context_windows(upstream_models: &Value) -> HashMap<String, u64> {
+    let mut out = HashMap::new();
+    let Some(arr) = upstream_models
+        .get("data")
+        .or_else(|| upstream_models.get("models"))
+        .and_then(Value::as_array)
+    else {
+        return out;
+    };
+    for item in arr {
+        let Some(raw_id) = item
+            .get("id")
+            .or_else(|| item.get("slug"))
+            .or_else(|| item.get("name"))
+            .and_then(Value::as_str)
+            .map(|s| s.strip_prefix("models/").unwrap_or(s).trim())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if let Some(ctx) = extract_explicit_context_window(item) {
+            out.entry(raw_id.to_ascii_lowercase()).or_insert(ctx);
+        }
+    }
+    out
+}
+
 fn extract_server_pricing_context_window(
     item: Option<&Value>,
     tags: &[String],
     desc: &str,
     capabilities: &[String],
 ) -> Option<u64> {
-    if let Some(obj) = item {
-        for field in [
-            "context_window",
-            "contextWindow",
-            "context_length",
-            "contextLength",
-            "max_context_length",
-            "max_input_tokens",
-        ] {
-            if let Some(n) = obj.get(field).and_then(Value::as_u64) {
-                if n >= 1_000 {
-                    return Some(n);
-                }
-            }
-            if let Some(s) = obj.get(field).and_then(Value::as_str) {
-                if let Some(parsed) = parse_compact_token_count(s) {
-                    return Some(parsed);
-                }
-            }
-        }
+    if let Some(ctx) = item.and_then(extract_explicit_context_window) {
+        return Some(ctx);
     }
 
     if is_media_only_capabilities(capabilities) {
@@ -2700,10 +2740,25 @@ pub fn model_context_window(id: &str) -> u64 {
     }
 }
 
-fn resolve_catalog_context_window(id: &str, pricing: &PricingCache) -> (u64, bool) {
-    if let Some(info) = pricing.prices.get(&id.to_ascii_lowercase()) {
+fn resolve_catalog_context_window_with_upstream(
+    id: &str,
+    pricing: &PricingCache,
+    upstream_ctx: Option<u64>,
+) -> (u64, bool) {
+    let lower = id.to_ascii_lowercase();
+    if let Some(info) = pricing.prices.get(&lower) {
+        if info.context_window_from_server {
+            if let Some(ctx) = info.context_window {
+                return (ctx, true);
+            }
+        }
+    }
+    if let Some(ctx) = upstream_ctx.filter(|&n| n >= 1_000) {
+        return (ctx, true);
+    }
+    if let Some(info) = pricing.prices.get(&lower) {
         if let Some(ctx) = info.context_window {
-            return (ctx, info.context_window_from_server);
+            return (ctx, false);
         }
     }
     (model_context_window(id), false)
@@ -2731,14 +2786,11 @@ fn format_compact_context_label(tokens: u64) -> String {
     }
 }
 
-fn apply_server_context_prefix(base: String, price: Option<&ModelPricingInfo>) -> String {
-    let Some(info) = price else {
-        return base;
-    };
-    if !info.context_window_from_server {
+fn apply_context_window_prefix(base: String, ctx: Option<u64>, from_server: bool) -> String {
+    if !from_server {
         return base;
     }
-    let Some(ctx) = info.context_window else {
+    let Some(ctx) = ctx.filter(|&n| n >= 1_000) else {
         return base;
     };
     if let Some((prefix, rest)) = base.split_once(" · ") {
@@ -2747,6 +2799,13 @@ fn apply_server_context_prefix(base: String, price: Option<&ModelPricingInfo>) -
         }
     }
     base
+}
+
+fn apply_server_context_prefix(base: String, price: Option<&ModelPricingInfo>) -> String {
+    let Some(info) = price else {
+        return base;
+    };
+    apply_context_window_prefix(base, info.context_window, info.context_window_from_server)
 }
 
 fn is_boilerplate_clause(clause: &str) -> bool {
@@ -3154,6 +3213,7 @@ pub fn build_codex_models_catalog(
             .unwrap_or(false)
     });
 
+    let upstream_ctx_by_id = collect_upstream_context_windows(upstream_models);
     let models: Vec<Value> = ids
         .into_iter()
         .map(|id| {
@@ -3173,12 +3233,18 @@ pub fn build_codex_models_catalog(
                     })
                 })
                 .collect();
-            let description = format_model_picker_description(
+            let (ctx_window, ctx_from_server) = resolve_catalog_context_window_with_upstream(
+                &id,
+                pricing,
+                upstream_ctx_by_id.get(&id.to_ascii_lowercase()).copied(),
+            );
+            let description = format_model_picker_description_with_context(
                 &id,
                 pricing.descriptions.get(&id).map(String::as_str),
                 pricing.prices.get(&id.to_ascii_lowercase()),
+                Some(ctx_window),
+                ctx_from_server,
             );
-            let (ctx_window, _) = resolve_catalog_context_window(&id, pricing);
 
             let mut obj = Map::new();
             obj.insert("slug".to_string(), Value::String(id.clone()));
@@ -3520,12 +3586,18 @@ fn format_model_price_tier_tag(price: &ModelPricingInfo) -> Option<&'static str>
     None
 }
 
-fn format_model_picker_description(
+fn format_model_picker_description_with_context(
     id: &str,
     raw_desc: Option<&str>,
     price: Option<&ModelPricingInfo>,
+    ctx: Option<u64>,
+    ctx_from_server: bool,
 ) -> String {
-    let base = apply_server_context_prefix(concise_model_description(id, raw_desc), price);
+    let base = apply_context_window_prefix(
+        concise_model_description(id, raw_desc),
+        ctx,
+        ctx_from_server,
+    );
     let Some(tag) = price.and_then(format_model_price_tier_tag) else {
         return base;
     };
@@ -3534,6 +3606,21 @@ fn format_model_picker_description(
     }
     // Claude Desktop truncates gateway model descriptions at 100 chars.
     format!("{base} · {tag}").chars().take(98).collect()
+}
+
+#[cfg(test)]
+fn format_model_picker_description(
+    id: &str,
+    raw_desc: Option<&str>,
+    price: Option<&ModelPricingInfo>,
+) -> String {
+    format_model_picker_description_with_context(
+        id,
+        raw_desc,
+        price,
+        price.and_then(|p| p.context_window),
+        price.is_some_and(|p| p.context_window_from_server),
+    )
 }
 
 /// Converts upstream `/v1/models` + `/api/pricing` into Claude Desktop's Anthropic `/v1/models` format.
@@ -3621,6 +3708,7 @@ pub fn build_claude_models_catalog(upstream_models: &Value, pricing: &PricingCac
             })
     });
 
+    let upstream_ctx_by_id = collect_upstream_context_windows(upstream_models);
     let mut seen_tiers: HashSet<&'static str> = HashSet::new();
     let data: Vec<Value> = parsed
         .into_iter()
@@ -3631,13 +3719,21 @@ pub fn build_claude_models_catalog(upstream_models: &Value, pricing: &PricingCac
                 false
             };
             let (max_input_tokens, context_window_from_server) =
-                resolve_catalog_context_window(&item.id, pricing);
+                resolve_catalog_context_window_with_upstream(
+                    &item.id,
+                    pricing,
+                    upstream_ctx_by_id
+                        .get(&item.id.to_ascii_lowercase())
+                        .copied(),
+                );
             let display_name = pretty_model_display_name(&item.id);
             let price_info = pricing.prices.get(&item.id.to_ascii_lowercase());
-            let description = format_model_picker_description(
+            let description = format_model_picker_description_with_context(
                 &item.id,
                 pricing.descriptions.get(&item.id).map(String::as_str),
                 price_info,
+                Some(max_input_tokens),
+                context_window_from_server,
             );
 
             let mut obj = Map::new();
@@ -4100,9 +4196,12 @@ pub fn build_workbuddy_model_options(
         .into_iter()
         .filter_map(|id| {
             let (price_info, perf_info) = resolve_model_metrics(&id, pricing, perf);
-            let description = concise_model_description(
-                &id,
-                pricing.descriptions.get(&id).map(String::as_str),
+            let description = apply_server_context_prefix(
+                concise_model_description(
+                    &id,
+                    pricing.descriptions.get(&id).map(String::as_str),
+                ),
+                Some(&price_info),
             );
             let display_name = display_base_name(&id, None);
             let (supports_reasoning, effort_levels) =
@@ -4657,15 +4756,30 @@ pub fn build_claude_model_options(
                         .and_then(Value::as_str)
                         .unwrap_or(&id)
                         .to_string();
-                    let description = concise_model_description(
-                        &id,
-                        pricing.descriptions.get(&id).map(String::as_str),
-                    );
                     let context_window = m.get("max_input_tokens").and_then(Value::as_u64);
+                    let catalog_ctx_from_server = m
+                        .get("context_window_source")
+                        .and_then(Value::as_str)
+                        == Some("server");
                     let visible = visible_ids.contains(&id.to_ascii_lowercase());
                     let family = model_family_label(AppId::Claude, &id).to_string();
                     let (price_info, perf_info) =
                         resolve_model_metrics(&id, pricing, perf);
+                    let (resolved_ctx, ctx_from_server) = if price_info.context_window_from_server {
+                        (price_info.context_window, true)
+                    } else if catalog_ctx_from_server && context_window.is_some() {
+                        (context_window, true)
+                    } else {
+                        (context_window.or(price_info.context_window), false)
+                    };
+                    let description = apply_context_window_prefix(
+                        concise_model_description(
+                            &id,
+                            pricing.descriptions.get(&id).map(String::as_str),
+                        ),
+                        resolved_ctx,
+                        ctx_from_server,
+                    );
                     let capabilities = if price_info.capabilities.is_empty() {
                         derive_model_capabilities(&id, None, &price_info.tags, &description, false)
                     } else {
@@ -4677,7 +4791,6 @@ pub fn build_claude_model_options(
                     let vendor_name = price_info
                         .vendor_name
                         .or_else(|| infer_vendor_name(&id, None));
-                    let resolved_ctx = price_info.context_window.or(context_window);
                     Some(ClientModelOption {
                         family,
                         recommended: is_recommended_model(AppId::Claude, &id),
@@ -4755,6 +4868,7 @@ pub fn build_codex_model_options(
         })
         .unwrap_or_default();
 
+    let upstream_ctx_by_id = collect_upstream_context_windows(upstream_models);
     let models: Vec<ClientModelOption> = full
         .get("models")
         .and_then(Value::as_array)
@@ -4768,10 +4882,6 @@ pub fn build_codex_model_options(
                         .and_then(Value::as_str)
                         .unwrap_or(&id)
                         .to_string();
-                    let description = concise_model_description(
-                        &id,
-                        pricing.descriptions.get(&id).map(String::as_str),
-                    );
                     let context_window = m.get("context_window").and_then(Value::as_u64);
                     let effort_levels: Vec<String> = m
                         .get("supported_reasoning_levels")
@@ -4786,6 +4896,22 @@ pub fn build_codex_model_options(
                         .unwrap_or_default();
                     let visible = visible_ids.contains(&id.to_ascii_lowercase());
                     let (price_info, perf_info) = resolve_model_metrics(&id, pricing, perf);
+                    let upstream_ctx = upstream_ctx_by_id.get(&id.to_ascii_lowercase()).copied();
+                    let (resolved_ctx, ctx_from_server) = if price_info.context_window_from_server {
+                        (price_info.context_window, true)
+                    } else if upstream_ctx.is_some() {
+                        (upstream_ctx, true)
+                    } else {
+                        (context_window.or(price_info.context_window), false)
+                    };
+                    let description = apply_context_window_prefix(
+                        concise_model_description(
+                            &id,
+                            pricing.descriptions.get(&id).map(String::as_str),
+                        ),
+                        resolved_ctx,
+                        ctx_from_server,
+                    );
                     let capabilities = if price_info.capabilities.is_empty() {
                         derive_model_capabilities(
                             &id,
@@ -4803,7 +4929,6 @@ pub fn build_codex_model_options(
                     let vendor_name = price_info
                         .vendor_name
                         .or_else(|| infer_vendor_name(&id, None));
-                    let resolved_ctx = price_info.context_window.or(context_window);
                     Some(ClientModelOption {
                         family: model_family_label(AppId::Codex, &id).to_string(),
                         recommended: is_recommended_model(AppId::Codex, &id),
@@ -4871,14 +4996,30 @@ pub fn build_antigravity_model_options(
         .into_iter()
         .map(|cand| {
             let visible = selected.contains(&cand.base_id.to_ascii_lowercase());
-            let description = concise_model_description(
-                &cand.base_id,
-                pricing.descriptions.get(&cand.base_id).map(String::as_str),
-            );
-            let context_window = Some(model_context_window(&cand.base_id));
             let recommended = is_recommended_model(AppId::Antigravity, &cand.base_id)
                 || is_recommended_model(AppId::Antigravity, &cand.variant_prefix);
             let (price_info, perf_info) = resolve_model_metrics(&cand.base_id, pricing, perf);
+            let upstream_ctx = extract_explicit_context_window_from_map(&cand.raw_obj);
+            let (resolved_ctx, ctx_from_server) = if upstream_ctx.is_some() {
+                (upstream_ctx, true)
+            } else if price_info.context_window_from_server {
+                (price_info.context_window, true)
+            } else {
+                (
+                    price_info
+                        .context_window
+                        .or_else(|| Some(model_context_window(&cand.base_id))),
+                    false,
+                )
+            };
+            let description = apply_context_window_prefix(
+                concise_model_description(
+                    &cand.base_id,
+                    pricing.descriptions.get(&cand.base_id).map(String::as_str),
+                ),
+                resolved_ctx,
+                ctx_from_server,
+            );
             let capabilities = if price_info.capabilities.is_empty() {
                 derive_model_capabilities(
                     &cand.base_id,
@@ -4896,7 +5037,6 @@ pub fn build_antigravity_model_options(
             let vendor_name = price_info
                 .vendor_name
                 .or_else(|| infer_vendor_name(&cand.base_id, None));
-            let resolved_ctx = price_info.context_window.or(context_window);
             ClientModelOption {
                 family: model_family_label(AppId::Antigravity, &cand.base_id).to_string(),
                 id: cand.base_id,
@@ -5030,7 +5170,7 @@ pub fn build_plaza_model_options(
 
         let (price_info, perf_info) = resolve_model_metrics(id_raw, &pricing, perf);
         let raw_desc = item.get("description").and_then(Value::as_str);
-        let description = if let Some(d) = raw_desc.map(str::trim).filter(|s| !s.is_empty()) {
+        let base_description = if let Some(d) = raw_desc.map(str::trim).filter(|s| !s.is_empty()) {
             let concise = concise_model_description(id_raw, Some(d));
             if concise == "Tako 托管模型" {
                 d.chars().take(48).collect()
@@ -5040,6 +5180,7 @@ pub fn build_plaza_model_options(
         } else {
             concise_model_description(id_raw, None)
         };
+        let description = apply_server_context_prefix(base_description, Some(&price_info));
         let display_name = display_base_name(
             id_raw,
             item.get("display_name")
@@ -9663,6 +9804,141 @@ mod tests {
             .find(|m| m["name"].as_str() == Some("models/gemini-4-hydrogen"))
             .unwrap();
         assert_eq!(hydrogen["inputTokenLimit"].as_u64(), Some(400_000));
+    }
+
+    #[test]
+    fn ui_model_options_honor_server_context_window_and_description_prefix() {
+        let pricing_body = json!({
+            "data": [
+                {
+                    "model_name": "gpt-6.2-sol",
+                    "context_window": 400_000,
+                    "tags": "Vision,1M",
+                    "supported_endpoint_types": ["openai", "openai-response", "anthropic"]
+                },
+                {
+                    "model_name": "gemini-4-neon",
+                    "context_window": 400_000,
+                    "tags": "Reasoning,Vision",
+                    "supported_endpoint_types": ["gemini", "openai"]
+                },
+                {
+                    "model_name": "gemini-3.8-flash",
+                    "context_window": 400_000,
+                    "tags": "Reasoning,Vision,1M",
+                    "supported_endpoint_types": ["gemini", "openai"]
+                }
+            ]
+        });
+        let pricing = parse_pricing_metadata(&pricing_body);
+        let perf: HashMap<String, ModelPerfInfo> = HashMap::new();
+
+        // 1. Server pricing 400K rewrites curated "1M · ..." prefix across all 5 UI option builders.
+        let codex_up = json!({
+            "data": [
+                {"id": "gpt-6.2-sol", "supported_endpoint_types": ["openai", "openai-response"]}
+            ]
+        });
+        let codex_ui = build_codex_model_options(&codex_up, &pricing, &perf, &ClientModelFilter::default_codex());
+        let codex_sol = codex_ui.models.iter().find(|m| m.id == "gpt-6.2-sol").unwrap();
+        assert_eq!(codex_sol.context_window, Some(400_000));
+        assert!(codex_sol.description.starts_with("400K · "), "codex desc: {}", codex_sol.description);
+
+        let claude_up = json!({
+            "data": [
+                {"id": "gpt-6.2-sol", "owned_by": "openai", "supported_endpoint_types": ["openai", "anthropic"]}
+            ]
+        });
+        let claude_ui = build_claude_model_options(&claude_up, &pricing, &perf, &ClientModelFilter::default_claude());
+        let claude_sol = claude_ui.models.iter().find(|m| m.id == "gpt-6.2-sol").unwrap();
+        assert_eq!(claude_sol.context_window, Some(400_000));
+        assert!(claude_sol.description.starts_with("400K · "), "claude desc: {}", claude_sol.description);
+
+        let wb_ui = build_workbuddy_model_options(&codex_up, &pricing, &perf, &ClientModelFilter::default_workbuddy());
+        let wb_sol = wb_ui.models.iter().find(|m| m.id == "gpt-6.2-sol").unwrap();
+        assert_eq!(wb_sol.context_window, Some(400_000));
+        assert!(wb_sol.description.starts_with("400K · "), "workbuddy desc: {}", wb_sol.description);
+
+        let agy_up = json!({
+            "models": [
+                {"name": "models/gemini-3.8-flash", "displayName": "gemini-3.8-flash"},
+                {"name": "models/gemini-4-neon", "displayName": "gemini-4-neon"}
+            ]
+        });
+        let agy_ui = build_antigravity_model_options(&agy_up, &pricing, &perf, &ClientModelFilter::default_antigravity());
+        let agy_flash = agy_ui.models.iter().find(|m| m.id == "gemini-3.8-flash").unwrap();
+        assert_eq!(agy_flash.context_window, Some(400_000));
+        assert!(agy_flash.description.starts_with("400K · "), "agy desc: {}", agy_flash.description);
+        let agy_neon = agy_ui.models.iter().find(|m| m.id == "gemini-4-neon").unwrap();
+        assert_eq!(agy_neon.context_window, Some(400_000));
+
+        let plaza_ui = build_plaza_model_options(&pricing_body, &perf);
+        let plaza_sol = plaza_ui.models.iter().find(|m| m.id == "gpt-6.2-sol").unwrap();
+        assert_eq!(plaza_sol.context_window, Some(400_000));
+        assert!(plaza_sol.description.starts_with("400K · "), "plaza desc: {}", plaza_sol.description);
+
+        // 2. When pricing has no server context_window (only local fallback), upstream catalog limits still win.
+        let fallback_only_pricing = parse_pricing_metadata(&json!({
+            "data": [
+                {"model_name": "gpt-6.2-sol", "tags": "Vision"},
+                {"model_name": "gemini-4-neon", "tags": "Reasoning,Vision"}
+            ]
+        }));
+        assert!(!fallback_only_pricing.prices["gpt-6.2-sol"].context_window_from_server);
+        assert!(!fallback_only_pricing.prices["gemini-4-neon"].context_window_from_server);
+
+        let agy_up_with_limit = json!({
+            "models": [
+                {"name": "models/gemini-4-neon", "displayName": "gemini-4-neon", "inputTokenLimit": 400_000}
+            ]
+        });
+        let agy_ui2 = build_antigravity_model_options(
+            &agy_up_with_limit,
+            &fallback_only_pricing,
+            &perf,
+            &ClientModelFilter::default_antigravity(),
+        );
+        let agy_neon2 = agy_ui2.models.iter().find(|m| m.id == "gemini-4-neon").unwrap();
+        assert_eq!(agy_neon2.context_window, Some(400_000));
+
+        let claude_up_with_limit = json!({
+            "data": [
+                {
+                    "id": "gpt-6.2-sol",
+                    "owned_by": "openai",
+                    "max_input_tokens": 400_000,
+                    "supported_endpoint_types": ["openai", "anthropic"]
+                }
+            ]
+        });
+        let claude_ui2 = build_claude_model_options(
+            &claude_up_with_limit,
+            &fallback_only_pricing,
+            &perf,
+            &ClientModelFilter::default_claude(),
+        );
+        let claude_sol2 = claude_ui2.models.iter().find(|m| m.id == "gpt-6.2-sol").unwrap();
+        assert_eq!(claude_sol2.context_window, Some(400_000));
+        assert!(claude_sol2.description.starts_with("400K · "), "claude upstream desc: {}", claude_sol2.description);
+
+        let codex_up_with_limit = json!({
+            "data": [
+                {
+                    "id": "gpt-6.2-sol",
+                    "context_window": 400_000,
+                    "supported_endpoint_types": ["openai", "openai-response"]
+                }
+            ]
+        });
+        let codex_ui2 = build_codex_model_options(
+            &codex_up_with_limit,
+            &fallback_only_pricing,
+            &perf,
+            &ClientModelFilter::default_codex(),
+        );
+        let codex_sol2 = codex_ui2.models.iter().find(|m| m.id == "gpt-6.2-sol").unwrap();
+        assert_eq!(codex_sol2.context_window, Some(400_000));
+        assert!(codex_sol2.description.starts_with("400K · "), "codex upstream desc: {}", codex_sol2.description);
     }
 
 }
