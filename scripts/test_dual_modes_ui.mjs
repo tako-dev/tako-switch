@@ -91,7 +91,7 @@ function installDualModesMock(config) {
     baseUrl: baseOrigin,
     manifestUrl: `${baseOrigin}/manifest.json`,
     fallbackManifestUrl: `${baseOrigin}/manifest.json`,
-    autoCheckUpdates: false,
+    autoCheckUpdates: Boolean(config.autoCheckUpdates),
     preferChineseUi: true,
     showTrayBalance: true,
     bypassSystemProxy: true,
@@ -661,16 +661,84 @@ function installDualModesMock(config) {
   };
 
   let callbackId = 0;
-  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+  const callbacks = new Map();
+  const eventListeners = new Map();
+  const pendingInstalls = new Map();
+  const emitMockEvent = (eventName, payload) => {
+    const ids = eventListeners.get(eventName) ?? [];
+    for (const id of ids) {
+      const cb = callbacks.get(id);
+      if (cb) cb({ event: eventName, id, payload });
+    }
+  };
+  const completeMockInstall = (appId) => {
+    const app = apps.find((a) => a.id === appId);
+    if (app) {
+      app.install.installed = true;
+      if (app.id === "antigravity") app.install.version = "1.10.0";
+      if (app.id === "claude") app.install.version = "0.10.0";
+    }
+    return clone({
+      appId,
+      installedVersion: app?.install.version ?? null,
+      message: "安装更新完成",
+      snapshot: app,
+    });
+  };
+  window.__TAKO_TEST__.emitEvent = emitMockEvent;
+  window.__TAKO_TEST__.resolveInstall = (appId) => {
+    const pending = pendingInstalls.get(appId);
+    if (!pending) return false;
+    pendingInstalls.delete(appId);
+    emitMockEvent("install-progress", {
+      appId,
+      stage: "done",
+      percent: 100,
+      message: "安装更新完成",
+    });
+    pending.resolve(completeMockInstall(appId));
+    return true;
+  };
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+    unregisterListener: (eventName, eventId) => {
+      const ids = eventListeners.get(eventName);
+      if (ids) {
+        eventListeners.set(
+          eventName,
+          ids.filter((id) => id !== eventId),
+        );
+      }
+    },
+  };
   window.__TAURI_INTERNALS__ = {
     metadata: {
       currentWindow: { label: "main" },
       currentWebview: { label: "main", windowLabel: "main" },
     },
-    transformCallback: () => ++callbackId,
-    unregisterCallback: () => {},
+    transformCallback: (cb) => {
+      const id = ++callbackId;
+      if (typeof cb === "function") callbacks.set(id, cb);
+      return id;
+    },
+    unregisterCallback: (id) => {
+      callbacks.delete(id);
+    },
     invoke: async (command, args = {}) => {
       calls.push({ command, args: clone(args) });
+      if (command === "plugin:event|listen") {
+        const list = eventListeners.get(args.event) ?? [];
+        list.push(args.handler);
+        eventListeners.set(args.event, list);
+        return args.handler;
+      }
+      if (command === "plugin:event|unlisten") {
+        const list = eventListeners.get(args.event) ?? [];
+        eventListeners.set(
+          args.event,
+          list.filter((id) => id !== args.eventId),
+        );
+        return null;
+      }
       if (command.startsWith("plugin:event|")) return ++callbackId;
       switch (command) {
         case "get_dashboard":
@@ -1147,13 +1215,32 @@ function installDualModesMock(config) {
         case "install_self_update":
           return null;
         case "install_or_upgrade_app": {
-          const app = apps.find((a) => a.id === args.appId);
-          if (app) {
-            app.install.installed = true;
-            if (app.id === "antigravity") app.install.version = "1.10.0";
-            if (app.id === "claude") app.install.version = "0.10.0";
+          if (config.deferredInstalls) {
+            return new Promise((resolve, reject) => {
+              pendingInstalls.set(args.appId, { resolve, reject });
+              emitMockEvent("install-progress", {
+                appId: args.appId,
+                stage: "downloading",
+                percent: args.appId === "antigravity" ? 32 : 48,
+                message: `正在下载 ${args.appId}...`,
+              });
+            });
           }
-          return clone({ appId: args.appId, installedVersion: app?.install.version ?? null, message: "安装更新完成", snapshot: app });
+          return completeMockInstall(args.appId);
+        }
+        case "cancel_app_install": {
+          const pending = pendingInstalls.get(args.appId);
+          if (pending) {
+            pendingInstalls.delete(args.appId);
+            emitMockEvent("install-progress", {
+              appId: args.appId,
+              stage: "cancelled",
+              percent: 0,
+              message: "已取消下载",
+            });
+            pending.reject("已取消下载");
+          }
+          return null;
         }
         case "open_url":
         case "track_growth_share":
@@ -1255,26 +1342,27 @@ try {
     await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
     assert.equal(
       await page.getByTestId("simple-overview-panel").getAttribute("data-layout"),
-      "grid-2x2",
-      "Simple Mode should render unified 2x2 client matrix layout",
+      "list",
+      "Simple Mode should render Developer-inspired vertical client list layout",
     );
-    await page.getByTestId("simple-client-grid").waitFor({ state: "visible" });
+    await page.getByTestId("simple-client-list").waitFor({ state: "visible" });
     await page.getByTestId("simple-hero-gemini").waitFor({ state: "visible" });
     await page.getByTestId("simple-workbuddy-bar").waitFor({ state: "visible" });
+    await page.getByTestId("simple-client-card-dsh-tako").waitFor({ state: "visible" });
+    await page.getByTestId("simple-client-card-dsh-tako").getByText("DeepSeek", { exact: true }).waitFor({ state: "visible" });
     await page.getByTestId("simple-secondary-claude").waitFor({ state: "visible" });
     await page.getByTestId("simple-tertiary-gpt").waitFor({ state: "visible" });
-    assert.equal(await page.getByTestId("simple-mcp-card").count(), 0, "Simple Mode should not clutter with MCP block");
+    await page.getByTestId("simple-mcp-card").waitFor({ state: "visible" });
+    await page.getByTestId("simple-mcp-toggle").waitFor({ state: "visible" });
+    await page.getByTestId("simple-open-mcp-btn").waitFor({ state: "visible" });
     assert.equal(await page.getByTestId("simple-bottom-row").count(), 0, "Simple Mode should not clutter with Chinese/WebPage utility cards");
+    assert.equal(await page.getByTestId("overview-webpage-card").count(), 0, "Simple Mode should not render WebPage card");
+    assert.equal(await page.getByTestId("ext-hub-home-section").count(), 0, "Simple Mode should not render Extensions Hub card");
     await page.getByTestId("simple-growth-strip").waitFor({ state: "visible" });
-    assert.equal(
-      await page.getByTestId("simple-client-row-dsh-tako").count(),
-      0,
-      "DeepSeek (former DSH Tako) should be collapsed by default in Simple Mode",
-    );
-    await page.getByTestId("simple-toggle-more-apps").click();
-    await page.getByTestId("simple-client-row-dsh-tako").waitFor({ state: "visible" });
-    await page.getByTestId("simple-client-row-dsh-tako").getByText("DeepSeek", { exact: true }).waitFor({ state: "visible" });
-    await page.getByTestId("simple-toggle-more-apps").click();
+    const growthStripText = await page.getByTestId("simple-growth-strip").innerText();
+    assert.ok(growthStripText.includes("永久返利") && growthStripText.includes("5%"), `Simple growth strip should mention 5% permanent rebate, got: ${growthStripText}`);
+    assert.ok(!growthStripText.includes("本月返利"), `Simple growth strip should omit 本月返利, got: ${growthStripText}`);
+    assert.ok(growthStripText.includes("查看详情") && !growthStripText.includes("查看海报"), `Simple growth strip should use 查看详情 instead of 查看海报, got: ${growthStripText}`);
     await page.screenshot({ path: path.join(outputDir, "03-simple-light-wb.png") });
 
     // Open model guide modal & assert backdrop spans full viewport (no transform trap!)
@@ -1301,11 +1389,31 @@ try {
     await page.screenshot({ path: path.join(outputDir, "04-simple-guide-modal.png") });
     await page.keyboard.press("Escape");
 
-    // Assert zero horizontal shift of topbar mode switcher when toggling Simple <-> Developer
-    const switcherSimpleX = await page.evaluate(() => {
-      const r = document.querySelector('[data-testid="topbar-mode-switcher"]')?.getBoundingClientRect();
-      return r ? Math.round(r.x) : -1;
+    // Assert topbar mode switcher sits on the left beside Tako Switch and does NOT shift horizontally when toggling Simple <-> Developer
+    const topbarPos = await page.evaluate(() => {
+      const header = document.querySelector("header")?.getBoundingClientRect();
+      const brand = document.querySelector('[data-testid="topbar-brand-title"]')?.getBoundingClientRect();
+      const mode = document.querySelector('[data-testid="topbar-mode-switcher"]')?.getBoundingClientRect();
+      const recharge = document.querySelector('[data-testid="topbar-recharge"]')?.getBoundingClientRect();
+      return header && brand && mode && recharge
+        ? {
+            brandLeft: Math.round(brand.left),
+            modeX: Math.round(mode.x),
+            gapFromBrand: Math.round(mode.left - brand.right),
+            centerGap: Math.round(recharge.left - mode.right),
+            rightEdgeRatio: mode.right / header.width,
+          }
+        : null;
     });
+    assert.ok(
+      topbarPos &&
+        topbarPos.brandLeft <= 64 &&
+        topbarPos.gapFromBrand >= 4 &&
+        topbarPos.centerGap >= 40 &&
+        topbarPos.rightEdgeRatio < 0.5,
+      `topbar-mode-switcher must sit flush-left beside Tako Switch while Recharge+ stay right-aligned, got ${JSON.stringify(topbarPos)}`,
+    );
+    const switcherSimpleX = topbarPos.modeX;
     await page.getByTestId("topbar-mode-developer").click();
     await page.waitForTimeout(100);
     const switcherDevX = await page.evaluate(() => {
@@ -1370,7 +1478,7 @@ try {
     await context.close();
   }
 
-  // 4a. Simple Mode Light (no WorkBuddy installed -> hides WorkBuddy completely and replaces slot 2 with DeepSeek)
+  // 4a. Simple Mode Light (no WorkBuddy installed -> hides WorkBuddy completely, keeps 4-row launcher list)
   {
     const { context, page, pageErrors } = await openPage({
       uiMode: "simple",
@@ -1381,20 +1489,15 @@ try {
     await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
     assert.equal(
       await page.getByTestId("simple-overview-panel").getAttribute("data-layout"),
-      "grid-2x2",
-      "Simple Mode should render 2x2 client matrix with DeepSeek replacing uninstalled WorkBuddy",
+      "list",
+      "Simple Mode should render vertical client list layout when WorkBuddy is absent",
     );
-    await page.getByTestId("simple-client-grid").waitFor({ state: "visible" });
+    await page.getByTestId("simple-client-list").waitFor({ state: "visible" });
     await page.getByTestId("simple-hero-gemini").waitFor({ state: "visible" });
     assert.equal(
       await page.getByTestId("simple-workbuddy-bar").count(),
       0,
       "Uninstalled WorkBuddy must not be shown in Simple Mode",
-    );
-    assert.equal(
-      await page.getByTestId("simple-toggle-more-apps").count(),
-      0,
-      "No extra collapsed strip when DeepSeek occupies slot 2 and WorkBuddy is hidden",
     );
     await page.getByTestId("simple-client-card-dsh-tako").waitFor({ state: "visible" });
     await page.getByTestId("simple-client-card-dsh-tako").getByText("DeepSeek", { exact: true }).waitFor({ state: "visible" });
@@ -1405,7 +1508,7 @@ try {
     await context.close();
   }
 
-  // 4b. Simple Mode Dark (no WorkBuddy installed -> DeepSeek replaces WorkBuddy in slot 2)
+  // 4b. Simple Mode Dark (no WorkBuddy installed)
   {
     const { context, page, pageErrors } = await openPage({
       uiMode: "simple",
@@ -1416,7 +1519,7 @@ try {
     await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
     assert.equal(
       await page.getByTestId("simple-overview-panel").getAttribute("data-layout"),
-      "grid-2x2",
+      "list",
     );
     assert.equal(await page.getByTestId("simple-workbuddy-bar").count(), 0);
     await page.getByTestId("simple-client-card-dsh-tako").waitFor({ state: "visible" });
@@ -1425,7 +1528,7 @@ try {
     await context.close();
   }
 
-  // 4c. Simple Mode Dark & Light (WorkBuddy installed, default 820x650, zero scroll + 2x2 pixel alignment check)
+  // 4c. Simple Mode Dark & Light (WorkBuddy installed, default 820x650, zero scroll + list pixel alignment check)
   for (const theme of ["dark", "light"]) {
     const { context, page, pageErrors } = await openPage(
       {
@@ -1436,26 +1539,56 @@ try {
       },
       { width: 820, height: 650 },
     );
-    await page.getByTestId("simple-client-grid").waitFor({ state: "visible" });
+    await page.getByTestId("simple-client-list").waitFor({ state: "visible" });
     const geom = await page.evaluate(() => {
       const m = document.querySelector("main");
       const r = (sel) => document.querySelector(sel)?.getBoundingClientRect() ?? null;
-      const grid = r('[data-testid="simple-client-grid"]');
+      const list = r('[data-testid="simple-client-list"]');
+      const mcp = r('[data-testid="simple-mcp-card"]');
       const growth = r('[data-testid="simple-growth-strip"]');
       const agy = r('[data-testid="simple-hero-gemini"]');
       const wb = r('[data-testid="simple-workbuddy-bar"]');
+      const dsh = r('[data-testid="simple-client-card-dsh-tako"]');
       const claude = r('[data-testid="simple-secondary-claude"]');
       const codex = r('[data-testid="simple-tertiary-gpt"]');
       return {
         mainScroll: m ? m.scrollHeight - m.clientHeight : -1,
-        gridWidth: grid ? Math.round(grid.width) : 0,
-        outerLeftDeltaGrowth: grid && growth ? Math.abs(grid.left - growth.left) : 99,
-        outerRightDeltaGrowth: grid && growth ? Math.abs(grid.right - growth.right) : 99,
-        gridTopRowDelta: agy && wb ? Math.abs(agy.top - wb.top) : 99,
-        gridBottomRowDelta: claude && codex ? Math.abs(claude.top - codex.top) : 99,
-        gridLeftColDelta: agy && claude ? Math.abs(agy.left - claude.left) : 99,
-        gridRightColDelta: wb && codex ? Math.abs(wb.left - codex.left) : 99,
-        gridToGrowthGap: grid && growth ? Math.round(growth.top - grid.bottom) : 999,
+        listWidth: list ? Math.round(list.width) : 0,
+        outerLeftDeltaMcp: list && mcp ? Math.abs(list.left - mcp.left) : 99,
+        outerRightDeltaMcp: list && mcp ? Math.abs(list.right - mcp.right) : 99,
+        outerLeftDeltaGrowth: list && growth ? Math.abs(list.left - growth.left) : 99,
+        outerRightDeltaGrowth: list && growth ? Math.abs(list.right - growth.right) : 99,
+        rowLeftAligned:
+          agy && wb && dsh && claude && codex
+            ? Math.max(
+                Math.abs(agy.left - wb.left),
+                Math.abs(wb.left - dsh.left),
+                Math.abs(dsh.left - claude.left),
+                Math.abs(claude.left - codex.left),
+              )
+            : 99,
+        rowRightAligned:
+          agy && wb && dsh && claude && codex
+            ? Math.max(
+                Math.abs(agy.right - wb.right),
+                Math.abs(wb.right - dsh.right),
+                Math.abs(dsh.right - claude.right),
+                Math.abs(claude.right - codex.right),
+              )
+            : 99,
+        verticalOrderOk: Boolean(
+          agy &&
+            wb &&
+            dsh &&
+            claude &&
+            codex &&
+            agy.bottom <= wb.top &&
+            wb.bottom <= dsh.top &&
+            dsh.bottom <= claude.top &&
+            claude.bottom <= codex.top,
+        ),
+        listToMcpGap: list && mcp ? Math.round(mcp.top - list.bottom) : 999,
+        mcpToGrowthGap: mcp && growth ? Math.round(growth.top - mcp.bottom) : 999,
       };
     });
     assert.ok(
@@ -1463,16 +1596,20 @@ try {
       `Simple Mode ${theme} 820x650 must fit without vertical scroll (got ${JSON.stringify(geom)})`,
     );
     assert.ok(
+      geom.outerLeftDeltaMcp <= 1 && geom.outerRightDeltaMcp <= 1,
+      `MCP strip outer edges misaligned with client list: ${JSON.stringify(geom)}`,
+    );
+    assert.ok(
       geom.outerLeftDeltaGrowth <= 1 && geom.outerRightDeltaGrowth <= 1,
-      `Growth strip outer edges misaligned with 2x2 grid: ${JSON.stringify(geom)}`,
+      `Growth strip outer edges misaligned with client list: ${JSON.stringify(geom)}`,
     );
     assert.ok(
-      geom.gridToGrowthGap >= 10 && geom.gridToGrowthGap <= 20,
-      `Grid-to-growth gap should stay compact: ${JSON.stringify(geom)}`,
+      geom.rowLeftAligned <= 1 && geom.rowRightAligned <= 1 && geom.verticalOrderOk,
+      `Client list vertical rows misaligned: ${JSON.stringify(geom)}`,
     );
     assert.ok(
-      geom.gridTopRowDelta <= 1 && geom.gridBottomRowDelta <= 1 && geom.gridLeftColDelta <= 1 && geom.gridRightColDelta <= 1,
-      `2x2 grid axes misaligned: ${JSON.stringify(geom)}`,
+      geom.listToMcpGap >= 8 && geom.listToMcpGap <= 24 && geom.mcpToGrowthGap >= 8 && geom.mcpToGrowthGap <= 24,
+      `List->MCP->Growth gaps should stay compact: ${JSON.stringify(geom)}`,
     );
     await page.screenshot({
       path: path.join(outputDir, theme === "dark" ? "03b-simple-dark-wb-820.png" : "03c-simple-light-wb-820.png"),
@@ -2123,7 +2260,103 @@ try {
     await context.close();
   }
 
-  console.log("PASS: All Dual-Mode + Tako CLI + Full-Page Model Square + Pareto Board + WebPage Menu + 820/720 Narrow Layout & Icons E2E checks succeeded!");
+  // 15. Concurrent Multi-App Downloads & Independent Per-App Cancel (Developer + Simple Mode)
+  {
+    const { context, page, pageErrors } = await openPage(
+      {
+        uiMode: "developer",
+        uiModeSelected: true,
+        theme: "light",
+        autoCheckUpdates: true,
+        mockAppUpdates: true,
+        deferredInstalls: true,
+      },
+      { width: 820, height: 650 },
+    );
+    await page.getByTestId("overview-desktop-section").waitFor({ state: "visible" });
+    await page.getByTestId("overview-upgrade-antigravity").waitFor({ state: "visible" });
+    await page.getByTestId("overview-upgrade-claude").waitFor({ state: "visible" });
+
+    // Start Antigravity update (remains downloading)
+    await page.getByTestId("overview-upgrade-antigravity").click();
+    await page.getByTestId("update-preview-confirm").click();
+    await page.getByTestId("update-preview-modal").waitFor({ state: "hidden" });
+    await page.getByText("32%").waitFor({ state: "visible" });
+
+    // Claude update button MUST remain enabled while Antigravity is downloading!
+    const claudeBtnDisabled = await page.getByTestId("overview-upgrade-claude").isDisabled();
+    assert.equal(
+      claudeBtnDisabled,
+      false,
+      "Claude upgrade button must remain enabled while Antigravity is downloading",
+    );
+
+    // Start Claude update concurrently
+    await page.getByTestId("overview-upgrade-claude").click();
+    await page.getByTestId("update-preview-confirm").click();
+    await page.getByTestId("update-preview-modal").waitFor({ state: "hidden" });
+    await page.getByText("48%").waitFor({ state: "visible" });
+
+    // Both progress bars/percentages must be visible at the same time
+    await page.getByText("正在下载 antigravity...").waitFor({ state: "visible" });
+    await page.getByText("正在下载 claude...").waitFor({ state: "visible" });
+
+    // Cancel Antigravity only; Claude must stay at 48%
+    await page.getByTestId("overview-cancel-antigravity").click();
+    await page.getByText("已取消下载").waitFor({ state: "visible" });
+    await page.getByText("48%").waitFor({ state: "visible" });
+
+    // Wait for cancelled progress strip to clear (500ms timer in App.tsx)
+    await page.waitForTimeout(600);
+
+    // Switch to Simple Mode while Claude is still downloading -> Claude stays at 48% and Antigravity can start concurrently!
+    await page.getByTestId("topbar-mode-simple").click();
+    await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
+    await page.getByText("48%").waitFor({ state: "visible" });
+    await page.getByTestId("simple-upgrade-antigravity").waitFor({ state: "visible" });
+    assert.equal(
+      await page.getByTestId("simple-upgrade-antigravity").isDisabled(),
+      false,
+      "Simple Mode Antigravity upgrade button must remain enabled while Claude is downloading",
+    );
+    await page.getByTestId("simple-upgrade-antigravity").click();
+    await page.getByTestId("update-preview-confirm").click();
+    await page.getByTestId("update-preview-modal").waitFor({ state: "hidden" });
+    await page.getByText("32%").waitFor({ state: "visible" });
+    await page.getByText("48%").waitFor({ state: "visible" });
+
+    // Complete both concurrent downloads
+    assert.equal(
+      await page.evaluate(() => window.__TAKO_TEST__.resolveInstall("claude")),
+      true,
+      "Claude deferred install should resolve",
+    );
+    await page.getByText("Claude Desktop 安装更新完成").waitFor({ state: "visible" });
+    assert.equal(
+      await page.evaluate(() => window.__TAKO_TEST__.resolveInstall("antigravity")),
+      true,
+      "Antigravity deferred install should resolve",
+    );
+    await page.getByText("Antigravity 安装更新完成").waitFor({ state: "visible" });
+
+    const calls = await page.evaluate(() => window.__TAKO_TEST__.calls);
+    assert.equal(
+      calls.filter((c) => c.command === "install_or_upgrade_app" && c.args.appId === "antigravity").length,
+      2,
+    );
+    assert.equal(
+      calls.filter((c) => c.command === "install_or_upgrade_app" && c.args.appId === "claude").length,
+      1,
+    );
+    assert.ok(
+      calls.some((c) => c.command === "cancel_app_install" && c.args.appId === "antigravity"),
+      "Per-app cancel should invoke cancel_app_install(antigravity)",
+    );
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+  }
+
+  console.log("PASS: All Dual-Mode + Tako CLI + Full-Page Model Square + Pareto Board + WebPage Menu + Concurrent Download + 820/720 Narrow Layout & Icons E2E checks succeeded!");
 } finally {
   if (browser) await browser.close();
   await server.close();

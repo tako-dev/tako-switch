@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { isTauri } from "@tauri-apps/api/core";
 import {
   ArrowLeft,
   ArrowRight,
@@ -192,7 +193,8 @@ export function TopHeaderBar({
       : "var(--text-primary)";
 
   const isSubpage = activeRoute !== "overview";
-  const paddingClass = isMac
+  const useMacTrafficLightsSpace = isMac && isTauri();
+  const paddingClass = useMacTrafficLightsSpace
     ? "tako-titlebar-mac pl-[82px] pr-[var(--density-page-px)]"
     : isWindows
       ? "pl-[var(--density-page-px)] pr-0"
@@ -213,104 +215,105 @@ export function TopHeaderBar({
         scrolled ? "tako-titlebar-scrolled" : "tako-titlebar-merged"
       } shrink-0 flex items-center justify-between gap-1.5 min-[860px]:gap-2 select-none z-20`}
     >
-      {/* Left: Brand on Home, Prominent Back + Title on Subpages */}
+      {/* Left: Brand + Mode Switcher on Home, Prominent Back + Title on Subpages */}
       <div
-        data-tauri-drag-region="deep"
-        className={`flex items-center gap-1.5 min-[820px]:gap-2 min-w-0 shrink-0 transition-opacity ${
+        className={`flex items-center gap-2 min-[820px]:gap-2.5 min-w-0 shrink-0 ${
           isSubpage ? "max-w-[54%]" : ""
-        } ${!windowFocused ? "opacity-80" : ""}`}
+        }`}
       >
-        {isSubpage ? (
-          <>
+        <div
+          data-tauri-drag-region="deep"
+          className={`flex items-center gap-1.5 min-[820px]:gap-2 min-w-0 shrink-0 transition-opacity ${
+            !windowFocused ? "opacity-80" : ""
+          }`}
+        >
+          {isSubpage ? (
+            <>
+              <button
+                type="button"
+                data-testid="topbar-back-home"
+                onClick={onGoHome}
+                title="返回首页 (Esc)"
+                className="h-8 px-3 -ml-1 rounded-[9px] border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] text-[12.5px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer shrink-0 shadow-[var(--shadow-card)]"
+              >
+                <ArrowLeft className="h-3.5 w-3.5 text-[var(--text-primary)]" />
+                <span>返回首页</span>
+              </button>
+              <span className="text-[var(--border-strong)] shrink-0">/</span>
+              <span className="text-[13.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] truncate">
+                {subpageTitle(activeRoute)}
+              </span>
+            </>
+          ) : (
+            <>
+              <div className="pointer-events-none shrink-0 flex items-center">
+                <TakoBrandMark className="h-[24px] w-[24px]" />
+              </div>
+              <span
+                data-testid="topbar-brand-title"
+                className="text-[13.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] whitespace-nowrap shrink-0"
+              >
+                Tako Switch
+              </span>
+              <span className="hidden min-[940px]:inline-flex tabular-nums text-[11px] font-medium text-[var(--text-muted)] bg-[var(--bg-subtle)] border border-[var(--border)] rounded-full px-2 py-0.5 shrink-0">
+                v{appVersion}
+              </span>
+            </>
+          )}
+        </div>
+
+        {/* Left L1 Sliding Mode Switcher beside Brand (Home only) */}
+        {!isSubpage && (
+          <div
+            data-tauri-drag-region="false"
+            data-testid="topbar-mode-switcher"
+            data-mode={uiMode}
+            role="tablist"
+            aria-label="工作台模式"
+            className="tako-mode-switch"
+          >
+            <span aria-hidden="true" className="tako-mode-thumb" />
             <button
               type="button"
-              data-testid="topbar-back-home"
-              onClick={onGoHome}
-              title="返回首页 (Esc)"
-              className="h-8 px-3 -ml-1 rounded-[9px] border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] text-[12.5px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer shrink-0 shadow-[var(--shadow-card)]"
+              role="tab"
+              aria-selected={uiMode === "simple"}
+              data-testid="topbar-mode-simple"
+              data-active={uiMode === "simple" ? "true" : "false"}
+              onClick={() => onChangeUiMode("simple")}
+              title="简洁模式 · 聚焦日常最常用的客户端与精选主力模型"
+              className="tako-mode-btn"
             >
-              <ArrowLeft className="h-3.5 w-3.5 text-[var(--text-primary)]" />
-              <span>返回首页</span>
+              <Sparkles
+                className="h-3.5 w-3.5 shrink-0 tako-mode-icon tako-mode-icon-simple"
+                strokeWidth={2}
+              />
+              <span>简洁</span>
             </button>
-            <span className="text-[var(--border-strong)] shrink-0">/</span>
-            <span className="text-[13.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] truncate">
-              {subpageTitle(activeRoute)}
-            </span>
-          </>
-        ) : (
-          <>
-            <div className="pointer-events-none shrink-0 flex items-center">
-              <TakoBrandMark className="h-[24px] w-[24px]" />
-            </div>
-            <span
-              data-testid="topbar-brand-title"
-              className="text-[13.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] whitespace-nowrap shrink-0"
+            <button
+              type="button"
+              role="tab"
+              aria-selected={uiMode === "developer"}
+              data-testid="topbar-mode-developer"
+              data-active={uiMode === "developer" ? "true" : "false"}
+              onClick={() => onChangeUiMode("developer")}
+              title="开发者模式 · 完整桌面端、终端 CLI、IDE 插件与全量模型广场"
+              className="tako-mode-btn"
             >
-              Tako Switch
-            </span>
-            <span className="hidden min-[940px]:inline-flex tabular-nums text-[11px] font-medium text-[var(--text-muted)] bg-[var(--bg-subtle)] border border-[var(--border)] rounded-full px-2 py-0.5 shrink-0">
-              v{appVersion}
-            </span>
-          </>
+              <Terminal
+                className="h-3.5 w-3.5 shrink-0 tako-mode-icon tako-mode-icon-dev"
+                strokeWidth={2}
+              />
+              <span>开发者</span>
+            </button>
+          </div>
         )}
       </div>
 
-      {/* Left Flexible Drag Spacer */}
+      {/* Center Flexible Drag Spacer */}
       <div data-tauri-drag-region className="flex-1 h-full min-w-[4px]" />
 
-      {/* Center L1 Redesigned Sliding Mode Switcher with Dual Icons (Home only) */}
-      {!isSubpage && (
-        <div
-          data-tauri-drag-region="false"
-          data-testid="topbar-mode-switcher"
-          data-mode={uiMode}
-          role="tablist"
-          aria-label="工作台模式"
-          className="tako-mode-switch"
-        >
-          <span aria-hidden="true" className="tako-mode-thumb" />
-          <button
-            type="button"
-            role="tab"
-            aria-selected={uiMode === "simple"}
-            data-testid="topbar-mode-simple"
-            data-active={uiMode === "simple" ? "true" : "false"}
-            onClick={() => onChangeUiMode("simple")}
-            title="简洁模式 · 聚焦日常最常用的客户端与精选主力模型"
-            className="tako-mode-btn"
-          >
-            <Sparkles
-              className="h-3.5 w-3.5 shrink-0 tako-mode-icon tako-mode-icon-simple"
-              strokeWidth={2}
-            />
-            <span>简洁</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={uiMode === "developer"}
-            data-testid="topbar-mode-developer"
-            data-active={uiMode === "developer" ? "true" : "false"}
-            onClick={() => onChangeUiMode("developer")}
-            title="开发者模式 · 完整桌面端、终端 CLI、IDE 插件与全量模型广场"
-            className="tako-mode-btn"
-          >
-            <Terminal
-              className="h-3.5 w-3.5 shrink-0 tako-mode-icon tako-mode-icon-dev"
-              strokeWidth={2}
-            />
-            <span>开发者</span>
-          </button>
-        </div>
-      )}
-
-      {/* Right Flexible Drag Spacer */}
-      {!isSubpage && (
-        <div data-tauri-drag-region className="flex-1 h-full min-w-[4px]" />
-      )}
-
-      {/* Right App Actions + Native Windows Caption Controls */}
-      <div className="flex items-center h-full min-w-0">
+      {/* Right App Actions (Recharge + Account + Tools) + Native Windows Caption Controls */}
+      <div className="flex items-center h-full min-w-0 shrink-0 ml-auto">
         <div
           data-tauri-drag-region="false"
           className={`flex items-center gap-1 min-[800px]:gap-1.5 min-w-0 ${

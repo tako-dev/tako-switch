@@ -1083,6 +1083,17 @@ pub async fn install_or_upgrade_app(
     artifact: &PlatformArtifact,
     cancel_flag: Option<Arc<AtomicBool>>,
 ) -> Result<InstallOutcome, String> {
+    install_or_upgrade_app_with_lock(app, paths, app_id, artifact, cancel_flag, None).await
+}
+
+pub async fn install_or_upgrade_app_with_lock(
+    app: Option<&AppHandle>,
+    paths: &AppPaths,
+    app_id: AppId,
+    artifact: &PlatformArtifact,
+    cancel_flag: Option<Arc<AtomicBool>>,
+    install_step_lock: Option<&tokio::sync::Mutex<()>>,
+) -> Result<InstallOutcome, String> {
     let work_dir = paths.switch_dir().join("downloads").join(app_id.as_str());
     fs::create_dir_all(&work_dir).map_err(|e| format!("创建工作目录失败: {e}"))?;
     let pkg_path = work_dir.join(infer_filename(app_id, artifact));
@@ -1125,6 +1136,45 @@ pub async fn install_or_upgrade_app(
         let _ = fs::remove_dir_all(&work_dir);
         emit_progress(app, app_id, "error", 0, &err);
         return Err(err);
+    }
+
+    if cancel_flag
+        .as_ref()
+        .is_some_and(|f| f.load(Ordering::Relaxed))
+    {
+        let _ = fs::remove_dir_all(&work_dir);
+        emit_progress(app, app_id, "cancelled", 0, "已取消下载");
+        return Err("已取消下载".to_string());
+    }
+
+    // Downloads & hash verification run completely concurrently across different apps.
+    // Only the short OS-level installation / config / patch step is serialized when two
+    // downloads finish together, avoiding Windows AppX/UAC or macOS bundle collisions.
+    let _install_step_guard = if let Some(lock) = install_step_lock {
+        match lock.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                emit_progress(
+                    app,
+                    app_id,
+                    "installing",
+                    84,
+                    "下载已完成，正在等待另一客户端完成系统安装...",
+                );
+                Some(lock.lock().await)
+            }
+        }
+    } else {
+        None
+    };
+
+    if cancel_flag
+        .as_ref()
+        .is_some_and(|f| f.load(Ordering::Relaxed))
+    {
+        let _ = fs::remove_dir_all(&work_dir);
+        emit_progress(app, app_id, "cancelled", 0, "已取消下载");
+        return Err("已取消下载".to_string());
     }
 
     let (prev_mode, was_running) = {
@@ -1524,5 +1574,77 @@ mod tests {
         let spaced_script = PathBuf::from(r"C:\Users\张 三\.tako\switch\downloads\codex\install-msix.ps1");
         let wrapper = build_elevated_msix_wrapper(&spaced_script);
         assert!(wrapper.contains(r#"'-File','"C:\Users\张 三\.tako\switch\downloads\codex\install-msix.ps1"'"#));
+    }
+
+    #[tokio::test]
+    async fn download_artifact_runs_concurrently_across_different_apps() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let tmp = TempDir::new().unwrap();
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+        let mut addrs = Vec::new();
+        for payload_byte in [b'A', b'B'] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let b = barrier.clone();
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut req = [0u8; 512];
+                    let _ = sock.read(&mut req).await;
+                    // Both downloads must reach the server concurrently to pass the barrier.
+                    b.wait().await;
+                    let body = vec![payload_byte; 1024];
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                }
+            });
+            addrs.push(addr);
+        }
+
+        let art_a = PlatformArtifact {
+            url: format!("http://{}/a.bin", addrs[0]),
+            fallback_url: None,
+            version: Some("1.0.0".into()),
+            sha256: None,
+            sha512: None,
+            size: Some(1024),
+            install_type: "zip".into(),
+            app_bundle_name: None,
+            silent_args: None,
+            package_family_name: None,
+        };
+        let art_b = PlatformArtifact {
+            url: format!("http://{}/b.bin", addrs[1]),
+            fallback_url: None,
+            version: Some("1.0.0".into()),
+            sha256: None,
+            sha512: None,
+            size: Some(1024),
+            install_type: "zip".into(),
+            app_bundle_name: None,
+            silent_args: None,
+            package_family_name: None,
+        };
+
+        let dest_a = tmp.path().join("antigravity").join("a.bin");
+        let dest_b = tmp.path().join("claude").join("b.bin");
+
+        let (res_a, res_b) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                download_artifact(None, AppId::Antigravity, &art_a, &dest_a, None),
+                download_artifact(None, AppId::Claude, &art_b, &dest_b, None),
+            )
+        })
+        .await
+        .expect("concurrent downloads must not block each other");
+
+        assert_eq!(res_a.unwrap().bytes, 1024);
+        assert_eq!(res_b.unwrap().bytes, 1024);
     }
 }

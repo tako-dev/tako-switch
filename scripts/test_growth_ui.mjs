@@ -1170,8 +1170,12 @@ try {
     const text = await strip.innerText();
     assert.ok(text.includes("$0.84"), `E9 simple strip must display today consume $0.84, got: ${text}`);
     assert.ok(text.includes("邀请好友"), `E9 simple strip must show 邀请好友 CTA, got: ${text}`);
+    assert.ok(text.includes("永久返利") && text.includes("5%"), `E9 simple strip must display 5% permanent rebate hint, got: ${text}`);
+    assert.ok(!text.includes("本月返利"), `E9 simple strip must omit 本月返利, got: ${text}`);
+    assert.ok(text.includes("查看详情") && !text.includes("查看海报"), `E9 simple strip must say 查看详情 instead of 查看海报, got: ${text}`);
     await page.getByTestId("simple-growth-detail-btn").click();
     await page.getByTestId("growth-panel").waitFor({ state: "visible" });
+    assert.equal(await page.getByTestId("share-poster-modal").count(), 0, "Clicking 查看详情 should land on growth-panel without auto-opening poster modal");
 
     assert.deepEqual(pageErrors, [], `Unexpected E9 normal errors: ${pageErrors.join("; ")}`);
     await context.close();

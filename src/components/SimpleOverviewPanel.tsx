@@ -2,18 +2,18 @@ import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   ArrowUpCircle,
-  ChevronDown,
   ChevronRight,
   Download,
   ExternalLink,
   FileText,
   Gift,
-  Info,
+  HelpCircle,
   LayoutGrid,
   Loader2,
   Power,
   RefreshCw,
   RotateCw,
+  Sparkles,
   X,
 } from "lucide-react";
 import {
@@ -29,14 +29,15 @@ import {
 import {
   buildInviteLink,
   copyTextWithFallback,
+  formatRebatePercent,
   formatUsd,
-  hasUsageActivity,
   normalizeOrigin,
 } from "../lib/growth";
 import { AppBrandIcon } from "./BrandIcons";
 import type { McpToolKey } from "./McpInlineTheater";
 import {
   APP_DISPLAY_NAMES,
+  ToggleSwitch,
   formatVersion,
   installStageLabel,
 } from "./UiPrimitives";
@@ -60,8 +61,8 @@ interface SelfUpdateSummary {
 interface SimpleOverviewPanelProps {
   dashboard: DashboardPayload | null;
   loading: boolean;
-  busyApp: AppId | null;
-  cancellingApp?: AppId | null;
+  busyApps: Partial<Record<AppId, boolean>>;
+  cancellingApps?: Partial<Record<AppId, boolean>>;
   needsRestart?: Partial<Record<AppId, boolean>>;
   updatesMap?: Partial<Record<AppId, AppUpdateStatus>>;
   installProgress?: Partial<Record<AppId, InstallProgressEvent>>;
@@ -93,11 +94,10 @@ interface SimpleOverviewPanelProps {
   onNotify: (message: string) => void;
 }
 
-interface SimpleClientCardMeta {
+interface SimpleClientRowMeta {
   appId: AppId;
   badge?: { text: string; tone: "accent" | "muted" };
   subtitle: string;
-  modelChips: string[];
   tier?: SimpleModelTier;
   cardTestId: string;
   launchTestId: string;
@@ -105,60 +105,49 @@ interface SimpleClientCardMeta {
   isPrimary?: boolean;
 }
 
-const ANTIGRAVITY_CARD: SimpleClientCardMeta = {
-  appId: "antigravity",
-  badge: { text: "主力推荐", tone: "accent" },
-  subtitle: "日常对话、长文档与编程主力",
-  modelChips: ["默认 Gemini 4 Neon", "Claude 5.5"],
-  tier: "gemini",
-  cardTestId: "simple-hero-gemini",
-  launchTestId: "simple-launch-gemini",
-  shortcut: "1",
-  isPrimary: true,
-};
-
-const WORKBUDDY_CARD: SimpleClientCardMeta = {
-  appId: "workbuddy",
-  badge: { text: "全能办公", tone: "muted" },
-  subtitle: "三家顶尖模型一站切换",
-  modelChips: ["默认 Gemini 4 Neon", "Claude 5.5", "GPT 6.2"],
-  cardTestId: "simple-workbuddy-bar",
-  launchTestId: "simple-launch-workbuddy",
-};
-
-const DEEPSEEK_CARD: SimpleClientCardMeta = {
-  appId: "dsh-tako",
-  badge: { text: "原生客户端", tone: "muted" },
-  subtitle: "原 DSH Tako · 原生多模型对话工作台",
-  modelChips: ["DeepSeek / 全量模型", "内置联网"],
-  cardTestId: "simple-client-card-dsh-tako",
-  launchTestId: "simple-launch-dsh-tako",
-};
-
-const CLAUDE_CARD: SimpleClientCardMeta = {
-  appId: "claude",
-  subtitle: "Anthropic 原生桌面端",
-  modelChips: ["默认 Claude Opus 5.5", "Sonnet 5.5"],
-  tier: "claude",
-  cardTestId: "simple-secondary-claude",
-  launchTestId: "simple-launch-claude",
-  shortcut: "2",
-};
-
-const CODEX_CARD: SimpleClientCardMeta = {
-  appId: "codex",
-  badge: { text: "仅科研", tone: "muted" },
-  subtitle: "硬核推理与论文复现",
-  modelChips: ["默认 GPT 6.2 Sol", "GPT 6 / 5.6"],
-  tier: "gpt",
-  cardTestId: "simple-tertiary-gpt",
-  launchTestId: "simple-launch-gpt",
-  shortcut: "3",
-};
-
-const EXTRA_APP_SUBTITLES: Partial<Record<AppId, string>> = {
-  "dsh-tako": "原 DSH Tako · 原生多模型对话客户端",
-};
+const SIMPLE_CLIENT_ROWS: SimpleClientRowMeta[] = [
+  {
+    appId: "antigravity",
+    badge: { text: "主力推荐", tone: "accent" },
+    subtitle: "日常聊天、读长文档与写代码首选 · 内置 Gemini 4 / Claude 5.5",
+    tier: "gemini",
+    cardTestId: "simple-hero-gemini",
+    launchTestId: "simple-launch-gemini",
+    shortcut: "1",
+    isPrimary: true,
+  },
+  {
+    appId: "workbuddy",
+    badge: { text: "全能办公", tone: "muted" },
+    subtitle: "三家顶尖模型一站切换 · 默认 Gemini 4 / Claude 5.5 / GPT 6.2",
+    cardTestId: "simple-workbuddy-bar",
+    launchTestId: "simple-launch-workbuddy",
+  },
+  {
+    appId: "dsh-tako",
+    badge: { text: "轻量原生", tone: "muted" },
+    subtitle: "国产轻量对话客户端 · 内置联网与 DeepSeek 全系模型",
+    cardTestId: "simple-client-card-dsh-tako",
+    launchTestId: "simple-launch-dsh-tako",
+  },
+  {
+    appId: "claude",
+    subtitle: "Anthropic 原生桌面端 · 细腻写作与长文分析 · 默认 Claude 5.5",
+    tier: "claude",
+    cardTestId: "simple-secondary-claude",
+    launchTestId: "simple-launch-claude",
+    shortcut: "2",
+  },
+  {
+    appId: "codex",
+    badge: { text: "仅科研", tone: "muted" },
+    subtitle: "硬核数学推导与论文复现 · 默认 GPT 6.2 Sol",
+    tier: "gpt",
+    cardTestId: "simple-tertiary-gpt",
+    launchTestId: "simple-launch-gpt",
+    shortcut: "3",
+  },
+];
 
 const MODEL_GUIDE_ITEMS: {
   id: SimpleModelTier | "workbuddy" | "deepseek";
@@ -224,28 +213,18 @@ const MODEL_GUIDE_ITEMS: {
   },
 ];
 
-function RunningStatusDot() {
-  return (
-    <span className="relative inline-flex h-1.5 w-1.5 shrink-0">
-      <span
-        aria-hidden="true"
-        className="tako-status-ping-once absolute inset-0 rounded-full bg-[var(--success)]"
-      />
-      <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-[var(--success)]" />
-    </span>
-  );
-}
-
 export function SimpleOverviewPanel({
   dashboard,
   loading,
-  busyApp,
-  cancellingApp = null,
+  busyApps,
+  cancellingApps = {},
   needsRestart = {},
   updatesMap = {},
   installProgress = {},
   checkingUpdates = false,
   selfUpdateSummary,
+  savingMcp = false,
+  mcpEnabledCount = 0,
   growthSummary,
   onLaunchModelClient,
   onLaunchApp,
@@ -256,6 +235,8 @@ export function SimpleOverviewPanel({
   onCheckUpdates,
   onInstallSelfUpdate,
   onOpenChangelog,
+  onToggleSimpleMcp,
+  onOpenMcpDetail,
   onOpenGrowth,
   onHideGrowthCard,
   onOpenModelSquare,
@@ -264,7 +245,6 @@ export function SimpleOverviewPanel({
   onNotify,
 }: SimpleOverviewPanelProps) {
   const [showGuide, setShowGuide] = useState(false);
-  const [showMoreApps, setShowMoreApps] = useState(false);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -298,29 +278,20 @@ export function SimpleOverviewPanel({
   const loggedIn = Boolean(dashboard?.account.loggedIn);
   const wbInstalled = Boolean(appsById.get("workbuddy")?.install.installed);
 
-  const activeCoreCards: SimpleClientCardMeta[] = [
-    ANTIGRAVITY_CARD,
-    wbInstalled ? WORKBUDDY_CARD : DEEPSEEK_CARD,
-    CLAUDE_CARD,
-    CODEX_CARD,
-  ];
-  const coreIds = new Set<AppId>(activeCoreCards.map((c) => c.appId));
-  const coreEntries = activeCoreCards.map((meta) => ({
-    meta,
-    app: appsById.get(meta.appId),
-  })).filter((entry): entry is { meta: SimpleClientCardMeta; app: AppSnapshot } =>
-    Boolean(entry.app),
+  const visibleEntries = SIMPLE_CLIENT_ROWS.filter(
+    (meta) => meta.appId !== "workbuddy" || wbInstalled,
+  )
+    .map((meta) => ({
+      meta,
+      app: appsById.get(meta.appId),
+    }))
+    .filter((entry): entry is { meta: SimpleClientRowMeta; app: AppSnapshot } =>
+      Boolean(entry.app),
+    );
+
+  const visibleGuideItems = MODEL_GUIDE_ITEMS.filter(
+    (item) => item.id !== "workbuddy" || wbInstalled,
   );
-  const moreApps = allApps.filter(
-    (a) => !coreIds.has(a.id) && (a.id !== "workbuddy" || wbInstalled),
-  );
-  const visibleGuideItems = MODEL_GUIDE_ITEMS.filter((item) =>
-    wbInstalled ? item.id !== "deepseek" : item.id !== "workbuddy",
-  );
-  const moreAppsUpdatableCount = moreApps.filter(
-    (a) => a.install.installed && Boolean(updatesMap[a.id]?.hasUpdate),
-  ).length;
-  const moreAppsRunningCount = moreApps.filter((a) => a.running).length;
 
   const selfUpdateActive = Boolean(
     selfUpdateSummary &&
@@ -340,9 +311,26 @@ export function SimpleOverviewPanel({
     growthSummary?.supported === false ||
       (growthSummary === null && dashboard?.account.growthSupported === false),
   );
-  const canPoster = Boolean(
-    !growthUnsupported && usage && referral && hasUsageActivity(usage),
-  );
+  const rebateRateText =
+    referral && referral.program.rebateRateBps > 0
+      ? formatRebatePercent(referral.program.rebateRateBps)
+      : "5%";
+  const mcpState = dashboard?.state.mcp;
+  const activeMcpLabels = mcpState
+    ? [
+        mcpState.image ? "画图" : null,
+        mcpState.video ? "视频" : null,
+        mcpState.audio ? "语音音乐" : null,
+        mcpState.search ? "联网搜索" : null,
+        mcpState.consult ? "多模型会诊" : null,
+      ].filter((label): label is string => Boolean(label))
+    : [];
+  const mcpSummaryText =
+    mcpEnabledCount === 0
+      ? "画图 · 视频 · 语音音乐 · 联网搜索 · 多模型会诊（开启即自动同步）"
+      : mcpEnabledCount >= 5
+        ? "画图 · 视频 · 语音音乐 · 联网搜索 · 多模型会诊 · 已同步至客户端"
+        : `已开启 ${activeMcpLabels.join(" · ")} · 点右侧查看全部 5 项能力`;
   const showGrowthStrip = Boolean(
     loggedIn &&
       (growthSummary || growthUnsupported) &&
@@ -370,385 +358,10 @@ export function SimpleOverviewPanel({
     const ok = await copyTextWithFallback(link);
     if (ok) {
       void api.trackGrowthShare("copy_link");
-      onNotify("邀请链接已复制，发给好友即可享双倍返利");
+      onNotify(`邀请链接已复制，被邀请人充值即可享 ${rebateRateText} 永久返利`);
     } else {
       onOpenGrowth(false);
     }
-  };
-
-  const renderProgressInline = (app: AppSnapshot) => {
-    const progress = installProgress[app.id];
-    if (!progress) return null;
-    return (
-      <div className="mt-2.5 flex flex-col gap-1.5">
-        <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--simple-ink-2)]">
-          <span className="truncate">
-            {installStageLabel(progress.stage)} · {progress.message}
-          </span>
-          <div className="flex items-center gap-2 shrink-0">
-            <span className="tabular-nums font-medium">
-              {Math.round(progress.percent)}%
-            </span>
-            {onCancelInstall &&
-              progress.stage !== "done" &&
-              progress.stage !== "error" && (
-                <button
-                  type="button"
-                  disabled={cancellingApp === app.id}
-                  onClick={() => onCancelInstall(app.id)}
-                  className="text-[11px] text-[var(--danger)] hover:underline cursor-pointer disabled:opacity-50"
-                >
-                  {cancellingApp === app.id ? "取消中..." : "取消"}
-                </button>
-              )}
-          </div>
-        </div>
-        <div className="h-1 rounded-full bg-[var(--simple-inset)] overflow-hidden">
-          <div
-            className="h-full rounded-full bg-[var(--accent)] transition-all duration-200"
-            style={{
-              width: `${Math.max(4, Math.min(100, progress.percent))}%`,
-            }}
-          />
-        </div>
-      </div>
-    );
-  };
-
-  // L1 Stage — Balanced 2x2 Client Cell
-  const renderGridClientCell = (
-    meta: SimpleClientCardMeta,
-    app: AppSnapshot,
-    index: number,
-  ) => {
-    const isBusy = busyApp === app.id;
-    const restartRequired = Boolean(needsRestart[app.id]);
-    const update = updatesMap[app.id];
-    const progress = installProgress[app.id];
-    const hasUpdate = Boolean(app.install.installed && update?.hasUpdate);
-    const displayName = APP_DISPLAY_NAMES[app.id] ?? app.name;
-    const versionText =
-      app.install.installed && app.install.version
-        ? formatVersion(app.install.version)
-        : null;
-
-    const handleLaunchClick = () => {
-      if (meta.tier) {
-        onLaunchModelClient(meta.tier);
-      } else {
-        onLaunchApp(app.id);
-      }
-    };
-
-    const actionLabel = isBusy
-      ? progress
-        ? "安装中..."
-        : app.running
-          ? "关闭中..."
-          : "打开中..."
-      : !loggedIn
-        ? "登录并打开"
-        : !app.install.installed
-          ? "一键安装"
-          : meta.isPrimary
-            ? "打开 Antigravity"
-            : "打开";
-
-    const dividerClass =
-      index === 1
-        ? "tako-simple-grid-tr"
-        : index === 2
-          ? "tako-simple-grid-bl"
-          : index === 3
-            ? "tako-simple-grid-br"
-            : "";
-
-    return (
-      <div
-        key={app.id}
-        data-testid={meta.cardTestId}
-        className={`relative px-5 min-[780px]:px-6 py-4.5 min-[780px]:py-5 flex flex-col justify-between gap-3.5 min-w-0 ${dividerClass}`}
-      >
-        <div className="flex flex-col gap-3 min-w-0">
-          <div className="flex items-start justify-between gap-2 min-w-0">
-            <div
-              className="flex items-start gap-3 min-w-0 flex-1"
-              title={versionText ? `${displayName} ${versionText}` : displayName}
-            >
-              <AppBrandIcon
-                appId={app.id}
-                className="h-10 w-10 rounded-[10px] shrink-0 mt-0.5"
-              />
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2 min-w-0">
-                  <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-[var(--simple-ink-1)] leading-snug truncate">
-                    {displayName}
-                  </h2>
-                  {meta.badge && (
-                    <span
-                      className={`inline-flex items-center h-[19px] px-1.5 rounded-[5px] text-[10.5px] font-medium leading-none whitespace-nowrap shrink-0 ${
-                        meta.badge.tone === "accent"
-                          ? "bg-[var(--simple-accent-soft)] text-[var(--simple-accent-text)]"
-                          : "bg-[var(--simple-inset)] text-[var(--simple-ink-3)]"
-                      }`}
-                    >
-                      {meta.badge.text}
-                    </span>
-                  )}
-                  {app.running && <RunningStatusDot />}
-                </div>
-
-                <div className="mt-0.5 text-[12px] text-[var(--simple-ink-2)] truncate">
-                  {app.running ? (
-                    <span className="font-medium text-[var(--success)]">
-                      运行中
-                    </span>
-                  ) : !app.install.installed ? (
-                    <span className="text-[var(--simple-ink-3)]">
-                      未安装 · {meta.subtitle}
-                    </span>
-                  ) : (
-                    <span>{meta.subtitle}</span>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            {hasUpdate && !progress && (
-              <button
-                type="button"
-                data-testid={`simple-upgrade-${app.id}`}
-                disabled={isBusy}
-                onClick={() => onInstallApp(app.id)}
-                aria-label={`更新 ${displayName}`}
-                title={`升级 ${displayName}${
-                  update?.remoteVersion
-                    ? ` 至 ${formatVersion(update.remoteVersion)}`
-                    : ""
-                }`}
-                className="tako-btn-press h-6 px-2 -mr-1 rounded-[6px] text-[var(--simple-accent-text)] hover:bg-[var(--simple-accent-soft)] text-[11.5px] font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
-              >
-                <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)] shrink-0" />
-                <span>更新</span>
-              </button>
-            )}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-1.5">
-            {meta.modelChips.map((chip, chipIdx) => (
-              <span
-                key={chip}
-                className={`inline-flex items-center h-[23px] px-2 rounded-[6px] text-[11.5px] whitespace-nowrap ${
-                  chipIdx === 0
-                    ? "bg-[var(--simple-inset)] font-medium text-[var(--simple-ink-1)]"
-                    : "bg-[var(--simple-inset)]/70 font-normal text-[var(--simple-ink-2)]"
-                }`}
-              >
-                {chip}
-              </span>
-            ))}
-          </div>
-        </div>
-
-        <div className="flex flex-col">
-          <div className="flex items-center gap-2">
-            {app.install.installed && restartRequired && onRestartApp ? (
-              <button
-                type="button"
-                data-testid={`simple-restart-${app.id}`}
-                disabled={isBusy}
-                onClick={() => onRestartApp(app.id)}
-                title={`重启 ${displayName} 使最新配置生效`}
-                className="tako-btn-press h-8.5 px-3.5 rounded-[8px] text-[12.5px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
-                style={{
-                  backgroundColor: "var(--warning-soft)",
-                  color: "var(--warning)",
-                }}
-              >
-                <RotateCw
-                  className={`h-3.5 w-3.5 shrink-0 ${isBusy ? "animate-spin" : ""}`}
-                />
-                <span>重启生效</span>
-              </button>
-            ) : app.install.installed && app.running && onCloseApp ? (
-              <button
-                type="button"
-                data-testid={`simple-close-${app.id}`}
-                disabled={isBusy}
-                onClick={() => onCloseApp(app.id)}
-                title={`关闭 ${displayName}`}
-                className="tako-btn-press h-8.5 px-3.5 rounded-[8px] bg-[var(--simple-inset)] hover:bg-[var(--simple-inset-hover)] text-[var(--simple-ink-1)] text-[12.5px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
-              >
-                {isBusy ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
-                ) : (
-                  <Power className="h-3.5 w-3.5 text-[var(--simple-ink-2)] shrink-0" />
-                )}
-                <span>{isBusy ? "关闭中" : "关闭"}</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                data-testid={meta.launchTestId}
-                disabled={isBusy}
-                onClick={handleLaunchClick}
-                title={
-                  meta.shortcut
-                    ? `${actionLabel} ${displayName}（快捷键 ${shortcutPrefix}${meta.shortcut}）`
-                    : `${actionLabel} ${displayName}`
-                }
-                className={
-                  meta.isPrimary
-                    ? "tako-simple-primary-btn h-8.5 px-4 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12.5px] font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
-                    : !app.install.installed && loggedIn
-                      ? "tako-btn-press h-8.5 px-3.5 rounded-[8px] bg-[var(--simple-accent-soft)] text-[var(--simple-accent-text)] hover:bg-[var(--accent)] hover:text-white text-[12.5px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
-                      : "tako-btn-press h-8.5 px-3.5 rounded-[8px] bg-[var(--simple-inset)] hover:bg-[var(--simple-inset-hover)] text-[var(--simple-ink-1)] text-[12.5px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
-                }
-              >
-                {isBusy ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
-                ) : !app.install.installed && loggedIn ? (
-                  <Download className="h-3.5 w-3.5 shrink-0" />
-                ) : (
-                  <ExternalLink
-                    className={`h-3.5 w-3.5 shrink-0 ${
-                      meta.isPrimary ? "" : "text-[var(--simple-ink-2)]"
-                    }`}
-                  />
-                )}
-                <span>{actionLabel}</span>
-              </button>
-            )}
-          </div>
-
-          {renderProgressInline(app)}
-        </div>
-      </div>
-    );
-  };
-
-  // Collapsed Optional Client Row (DeepSeek / 原 DSH Tako)
-  const renderExtraClientRow = (app: AppSnapshot) => {
-    const isBusy = busyApp === app.id;
-    const restartRequired = Boolean(needsRestart[app.id]);
-    const update = updatesMap[app.id];
-    const progress = installProgress[app.id];
-    const hasUpdate = Boolean(app.install.installed && update?.hasUpdate);
-    const displayName = APP_DISPLAY_NAMES[app.id] ?? app.name;
-    const subtitle = EXTRA_APP_SUBTITLES[app.id] ?? "其他可选客户端";
-
-    const actionLabel = isBusy
-      ? progress
-        ? "安装中"
-        : app.running
-          ? "关闭中"
-          : "打开中"
-      : !loggedIn
-        ? "登录"
-        : !app.install.installed
-          ? "一键安装"
-          : "打开";
-
-    return (
-      <div
-        key={app.id}
-        data-testid={`simple-client-row-${app.id}`}
-        className="tako-simple-row rounded-[9px] px-2.5 -mx-2.5 py-2 flex flex-col justify-center min-w-0"
-      >
-        <div className="flex items-center justify-between gap-2 min-w-0">
-          <div className="flex items-center gap-2.5 min-w-0 flex-1">
-            <AppBrandIcon
-              appId={app.id}
-              className="h-6 w-6 rounded-[6px] shrink-0"
-            />
-            <div className="flex items-center gap-2 min-w-0 flex-wrap">
-              <span className="text-[13px] font-medium text-[var(--simple-ink-1)] truncate">
-                {displayName}
-              </span>
-              {app.running && <RunningStatusDot />}
-              <span className="text-[11.5px] text-[var(--simple-ink-3)] truncate">
-                {app.running
-                  ? "运行中"
-                  : !app.install.installed
-                    ? `未安装 · ${subtitle}`
-                    : subtitle}
-              </span>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-1.5 shrink-0">
-            {hasUpdate && !progress && (
-              <button
-                type="button"
-                data-testid={`simple-upgrade-${app.id}`}
-                disabled={isBusy}
-                onClick={() => onInstallApp(app.id)}
-                aria-label={`更新 ${displayName}`}
-                title={`升级 ${displayName}${
-                  update?.remoteVersion
-                    ? ` 至 ${formatVersion(update.remoteVersion)}`
-                    : ""
-                }`}
-                className="tako-btn-press h-7 px-2 rounded-[7px] text-[var(--simple-accent-text)] hover:bg-[var(--simple-accent-soft)] text-[11.5px] font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-60 shrink-0"
-              >
-                <ArrowUpCircle className="h-3.5 w-3.5 shrink-0" />
-                <span>更新</span>
-              </button>
-            )}
-
-            {app.install.installed && restartRequired && onRestartApp ? (
-              <button
-                type="button"
-                data-testid={`simple-restart-${app.id}`}
-                disabled={isBusy}
-                onClick={() => onRestartApp(app.id)}
-                title={`重启 ${displayName}`}
-                className="tako-btn-press h-7 px-2.5 rounded-[7px] text-[12px] font-medium inline-flex items-center justify-center gap-1 cursor-pointer disabled:opacity-60 shrink-0 whitespace-nowrap"
-                style={{
-                  backgroundColor: "var(--warning-soft)",
-                  color: "var(--warning)",
-                }}
-              >
-                <RotateCw
-                  className={`h-3 w-3 shrink-0 ${isBusy ? "animate-spin" : ""}`}
-                />
-                <span>重启</span>
-              </button>
-            ) : app.install.installed && app.running && onCloseApp ? (
-              <button
-                type="button"
-                data-testid={`simple-close-${app.id}`}
-                disabled={isBusy}
-                onClick={() => onCloseApp(app.id)}
-                title={`关闭 ${displayName}`}
-                className="tako-btn-press h-7 px-2.5 rounded-[7px] bg-[var(--simple-inset)] hover:bg-[var(--simple-inset-hover)] text-[var(--simple-ink-1)] text-[12px] font-medium inline-flex items-center justify-center gap-1 cursor-pointer disabled:opacity-60 shrink-0 whitespace-nowrap"
-              >
-                {isBusy && <Loader2 className="h-3 w-3 animate-spin shrink-0" />}
-                <span>{isBusy ? "关闭中" : "关闭"}</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                data-testid={`simple-launch-${app.id}`}
-                disabled={isBusy}
-                onClick={() => onLaunchApp(app.id)}
-                title={`${actionLabel} ${displayName}`}
-                className={`tako-btn-press h-7 px-2.5 rounded-[7px] text-[12px] font-medium inline-flex items-center justify-center gap-1 cursor-pointer disabled:opacity-60 shrink-0 whitespace-nowrap ${
-                  !app.install.installed && loggedIn
-                    ? "bg-[var(--simple-accent-soft)] text-[var(--simple-accent-text)] hover:bg-[var(--accent)] hover:text-white"
-                    : "bg-[var(--simple-inset)] hover:bg-[var(--simple-inset-hover)] text-[var(--simple-ink-1)]"
-                }`}
-              >
-                {isBusy && <Loader2 className="h-3 w-3 animate-spin shrink-0" />}
-                <span>{actionLabel}</span>
-              </button>
-            )}
-          </div>
-        </div>
-
-        {renderProgressInline(app)}
-      </div>
-    );
   };
 
   if (loading && !dashboard) {
@@ -756,9 +369,9 @@ export function SimpleOverviewPanel({
       <div
         data-testid="simple-overview-panel"
         data-layout="loading"
-        className="w-full max-w-[880px] mx-auto px-[var(--density-page-px)] pt-4 pb-3.5 flex-1 flex flex-col"
+        className="tako-page-overview flex flex-col"
       >
-        <div className="tako-simple-stage rounded-[14px] p-6 text-center text-[13px] text-[var(--simple-ink-2)]">
+        <div className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] p-6 text-center text-[13px] text-[var(--text-secondary)]">
           正在读取本机客户端与配置...
         </div>
       </div>
@@ -768,258 +381,496 @@ export function SimpleOverviewPanel({
   return (
     <div
       data-testid="simple-overview-panel"
-      data-layout="grid-2x2"
-      className="w-full max-w-[880px] mx-auto px-[var(--density-page-px)] pt-4 pb-4 min-[780px]:pt-5 flex-1 flex flex-col"
+      data-layout="list"
+      className="tako-page-overview flex flex-col"
     >
-      {/* Optional Quiet Top Notification Strip: Self-Update or Guest Login */}
+      {/* Quiet Top Notification Strips (Self-Update / Guest Login) */}
       {selfUpdateActive && selfUpdateSummary && (
         <div
           data-testid="simple-self-update-banner"
-          className="mb-3 min-h-[36px] rounded-[10px] bg-[var(--simple-accent-soft)] px-3.5 py-1.5 flex flex-wrap items-center justify-between gap-2"
+          className="rounded-[12px] border border-[var(--accent-border)] bg-[var(--accent-soft)]/80 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5"
         >
-          <div className="flex items-center gap-2 min-w-0 flex-1 text-[12px]">
-            <ArrowUpCircle className="h-3.5 w-3.5 text-[var(--simple-accent-text)] shrink-0" />
-            <span className="font-medium text-[var(--simple-ink-1)] truncate">
-              Tako Switch 新版本{" "}
-              {selfUpdateSummary.version
-                ? formatVersion(selfUpdateSummary.version)
-                : "可用"}
-            </span>
-            <span className="hidden min-[560px]:inline text-[var(--simple-ink-2)] truncate">
+          <div className="flex items-center gap-2 min-w-0">
+            <ArrowUpCircle className="h-4 w-4 text-[var(--accent)] shrink-0" />
+            <div className="text-[12.5px] font-medium text-[var(--text-primary)] truncate">
               {selfUpdateSummary.status === "downloading"
-                ? `· 正在下载 ${
-                    selfUpdateSummary.percent !== undefined
-                      ? `${Math.round(selfUpdateSummary.percent)}%`
-                      : "..."
-                  }`
+                ? `正在下载 Tako Switch v${selfUpdateSummary.version ?? ""}（${Math.round(selfUpdateSummary.percent ?? 0)}%）`
                 : selfUpdateSummary.status === "installing"
-                  ? "· 正在安装并准备重启..."
-                  : "· 包含最新体验优化与稳定性修复"}
-            </span>
+                  ? "正在安装新版本，完成后将自动重启..."
+                  : `Tako Switch ${selfUpdateSummary.version ? formatVersion(selfUpdateSummary.version) : "新版本"} 可更新`}
+            </div>
           </div>
-
-          <div className="flex items-center gap-1 shrink-0 -mr-1.5">
-            {onOpenChangelog && (
-              <button
-                type="button"
-                onClick={onOpenChangelog}
-                className="tako-btn-press h-6 px-2 rounded-[6px] text-[11.5px] font-medium text-[var(--simple-ink-2)] hover:text-[var(--simple-ink-1)] hover:bg-[var(--simple-hover)] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-              >
-                <FileText className="h-3 w-3 shrink-0" />
-                <span>日志</span>
-              </button>
-            )}
-            {onInstallSelfUpdate && selfUpdateSummary.status === "available" && (
-              <button
-                type="button"
-                data-testid="simple-install-self-update"
-                onClick={onInstallSelfUpdate}
-                className="tako-btn-press h-6 px-2.5 rounded-[6px] text-[12px] font-semibold text-[var(--simple-accent-text)] hover:bg-[var(--simple-accent-soft)] cursor-pointer whitespace-nowrap"
-              >
-                立即更新
-              </button>
-            )}
-          </div>
+          {selfUpdateSummary.status === "available" && (
+            <div className="flex items-center gap-1.5 shrink-0">
+              {onOpenChangelog && (
+                <button
+                  type="button"
+                  onClick={onOpenChangelog}
+                  className="h-7 px-2.5 rounded-[7px] border border-[var(--accent-border)] bg-[var(--bg-card)]/90 hover:bg-[var(--bg-card)] text-[11.5px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <FileText className="h-3 w-3 shrink-0" />
+                  <span>更新日志</span>
+                </button>
+              )}
+              {onInstallSelfUpdate && (
+                <button
+                  type="button"
+                  data-testid="simple-install-self-update"
+                  onClick={onInstallSelfUpdate}
+                  className="h-7 px-2.5 rounded-[7px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11.5px] font-medium cursor-pointer"
+                >
+                  立即更新
+                </button>
+              )}
+            </div>
+          )}
         </div>
       )}
 
       {!loggedIn && (
         <div
           data-testid="simple-login-banner"
-          className="mb-3 min-h-[36px] rounded-[10px] bg-[var(--simple-well)] px-3.5 py-1.5 flex items-center justify-between gap-3"
+          className="rounded-[12px] border border-[var(--accent-border)] bg-[var(--accent-soft)]/65 px-3.5 py-2.5 flex items-center justify-between gap-3"
         >
-          <span className="text-[12px] text-[var(--simple-ink-2)] truncate">
-            登录 Tako 账号后，点击任意客户端自动完成配置并直达使用
+          <span className="text-[12.5px] text-[var(--text-primary)] truncate">
+            登录 Tako 账号后，点右侧「打开」即可自动完成配置并开始使用
           </span>
           <button
             type="button"
             onClick={onOAuthLogin}
-            className="tako-btn-press h-6 px-2.5 rounded-[6px] text-[12px] font-semibold text-[var(--simple-accent-text)] hover:bg-[var(--simple-accent-soft)] cursor-pointer whitespace-nowrap shrink-0 -mr-1.5"
+            className="tako-btn-press h-7 px-3 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium cursor-pointer whitespace-nowrap shrink-0"
           >
             立即登录
           </button>
         </div>
       )}
 
-      {/* 1. Minimal Frameless Page Header Row */}
-      <div className="flex items-center justify-between gap-2 min-h-[28px]">
-        <div className="flex items-center gap-1.5 min-w-0">
-          <h1 className="text-[15.5px] font-semibold tracking-[-0.015em] text-[var(--simple-ink-1)] whitespace-nowrap">
-            主力工作台
-          </h1>
-          <button
-            type="button"
-            data-testid="simple-open-guide"
-            onClick={() => setShowGuide(true)}
-            className="tako-btn-press h-6 px-2 rounded-[7px] text-[12px] font-normal text-[var(--simple-ink-3)] hover:text-[var(--simple-ink-2)] hover:bg-[var(--simple-hover)] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
-          >
-            <Info className="h-3.5 w-3.5 shrink-0" />
-            <span>怎么选模型</span>
-          </button>
-        </div>
-
-        <div className="flex items-center gap-0.5 shrink-0 -mr-2.5">
-          <button
-            type="button"
-            data-testid="simple-open-model-square"
-            onClick={onOpenModelSquare}
-            className="tako-btn-press h-7 px-2.5 rounded-[8px] text-[12.5px] font-medium text-[var(--simple-ink-2)] hover:text-[var(--simple-ink-1)] hover:bg-[var(--simple-hover)] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
-          >
-            <LayoutGrid className="h-3.5 w-3.5 text-[var(--simple-ink-3)] shrink-0" />
-            <span>模型广场</span>
-          </button>
-
-          {onCheckUpdates && (
-            <button
-              type="button"
-              data-testid="simple-check-updates-btn"
-              disabled={checkingUpdates}
-              onClick={onCheckUpdates}
-              title={
-                totalUpdateCount > 0
-                  ? `检测到 ${totalUpdateCount} 项可用更新，点击重新检查`
-                  : "检查 Tako Switch 与客户端新版本"
-              }
-              className="tako-btn-press h-7 px-2.5 rounded-[8px] text-[12.5px] font-medium text-[var(--simple-ink-2)] hover:text-[var(--simple-ink-1)] hover:bg-[var(--simple-hover)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
-            >
-              {checkingUpdates ? (
-                <RefreshCw className="h-3.5 w-3.5 animate-spin text-[var(--simple-ink-3)] shrink-0" />
-              ) : totalUpdateCount > 0 ? (
-                <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)] shrink-0" />
-              ) : (
-                <RefreshCw className="h-3.5 w-3.5 text-[var(--simple-ink-3)] shrink-0" />
-              )}
-              <span className="tabular-nums">
-                {checkingUpdates
-                  ? "检查中..."
-                  : totalUpdateCount > 0
-                    ? `${totalUpdateCount} 项更新`
-                    : "检查更新"}
-              </span>
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* 2. Sole Elevated Stage — Minimal 2x2 Client Matrix + Collapsed DeepSeek */}
+      {/* Primary Section: Desktop Client Launcher List (Developer-page inspired, beginner-focused) */}
       <section
-        data-testid="simple-client-grid"
-        aria-label="主力桌面客户端"
-        className="tako-simple-stage mt-3 rounded-[16px]"
+        data-testid="simple-client-list"
+        aria-label="桌面客户端"
+        className="flex flex-col gap-2 min-w-0"
       >
-        {/* Subtle ambient glow strictly limited to Antigravity top-left corner */}
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute -top-20 -left-16 h-64 w-64 rounded-full"
-          style={{
-            background:
-              "radial-gradient(closest-side, var(--simple-accent-glow), transparent)",
-          }}
-        />
-
-        <div className="relative grid grid-cols-1 min-[580px]:grid-cols-2">
-          {coreEntries.map(({ meta, app }, index) =>
-            renderGridClientCell(meta, app, index),
-          )}
-        </div>
-
-        {/* Quiet Collapsed Optional Clients Strip (DeepSeek / 原 DSH Tako) */}
-        {moreApps.length > 0 && (
-          <div className="relative tako-simple-split-t">
+        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 px-0.5 min-w-0">
+          <div className="flex items-center flex-wrap gap-1.5 min-w-0">
+            <h1 className="text-[13px] font-semibold text-[var(--text-primary)] shrink-0">
+              桌面客户端
+            </h1>
             <button
               type="button"
-              data-testid="simple-toggle-more-apps"
-              aria-expanded={showMoreApps}
-              onClick={() => setShowMoreApps((prev) => !prev)}
-              className="w-full h-9.5 px-5 min-[780px]:px-6 flex items-center justify-between gap-2 text-[12px] text-[var(--simple-ink-3)] hover:text-[var(--simple-ink-2)] hover:bg-[var(--simple-hover)] transition-colors cursor-pointer"
+              data-testid="simple-open-guide"
+              onClick={() => setShowGuide(true)}
+              className="h-6 px-2.5 rounded-full border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 transition cursor-pointer shrink-0"
             >
-              <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
-                {showMoreApps ? (
-                  <ChevronDown className="h-3.5 w-3.5 shrink-0" />
-                ) : (
-                  <ChevronRight className="h-3.5 w-3.5 shrink-0" />
-                )}
-                <span className="truncate">
-                  {showMoreApps
-                    ? "收起更多客户端"
-                    : `更多客户端：${moreApps
-                        .map((a) => APP_DISPLAY_NAMES[a.id] ?? a.name)
-                        .join(" · ")}`}
-                </span>
-                {!showMoreApps && moreAppsRunningCount > 0 && (
-                  <RunningStatusDot />
-                )}
-                {!showMoreApps && moreAppsUpdatableCount > 0 && (
-                  <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)] shrink-0" />
-                )}
-              </span>
+              <HelpCircle className="h-3 w-3 text-[var(--accent)] shrink-0" />
+              <span>怎么选</span>
+            </button>
+          </div>
 
-              <span className="text-[11px] text-[var(--simple-ink-3)] shrink-0 whitespace-nowrap">
-                {showMoreApps ? "折叠" : "展开"}
-              </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              data-testid="simple-open-model-square"
+              onClick={onOpenModelSquare}
+              title="查看推荐模型与单价"
+              className="h-6 px-2.5 rounded-full border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[11px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1 transition cursor-pointer shrink-0"
+            >
+              <LayoutGrid className="h-3 w-3 text-[var(--accent)] shrink-0" />
+              <span>模型广场</span>
             </button>
 
-            {showMoreApps && (
-              <div className="tako-view-enter px-5 min-[780px]:px-6 pb-3 flex flex-col gap-0.5">
-                {moreApps.map((app) => renderExtraClientRow(app))}
-              </div>
+            {onCheckUpdates && (
+              <button
+                type="button"
+                data-testid="simple-check-updates-btn"
+                disabled={checkingUpdates}
+                onClick={onCheckUpdates}
+                title={
+                  totalUpdateCount > 0
+                    ? `检测到 ${totalUpdateCount} 项可用更新，点击重新检查`
+                    : "检查 Tako Switch 与客户端新版本"
+                }
+                className={`h-6 px-2.5 rounded-full border text-[11px] font-medium inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-60 shrink-0 ${
+                  totalUpdateCount > 0
+                    ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)] hover:bg-[var(--accent-border)]"
+                    : "border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                {checkingUpdates ? (
+                  <RefreshCw className="h-3 w-3 animate-spin shrink-0" />
+                ) : totalUpdateCount > 0 ? (
+                  <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)] shrink-0" />
+                ) : (
+                  <RefreshCw className="h-3 w-3 shrink-0" />
+                )}
+                <span className="tabular-nums">
+                  {checkingUpdates
+                    ? "检查中..."
+                    : totalUpdateCount > 0
+                      ? `${totalUpdateCount} 项更新`
+                      : "检查更新"}
+                </span>
+              </button>
             )}
           </div>
-        )}
+        </div>
+
+        <div className="flex flex-col tako-list-stack">
+          {visibleEntries.map(({ meta, app }) => {
+            const isBusy = Boolean(busyApps[app.id]);
+            const isCancelling = Boolean(cancellingApps[app.id]);
+            const restartRequired = Boolean(needsRestart[app.id]);
+            const update = updatesMap[app.id];
+            const progress = installProgress[app.id];
+            const hasUpdate = Boolean(app.install.installed && update?.hasUpdate);
+            const displayName = APP_DISPLAY_NAMES[app.id] ?? app.name;
+            const versionText =
+              app.install.installed && app.install.version
+                ? formatVersion(app.install.version)
+                : null;
+
+            const handleLaunchClick = () => {
+              if (meta.tier) {
+                onLaunchModelClient(meta.tier);
+              } else {
+                onLaunchApp(app.id);
+              }
+            };
+
+            const actionLabel = isBusy
+              ? progress
+                ? "安装中"
+                : app.running
+                  ? "关闭中"
+                  : "打开中"
+              : !loggedIn
+                ? "登录打开"
+                : !app.install.installed
+                  ? "一键安装"
+                  : meta.isPrimary
+                    ? "立即打开"
+                    : "打开";
+
+            return (
+              <div
+                key={app.id}
+                data-testid={meta.cardTestId}
+                className={`relative tako-card-surface tako-card-lift border shadow-[var(--shadow-card)] ${
+                  app.running
+                    ? "border-[var(--success-border)] bg-[var(--bg-card)]"
+                    : meta.isPrimary
+                      ? "border-[var(--accent-border)] bg-[var(--bg-card)]"
+                      : "border-[var(--border)] hover:border-[var(--border-strong)] bg-[var(--bg-card)]"
+                }`}
+                style={
+                  meta.isPrimary && !app.running
+                    ? { background: "var(--hero-grad)" }
+                    : undefined
+                }
+              >
+                <div className="tako-client-row flex items-center justify-between gap-3 min-w-0">
+                  {/* Left: Brand Icon + Plain-Language Title & Guidance */}
+                  <div
+                    className="flex items-center gap-3 min-w-0 flex-1"
+                    title={versionText ? `${displayName} ${versionText}` : displayName}
+                  >
+                    <AppBrandIcon
+                      appId={app.id}
+                      className="tako-brand-size shrink-0"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                        <h2 className="text-[14px] font-semibold tracking-[-0.01em] text-[var(--text-primary)] truncate">
+                          {displayName}
+                        </h2>
+                        {meta.badge && (
+                          <span
+                            className={`inline-flex items-center gap-0.5 text-[10.5px] font-semibold px-1.5 py-0.5 rounded shrink-0 ${
+                              meta.badge.tone === "accent"
+                                ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                                : "bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
+                            }`}
+                          >
+                            {meta.badge.tone === "accent" && (
+                              <Sparkles className="h-2.5 w-2.5 shrink-0" />
+                            )}
+                            <span>{meta.badge.text}</span>
+                          </span>
+                        )}
+                        {!app.install.installed && (
+                          <span className="text-[10.5px] font-medium px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--text-muted)] shrink-0">
+                            未安装
+                          </span>
+                        )}
+                        {app.running && (
+                          <span
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--success)] shrink-0"
+                            title="正在运行"
+                          >
+                            <span className="tako-live-dot" />
+                            <span>运行中</span>
+                          </span>
+                        )}
+                        {hasUpdate && (
+                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] shrink-0">
+                            有更新
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11.5px] text-[var(--text-secondary)] truncate mt-0.5">
+                        {meta.subtitle}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Right: Optional Per-App Update + Primary Launch CTA */}
+                  <div className="flex items-center gap-2 shrink-0">
+                    {hasUpdate && !progress && (
+                      <button
+                        type="button"
+                        data-testid={`simple-upgrade-${app.id}`}
+                        disabled={isBusy}
+                        onClick={() => onInstallApp(app.id)}
+                        aria-label={`更新 ${displayName}`}
+                        title={`升级 ${displayName}${
+                          update?.remoteVersion
+                            ? ` 至 ${formatVersion(update.remoteVersion)}`
+                            : ""
+                        }`}
+                        className="tako-ctrl-h px-2.5 rounded-[9px] bg-[var(--accent-soft)] hover:bg-[var(--accent-border)] text-[var(--accent)] border border-[var(--accent-border)] text-[12px] font-medium inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-60 shrink-0 whitespace-nowrap"
+                      >
+                        <ArrowUpCircle className="h-3.5 w-3.5 shrink-0" />
+                        <span>更新</span>
+                      </button>
+                    )}
+
+                    <div className="w-[98px] min-[820px]:w-[108px] shrink-0 flex items-center justify-end">
+                      {progress ? (
+                        progress.stage === "downloading" ? (
+                          <div className="w-full tako-ctrl-h px-2 rounded-[9px] bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-between gap-1 text-[11px] font-medium text-[var(--accent)] tabular-nums">
+                            <span className="truncate">
+                              {Math.round(progress.percent)}%
+                            </span>
+                            {onCancelInstall && (
+                              <button
+                                type="button"
+                                data-testid={`simple-cancel-${app.id}`}
+                                disabled={isCancelling}
+                                onClick={() => onCancelInstall(app.id)}
+                                className="px-1 py-0.5 rounded bg-[var(--bg-card)]/80 hover:bg-[var(--bg-card)] text-[var(--text-secondary)] hover:text-[var(--danger)] text-[10.5px] shrink-0 cursor-pointer disabled:opacity-50"
+                              >
+                                {isCancelling ? "..." : "取消"}
+                              </button>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="w-full tako-ctrl-h px-2 rounded-[9px] bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center text-[11px] font-medium text-[var(--accent)] tabular-nums truncate">
+                            {installStageLabel(progress.stage)}{" "}
+                            {Math.round(progress.percent)}%
+                          </div>
+                        )
+                      ) : app.install.installed &&
+                        restartRequired &&
+                        onRestartApp ? (
+                        <button
+                          type="button"
+                          data-testid={`simple-restart-${app.id}`}
+                          disabled={isBusy}
+                          onClick={() => onRestartApp(app.id)}
+                          title={`重启 ${displayName} 使最新配置生效`}
+                          className="w-full tako-ctrl-h rounded-[9px] text-[12px] font-medium inline-flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                          style={{
+                            backgroundColor: "var(--warning-soft)",
+                            color: "var(--warning)",
+                          }}
+                        >
+                          <RotateCw
+                            className={`h-3.5 w-3.5 shrink-0 ${
+                              isBusy ? "animate-spin" : ""
+                            }`}
+                          />
+                          <span>重启生效</span>
+                        </button>
+                      ) : app.install.installed &&
+                        app.running &&
+                        onCloseApp ? (
+                        <button
+                          type="button"
+                          data-testid={`simple-close-${app.id}`}
+                          disabled={isBusy}
+                          onClick={() => onCloseApp(app.id)}
+                          title={`关闭 ${displayName}`}
+                          className="w-full tako-ctrl-h rounded-[9px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] text-[12px] font-medium inline-flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                        >
+                          {isBusy ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                          ) : (
+                            <Power className="h-3.5 w-3.5 text-[var(--text-secondary)] shrink-0" />
+                          )}
+                          <span>{isBusy ? "关闭中" : "关闭"}</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          data-testid={meta.launchTestId}
+                          disabled={isBusy}
+                          onClick={handleLaunchClick}
+                          title={
+                            meta.shortcut
+                              ? `${actionLabel} ${displayName}（快捷键 ${shortcutPrefix}${meta.shortcut}）`
+                              : `${actionLabel} ${displayName}`
+                          }
+                          className={`tako-btn-press w-full tako-ctrl-h rounded-[9px] text-[12.5px] font-medium inline-flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-60 whitespace-nowrap ${
+                            meta.isPrimary
+                              ? "bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white font-semibold shadow-xs"
+                              : !app.install.installed && loggedIn
+                                ? "bg-[var(--accent-soft)] hover:bg-[var(--accent)] text-[var(--accent)] hover:text-white border border-[var(--accent-border)]"
+                                : "border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--accent)] hover:text-white hover:border-[var(--accent)] text-[var(--text-primary)]"
+                          }`}
+                        >
+                          {isBusy ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                          ) : !app.install.installed && loggedIn ? (
+                            <Download className="h-3.5 w-3.5 shrink-0" />
+                          ) : (
+                            <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                          )}
+                          <span>{actionLabel}</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Inline Download Progress Strip */}
+                {progress && (
+                  <div className="px-3.5 pb-2.5 flex flex-col gap-1">
+                    <div className="h-1 w-full rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+                      <div
+                        className="h-full rounded-full transition-all duration-200"
+                        style={{
+                          width: `${Math.max(4, Math.min(100, progress.percent))}%`,
+                          backgroundColor:
+                            progress.stage === "error"
+                              ? "var(--danger)"
+                              : "var(--accent)",
+                        }}
+                      />
+                    </div>
+                    <span className="tabular-nums text-[11px] text-[var(--text-secondary)] truncate">
+                      {progress.message}
+                    </span>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
       </section>
 
-      {/* 3. Slim Full-Width Usage & Referral Strip */}
+      {/* Subordinate Auxiliary Capability Strip: Tako Super MCP (visually below client cards) */}
+      <section
+        data-testid="simple-mcp-card"
+        aria-label="Tako 超级 MCP"
+        className="rounded-[10px] border border-[var(--border)]/80 bg-[var(--bg-subtle)]/75 hover:border-[var(--border-strong)] px-3 py-2 flex flex-wrap items-center justify-between gap-2 min-w-0 transition-colors"
+      >
+        <div className="flex items-center gap-2 min-w-0 flex-1">
+          <Sparkles
+            className="h-3.5 w-3.5 text-[var(--accent)] shrink-0"
+            strokeWidth={1.9}
+          />
+          <span className="text-[12px] font-medium text-[var(--text-primary)] shrink-0">
+            Tako 超级 MCP
+          </span>
+          <span
+            className={`text-[10.5px] font-semibold px-1.5 py-0.5 rounded tabular-nums shrink-0 ${
+              mcpEnabledCount > 0
+                ? "bg-[var(--success-soft)] text-[var(--success)]"
+                : "bg-[var(--bg-card)] text-[var(--text-muted)]"
+            }`}
+          >
+            {mcpEnabledCount > 0 ? `已开启 ${mcpEnabledCount}/5` : "未开启"}
+          </span>
+          <span
+            className="hidden min-[560px]:inline text-[11.5px] text-[var(--text-muted)] truncate"
+            title={mcpSummaryText}
+          >
+            ·{" "}
+            {activeMcpLabels.length > 0 && mcpEnabledCount < 5
+              ? `已启用 ${activeMcpLabels.join(" / ")}`
+              : "画图 / 视频 / 语音音乐 / 联网搜索 / 多模型会诊"}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          {onToggleSimpleMcp && (
+            <ToggleSwitch
+              checked={mcpEnabledCount > 0}
+              disabled={savingMcp || !dashboard}
+              onChange={() => onToggleSimpleMcp()}
+              ariaLabel="一键开关 Tako 超级 MCP 能力"
+              data-testid="simple-mcp-toggle"
+            />
+          )}
+          {onOpenMcpDetail && (
+            <button
+              type="button"
+              data-testid="simple-open-mcp-btn"
+              onClick={() => onOpenMcpDetail()}
+              className="tako-btn-press h-6 px-2 rounded-[6px] text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-card)] inline-flex items-center gap-0.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <span>配置与演示</span>
+              <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+            </button>
+          )}
+        </div>
+      </section>
+
+      {/* Slim Bottom Usage & Referral Strip */}
       {showGrowthStrip && (
         <section
           data-testid="simple-growth-strip"
           aria-label="今日用量与邀请好友"
-          className="tako-simple-well relative overflow-hidden mt-3.5 rounded-[14px] px-5 min-[780px]:px-6 py-3 flex flex-wrap items-center justify-between gap-3 min-w-0"
+          className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] hover:border-[var(--border-strong)] shadow-[var(--shadow-card)] px-[var(--density-card-px)] py-2.5 flex flex-wrap items-center justify-between gap-2.5 min-w-0 transition-colors"
         >
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute -top-10 -right-8 h-28 w-28 rounded-full opacity-60"
-            style={{
-              background:
-                "radial-gradient(closest-side, var(--simple-accent-glow), transparent)",
-            }}
-          />
-
-          <div className="relative flex items-baseline gap-2 min-w-0 flex-1 tabular-nums">
+          <div className="flex items-baseline gap-2 min-w-0 flex-1 tabular-nums">
             {growthUnsupported ? (
               <>
-                <span className="text-[12.5px] font-medium text-[var(--simple-ink-1)] shrink-0 whitespace-nowrap">
+                <span className="text-[12.5px] font-medium text-[var(--text-primary)] shrink-0 whitespace-nowrap">
                   用量与邀请
                 </span>
-                <span className="text-[12px] text-[var(--simple-ink-3)] truncate">
+                <span className="text-[12px] text-[var(--text-muted)] truncate">
                   前往 Web 查看实时消耗与好友返利
                 </span>
               </>
             ) : (
               <>
-                <span className="text-[12px] font-medium text-[var(--simple-ink-3)] shrink-0 whitespace-nowrap">
+                <span className="text-[12px] font-medium text-[var(--text-secondary)] shrink-0 whitespace-nowrap">
                   今日用量
                 </span>
-                <strong className="text-[16px] font-semibold tracking-[-0.015em] text-[var(--simple-ink-1)] shrink-0">
+                <strong className="text-[15px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] shrink-0">
                   {usage ? formatUsd(usage.todayConsumeUsd) : "$0.00"}
                 </strong>
-                {referral && referral.stats.currentMonthRebateUsd > 0 ? (
-                  <span className="text-[12px] font-medium text-[var(--success)] truncate">
-                    · 本月返利 +{formatUsd(referral.stats.currentMonthRebateUsd)}
-                  </span>
-                ) : (
-                  <span className="hidden min-[560px]:inline text-[12px] text-[var(--simple-ink-3)] truncate">
-                    · 邀请好友注册双方均可享返利
-                  </span>
-                )}
+                <span className="text-[12px] text-[var(--text-secondary)] truncate">
+                  · 邀好友注册，被邀请人充值永久返利{" "}
+                  <strong className="font-semibold text-[var(--accent)]">
+                    {rebateRateText}
+                  </strong>
+                </span>
               </>
             )}
           </div>
 
-          <div className="relative flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               onClick={() => void handleCopyInvite()}
-              className="tako-btn-press h-7.5 px-3 rounded-[7px] bg-[var(--simple-accent-soft)] hover:bg-[var(--accent)] text-[var(--simple-accent-text)] hover:text-white text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              title={
+                growthUnsupported
+                  ? "打开 Web 返利页"
+                  : `复制专属邀请链接 · 被邀请人充值永久返利 ${rebateRateText}`
+              }
+              className="tako-btn-press h-7 px-2.5 rounded-[7px] bg-[var(--accent-soft)] hover:bg-[var(--accent)] text-[var(--accent)] hover:text-white text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               <Gift className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
               <span>{growthUnsupported ? "Web 返利页" : "邀请好友"}</span>
@@ -1031,18 +882,15 @@ export function SimpleOverviewPanel({
               onClick={() =>
                 growthUnsupported
                   ? void api.openUrl(`${takoOrigin}/wallet`)
-                  : onOpenGrowth(canPoster)
+                  : onOpenGrowth(false)
               }
-              className="tako-btn-press h-7.5 px-2 rounded-[7px] text-[12px] font-medium text-[var(--simple-ink-2)] hover:text-[var(--simple-ink-1)] hover:bg-[var(--simple-hover)] inline-flex items-center gap-0.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              title={
+                growthUnsupported ? "打开 Web 钱包" : "前往用量与邀请查看详情"
+              }
+              className="tako-btn-press h-7 px-2 rounded-[7px] text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] inline-flex items-center gap-0.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
-              <span>
-                {growthUnsupported
-                  ? "Web 钱包"
-                  : canPoster
-                    ? "查看海报"
-                    : "用量详情"}
-              </span>
-              <ChevronRight className="h-3.5 w-3.5 text-[var(--simple-ink-3)]" />
+              <span>{growthUnsupported ? "Web 钱包" : "查看详情"}</span>
+              <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
             </button>
 
             <button
@@ -1050,7 +898,7 @@ export function SimpleOverviewPanel({
               onClick={onHideGrowthCard}
               title="暂时收起"
               aria-label="暂时收起邀请条"
-              className="h-7 w-7 -mr-1.5 rounded-[6px] text-[var(--simple-ink-3)] hover:text-[var(--simple-ink-1)] hover:bg-[var(--simple-hover)] inline-flex items-center justify-center cursor-pointer transition-colors shrink-0"
+              className="h-7 w-7 -mr-1 rounded-[6px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] inline-flex items-center justify-center cursor-pointer transition-colors shrink-0"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -1058,7 +906,7 @@ export function SimpleOverviewPanel({
         </section>
       )}
 
-      {/* 4. Model Selection Guide Modal (Portaled to body so backdrop always covers full viewport) */}
+      {/* Model Selection Guide Modal */}
       {showGuide &&
         createPortal(
           <div
@@ -1154,9 +1002,9 @@ export function SimpleOverviewPanel({
                         setShowGuide(false);
                         onOpenModelSquare();
                       }}
-                      className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] font-medium hover:underline cursor-pointer shrink-0"
+                      className="text-[var(--accent)] font-medium hover:underline cursor-pointer shrink-0"
                     >
-                      全部模型 →
+                      去模型广场 →
                     </button>
                   </div>
                 </div>

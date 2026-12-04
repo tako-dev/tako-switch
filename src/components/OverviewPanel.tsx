@@ -90,8 +90,8 @@ interface OverviewPanelProps {
   updatesMap: Partial<Record<AppId, AppUpdateStatus>>;
   installProgress: Partial<Record<AppId, InstallProgressEvent>>;
   needsRestart: Partial<Record<AppId, boolean>>;
-  busyApp: AppId | null;
-  cancellingApp: AppId | null;
+  busyApps: Partial<Record<AppId, boolean>>;
+  cancellingApps: Partial<Record<AppId, boolean>>;
   togglingChineseUi: boolean;
   uiPatchProgress: UiPatchProgressEvent | null;
   savingMcp: boolean;
@@ -292,8 +292,8 @@ export function OverviewPanel({
   updatesMap,
   installProgress,
   needsRestart,
-  busyApp,
-  cancellingApp,
+  busyApps,
+  cancellingApps,
   togglingChineseUi,
   uiPatchProgress,
   savingMcp: _savingMcp,
@@ -352,6 +352,7 @@ export function OverviewPanel({
   const visibleOrderedApps = allOrderedApps.filter((app) => !hiddenAppsSet.has(app.id));
   const orderedApps = visibleOrderedApps.length > 0 ? visibleOrderedApps : allOrderedApps;
   const hiddenCount = allOrderedApps.length - orderedApps.length;
+  const anyAppBusy = Object.values(busyApps).some(Boolean);
 
   const rawView = dashboard?.state.homeEntryView as string | undefined;
   const homeEntryView: HomeEntryView =
@@ -608,7 +609,7 @@ export function OverviewPanel({
                   <button
                     type="button"
                     data-testid="main-chinese-ui-toggle"
-                    disabled={!dashboard || togglingChineseUi || busyApp !== null}
+                    disabled={!dashboard || togglingChineseUi || anyAppBusy}
                     onClick={onToggleMainChineseUi}
                     title={
                       chineseFullyActive
@@ -741,7 +742,7 @@ export function OverviewPanel({
             </div>
             <button
               type="button"
-              disabled={togglingChineseUi || busyApp !== null}
+              disabled={togglingChineseUi || anyAppBusy}
               onClick={onToggleMainChineseUi}
               className="h-7 px-2.5 rounded-[7px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11.5px] font-medium cursor-pointer disabled:opacity-60 shrink-0"
             >
@@ -759,7 +760,8 @@ export function OverviewPanel({
             {orderedApps.map((app, appIndex) => {
               const update = updatesMap[app.id];
               const progress = installProgress[app.id];
-              const isBusy = busyApp === app.id;
+              const isBusy = Boolean(busyApps[app.id]);
+              const isCancelling = Boolean(cancellingApps[app.id]);
               const restartRequired = Boolean(needsRestart[app.id]);
               const hasIssue = app.diagnostic.issues.length > 0;
               const pendingAutoTako =
@@ -958,7 +960,7 @@ export function OverviewPanel({
                       <button
                         type="button"
                         data-testid={`overview-upgrade-${app.id}`}
-                        disabled={busyApp !== null}
+                        disabled={isBusy}
                         onClick={() => onInstallOrUpgrade(app.id)}
                         title={`单独更新 ${APP_DISPLAY_NAMES[app.id]}${
                           update.remoteVersion ? ` 至 ${formatVersion(update.remoteVersion)}` : ""
@@ -978,11 +980,12 @@ export function OverviewPanel({
                             <span className="truncate">{Math.round(progress.percent)}%</span>
                             <button
                               type="button"
-                              disabled={cancellingApp === app.id}
+                              data-testid={`overview-cancel-${app.id}`}
+                              disabled={isCancelling}
                               onClick={() => onCancelInstall(app.id)}
                               className="px-1 py-0.5 rounded bg-[var(--bg-card)]/80 hover:bg-[var(--bg-card)] text-[var(--text-secondary)] hover:text-[var(--danger)] text-[10.5px] shrink-0 cursor-pointer disabled:opacity-50"
                             >
-                              {cancellingApp === app.id ? "..." : "取消"}
+                              {isCancelling ? "..." : "取消"}
                             </button>
                           </div>
                         ) : (
