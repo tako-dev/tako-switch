@@ -205,6 +205,18 @@ async fn download_artifact(
     dest_path: &Path,
     cancel_flag: Option<&Arc<AtomicBool>>,
 ) -> Result<DownloadMetrics, String> {
+    download_artifact_with_progress(artifact, dest_path, cancel_flag, |stage, percent, msg| {
+        emit_progress(app, app_id, stage, percent, msg);
+    })
+    .await
+}
+
+async fn download_artifact_with_progress(
+    artifact: &PlatformArtifact,
+    dest_path: &Path,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+    mut on_progress: impl FnMut(&str, u8, String),
+) -> Result<DownloadMetrics, String> {
     if let Some(parent) = dest_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("创建下载缓存目录失败: {e}"))?;
@@ -232,7 +244,7 @@ async fn download_artifact(
     }
 
     let ranked_urls = if raw_urls.len() > 1 {
-        emit_progress(app, app_id, "downloading", 1, "正在自动测速，选择最快下载线路...");
+        on_progress("downloading", 1, "正在自动测速，选择最快下载线路...".to_string());
         rank_fastest_download_urls(raw_urls).await
     } else {
         raw_urls.into_iter().map(|u| (u, None)).collect()
@@ -242,7 +254,7 @@ async fn download_artifact(
     for (route_idx, (url, probed_bps)) in ranked_urls.into_iter().enumerate() {
         if is_cancelled() {
             let _ = fs::remove_file(dest_path);
-            emit_progress(app, app_id, "cancelled", 0, "已取消下载");
+            on_progress("cancelled", 0, "已取消下载".to_string());
             return Err("已取消下载".to_string());
         }
 
@@ -254,7 +266,7 @@ async fn download_artifact(
         } else {
             format!("正在连接下载源（{route_label}）...")
         };
-        emit_progress(app, app_id, "downloading", 1, connect_msg);
+        on_progress("downloading", 1, connect_msg);
         let resp = match client.get(&url).send().await {
             Ok(r) if r.status().is_success() => r,
             Ok(r) => {
@@ -290,7 +302,7 @@ async fn download_artifact(
             if is_cancelled() {
                 drop(out);
                 let _ = fs::remove_file(dest_path);
-                emit_progress(app, app_id, "cancelled", 0, "已取消下载");
+                on_progress("cancelled", 0, "已取消下载".to_string());
                 return Err("已取消下载".to_string());
             }
             match chunk_res {
@@ -333,7 +345,7 @@ async fn download_artifact(
                                 speed_mb
                             )
                         };
-                        emit_progress(app, app_id, "downloading", pct, msg);
+                        on_progress("downloading", pct, msg);
                     }
                 }
                 Err(e) => {
@@ -1637,8 +1649,8 @@ mod tests {
 
         let (res_a, res_b) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(
-                download_artifact(None, AppId::Antigravity, &art_a, &dest_a, None),
-                download_artifact(None, AppId::Claude, &art_b, &dest_b, None),
+                download_artifact_with_progress(&art_a, &dest_a, None, |_, _, _| {}),
+                download_artifact_with_progress(&art_b, &dest_b, None, |_, _, _| {}),
             )
         })
         .await
