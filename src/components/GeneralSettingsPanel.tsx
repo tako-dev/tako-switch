@@ -68,8 +68,8 @@ interface GeneralSettingsPanelProps {
   updatableApps: AppSnapshot[];
   updatesMap: Partial<Record<AppId, AppUpdateStatus>>;
   installProgress: Partial<Record<AppId, InstallProgressEvent>>;
-  cancellingApp: AppId | null;
-  busyApp: AppId | null;
+  cancellingApps: Partial<Record<AppId, boolean>>;
+  busyApps: Partial<Record<AppId, boolean>>;
   selfUpdateView: SelfUpdateViewState;
   mcpEnabledCount: number;
   mcpTotalCount: number;
@@ -137,8 +137,8 @@ export function GeneralSettingsPanel({
   updatableApps,
   updatesMap,
   installProgress,
-  cancellingApp,
-  busyApp,
+  cancellingApps,
+  busyApps,
   selfUpdateView,
   mcpEnabledCount,
   mcpTotalCount,
@@ -860,11 +860,11 @@ export function GeneralSettingsPanel({
                               </span>
                               <button
                                 type="button"
-                                disabled={cancellingApp === app.id}
+                                disabled={Boolean(cancellingApps[app.id])}
                                 onClick={() => onCancelInstall(app.id)}
                                 className="h-6 px-2 rounded-[6px] border border-[var(--border)] bg-[var(--bg-card)] text-[10.5px] text-[var(--text-secondary)] hover:text-[var(--danger)] cursor-pointer disabled:opacity-50"
                               >
-                                {cancellingApp === app.id ? "..." : "取消"}
+                                {cancellingApps[app.id] ? "..." : "取消"}
                               </button>
                             </div>
                           ) : (
@@ -876,7 +876,7 @@ export function GeneralSettingsPanel({
                           <button
                             type="button"
                             data-testid={`settings-upgrade-${app.id}`}
-                            disabled={busyApp !== null}
+                            disabled={Boolean(busyApps[app.id])}
                             onClick={() => onInstallOrUpgrade(app.id)}
                             className="h-7 px-2.5 rounded-[7px] bg-[var(--accent-soft)] hover:bg-[var(--accent-border)] text-[var(--accent)] border border-[var(--accent-border)] text-[11.5px] font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 shrink-0"
                           >

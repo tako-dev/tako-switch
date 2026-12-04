@@ -265,8 +265,36 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
-  const [busyApp, setBusyApp] = useState<AppId | null>(null);
-  const [cancellingApp, setCancellingApp] = useState<AppId | null>(null);
+  const [busyApps, setBusyApps] = useState<Partial<Record<AppId, boolean>>>({});
+  const busyAppsRef = useRef<Partial<Record<AppId, boolean>>>({});
+  const [cancellingApps, setCancellingApps] = useState<Partial<Record<AppId, boolean>>>({});
+  const installClearTimersRef = useRef<Partial<Record<AppId, number>>>({});
+  const anyAppBusy = useMemo(() => Object.values(busyApps).some(Boolean), [busyApps]);
+
+  const setAppBusy = useCallback((appId: AppId, busy: boolean) => {
+    if (busy) {
+      busyAppsRef.current = { ...busyAppsRef.current, [appId]: true };
+    } else {
+      const next = { ...busyAppsRef.current };
+      delete next[appId];
+      busyAppsRef.current = next;
+    }
+    setBusyApps((prev) => {
+      if (busy) return { ...prev, [appId]: true };
+      const copy = { ...prev };
+      delete copy[appId];
+      return copy;
+    });
+  }, []);
+
+  const setAppCancelling = useCallback((appId: AppId, cancelling: boolean) => {
+    setCancellingApps((prev) => {
+      if (cancelling) return { ...prev, [appId]: true };
+      const copy = { ...prev };
+      delete copy[appId];
+      return copy;
+    });
+  }, []);
   const [fixingGateway, setFixingGateway] = useState(false);
   const [savingMcp, setSavingMcp] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
@@ -790,13 +818,19 @@ export default function App() {
 
     const unlistenProgressPromise = listen<InstallProgressEvent>("install-progress", (event) => {
       const payload = event.payload;
+      const existingTimer = installClearTimersRef.current[payload.appId];
+      if (existingTimer !== undefined) {
+        window.clearTimeout(existingTimer);
+        delete installClearTimersRef.current[payload.appId];
+      }
       setInstallProgress((prev) => ({ ...prev, [payload.appId]: payload }));
       if (
         payload.stage === "done" ||
         payload.stage === "error" ||
         payload.stage === "cancelled"
       ) {
-        window.setTimeout(() => {
+        installClearTimersRef.current[payload.appId] = window.setTimeout(() => {
+          delete installClearTimersRef.current[payload.appId];
           setInstallProgress((prev) => {
             const copy = { ...prev };
             delete copy[payload.appId];
@@ -1236,8 +1270,8 @@ export default function App() {
       Boolean(dashboard?.account.loggedIn) &&
       app.mode === "official" &&
       !(dashboard?.state.explicitOfficialApps ?? []).includes(app.id);
-    if ((app.mode === mode && !pendingAutoTako) || busyApp === app.id) return true;
-    setBusyApp(app.id);
+    if ((app.mode === mode && !pendingAutoTako) || busyAppsRef.current[app.id]) return true;
+    setAppBusy(app.id, true);
     setErrorMsg(null);
     if (app.id === "codex") setCodexSwitchError(null);
     try {
@@ -1284,12 +1318,13 @@ export default function App() {
       }
       return false;
     } finally {
-      setBusyApp(null);
+      setAppBusy(app.id, false);
     }
   };
 
   const handleRecoverCodexAuth = async () => {
-    setBusyApp("codex");
+    if (busyAppsRef.current.codex) return;
+    setAppBusy("codex", true);
     setCodexSwitchError(null);
     try {
       const updated = await api.codexRecoverOfficialAuth();
@@ -1307,12 +1342,13 @@ export default function App() {
     } catch (err) {
       setCodexSwitchError(String(err));
     } finally {
-      setBusyApp(null);
+      setAppBusy("codex", false);
     }
   };
 
   const handleCloseApp = async (appId: AppId) => {
-    setBusyApp(appId);
+    if (busyAppsRef.current[appId]) return;
+    setAppBusy(appId, true);
     setErrorMsg(null);
     try {
       const updated = await api.closeApp(appId);
@@ -1329,12 +1365,13 @@ export default function App() {
     } catch (err) {
       setErrorMsg(String(err));
     } finally {
-      setBusyApp(null);
+      setAppBusy(appId, false);
     }
   };
 
   const handleRestartApp = async (appId: AppId) => {
-    setBusyApp(appId);
+    if (busyAppsRef.current[appId]) return;
+    setAppBusy(appId, true);
     setErrorMsg(null);
     const prevMode = dashboard?.apps.find((a) => a.id === appId)?.mode;
     try {
@@ -1356,12 +1393,13 @@ export default function App() {
     } catch (err) {
       setErrorMsg(String(err));
     } finally {
-      setBusyApp(null);
+      setAppBusy(appId, false);
     }
   };
 
   const handleLaunchApp = async (appId: AppId) => {
-    setBusyApp(appId);
+    if (busyAppsRef.current[appId]) return;
+    setAppBusy(appId, true);
     setErrorMsg(null);
     const prevMode = dashboard?.apps.find((a) => a.id === appId)?.mode;
     try {
@@ -1381,12 +1419,13 @@ export default function App() {
     } catch (err) {
       setErrorMsg(String(err));
     } finally {
-      setBusyApp(null);
+      setAppBusy(appId, false);
     }
   };
 
   const handleInstallOrUpgrade = async (appId: AppId): Promise<boolean> => {
-    setBusyApp(appId);
+    if (busyAppsRef.current[appId]) return false;
+    setAppBusy(appId, true);
     setErrorMsg(null);
     try {
       const outcome = await api.installOrUpgradeApp(appId);
@@ -1411,13 +1450,13 @@ export default function App() {
       }
       return false;
     } finally {
-      setCancellingApp((prev) => (prev === appId ? null : prev));
-      setBusyApp(null);
+      setAppCancelling(appId, false);
+      setAppBusy(appId, false);
     }
   };
 
   const handleCancelAppInstall = async (appId: AppId) => {
-    setCancellingApp(appId);
+    setAppCancelling(appId, true);
     try {
       await api.cancelAppInstall(appId);
     } catch {
@@ -1543,7 +1582,7 @@ export default function App() {
   };
 
   const handleToggleMainChineseUi = async () => {
-    if (!dashboard || togglingChineseUi || busyApp !== null) return;
+    if (!dashboard || togglingChineseUi || anyAppBusy) return;
     const currentEnabled = dashboard.state.preferChineseUi ?? true;
     const needsUiPatch = dashboard.apps.some(
       (a) =>
@@ -1566,9 +1605,9 @@ export default function App() {
   };
 
   const handlePatchAppUi = async (app: AppSnapshot) => {
-    if (busyApp !== null) return;
+    if (busyAppsRef.current[app.id]) return;
     const label = APP_DISPLAY_NAMES[app.id] ?? app.name;
-    setBusyApp(app.id);
+    setAppBusy(app.id, true);
     setErrorMsg(null);
     if (uiPatchClearTimerRef.current !== null) {
       window.clearTimeout(uiPatchClearTimerRef.current);
@@ -1610,14 +1649,14 @@ export default function App() {
         setErrorMsg(`${label} 界面汉化失败：${String(err)}`);
       }
     } finally {
-      setBusyApp(null);
+      setAppBusy(app.id, false);
     }
   };
 
   const handleRestoreAppUi = async (app: AppSnapshot) => {
-    if (busyApp !== null) return;
+    if (busyAppsRef.current[app.id]) return;
     const label = APP_DISPLAY_NAMES[app.id] ?? app.name;
-    setBusyApp(app.id);
+    setAppBusy(app.id, true);
     setErrorMsg(null);
     if (uiPatchClearTimerRef.current !== null) {
       window.clearTimeout(uiPatchClearTimerRef.current);
@@ -1659,7 +1698,7 @@ export default function App() {
         setErrorMsg(`还原 ${label} 原版失败：${String(err)}`);
       }
     } finally {
-      setBusyApp(null);
+      setAppBusy(app.id, false);
     }
   };
 
@@ -2356,9 +2395,6 @@ export default function App() {
 
   return (
     <div
-      data-simple-canvas={
-        activeRoute === "overview" && uiMode === "simple" ? "true" : undefined
-      }
       className="h-screen w-full flex flex-col app-surface overflow-hidden"
     >
       <WindowResizeHandles
@@ -2419,9 +2455,7 @@ export default function App() {
         className={
           activeRoute === "model-square"
             ? "flex-1 min-h-0 overflow-hidden relative flex flex-col"
-            : activeRoute === "overview" && uiMode === "simple"
-              ? "flex-1 min-h-0 overflow-y-auto subtle-scroll relative bg-[var(--simple-canvas)]"
-              : "flex-1 min-h-0 overflow-y-auto subtle-scroll relative"
+            : "flex-1 min-h-0 overflow-y-auto subtle-scroll relative"
         }
       >
         {/* Inline Error Strip (dismissible) */}
@@ -2465,8 +2499,8 @@ export default function App() {
           <SimpleOverviewPanel
             dashboard={dashboard}
             loading={loading}
-            busyApp={busyApp}
-            cancellingApp={cancellingApp}
+            busyApps={busyApps}
+            cancellingApps={cancellingApps}
             needsRestart={needsRestart}
             updatesMap={updatesMap}
             installProgress={installProgress}
@@ -2525,8 +2559,8 @@ export default function App() {
             updatesMap={updatesMap}
             installProgress={installProgress}
             needsRestart={needsRestart}
-            busyApp={busyApp}
-            cancellingApp={cancellingApp}
+            busyApps={busyApps}
+            cancellingApps={cancellingApps}
             togglingChineseUi={togglingChineseUi}
             uiPatchProgress={uiPatchProgress}
             savingMcp={savingMcp}
@@ -2618,8 +2652,8 @@ export default function App() {
             updatableApps={updatableApps}
             updatesMap={updatesMap}
             installProgress={installProgress}
-            cancellingApp={cancellingApp}
-            busyApp={busyApp}
+            cancellingApps={cancellingApps}
+            busyApps={busyApps}
             selfUpdateView={{
               status: selfUpdateStatus,
               version: selfUpdate?.version,
@@ -2889,8 +2923,8 @@ export default function App() {
                 ? uiPatchProgress
                 : null
             }
-            isBusy={busyApp === selectedClientApp.id}
-            cancelling={cancellingApp === selectedClientApp.id}
+            isBusy={Boolean(busyApps[selectedClientApp.id])}
+            cancelling={Boolean(cancellingApps[selectedClientApp.id])}
             needsRestart={Boolean(needsRestart[selectedClientApp.id])}
             savingInlineSetting={savingSettings}
             onSetMode={(app, mode) => void handleSetMode(app, mode)}
@@ -3436,7 +3470,7 @@ export default function App() {
               <button
                 type="button"
                 data-testid="startup-chinese-prompt-confirm"
-                disabled={togglingChineseUi || busyApp !== null}
+                disabled={togglingChineseUi || anyAppBusy}
                 onClick={() => {
                   setUnpatchedPromptApps([]);
                   void runSetPreferChineseUi(true);
@@ -3453,7 +3487,12 @@ export default function App() {
       {/* Update Preview & Changelog Confirmation Modal */}
       <UpdatePreviewModal
         target={updatePreviewTarget}
-        confirming={busyApp !== null || selfUpdateStatus === "downloading"}
+        confirming={
+          selfUpdateStatus === "downloading" ||
+          (updatePreviewTarget?.kind === "app"
+            ? Boolean(busyApps[updatePreviewTarget.appId])
+            : false)
+        }
         onConfirm={handleConfirmUpdatePreview}
         onCancel={() => setUpdatePreviewTarget(null)}
         onOpenFullChangelog={() => setShowChangelogModal(true)}
@@ -3462,7 +3501,7 @@ export default function App() {
       {/* UI Patch Permission Modal */}
       <UiPatchPermissionModal
         prompts={permissionPrompts}
-        retrying={retryingPermission || togglingChineseUi || busyApp !== null}
+        retrying={retryingPermission || togglingChineseUi || anyAppBusy}
         onOpenMacosSettings={() => void handleOpenMacosAppManagementSettings()}
         onRetry={() => void handleRetryPermissionAction()}
         onDismiss={() => setPermissionPrompts([])}

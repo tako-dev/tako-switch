@@ -69,10 +69,66 @@ pub struct UiPatchAutoSyncEvent {
 }
 
 pub struct InstallGuard {
-    lock: Mutex<()>,
     cancels: std::sync::Mutex<
         std::collections::HashMap<AppId, std::sync::Arc<std::sync::atomic::AtomicBool>>,
     >,
+    install_step_lock: Mutex<()>,
+}
+
+impl Default for InstallGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InstallGuard {
+    pub fn new() -> Self {
+        Self {
+            cancels: std::sync::Mutex::new(std::collections::HashMap::new()),
+            install_step_lock: Mutex::new(()),
+        }
+    }
+
+    /// Registers an active download/install task for `app_id`.
+    /// Allows different apps to download concurrently while rejecting duplicate calls
+    /// for the same `app_id`.
+    fn try_begin(&self, app_id: AppId) -> Result<std::sync::Arc<std::sync::atomic::AtomicBool>, String> {
+        let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut map = self
+            .cancels
+            .lock()
+            .map_err(|_| "安装状态锁异常，请重试".to_string())?;
+        if map.contains_key(&app_id) {
+            return Err(format!("{} 正在下载或安装中", app_id.display_name()));
+        }
+        map.insert(app_id, cancel_flag.clone());
+        Ok(cancel_flag)
+    }
+
+    fn cancel(&self, app_id: AppId) {
+        if let Ok(map) = self.cancels.lock() {
+            if let Some(flag) = map.get(&app_id) {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn finish(&self, app_id: AppId) {
+        if let Ok(mut map) = self.cancels.lock() {
+            map.remove(&app_id);
+        }
+    }
+}
+
+struct InstallTaskPermit<'a> {
+    guard: &'a InstallGuard,
+    app_id: AppId,
+}
+
+impl Drop for InstallTaskPermit<'_> {
+    fn drop(&mut self) {
+        self.guard.finish(self.app_id);
+    }
 }
 
 pub struct CachedAccount(std::sync::Mutex<Option<AccountStatus>>);
@@ -3117,11 +3173,7 @@ async fn check_app_updates(app: AppHandle) -> Result<ManifestCheckResult, String
 
 #[tauri::command]
 fn cancel_app_install(guard: tauri::State<'_, InstallGuard>, app_id: AppId) {
-    if let Ok(map) = guard.cancels.lock() {
-        if let Some(flag) = map.get(&app_id) {
-            flag.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
+    guard.cancel(app_id);
 }
 
 /// Read-only probe of the Codex login posture (official OAuth / hijacked key /
@@ -3493,12 +3545,12 @@ async fn install_or_upgrade_app(
     guard: tauri::State<'_, InstallGuard>,
     app_id: AppId,
 ) -> Result<InstallOutcome, String> {
-    let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    if let Ok(mut map) = guard.cancels.lock() {
-        map.insert(app_id, cancel_flag.clone());
-    }
+    let cancel_flag = guard.try_begin(app_id)?;
+    let _permit = InstallTaskPermit {
+        guard: guard.inner(),
+        app_id,
+    };
 
-    let _lk = guard.lock.lock().await;
     let started_at = std::time::Instant::now();
     let outcome: Result<InstallOutcome, String> = async {
         let paths = AppPaths::detect()?;
@@ -3508,10 +3560,17 @@ async fn install_or_upgrade_app(
         };
         let (_, artifact) = resolve_platform_artifact(&manifest, app_id)
             .ok_or_else(|| format!("当前系统架构暂无 {} 的安装包条目", app_id.display_name()))?;
-        let outcome =
-            installer::install_or_upgrade_app(Some(&app), &paths, app_id, artifact, Some(cancel_flag))
-                .await?;
+        let outcome = installer::install_or_upgrade_app_with_lock(
+            Some(&app),
+            &paths,
+            app_id,
+            artifact,
+            Some(cancel_flag),
+            Some(&guard.install_step_lock),
+        )
+        .await?;
         if read_switch_state(&paths).prefer_chinese_ui {
+            let _install_lk = guard.install_step_lock.lock().await;
             let paths_for_zh = paths.clone();
             let _ = tauri::async_runtime::spawn_blocking(move || {
                 sync_standalone_chinese_for_installed(&paths_for_zh, true);
@@ -3572,9 +3631,6 @@ async fn install_or_upgrade_app(
         }
     }
 
-    if let Ok(mut map) = guard.cancels.lock() {
-        map.remove(&app_id);
-    }
     outcome
 }
 
@@ -3611,10 +3667,7 @@ pub fn run() {
         .map(|c| c.status);
 
     tauri::Builder::default()
-        .manage(InstallGuard {
-            lock: Mutex::new(()),
-            cancels: std::sync::Mutex::new(std::collections::HashMap::new()),
-        })
+        .manage(InstallGuard::new())
         .manage(CachedAccount(std::sync::Mutex::new(initial_cache)))
         .manage(PendingSelfUpdate(Mutex::new(None)))
         .manage(TrayUpdateNotice(std::sync::Mutex::new(None)))
@@ -4303,5 +4356,39 @@ mod tests {
         )
         .unwrap();
         assert!(restored.hidden_apps.is_empty());
+    }
+
+    #[test]
+    fn install_guard_allows_concurrent_different_apps_and_blocks_duplicate_same_app() {
+        let guard = InstallGuard::new();
+
+        let flag_agy = guard.try_begin(AppId::Antigravity).unwrap();
+        let flag_claude = guard.try_begin(AppId::Claude).unwrap();
+        let flag_codex = guard.try_begin(AppId::Codex).unwrap();
+
+        // Duplicate active install for the same app is rejected immediately.
+        let dup_err = guard.try_begin(AppId::Antigravity).unwrap_err();
+        assert!(dup_err.contains("正在下载或安装中"));
+
+        // Cancelling one app only flips its own cancel flag.
+        guard.cancel(AppId::Claude);
+        assert!(!flag_agy.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(flag_claude.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!flag_codex.load(std::sync::atomic::Ordering::Relaxed));
+
+        // Finishing releases the slot for that app without affecting others.
+        guard.finish(AppId::Claude);
+        assert!(guard.try_begin(AppId::Claude).is_ok());
+
+        // Permit Drop also releases the slot cleanly.
+        {
+            let _wb_flag = guard.try_begin(AppId::WorkBuddy).unwrap();
+            let _permit = InstallTaskPermit {
+                guard: &guard,
+                app_id: AppId::WorkBuddy,
+            };
+            assert!(guard.try_begin(AppId::WorkBuddy).is_err());
+        }
+        assert!(guard.try_begin(AppId::WorkBuddy).is_ok());
     }
 }
