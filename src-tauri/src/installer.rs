@@ -1585,7 +1585,7 @@ mod tests {
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
 
         let mut addrs = Vec::new();
-        for payload_byte in [b'A', b'B'] {
+        for payload_byte in *b"AB" {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let b = barrier.clone();
