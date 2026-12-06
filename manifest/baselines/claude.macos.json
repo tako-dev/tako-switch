@@ -1,11 +1,11 @@
 {
   "appId": "claude",
-  "capturedAt": "2026-12-01T22:57:47Z",
+  "capturedAt": "2026-12-03T19:06:00Z",
   "profile": {
     "bundleName": "Claude.app",
     "bundleId": "com.anthropic.claudefordesktop",
-    "shortVersion": "18.19841.1",
-    "bundleVersion": "18.19841.1",
+    "shortVersion": "18.35363.0",
+    "bundleVersion": "18.35363.0",
     "minSystemVersion": "13.0",
     "urlSchemes": [
       "claude",
@@ -41,7 +41,7 @@
     ]
   },
   "extraAudit": {
-    "claudeCodeVersion": "2.1.334",
+    "claudeCodeVersion": "2.1.335",
     "claudeCodeBaseUrl": "https://downloads.claude.ai/claude-code-releases",
     "hasVmDownloader": true
   }
