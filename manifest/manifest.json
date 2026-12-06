@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-06T10:15:00Z",
+  "generatedAt": "2026-12-06T10:55:00Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -73,35 +73,35 @@
     },
     "claude": {
       "displayName": "Claude Desktop",
-      "version": "18.35363.0",
+      "version": "18.35363.2",
       "platforms": {
         "macos-universal": {
-          "url": "https://downloads.claude.ai/releases/darwin/universal/18.35363.0/Claude-a0139420853e30026650186c4e4b89bcad9e6f90.zip",
-          "version": "18.35363.0",
+          "url": "https://downloads.claude.ai/releases/darwin/universal/18.35363.2/Claude-46c892d3651cef29a7cebafbbdd8b13e91f4be30.zip",
+          "version": "18.35363.2",
           "installType": "zip",
           "appBundleName": "Claude.app",
-          "size": 397769084,
-          "sha256": "82e00f3ab3b3da276f4ee0b9347b2a60d6be8fb8dbcdf2ed26a6d3a7b8151e08"
+          "size": 397915330,
+          "sha256": "ca154fdcc5547f2520c9a6235fb994d2f4cc259207fcbe350f319b1289eb23ae"
         },
         "windows-x64": {
-          "url": "https://downloads.claude.ai/releases/win32/x64/18.35363.0/Claude-a0139420853e30026650186c4e4b89bcad9e6f90.exe",
-          "version": "18.35363.0",
+          "url": "https://downloads.claude.ai/releases/win32/x64/18.35363.2/Claude-46c892d3651cef29a7cebafbbdd8b13e91f4be30.exe",
+          "version": "18.35363.2",
           "installType": "exe",
           "silentArgs": [
             "--silent"
           ],
-          "size": 288788128,
-          "sha256": "6d51d2e317867a38e63400810b0e4a3c90dd2ed1c5f9335715e997c435c415e6"
+          "size": 289163936,
+          "sha256": "a7571a29b19dc361d6c723f386adbae3368a107e409e29d1d0634e50078cc51c"
         }
       },
-      "releaseNotes": "Claude Desktop 18.35363.0，内置 Claude Code CLI 2.1.335，已通过 macOS/Windows 双平台三门禁验收。",
+      "releaseNotes": "Claude Desktop 18.35363.2，内置 Claude Code CLI 2.1.335，已通过 macOS/Windows 双平台三门禁验收。",
       "highlights": [
-        "内嵌最新 Claude Code CLI 2.1.335，配套国内高速镜像分发",
+        "内嵌 Claude Code CLI 2.1.335，配套国内高速镜像分发",
         "简体中文汉化词条 100% 覆盖，保留 3P 网关接入与超级 MCP 配置"
       ],
-      "publishedAt": "2026-12-03T07:23:00Z",
+      "publishedAt": "2026-12-04T01:52:10.255Z",
       "changelogUrl": "https://github.com/anthropics/claude-code/releases",
-      "compatibilityNote": "已通过 macOS 真汉化重签与 Windows 隔离沙箱三门禁验收；Gate 4 冷启动冒烟待合入镜像后按既有流程补验。",
+      "compatibilityNote": "已通过 macOS + Windows 双机三门禁验收（简体中文词条覆盖率 100.0%）；内嵌 CLI 版本与 18.35363.0 一致无需重新镜像伴随包。",
       "gates": {
         "localization": "pass",
         "injection": "pass",
