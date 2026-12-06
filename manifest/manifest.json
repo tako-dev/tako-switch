@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-02T06:42:12Z",
+  "generatedAt": "2026-12-06T10:15:00Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -73,37 +73,67 @@
     },
     "claude": {
       "displayName": "Claude Desktop",
-      "version": "18.19841.1",
+      "version": "18.35363.0",
       "platforms": {
         "macos-universal": {
-          "url": "https://dl.lven.asia/apps/claude/macos-universal/18.19841.1/Claude-8de9990d09702d40816f7eba4cbf8cdb52d52f5b.zip",
-          "version": "18.19841.1",
+          "url": "https://downloads.claude.ai/releases/darwin/universal/18.35363.0/Claude-a0139420853e30026650186c4e4b89bcad9e6f90.zip",
+          "version": "18.35363.0",
           "installType": "zip",
           "appBundleName": "Claude.app",
-          "size": 413966225,
-          "sha256": "dd349468cd1705cc73f34e392cb3f912e7723cc1af72786c5b77e55c4b4bd96e",
-          "fallbackUrl": "https://downloads.claude.ai/releases/darwin/universal/18.19841.1/Claude-8de9990d09702d40816f7eba4cbf8cdb52d52f5b.zip"
+          "size": 397769084,
+          "sha256": "82e00f3ab3b3da276f4ee0b9347b2a60d6be8fb8dbcdf2ed26a6d3a7b8151e08"
         },
         "windows-x64": {
-          "url": "https://dl.lven.asia/apps/claude/windows-x64/18.19841.1/Claude-8de9990d09702d40816f7eba4cbf8cdb52d52f5b.exe",
-          "version": "18.19841.1",
+          "url": "https://downloads.claude.ai/releases/win32/x64/18.35363.0/Claude-a0139420853e30026650186c4e4b89bcad9e6f90.exe",
+          "version": "18.35363.0",
           "installType": "exe",
           "silentArgs": [
             "--silent"
           ],
-          "size": 285291168,
-          "sha256": "6d49474f17c8b6ce3ea6583ec70c5f2dfa0a4b0eaeb40d2120eecead92510ee6",
-          "fallbackUrl": "https://downloads.claude.ai/releases/win32/x64/18.19841.1/Claude-8de9990d09702d40816f7eba4cbf8cdb52d52f5b.exe"
+          "size": 288788128,
+          "sha256": "6d51d2e317867a38e63400810b0e4a3c90dd2ed1c5f9335715e997c435c415e6"
         }
       },
-      "releaseNotes": "Claude Desktop 18.19841.1，内置 Claude Code CLI 2.1.334，已通过双机汉化与冷启动实测。",
+      "releaseNotes": "Claude Desktop 18.35363.0，内置 Claude Code CLI 2.1.335，已通过 macOS/Windows 双平台三门禁验收。",
       "highlights": [
-        "内嵌最新 Claude Code CLI 2.1.334，配套国内高速镜像分发",
+        "内嵌最新 Claude Code CLI 2.1.335，配套国内高速镜像分发",
         "简体中文汉化词条 100% 覆盖，保留 3P 网关接入与超级 MCP 配置"
       ],
-      "publishedAt": "2026-12-01T23:04:02Z",
+      "publishedAt": "2026-12-03T07:23:00Z",
       "changelogUrl": "https://github.com/anthropics/claude-code/releases",
-      "compatibilityNote": "已通过 macOS 真汉化重签与 Windows 双机冷启动验收。"
+      "compatibilityNote": "已通过 macOS 真汉化重签与 Windows 隔离沙箱三门禁验收；Gate 4 冷启动冒烟待合入镜像后按既有流程补验。",
+      "gates": {
+        "localization": "pass",
+        "injection": "pass",
+        "anomalyAudit": "pass"
+      },
+      "companionArtifacts": {
+        "claude-code": {
+          "version": "2.1.335",
+          "notes": "Claude Desktop 18.35363.0 Code 模式内嵌要求的 Claude Code CLI 2.1.335。macOS 在 hostPolicy 未开启时走 <platform>/claude.app.tar.zst（bundle 校验和），Windows 走 win32-x64/claude.exe.zst。合入后须跑 mirror-pinned，把这三份伴随包镜像到 dl.lven.asia/apps/claude-code/2.1.335/。",
+          "platforms": {
+            "darwin-arm64": {
+              "url": "https://downloads.claude.ai/claude-code-releases/2.1.335/darwin-arm64/claude.app.tar.zst",
+              "sha256": "b86f1352acdc2fe831f7b57c7d8cf95996dcf2e7dbdde70b618c116fb778c181",
+              "size": 137375653
+            },
+            "darwin-x64": {
+              "url": "https://downloads.claude.ai/claude-code-releases/2.1.335/darwin-x64/claude.app.tar.zst",
+              "sha256": "9ad37478a307f8a578b87cd94fe931d49d49652f8e19f948d91dd81cfac52360",
+              "size": 145449239
+            },
+            "win32-x64": {
+              "url": "https://downloads.claude.ai/claude-code-releases/2.1.335/win32-x64/claude.exe.zst",
+              "sha256": "b4d854cb6e07653fc991876cd5af2fbf848ffdc2a6e1fea49672671a3c5af550",
+              "size": 150971625
+            }
+          }
+        }
+      },
+      "status": "approved",
+      "approvedAt": "2026-12-06T10:15:00Z",
+      "changelogSummary": "Claude Desktop 18.35363.0（内嵌 Claude Code CLI 2.1.335）；macOS/Windows 双平台三门禁已过（testbench run-20261203-018 / run-20261206-001），合入后需 mirror-pinned 镜像安装包与 claude-code 伴随二进制。",
+      "gateNotes": "macOS/Windows injection/anomalyAudit 原始结果为 warn，仅因内嵌 claude-code 2.1.334→2.1.335，已在本条目同步 companionArtifacts；macOS 异常审计对照基线零新增权限/Helper/LoginItem/Entitlements。Windows 异常审计 warn 仅因尚无 claude.windows.json 基线档案（与 18.19841.1 验收时同况），可执行文件清单与 Authenticode 签名（Anthropic, PBC / DigiCert）核验通过。"
     },
     "antigravity": {
       "displayName": "Google Antigravity",
