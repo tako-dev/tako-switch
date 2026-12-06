@@ -1,10 +1,18 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-06T10:55:00Z",
+  "generatedAt": "2026-12-06T12:48:09Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
       "version": "0.1.59",
+      "releaseNotes": "DeepSeek（原 DSH Tako）0.1.59 稳定版本，支持与 Tako Switch 一键同步账号凭据。",
+      "highlights": [
+        "原生集成 Tako 账号与多模型对话工作台",
+        "国内镜像直连下载，安装后自动同步当前 Key"
+      ],
+      "publishedAt": "2026-11-25T03:14:43Z",
+      "changelogUrl": "https://github.com/tako-dev/dsh-tako-desktop/releases",
+      "compatibilityNote": "官方原生客户端，默认兼容全部 Tako 能力。",
       "platforms": {
         "macos-arm64": {
           "url": "https://dl.lven.asia/apps/dsh-tako/macos-arm64/0.1.59/DSH-Tako-0.1.59-mac-arm64.dmg",
@@ -26,19 +34,19 @@
             "/S"
           ]
         }
-      },
-      "releaseNotes": "DeepSeek（原 DSH Tako）0.1.59 稳定版本，支持与 Tako Switch 一键同步账号凭据。",
-      "highlights": [
-        "原生集成 Tako 账号与多模型对话工作台",
-        "国内镜像直连下载，安装后自动同步当前 Key"
-      ],
-      "publishedAt": "2026-11-25T03:14:43Z",
-      "changelogUrl": "https://github.com/tako-dev/dsh-tako-desktop/releases",
-      "compatibilityNote": "官方原生客户端，默认兼容全部 Tako 能力。"
+      }
     },
     "codex": {
       "displayName": "Codex Desktop",
       "version": "26.1123.91003",
+      "releaseNotes": "Codex Desktop 26.1123.91003（macOS）/ 26.1120.6357.0（Windows），内嵌 CLI 升级至 0.173.0-alpha.4.1，双平台冷启动实测稳定。",
+      "highlights": [
+        "内嵌 Codex CLI 升级至 0.173.0-alpha.4.1，支持 MCP 连接共享与懒加载启动",
+        "支持 Tako 融合模式与全托管模式无缝切换，Windows 实机冷启动无闪退"
+      ],
+      "publishedAt": "2026-12-02T06:42:12Z",
+      "changelogUrl": "https://github.com/openai/codex/releases",
+      "compatibilityNote": "已通过 macOS 与 Windows 双平台门禁及实机冷启动验收。",
       "platforms": {
         "macos-arm64": {
           "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1123.91003.zip",
@@ -61,83 +69,52 @@
           "packageFamilyName": "OpenAI.Codex_2p2nqsd0c76g0",
           "size": 770050306
         }
-      },
-      "releaseNotes": "Codex Desktop 26.1123.91003（macOS）/ 26.1120.6357.0（Windows），内嵌 CLI 升级至 0.173.0-alpha.4.1，双平台冷启动实测稳定。",
-      "highlights": [
-        "内嵌 Codex CLI 升级至 0.173.0-alpha.4.1，支持 MCP 连接共享与懒加载启动",
-        "支持 Tako 融合模式与全托管模式无缝切换，Windows 实机冷启动无闪退"
-      ],
-      "publishedAt": "2026-12-02T06:42:12Z",
-      "changelogUrl": "https://github.com/openai/codex/releases",
-      "compatibilityNote": "已通过 macOS 与 Windows 双平台门禁及实机冷启动验收。"
+      }
     },
     "claude": {
       "displayName": "Claude Desktop",
       "version": "18.35363.2",
+      "releaseNotes": "Claude Desktop 18.35363.2，内置 Claude Code CLI 2.1.335，已通过 macOS/Windows 双平台三门禁验收。",
+      "highlights": [
+        "内嵌最新 Claude Code CLI 2.1.335，配套国内高速镜像分发",
+        "简体中文汉化词条 100% 覆盖，保留 3P 网关接入与超级 MCP 配置"
+      ],
+      "publishedAt": "2026-12-04T01:52:10.255Z",
+      "changelogUrl": "https://github.com/anthropics/claude-code/releases",
+      "compatibilityNote": "已通过 macOS 真汉化重签与 Windows 隔离沙箱三门禁验收；Gate 4 冷启动冒烟待合入镜像后按既有流程补验。",
       "platforms": {
         "macos-universal": {
-          "url": "https://downloads.claude.ai/releases/darwin/universal/18.35363.2/Claude-46c892d3651cef29a7cebafbbdd8b13e91f4be30.zip",
+          "url": "https://dl.lven.asia/apps/claude/macos-universal/18.35363.2/Claude-46c892d3651cef29a7cebafbbdd8b13e91f4be30.zip",
           "version": "18.35363.2",
           "installType": "zip",
           "appBundleName": "Claude.app",
           "size": 397915330,
-          "sha256": "ca154fdcc5547f2520c9a6235fb994d2f4cc259207fcbe350f319b1289eb23ae"
+          "sha256": "ca154fdcc5547f2520c9a6235fb994d2f4cc259207fcbe350f319b1289eb23ae",
+          "fallbackUrl": "https://downloads.claude.ai/releases/darwin/universal/18.35363.2/Claude-46c892d3651cef29a7cebafbbdd8b13e91f4be30.zip"
         },
         "windows-x64": {
-          "url": "https://downloads.claude.ai/releases/win32/x64/18.35363.2/Claude-46c892d3651cef29a7cebafbbdd8b13e91f4be30.exe",
+          "url": "https://dl.lven.asia/apps/claude/windows-x64/18.35363.2/Claude-46c892d3651cef29a7cebafbbdd8b13e91f4be30.exe",
           "version": "18.35363.2",
           "installType": "exe",
           "silentArgs": [
             "--silent"
           ],
           "size": 289163936,
-          "sha256": "a7571a29b19dc361d6c723f386adbae3368a107e409e29d1d0634e50078cc51c"
+          "sha256": "a7571a29b19dc361d6c723f386adbae3368a107e409e29d1d0634e50078cc51c",
+          "fallbackUrl": "https://downloads.claude.ai/releases/win32/x64/18.35363.2/Claude-46c892d3651cef29a7cebafbbdd8b13e91f4be30.exe"
         }
-      },
-      "releaseNotes": "Claude Desktop 18.35363.2，内置 Claude Code CLI 2.1.335，已通过 macOS/Windows 双平台三门禁验收。",
-      "highlights": [
-        "内嵌 Claude Code CLI 2.1.335，配套国内高速镜像分发",
-        "简体中文汉化词条 100% 覆盖，保留 3P 网关接入与超级 MCP 配置"
-      ],
-      "publishedAt": "2026-12-04T01:52:10.255Z",
-      "changelogUrl": "https://github.com/anthropics/claude-code/releases",
-      "compatibilityNote": "已通过 macOS + Windows 双机三门禁验收（简体中文词条覆盖率 100.0%）；内嵌 CLI 版本与 18.35363.0 一致无需重新镜像伴随包。",
-      "gates": {
-        "localization": "pass",
-        "injection": "pass",
-        "anomalyAudit": "pass"
-      },
-      "companionArtifacts": {
-        "claude-code": {
-          "version": "2.1.335",
-          "notes": "Claude Desktop 18.35363.0 Code 模式内嵌要求的 Claude Code CLI 2.1.335。macOS 在 hostPolicy 未开启时走 <platform>/claude.app.tar.zst（bundle 校验和），Windows 走 win32-x64/claude.exe.zst。合入后须跑 mirror-pinned，把这三份伴随包镜像到 dl.lven.asia/apps/claude-code/2.1.335/。",
-          "platforms": {
-            "darwin-arm64": {
-              "url": "https://downloads.claude.ai/claude-code-releases/2.1.335/darwin-arm64/claude.app.tar.zst",
-              "sha256": "b86f1352acdc2fe831f7b57c7d8cf95996dcf2e7dbdde70b618c116fb778c181",
-              "size": 137375653
-            },
-            "darwin-x64": {
-              "url": "https://downloads.claude.ai/claude-code-releases/2.1.335/darwin-x64/claude.app.tar.zst",
-              "sha256": "9ad37478a307f8a578b87cd94fe931d49d49652f8e19f948d91dd81cfac52360",
-              "size": 145449239
-            },
-            "win32-x64": {
-              "url": "https://downloads.claude.ai/claude-code-releases/2.1.335/win32-x64/claude.exe.zst",
-              "sha256": "b4d854cb6e07653fc991876cd5af2fbf848ffdc2a6e1fea49672671a3c5af550",
-              "size": 150971625
-            }
-          }
-        }
-      },
-      "status": "approved",
-      "approvedAt": "2026-12-06T10:15:00Z",
-      "changelogSummary": "Claude Desktop 18.35363.0（内嵌 Claude Code CLI 2.1.335）；macOS/Windows 双平台三门禁已过（testbench run-20261203-018 / run-20261206-001），合入后需 mirror-pinned 镜像安装包与 claude-code 伴随二进制。",
-      "gateNotes": "macOS/Windows injection/anomalyAudit 原始结果为 warn，仅因内嵌 claude-code 2.1.334→2.1.335，已在本条目同步 companionArtifacts；macOS 异常审计对照基线零新增权限/Helper/LoginItem/Entitlements。Windows 异常审计 warn 仅因尚无 claude.windows.json 基线档案（与 18.19841.1 验收时同况），可执行文件清单与 Authenticode 签名（Anthropic, PBC / DigiCert）核验通过。"
+      }
     },
     "antigravity": {
       "displayName": "Google Antigravity",
       "version": "2.37.0",
+      "releaseNotes": "Google Antigravity 2.37.0，新增 MCP App 视图支持，常规稳定性优化。",
+      "highlights": [
+        "新增 MCP App 视图能力并优化桌面端运行稳定性",
+        "核心菜单与界面结构保持兼容，默认支持 Gemini 4 与 Claude 5.5 双系列"
+      ],
+      "publishedAt": "2026-12-01T23:09:16Z",
+      "compatibilityNote": "已通过 macOS 与 Windows 双平台门禁、简体中文汉化与冷启动验收。",
       "platforms": {
         "macos-arm64": {
           "url": "https://dl.lven.asia/apps/antigravity/macos-arm64/2.37.0/Antigravity.zip",
@@ -171,18 +148,19 @@
           "sha256": "0c39c2d75357323b744a3a1d3776c25155875bd591f81918d47f7d7f644ba849",
           "fallbackUrl": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.37.0-6712985268387840/windows-x64/Antigravity-x64.exe"
         }
-      },
-      "releaseNotes": "Google Antigravity 2.37.0，新增 MCP App 视图支持，常规稳定性优化。",
-      "highlights": [
-        "新增 MCP App 视图能力并优化桌面端运行稳定性",
-        "核心菜单与界面结构保持兼容，默认支持 Gemini 4 与 Claude 5.5 双系列"
-      ],
-      "publishedAt": "2026-12-01T23:09:16Z",
-      "compatibilityNote": "已通过 macOS 与 Windows 双平台门禁、简体中文汉化与冷启动验收。"
+      }
     },
     "workbuddy": {
       "displayName": "WorkBuddy",
       "version": "5.11.3",
+      "releaseNotes": "WorkBuddy 5.11.3，腾讯官方国内高速直链分发，原生简体中文界面。",
+      "highlights": [
+        "支持本地自定义模型配置无缝接入 Tako 网关",
+        "支持 Tako 超级 MCP（画图、视频、语音、联网搜索）一键注入"
+      ],
+      "publishedAt": "2026-11-15T00:00:00Z",
+      "changelogUrl": "https://www.workbuddy.cn/docs/workbuddy/Changelog",
+      "compatibilityNote": "已通过 Tako 模型目录同步与超级 MCP 注入验收。",
       "platforms": {
         "macos-arm64": {
           "url": "https://acc-1258344699.cos.accelerate.myqcloud.com/workbuddy/saas/darwin-arm64/WorkBuddy-darwin-arm64-5.11.3.43806934-ecace0f7.dmg",
@@ -211,15 +189,7 @@
             "/S"
           ]
         }
-      },
-      "releaseNotes": "WorkBuddy 5.11.3，腾讯官方国内高速直链分发，原生简体中文界面。",
-      "highlights": [
-        "支持本地自定义模型配置无缝接入 Tako 网关",
-        "支持 Tako 超级 MCP（画图、视频、语音、联网搜索）一键注入"
-      ],
-      "publishedAt": "2026-11-15T00:00:00Z",
-      "changelogUrl": "https://www.workbuddy.cn/docs/workbuddy/Changelog",
-      "compatibilityNote": "已通过 Tako 模型目录同步与超级 MCP 注入验收。"
+      }
     }
   }
 }
