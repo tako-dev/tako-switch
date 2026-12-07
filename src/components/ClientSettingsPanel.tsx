@@ -278,9 +278,9 @@ export function ClientSettingsPanel({
       ? "Tako 接管时免 Claude 官方登录，官方对话与个人数据保持隔离。"
       : app.id === "codex"
         ? codexDisplayMode === "fusion"
-          ? "官方账号保留。选 [Tako] 前缀模型走 Tako 余额（官方额度用完也能用），选官方模型才走 ChatGPT 额度。"
+          ? "官方账号保留，官方模型和 [Tako] 前缀模型在同一个列表里同时可用。"
           : codexDisplayMode === "tako"
-            ? "高级兜底：全部模型走 Tako 余额，不需要官方账号。会临时收起官方登录，切回融合时自动还原。"
+            ? "开箱即用，不需要官方账号。会临时收起官方登录，切回融合时自动还原。"
             : "已切回官方。只用 ChatGPT 账号，Codex 里不再出现 Tako 模型。"
         : app.id === "antigravity"
           ? "模型按你的选择过滤后映射到 32 个自定义槽位，自动同步本地网关。"
@@ -403,11 +403,7 @@ export function ClientSettingsPanel({
         <CodexNotice
           tone="warn"
           title={`已切到${clientModeLabel(app)}，重开 Codex 后生效`}
-          body={
-            codexDisplayMode === "fusion"
-              ? "Codex 只在启动时读取模型列表，请彻底退出再打开：桌面版按 ⌘Q（Windows 在托盘图标右键「退出」），只关窗口不算。重开后在输入框下方的模型列表里选 [Tako] 前缀模型即走 Tako 余额，官方额度用完也能用；选不带前缀的官方模型才走 ChatGPT 账号。"
-              : "Codex 只在启动时读取模型列表。请彻底退出再打开：桌面版按 ⌘Q（Windows 在托盘图标右键「退出」），只关窗口不算。"
-          }
+          body="Codex 只在启动时读取模型列表。请彻底退出再打开：桌面版按 ⌘Q（Windows 在托盘图标右键「退出」），只关窗口不算。"
           actions={
             <button
               type="button"
@@ -711,10 +707,10 @@ export function ClientSettingsPanel({
                 <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5 leading-snug">
                   {isCodex
                     ? codexDisplayMode === "tako"
-                      ? "全托管模式下 Codex 里只显示 Tako 模型，全部走 Tako 余额。"
+                      ? "Codex 里只显示 Tako 模型。选 tako- 模型走 Tako 余额。"
                       : codexCatalogEmpty
-                        ? "还没有选中任何 Tako 模型，Codex 里只会看到官方模型。勾选推荐模型后，重开 Codex 即可在列表里选择。"
-                        : "官方模型和 [Tako] 前缀模型会出现在同一个选择器：选 [Tako] 前缀模型走 Tako 余额（官方额度用完也能用），选官方模型走 ChatGPT 账号。"
+                        ? "还没有选中任何 Tako 模型，Codex 里只会看到官方模型。"
+                        : "官方模型和 [Tako] 前缀模型会出现在同一个选择器。选官方模型走 ChatGPT 账号，选 [Tako] 模型走 Tako 余额。"
                     : app.mode === "tako"
                     ? app.id === "antigravity"
                       ? "从全量目录精简勾选，确保主力模型优先占满 32 个槽位。"
@@ -1135,7 +1131,7 @@ export function ClientSettingsPanel({
         <CodexConfirm
           title="切回官方 Codex？"
           body="会把 Codex 的供应商恢复到 Tako 接管前，只用你的 ChatGPT 账号，Codex 里不再出现 [Tako] 前缀模型。现在的官方登录如果有效，不会被备份覆盖。"
-          steps={["需要先退出 Codex。", "随时可以在「使用方式」里重新切回融合。"]}
+          steps={["需要先退出 Codex。", "随时可以再切回融合或 Tako 全托管。"]}
           confirmLabel={app.running ? "退出 Codex 并切回官方" : "切回官方"}
           busy={isBusy}
           onCancel={() => setOfficialOpen(false)}
@@ -1162,9 +1158,35 @@ function CodexModeCards({
   official: boolean;
   onSelect: (mode: "fusion" | "tako") => void;
 }) {
-  const [advancedOpen, setAdvancedOpen] = useState(mode === "tako");
-  const fusionActive = mode === "fusion";
-  const takoActive = mode === "tako";
+  const cards: {
+    id: "fusion" | "tako";
+    title: string;
+    body: string;
+    hint: string;
+    tooltip: string;
+    recommended: boolean;
+  }[] = [
+    {
+      id: "fusion",
+      title: "融合",
+      body: "官方账号保留，官方模型和 [Tako] 前缀模型在 Codex 的同一个模型列表里同时可用。",
+      hint: official
+        ? "官方 5 小时额度用完时，可以切到 Tako 全托管继续用。"
+        : "登录官方后，官方模型会自动出现在同一个列表里。",
+      tooltip:
+        "保留 OpenAI 官方登录与原生模型，额外把 [Tako] 前缀的第三方模型挂到同一个下拉菜单，按前缀自动分流：选官方模型扣官方额度，选 [Tako] 模型扣 Tako 余额。官方 5 小时额度耗尽后可切到 Tako 接管继续用。",
+      recommended: official,
+    },
+    {
+      id: "tako",
+      title: "Tako 全托管",
+      body: "开箱即用，不需要官方账号，模型全部走 Tako。",
+      hint: "会临时收起官方登录（不删除）；切回融合时自动还原。",
+      tooltip:
+        "所有模型统一走 Tako 通道，不依赖 OpenAI 官方登录态与额度：官方额度用尽时仍可正常使用。官方登录会被临时收起（不删除），切回融合时自动还原。",
+      recommended: !official,
+    },
+  ];
   return (
     <div className="tako-setting-row flex flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1177,76 +1199,19 @@ function CodexModeCards({
               : "未检测到官方登录"}
         </span>
       </div>
-
-      {/* Recommended: Fusion */}
-      <button
-        type="button"
-        disabled={busy || loading}
-        onClick={() => onSelect("fusion")}
-        className={`text-left rounded-[10px] border px-3.5 py-3 transition cursor-pointer disabled:cursor-not-allowed ${
-          loading ? "opacity-45" : "disabled:opacity-60"
-        } ${
-          fusionActive
-            ? "border-[var(--accent)] bg-[var(--accent-soft)]/45"
-            : "border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)]"
-        }`}
-      >
-        <div className="flex items-center gap-2">
-          <span
-            className={`h-3.5 w-3.5 rounded-full border ${
-              fusionActive
-                ? "border-[var(--accent)] bg-[var(--accent)] shadow-[inset_0_0_0_3px_var(--bg-card)]"
-                : "border-[var(--border-strong)]"
-            }`}
-          />
-          <span className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-            融合
-          </span>
-          <span onClick={(event) => event.stopPropagation()} data-testid="codex-mode-tooltip-fusion">
-            <InfoTooltip
-              text="保留 OpenAI 官方登录与原生模型，额外把 [Tako] 前缀的第三方模型挂到同一个下拉菜单，按前缀自动分流：选官方模型扣官方额度，选 [Tako] 模型扣 Tako 余额。"
-              align="left"
-            />
-          </span>
-          <StatusPill tone="accent">推荐</StatusPill>
-        </div>
-        <p className="text-[12px] text-[var(--text-secondary)] mt-2 leading-snug">
-          官方账号与历史原样保留，官方模型和 [Tako] 前缀模型在 Codex 的同一个模型列表里同时可用。
-        </p>
-        <p className="text-[11.5px] text-[var(--text-muted)] mt-2 pt-2 border-t border-dashed border-[var(--border)]">
-          官方额度用完也能用：在模型列表选 [Tako] 前缀模型即走 Tako 余额，只有选官方模型才扣官方账号额度。
-          {official ? "" : " 没有官方账号同样可用，登录官方后官方模型会自动出现在同一个列表里。"}
-        </p>
-      </button>
-
-      {/* Advanced: full-managed fallback */}
-      <div className="rounded-[10px] border border-[var(--border)] bg-[var(--bg-subtle)]/40">
-        <button
-          type="button"
-          data-testid="codex-advanced-toggle"
-          onClick={() => setAdvancedOpen((prev) => !prev)}
-          className="w-full flex items-center gap-2 px-3.5 py-2.5 text-left cursor-pointer"
-        >
-          <ChevronDown
-            className={`h-3.5 w-3.5 text-[var(--text-muted)] transition-transform ${
-              advancedOpen ? "rotate-180" : ""
-            }`}
-          />
-          <span className="text-[12.5px] font-medium text-[var(--text-secondary)]">
-            高级选项：Tako 全托管（兜底模式）
-          </span>
-          {takoActive && <StatusPill tone="accent">当前使用</StatusPill>}
-        </button>
-        {advancedOpen && (
-          <div className="px-3.5 pb-3 pt-0.5">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+        {cards.map((card) => {
+          const active = mode === card.id;
+          return (
             <button
+              key={card.id}
               type="button"
               disabled={busy || loading}
-              onClick={() => onSelect("tako")}
-              className={`w-full text-left rounded-[9px] border px-3 py-2.5 transition cursor-pointer disabled:cursor-not-allowed ${
+              onClick={() => onSelect(card.id)}
+              className={`text-left rounded-[10px] border px-3.5 py-3 transition cursor-pointer disabled:cursor-not-allowed ${
                 loading ? "opacity-45" : "disabled:opacity-60"
               } ${
-                takoActive
+                active
                   ? "border-[var(--accent)] bg-[var(--accent-soft)]/45"
                   : "border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)]"
               }`}
@@ -1254,30 +1219,33 @@ function CodexModeCards({
               <div className="flex items-center gap-2">
                 <span
                   className={`h-3.5 w-3.5 rounded-full border ${
-                    takoActive
+                    active
                       ? "border-[var(--accent)] bg-[var(--accent)] shadow-[inset_0_0_0_3px_var(--bg-card)]"
                       : "border-[var(--border-strong)]"
                   }`}
                 />
-                <span className="text-[13px] font-semibold text-[var(--text-primary)]">
-                  Tako 全托管
+                <span className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+                  {card.title}
                 </span>
-                <span onClick={(event) => event.stopPropagation()} data-testid="codex-mode-tooltip-tako">
+                <span
+                  onClick={(event) => event.stopPropagation()}
+                  data-testid={`codex-mode-tooltip-${card.id}`}
+                >
                   <InfoTooltip
-                    text="所有模型统一走 Tako 余额，完全不依赖 OpenAI 官方登录态：官方登录会被临时收起（不删除），切回融合时自动还原。"
-                    align="right"
+                    text={card.tooltip}
+                    align={card.id === "tako" ? "right" : "left"}
                   />
                 </span>
-                <StatusPill tone="warn">兜底</StatusPill>
+                {card.recommended && <StatusPill tone="accent">推荐</StatusPill>}
               </div>
-              <p className="text-[12px] text-[var(--text-secondary)] mt-1.5 leading-snug">
-                所有模型统一走 Tako 余额，完全不依赖官方账号。仅在没有 ChatGPT 账号、或官方登录确实不可用的特殊场景使用；日常请用上面的融合模式。
+              <p className="text-[12px] text-[var(--text-secondary)] mt-2 leading-snug">{card.body}</p>
+              <p className="text-[11.5px] text-[var(--text-muted)] mt-2 pt-2 border-t border-dashed border-[var(--border)]">
+                {card.hint}
               </p>
             </button>
-          </div>
-        )}
+          );
+        })}
       </div>
-
       <p className="text-[11.5px] text-[var(--text-muted)]">
         切换前需退出 Codex。只改 config.toml 的供应商指向本地网关 127.0.0.1:18419，不改会话记录。
       </p>
