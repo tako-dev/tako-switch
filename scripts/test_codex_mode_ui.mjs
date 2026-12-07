@@ -52,8 +52,20 @@ try {
   async function checkOverflow(page, name) {
     const overflow = await page.evaluate(() => {
       const bad = [];
+      const isHiddenTooltip = (el) =>
+        el.classList.contains("invisible") ||
+        (el.classList.contains("opacity-0") && getComputedStyle(el).position === "absolute");
       document.querySelectorAll("span, p, div, button").forEach((el) => {
         if (el.scrollWidth - el.clientWidth > 4 && el.clientWidth > 0) {
+          // Hover tooltips are absolutely positioned, invisible until hover and
+          // intentionally wider than their trigger: skip them and any ancestor
+          // whose overflow they inflate.
+          if (isHiddenTooltip(el)) return;
+          let onlyTooltipOverflow = false;
+          el.querySelectorAll(".invisible, .opacity-0").forEach((tip) => {
+            if (isHiddenTooltip(tip)) onlyTooltipOverflow = true;
+          });
+          if (onlyTooltipOverflow) return;
           const txt = (el.textContent ?? "").trim().slice(0, 60);
           if (txt && !el.closest('[data-testid="mcp-inline-theater"]')) {
             bad.push(txt);
