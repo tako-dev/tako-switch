@@ -472,21 +472,39 @@ def build_check_report(
         "",
         "## 版本对比总览",
         "",
-        "| 客户端 | 当前锁定版本 | 上游最新版本 | 状态 | 风险关键词提示 |",
-        "|---|---|---|---|---|",
+        "| 客户端 | 当前锁定版本 | 上游最新版本 | 状态 | 放行分级 | 风险关键词提示 |",
+        "|---|---|---|---|---|---|",
     ]
+    try:
+        import importlib.util as _ilu
+        _cr_spec = _ilu.spec_from_file_location("classify_release_risk", Path(__file__).with_name("classify-release-risk.py"))
+        _cr_mod = _ilu.module_from_spec(_cr_spec) if (_cr_spec and _cr_spec.loader) else None
+        if _cr_spec and _cr_spec.loader and _cr_mod is not None:
+            _cr_spec.loader.exec_module(_cr_mod)
+    except Exception:
+        _cr_mod = None
     for app_id in APP_ORDER:
         c = comparison[app_id]
         status_label = "🆕 发现上游新版（待验收）" if c["hasUpstreamUpdate"] else "✅ 与锁定版本一致"
         hints = [h["category"] for h in (c["changelog"].get("riskHints") or [])]
         hint_str = ", ".join(hints) if hints else "无高危词命中"
+        tier_label = "✅ 已同步"
+        if _cr_mod is not None:
+            tier_info = _cr_mod.classify_candidate_risk(
+                app_id=app_id,
+                pinned_version=str(c.get("pinnedVersion") or ""),
+                upstream_version=str(c.get("upstreamVersion") or ""),
+                risk_hints=hints,
+            )
+            c["riskTier"] = tier_info
+            tier_label = tier_info.get("label") or tier_info.get("tier") or "-"
         lines.append(
-            f"| {c['displayName']} (`{app_id}`) | `{c['pinnedVersion']}` | `{c['upstreamVersion']}` | {status_label} | {hint_str} |"
+            f"| {c['displayName']} (`{app_id}`) | `{c['pinnedVersion']}` | `{c['upstreamVersion']}` | {status_label} | {tier_label} | {hint_str} |"
         )
     for cli_id, c in cli_comparison.items():
         status_label = "🆕 发现上游新版（待 Gate 5 验收）" if c["hasUpstreamUpdate"] else "✅ 与锁定版本一致"
         lines.append(
-            f"| {c['displayName']} (`cli:{cli_id}`) | `{c['pinnedVersion']}` | `{c['upstreamVersion'] or '?'}` | {status_label} | 需先扩 agy-gateway 窗口 |"
+            f"| {c['displayName']} (`cli:{cli_id}`) | `{c['pinnedVersion']}` | `{c['upstreamVersion'] or '?'}` | {status_label} | 🟡 L1 窗口审核 | 需先扩 agy-gateway 窗口 |"
         )
 
     lines.append("")

@@ -25,6 +25,8 @@ static CLAUDE_BUILTIN_PATCH_VERSION: OnceLock<String> = OnceLock::new();
 static ANTIGRAVITY_BUILTIN_PATCH_VERSION: OnceLock<String> = OnceLock::new();
 
 pub const DEFAULT_I18N_MANIFEST_URL: &str =
+    "https://dl.lven.asia/tako-switch/i18n/manifest.json";
+pub const DEFAULT_OSS_I18N_MANIFEST_URL: &str =
     "https://dsh-tako-dl.oss-cn-shanghai.aliyuncs.com/tako-switch/i18n/manifest.json";
 pub const DEFAULT_FALLBACK_I18N_MANIFEST_URL: &str =
     "https://raw.githubusercontent.com/tako-dev/tako-switch/main/manifest/i18n-manifest.json";
@@ -334,12 +336,19 @@ pub async fn refresh_remote_i18n_packs(paths: &AppPaths) -> Vec<AppId> {
         return Vec::new();
     };
 
-    let Some(manifest_bytes) = fetch_bytes_with_fallback(
+    let manifest_bytes = match fetch_bytes_with_fallback(
         &client,
         DEFAULT_I18N_MANIFEST_URL,
-        Some(DEFAULT_FALLBACK_I18N_MANIFEST_URL),
+        Some(DEFAULT_OSS_I18N_MANIFEST_URL),
     )
     .await
+    {
+        Some(bytes) => Some(bytes),
+        None => {
+            fetch_bytes_with_fallback(&client, DEFAULT_FALLBACK_I18N_MANIFEST_URL, None).await
+        }
+    };
+    let Some(manifest_bytes) = manifest_bytes
     else {
         return Vec::new();
     };

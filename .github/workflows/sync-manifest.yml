@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "check-candidates | testbench-gate | mirror-pinned | mirror-canary | mirror-agy-cli | approve-agy-cli | approve-antigravity-desktop | approve-all"
+        description: "check-candidates | testbench-gate | publish-i18n-packs | mirror-pinned | mirror-canary | mirror-agy-cli | approve-agy-cli | approve-antigravity-desktop | approve-all"
         required: true
         default: "check-candidates"
         type: choice
@@ -20,6 +20,7 @@ on:
           - approve-antigravity-desktop
           - approve-all
           - testbench-gate
+          - publish-i18n-packs
       reason:
         description: "Optional approval reason (used by approve-* modes)"
         required: false
@@ -125,6 +126,12 @@ jobs:
           aws s3 cp manifest/manifest.json "s3://${MIRROR_S3_BUCKET}/tako-switch/manifest.json"
           if [ -d manifest/agy-cli/manifests ]; then
             aws s3 sync manifest/agy-cli/manifests "s3://${MIRROR_S3_BUCKET}/tako-switch/agy-cli/manifests" --delete
+          fi
+          if [ -f manifest/i18n-manifest.json ]; then
+            aws s3 cp manifest/i18n-manifest.json "s3://${MIRROR_S3_BUCKET}/tako-switch/i18n/manifest.json"
+          fi
+          if [ -d manifest/i18n-packs ]; then
+            aws s3 sync manifest/i18n-packs "s3://${MIRROR_S3_BUCKET}/tako-switch/i18n" --exclude "*" --include "*.json"
           fi
 
   mirror-canary:
@@ -475,3 +482,32 @@ jobs:
       mode: gate
       ref: ${{ github.ref_name }}
       name_prefix: manifest-gate
+
+  publish-i18n-packs:
+    name: Validate & Publish Hot-Update i18n Packs
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'publish-i18n-packs'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate i18n-manifest.json and overlay guardrails
+        run: |
+          python3 scripts/i18n-overlay.py validate --strict-glossary
+
+      - name: Sync i18n-manifest.json & overlay packs to China mirror bucket (dl.lven.asia)
+        if: env.MIRROR_S3_BUCKET != ''
+        env:
+          MIRROR_S3_BUCKET: ${{ secrets.MIRROR_S3_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.MIRROR_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_SECRET_ACCESS_KEY }}
+          AWS_ENDPOINT_URL: ${{ secrets.MIRROR_ENDPOINT_URL }}
+        run: |
+          aws s3 cp manifest/i18n-manifest.json "s3://${MIRROR_S3_BUCKET}/tako-switch/i18n/manifest.json"
+          if [ -d manifest/i18n-packs ]; then
+            aws s3 sync manifest/i18n-packs "s3://${MIRROR_S3_BUCKET}/tako-switch/i18n" --exclude "*" --include "*.json"
+          fi
+          echo "Published hot-update i18n manifest to s3://${MIRROR_S3_BUCKET}/tako-switch/i18n/manifest.json"
