@@ -338,8 +338,14 @@ def download_artifact(
     egress_proxy = os.environ.get("WIN_LAB_EGRESS_PROXY", "").strip()
     last_err = ""
     for candidate in urls:
-        is_china_cdn = any(d in candidate for d in ("dl.lven.asia", "aliyuncs.com", "172.17.66.", "127.0.0.1"))
-        proxy_attempts: list[str | None] = [None] if is_china_cdn else ([None, egress_proxy] if egress_proxy else [None])
+        is_china_cdn = any(
+            d in candidate
+            for d in ("dl.lven.asia", "aliyuncs.com", "myqcloud.com", "172.17.66.", "127.0.0.1")
+        )
+        # Try fleet egress proxy first for overseas URLs to avoid ~2m direct connect timeouts on mainland hosts.
+        proxy_attempts: list[str | None] = (
+            [None] if is_china_cdn else ([egress_proxy, None] if egress_proxy else [None])
+        )
         for proxy in proxy_attempts:
             tmp = dest_path.with_suffix(dest_path.suffix + ".part")
             try:
@@ -864,8 +870,14 @@ def _extract_windows_installer_sandbox(
         _rmtree_longpath(tar_dir)
 
     # Try 7z if installed (handles Inno Setup + NSIS shells; electron-builder NSIS nests app-64.7z!)
-    seven_z = shutil.which("7z") or shutil.which("7za") or shutil.which("7zz") or (
-        r"C:\Program Files\7-Zip\7z.exe" if Path(r"C:\Program Files\7-Zip\7z.exe").is_file() else ""
+    env_7z = (os.environ.get("SEVEN_ZIP_BIN") or "").strip()
+    seven_z = (
+        (env_7z if env_7z and Path(env_7z).is_file() else "")
+        or shutil.which("7z")
+        or shutil.which("7za")
+        or shutil.which("7zz")
+        or (r"C:\fleet\opt\7zip\7z.exe" if Path(r"C:\fleet\opt\7zip\7z.exe").is_file() else "")
+        or (r"C:\Program Files\7-Zip\7z.exe" if Path(r"C:\Program Files\7-Zip\7z.exe").is_file() else "")
     )
     if seven_z:
         sz_dir = work_dir / "7z_unpacked"
@@ -1495,6 +1507,12 @@ def verify_windows_artifact(
                 else:
                     loc_status = "fail"
                     loc_details.append(f"真汉化沙箱实测失败: {real_patch_report.get('error')}")
+            else:
+                if loc_status == "pass":
+                    loc_status = "warn"
+                loc_details.append(
+                    str(real_patch_report.get("error") or "未配置真汉化执行器，仅完成静态锚点校验")
+                )
 
         # Cleanup Inno/NSIS isolated sandbox uninstall artifacts if any were left behind (TempDir cleans dir itself)
         if sig_info.get("checked") and sig_info.get("status") not in ("Valid", "NotSigned", "skipped_non_windows"):

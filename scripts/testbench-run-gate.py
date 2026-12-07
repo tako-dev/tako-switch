@@ -15,8 +15,11 @@ import json
 import os
 from pathlib import Path
 from urllib.parse import urlparse
+import platform
 import shutil
+import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from typing import Any
@@ -301,6 +304,176 @@ def _acquire_artifact(
     return Path(dl["path"])
 
 
+def _read_repo_version(repo_root: Path) -> str:
+    pkg = repo_root / "package.json"
+    if pkg.is_file():
+        try:
+            ver = str(json.loads(pkg.read_text(encoding="utf-8")).get("version") or "").strip()
+            if ver:
+                return ver
+        except Exception:
+            pass
+    return ""
+
+
+def _read_patcher_sidecar_version(bin_path: str) -> str:
+    if not bin_path:
+        return ""
+    bp = Path(bin_path)
+    for cand in (bp.with_name(f"{bp.name}.version"), bp.parent / "tako-switch.version"):
+        if cand.is_file():
+            try:
+                return cand.read_text(encoding="utf-8").strip()
+            except Exception:
+                pass
+    return ""
+
+
+def _find_7z_bin() -> str:
+    env_7z = (os.environ.get("SEVEN_ZIP_BIN") or "").strip()
+    return (
+        (env_7z if env_7z and Path(env_7z).is_file() else "")
+        or shutil.which("7z")
+        or shutil.which("7za")
+        or shutil.which("7zz")
+        or (r"C:\fleet\opt\7zip\7z.exe" if Path(r"C:\fleet\opt\7zip\7z.exe").is_file() else "")
+        or (r"C:\Program Files\7-Zip\7z.exe" if Path(r"C:\Program Files\7-Zip\7z.exe").is_file() else "")
+    )
+
+
+def _github_patcher_asset_url(plat: str, version: str, machine: str | None = None) -> str:
+    tag = version if version.startswith("v") else f"v{version}"
+    if plat == "windows":
+        return f"https://github.com/tako-dev/tako-switch/releases/download/{tag}/Tako-Switch_{version}_windows-x64-setup.exe"
+    arch = (machine or platform.machine()).lower()
+    mac_arch = "arm64" if ("arm" in arch or "aarch64" in arch) else "x64"
+    return f"https://github.com/tako-dev/tako-switch/releases/download/{tag}/Tako-Switch_darwin-{mac_arch}.app.tar.gz"
+
+
+def _download_github_file(url: str, dest: Path) -> None:
+    if _is_blocked_cdn_url(url):
+        raise RuntimeError(f"refusing blocked CDN URL for patcher auto-sync: {url}")
+    curl_bin = shutil.which("curl.exe") or shutil.which("curl")
+    if not curl_bin:
+        raise RuntimeError("curl not found for patcher auto-sync")
+    proxy = (
+        os.environ.get("WIN_LAB_EGRESS_PROXY")
+        or os.environ.get("HTTPS_PROXY")
+        or os.environ.get("https_proxy")
+        or ""
+    ).strip()
+    cmd = [curl_bin, "-fsSL", "--connect-timeout", "20", "--max-time", "120", "--retry", "2"]
+    if proxy:
+        cmd.extend(["--proxy", proxy])
+    cmd.extend([url, "-o", str(dest)])
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=150)
+    if proc.returncode != 0 or not dest.is_file() or dest.stat().st_size <= 0:
+        err = (proc.stderr or proc.stdout or f"curl exit {proc.returncode}").strip()[-300:]
+        raise RuntimeError(err)
+
+
+def _ensure_matching_patcher_bin(
+    *,
+    plat: str,
+    repo_root: Path,
+    shared_cache: Path | None,
+    existing_bin: str,
+    log: Any,
+    download_fn: Any = _download_github_file,
+) -> str:
+    """Resolve a Tako Switch patcher binary matching repo package.json version.
+
+    Reuse order (0B self-hosted CDN):
+    1. Host existing_bin when its .version sidecar matches target version.
+    2. Persistent $LAB_CACHE/tako-switch/patcher/<plat>/<version>/ cached binary.
+    3. Auto-download official GitHub Release v<version> into persistent $LAB_CACHE.
+    4. Fall back to existing_bin if v<version> is unreleased (404) or extraction unavailable.
+    """
+    target_ver = _read_repo_version(repo_root)
+    existing_ok = bool(existing_bin and Path(existing_bin).is_file())
+    if existing_ok and (not target_ver or _read_patcher_sidecar_version(existing_bin) == target_ver):
+        log(f"[patcher] reusing matching host binary {existing_bin} (v{target_ver or 'unknown'}, 0B network)")
+        return existing_bin
+
+    if not target_ver or shared_cache is None:
+        return existing_bin
+
+    cache_root = shared_cache / "patcher" / plat / target_ver
+    cached_candidates = (
+        [cache_root / "tako-switch.exe"]
+        if plat == "windows"
+        else [
+            cache_root / "Tako Switch.app" / "Contents" / "MacOS" / "tako-switch",
+            cache_root / "tako-switch",
+        ]
+    )
+    for cand in cached_candidates:
+        if cand.is_file() and cand.stat().st_size > 0:
+            try:
+                os.utime(cand, None)
+            except Exception:
+                pass
+            log(f"[patcher] reusing cached v{target_ver} binary {cand} (0B network)")
+            return str(cand)
+
+    if os.environ.get("TAKO_PATCHER_AUTO_SYNC", "1").strip().lower() in ("0", "false", "no"):
+        return existing_bin
+
+    url = _github_patcher_asset_url(plat, target_ver)
+    try:
+        cache_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="tb-patcher-sync-", dir=str(cache_root.parent)) as td:
+            td_path = Path(td)
+            archive = td_path / ("setup.exe" if plat == "windows" else "app.tar.gz")
+            log(f"[patcher] syncing v{target_ver} from GitHub Release: {url}")
+            download_fn(url, archive)
+            if plat == "windows":
+                seven_z = _find_7z_bin()
+                if not seven_z:
+                    raise RuntimeError("7z not found on host; cannot extract Windows NSIS patcher")
+                out_dir = td_path / "out"
+                proc = subprocess.run(
+                    [seven_z, "x", "-y", f"-o{out_dir}", str(archive), "tako-switch.exe"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=90,
+                )
+                extracted = out_dir / "tako-switch.exe"
+                if proc.returncode != 0 or not extracted.is_file():
+                    raise RuntimeError(f"7z extract failed (rc={proc.returncode})")
+                dst = cache_root / "tako-switch.exe"
+                tmp_dst = cache_root / f".tako-switch.exe.{os.getpid()}"
+                shutil.copy2(extracted, tmp_dst)
+                os.replace(tmp_dst, dst)
+                (cache_root / "tako-switch.version").write_text(f"{target_ver}\n", encoding="utf-8")
+                log(f"[patcher] cached Windows v{target_ver} patcher at {dst}")
+                return str(dst)
+            else:
+                out_dir = td_path / "out"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                with tarfile.open(archive, "r:gz") as tf:
+                    tf.extractall(out_dir)
+                app_bundles = [p for p in out_dir.rglob("*.app") if p.is_dir()]
+                if not app_bundles:
+                    raise RuntimeError("no .app bundle found in macOS release archive")
+                src_app = app_bundles[0]
+                dst_app = cache_root / "Tako Switch.app"
+                if dst_app.exists():
+                    shutil.rmtree(dst_app, ignore_errors=True)
+                shutil.move(str(src_app), str(dst_app))
+                bin_path = dst_app / "Contents" / "MacOS" / "tako-switch"
+                if not bin_path.is_file():
+                    raise RuntimeError(f"missing binary inside extracted bundle: {bin_path}")
+                os.chmod(bin_path, 0o755)
+                (cache_root / "tako-switch.version").write_text(f"{target_ver}\n", encoding="utf-8")
+                log(f"[patcher] cached macOS v{target_ver} patcher bundle at {bin_path}")
+                return str(bin_path)
+    except Exception as exc:
+        log(f"[patcher] auto-sync for v{target_ver} skipped ({exc}); falling back to host binary")
+        return existing_bin
+
 def _run_windows_app(
     *,
     app_id: str,
@@ -311,9 +484,11 @@ def _run_windows_app(
     local_artifact: Path | None,
     version_override: str,
     hold_seconds: int,
+    apply_real_patch: bool,
     update_baseline: bool,
     strict_warn: bool,
     allow_cdn: bool = False,
+    shared_cache: Path | None = None,
 ) -> tuple[bool, list[dict[str, Any]], dict[str, Any]]:
     sys.path.insert(0, str(REPO_ROOT / "services" / "win-lab"))
     from win_lab.config import LabConfig  # type: ignore
@@ -325,11 +500,27 @@ def _run_windows_app(
     )
     from win_lab.smoke import run_windows_runtime_smoke  # type: ignore
 
-    cfg = LabConfig.from_env(repo_root_override=REPO_ROOT, data_dir_override=data_dir)
-    cfg.ensure_dirs()
-
     def _log(msg: str) -> None:
         print(f"[{_utc_now()}] [win:{app_id}] {msg}", flush=True)
+
+    base_cfg = LabConfig.from_env(repo_root_override=REPO_ROOT, data_dir_override=data_dir)
+    resolved_patcher = (
+        _ensure_matching_patcher_bin(
+            plat="windows",
+            repo_root=REPO_ROOT,
+            shared_cache=shared_cache,
+            existing_bin=base_cfg.patcher_bin,
+            log=_log,
+        )
+        if apply_real_patch
+        else base_cfg.patcher_bin
+    )
+    cfg = LabConfig.from_env(
+        repo_root_override=REPO_ROOT,
+        data_dir_override=data_dir,
+        patcher_bin_override=resolved_patcher,
+    )
+    cfg.ensure_dirs()
 
     spec = resolve_windows_artifact_spec(
         cfg,
@@ -352,6 +543,7 @@ def _run_windows_app(
         "app_id": app_id,
         "version": spec["version"],
         "source_url": spec["url"],
+        "patcher_bin": cfg.patcher_bin,
     }
     passed = True
 
@@ -363,6 +555,7 @@ def _run_windows_app(
             version_hint=spec["version"],
             pinned=spec["pinned"],
             update_baseline=update_baseline,
+            apply_real_patch=apply_real_patch,
             check_remote_mirrors=allow_cdn,
             log=_log,
         )
@@ -414,6 +607,7 @@ def _run_macos_app(
     update_baseline: bool,
     strict_warn: bool,
     allow_cdn: bool = False,
+    shared_cache: Path | None = None,
 ) -> tuple[bool, list[dict[str, Any]], dict[str, Any]]:
     sys.path.insert(0, str(REPO_ROOT / "services" / "mac-lab"))
     from mac_lab.config import LabConfig  # type: ignore
@@ -425,11 +619,27 @@ def _run_macos_app(
     )
     from mac_lab.smoke import run_macos_runtime_smoke  # type: ignore
 
-    cfg = LabConfig.from_env(repo_root_override=REPO_ROOT, data_dir_override=data_dir)
-    cfg.ensure_dirs()
-
     def _log(msg: str) -> None:
         print(f"[{_utc_now()}] [mac:{app_id}] {msg}", flush=True)
+
+    base_cfg = LabConfig.from_env(repo_root_override=REPO_ROOT, data_dir_override=data_dir)
+    resolved_patcher = (
+        _ensure_matching_patcher_bin(
+            plat="macos",
+            repo_root=REPO_ROOT,
+            shared_cache=shared_cache,
+            existing_bin=base_cfg.patcher_bin,
+            log=_log,
+        )
+        if apply_real_patch
+        else base_cfg.patcher_bin
+    )
+    cfg = LabConfig.from_env(
+        repo_root_override=REPO_ROOT,
+        data_dir_override=data_dir,
+        patcher_bin_override=resolved_patcher,
+    )
+    cfg.ensure_dirs()
 
     spec = resolve_macos_artifact_spec(
         cfg,
@@ -531,7 +741,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--candidate-url", default="", help="Optional candidate installer URL")
     parser.add_argument("--version", default="", help="Optional version override")
     parser.add_argument("--hold-seconds", type=int, default=12, help="Gate-4 live smoke hold duration")
-    parser.add_argument("--no-real-patch", action="store_true", help="Disable real tako-switch patcher on macOS")
+    parser.add_argument("--no-real-patch", action="store_true", help="Disable real tako-switch patcher on macOS/Windows")
     parser.add_argument("--update-baseline", action="store_true")
     parser.add_argument("--strict-warn", action="store_true", help="Treat warn status as failure")
     parser.add_argument("--local-artifact", default="", help="Optional path to pre-downloaded local installer")
@@ -586,9 +796,11 @@ def main(argv: list[str] | None = None) -> int:
                         local_artifact=local_artifact,
                         version_override=args.version,
                         hold_seconds=args.hold_seconds,
+                        apply_real_patch=(not args.no_real_patch),
                         update_baseline=args.update_baseline,
                         strict_warn=args.strict_warn,
                         allow_cdn=args.allow_cdn,
+                        shared_cache=shared_cache,
                     )
                 else:
                     ok, checks, _ = _run_macos_app(
@@ -604,6 +816,7 @@ def main(argv: list[str] | None = None) -> int:
                         update_baseline=args.update_baseline,
                         strict_warn=args.strict_warn,
                         allow_cdn=args.allow_cdn,
+                        shared_cache=shared_cache,
                     )
                 all_checks.extend(checks)
                 if not ok:
