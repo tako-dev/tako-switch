@@ -168,5 +168,88 @@ class TestTestbenchRunGate(unittest.TestCase):
             self.assertTrue(cp.is_file())
             self.assertEqual(cp.read_bytes(), b"msix-payload-123")
 
+    def test_patcher_auto_sync_reuses_matching_host_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "package.json").write_text('{"version":"2.4.6"}', encoding="utf-8")
+            host_bin = root / "host" / "tako-switch.exe"
+            host_bin.parent.mkdir(parents=True)
+            host_bin.write_bytes(b"MZ")
+            (host_bin.parent / "tako-switch.version").write_text("2.4.6\n", encoding="utf-8")
+            cache = root / "cache"
+            got = MOD._ensure_matching_patcher_bin(
+                plat="windows",
+                repo_root=root,
+                shared_cache=cache,
+                existing_bin=str(host_bin),
+                log=lambda _m: None,
+                download_fn=lambda *_a, **_kw: self.fail("should not download when host matches"),
+            )
+            self.assertEqual(got, str(host_bin))
+
+    def test_patcher_auto_sync_reuses_cached_and_falls_back_on_404(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "package.json").write_text('{"version":"2.4.7"}', encoding="utf-8")
+            host_bin = root / "host" / "tako-switch"
+            host_bin.parent.mkdir(parents=True)
+            host_bin.write_bytes(b"old")
+            (host_bin.parent / "tako-switch.version").write_text("2.4.6\n", encoding="utf-8")
+            cache = root / "cache"
+
+            # 1. Unreleased 2.4.7 (download fails) -> cleanly falls back to host_bin
+            got_fb = MOD._ensure_matching_patcher_bin(
+                plat="macos",
+                repo_root=root,
+                shared_cache=cache,
+                existing_bin=str(host_bin),
+                log=lambda _m: None,
+                download_fn=lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("HTTP 404")),
+            )
+            self.assertEqual(got_fb, str(host_bin))
+
+            # 2. Cached 2.4.7 bundle exists -> reuses with 0B network
+            cached_bin = cache / "patcher" / "macos" / "2.4.7" / "Tako Switch.app" / "Contents" / "MacOS" / "tako-switch"
+            cached_bin.parent.mkdir(parents=True)
+            cached_bin.write_bytes(b"new-247")
+            got_cached = MOD._ensure_matching_patcher_bin(
+                plat="macos",
+                repo_root=root,
+                shared_cache=cache,
+                existing_bin=str(host_bin),
+                log=lambda _m: None,
+                download_fn=lambda *_a, **_kw: self.fail("should reuse cached bundle"),
+            )
+            self.assertEqual(got_cached, str(cached_bin))
+
+    def test_patcher_auto_sync_downloads_and_extracts_macos_tarball(self) -> None:
+        import tarfile, io
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "package.json").write_text('{"version":"2.4.8"}', encoding="utf-8")
+            cache = root / "cache"
+            seen_urls: list[str] = []
+
+            def fake_dl(url: str, dest: Path) -> None:
+                seen_urls.append(url)
+                with tarfile.open(dest, "w:gz") as tf:
+                    data = b"macho-binary-248"
+                    info = tarfile.TarInfo("Tako Switch.app/Contents/MacOS/tako-switch")
+                    info.size = len(data)
+                    tf.addfile(info, io.BytesIO(data))
+
+            got = MOD._ensure_matching_patcher_bin(
+                plat="macos",
+                repo_root=root,
+                shared_cache=cache,
+                existing_bin="",
+                log=lambda _m: None,
+                download_fn=fake_dl,
+            )
+            self.assertTrue(got.endswith("Tako Switch.app/Contents/MacOS/tako-switch"))
+            self.assertEqual(Path(got).read_bytes(), b"macho-binary-248")
+            self.assertEqual(len(seen_urls), 1)
+            self.assertIn("github.com/tako-dev/tako-switch/releases/download/v2.4.8/", seen_urls[0])
+
 if __name__ == "__main__":
     unittest.main()

@@ -30,6 +30,7 @@ def _discover_patcher_bin(repo_root: Path, data_dir: Path) -> str:
         return str(Path(env_bin).resolve())
     candidates = [
         data_dir.parent / "bin" / "tako-switch.exe",
+        Path(r"C:\fleet\opt\tako-switch\tako-switch.exe"),
         Path(r"C:\fleet\tako-win-lab\bin\tako-switch.exe"),
         repo_root / "src-tauri" / "target" / "release" / "tako-switch.exe",
         repo_root / "src-tauri" / "target" / "debug" / "tako-switch.exe",

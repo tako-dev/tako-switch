@@ -487,11 +487,60 @@ class TestWinLabCore(unittest.TestCase):
         cfg_iso = LabConfig(**{**self.cfg.__dict__, "repo_root": fake_repo})
 
         res = verify_windows_artifact(
-            cfg_iso, app_id="claude", artifact_path=exe, update_baseline=True, check_remote_mirrors=False
+            cfg_iso,
+            app_id="claude",
+            artifact_path=exe,
+            update_baseline=True,
+            apply_real_patch=False,
+            check_remote_mirrors=False,
         )
         self.assertEqual(res["overall"], "pass")
         self.assertEqual(res["extraAudit"]["claudeCodeVersion"], "2.1.331")
         self.assertTrue(res["extraAudit"]["pe_Claude.exe"]["hasElectronFuse"])
+
+    def test_verify_claude_warns_when_patcher_missing(self) -> None:
+        exe = self.tmp / "Claude-warn.exe"
+        build_fake_claude_squirrel_exe(exe)
+        fake_repo = self.tmp / "repo_claude_warn"
+        (fake_repo / "manifest" / "baselines").mkdir(parents=True)
+        cfg_iso = LabConfig(**{**self.cfg.__dict__, "repo_root": fake_repo, "patcher_bin": ""})
+
+        res = verify_windows_artifact(
+            cfg_iso,
+            app_id="claude",
+            artifact_path=exe,
+            update_baseline=True,
+            apply_real_patch=True,
+            check_remote_mirrors=False,
+        )
+        self.assertEqual(res["gates"]["localization"]["status"], "warn")
+        self.assertEqual(res["overall"], "warn")
+        self.assertTrue(
+            any("WIN_LAB_PATCHER_BIN" in d for d in res["gates"]["localization"]["details"])
+        )
+
+    def test_download_artifact_prefers_egress_proxy_for_overseas(self) -> None:
+        seen_proxies: list[str | None] = []
+        dest = self.tmp / "cache" / "overseas.exe"
+
+        def ok_dl(curl_bin: str | None, candidate: str, tmp: Path, proxy: str | None) -> None:
+            seen_proxies.append(proxy)
+            tmp.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_bytes(b"ok-payload")
+
+        with mock.patch.dict(os.environ, {"WIN_LAB_EGRESS_PROXY": "http://172.17.66.30:3128"}), mock.patch.object(
+            gates, "_download_once", side_effect=ok_dl
+        ):
+            gates.download_artifact("https://downloads.claude.ai/releases/Claude.exe", dest, log=lambda _m: None)
+        self.assertEqual(seen_proxies, ["http://172.17.66.30:3128"])
+
+        seen_proxies.clear()
+        cn_dest = self.tmp / "cache" / "cn.exe"
+        with mock.patch.dict(os.environ, {"WIN_LAB_EGRESS_PROXY": "http://172.17.66.30:3128"}), mock.patch.object(
+            gates, "_download_once", side_effect=ok_dl
+        ):
+            gates.download_artifact("https://acc.cos.accelerate.myqcloud.com/WorkBuddy.exe", cn_dest, log=lambda _m: None)
+        self.assertEqual(seen_proxies, [None])
 
     def test_download_artifact_resumes_partial_and_keeps_it_on_stall(self) -> None:
         body = b"HEAD" + b"x" * 200_000 + b"-TAIL-ok"
