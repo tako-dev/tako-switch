@@ -123,7 +123,16 @@ export function RegisterModal({
         </div>
 
         {!requirements ? (
-          <div className="h-[120px] rounded-[9px] bg-[var(--bg-subtle)] animate-pulse" />
+          error ? (
+            <p
+              data-testid="register-error"
+              className="text-[12px] text-[var(--danger)] break-words"
+            >
+              {error}
+            </p>
+          ) : (
+            <div className="h-[120px] rounded-[9px] bg-[var(--bg-subtle)] animate-pulse" />
+          )
         ) : !registrationOpen ? (
           <>
             <p className="text-[12px] text-[var(--text-secondary)] leading-relaxed">

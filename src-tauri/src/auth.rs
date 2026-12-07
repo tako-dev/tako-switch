@@ -821,7 +821,13 @@ pub fn read_install_invite_code(paths: &AppPaths) -> Option<String> {
     let stem = file_name
         .strip_suffix(".exe")
         .or_else(|| file_name.strip_suffix(".EXE"))?;
-    let code = stem.rsplit_once("_setup_")?.1;
+    // Release builds name the installer `..._windows-x64-setup_<code>.exe`
+    // (hyphen before `setup`); accept the all-underscore variant too in case a
+    // mirror or manual rename normalizes separators.
+    let code = stem
+        .rsplit_once("-setup_")
+        .or_else(|| stem.rsplit_once("_setup_"))?
+        .1;
     // Browsers append " (n)" when the same download is saved more than once.
     let code = code.split_whitespace().next()?;
     if code.is_empty() || code.len() > 32 || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
@@ -1749,5 +1755,60 @@ mod tests {
 
         let code = callback_task.await.unwrap().unwrap();
         assert_eq!(code, "code_987");
+    }
+
+    #[test]
+    fn read_install_invite_code_parses_release_file_names() {
+        use tempfile::TempDir;
+
+        fn write_invite_file(content: &str) -> (TempDir, AppPaths) {
+            let tmp = TempDir::new().unwrap();
+            let paths = AppPaths::for_test(tmp.path());
+            std::fs::create_dir_all(paths.switch_dir()).unwrap();
+            std::fs::write(paths.install_invite_path(), content).unwrap();
+            (tmp, paths)
+        }
+
+        // Documented release artifact name: hyphen before `setup`.
+        let (_t, paths) = write_invite_file(
+            r"C:\Users\alice\Downloads\Tako-Switch_2.4.7_windows-x64-setup_ABC123.exe",
+        );
+        assert_eq!(read_install_invite_code(&paths).as_deref(), Some("ABC123"));
+
+        // Forward-slash path variant.
+        let (_t, paths) = write_invite_file(
+            "/Users/alice/Downloads/Tako-Switch_2.4.7_windows-x64-setup_ABC123.exe",
+        );
+        assert_eq!(read_install_invite_code(&paths).as_deref(), Some("ABC123"));
+
+        // All-underscore variant keeps working for renamed copies.
+        let (_t, paths) =
+            write_invite_file(r"C:\dl\Tako-Switch_2.4.7_windows_x64_setup_ABC123.exe");
+        assert_eq!(read_install_invite_code(&paths).as_deref(), Some("ABC123"));
+
+        // Browser duplicate suffix " (n)" is stripped.
+        let (_t, paths) =
+            write_invite_file(r"C:\dl\Tako-Switch_2.4.7_windows-x64-setup_ABC123 (1).exe");
+        assert_eq!(read_install_invite_code(&paths).as_deref(), Some("ABC123"));
+
+        // Official installer without invite code yields nothing.
+        let (_t, paths) = write_invite_file(r"C:\dl\Tako-Switch_2.4.7_windows-x64-setup.exe");
+        assert_eq!(read_install_invite_code(&paths), None);
+
+        // Non-whitelist characters and oversized codes are rejected.
+        let (_t, paths) =
+            write_invite_file(r"C:\dl\Tako-Switch_2.4.7_windows-x64-setup_ABC%2E123.exe");
+        assert_eq!(read_install_invite_code(&paths), None);
+        let long = format!(
+            r"C:\dl\Tako-Switch_2.4.7_windows-x64-setup_{}.exe",
+            "A".repeat(33)
+        );
+        let (_t, paths) = write_invite_file(&long);
+        assert_eq!(read_install_invite_code(&paths), None);
+
+        // Missing file yields nothing.
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        assert_eq!(read_install_invite_code(&paths), None);
     }
 }
