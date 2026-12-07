@@ -46,6 +46,14 @@ pub const CODEX_PROXY_CATALOG_URL: &str = "http://127.0.0.1:18419/codex/models";
 /// built-in OpenAI provider sends every unprefixed request here; the proxy
 /// forwards them to the real official backend verbatim.
 pub const CODEX_FUSION_PROXY_BASE_URL: &str = "http://127.0.0.1:18419/codex/v1";
+/// Value written to Codex `config.toml` `openai_base_url` in full-managed
+/// (Tako) mode. Uses a distinct path prefix so the proxy can force-route every
+/// request to Tako without model-prefix inspection, while reusing the exact
+/// same built-in-provider detour mechanism as fusion mode. Custom
+/// `model_providers` tables are fragile in desktop Codex: threads pin their
+/// provider at creation, so any thread started before the switch keeps hitting
+/// api.openai.com with the hijacked `cr_` key (the 401 this replaces).
+pub const CODEX_MANAGED_PROXY_BASE_URL: &str = "http://127.0.0.1:18419/codex-managed/v1";
 /// Real upstream behind the fusion proxy for unprefixed (official) models.
 /// Client Authorization headers are forwarded verbatim and never logged.
 pub const CODEX_OFFICIAL_UPSTREAM_BASE: &str = "https://chatgpt.com/backend-api/codex";
@@ -6072,19 +6080,7 @@ pub fn build_fusion_merged_catalog_with_official(
         }
     }
 
-    for (idx, row) in rows.iter_mut().enumerate() {
-        if let Some(obj) = row.as_object_mut() {
-            obj.insert(
-                "multi_agent_version".to_string(),
-                Value::String("v1".to_string()),
-            );
-            // Local proxy serves HTTP SSE only; disable WebSocket preference on
-            // official rows too so Codex does not attempt ws://127.0.0.1:18419.
-            obj.insert("prefer_websockets".to_string(), Value::Bool(false));
-            obj.insert("priority".to_string(), json!(idx as i64 + 1));
-        }
-    }
-
+    finalize_local_catalog_rows(&mut rows);
     json!({ "models": rows })
 }
 
@@ -6258,6 +6254,117 @@ fn migrate_codex_fusion_active_model(paths: &AppPaths, merged_catalog: &Value) {
     if migrate_codex_fusion_model_in_doc(&mut doc, merged_catalog) {
         let _ = write_atomic(&config_path, doc.to_string().as_bytes(), false);
     }
+}
+
+/// Post-process codex catalog rows for local-file consumption: pin the
+/// classic v1 sub-agent protocol, disable websocket preference (the local
+/// proxy only serves HTTP SSE) and renumber priorities. Shared by the fusion
+/// merged catalog and the full-managed catalog.
+fn finalize_local_catalog_rows(rows: &mut [Value]) {
+    for (idx, row) in rows.iter_mut().enumerate() {
+        if let Some(obj) = row.as_object_mut() {
+            obj.insert(
+                "multi_agent_version".to_string(),
+                Value::String("v1".to_string()),
+            );
+            obj.insert("prefer_websockets".to_string(), Value::Bool(false));
+            obj.insert("priority".to_string(), json!(idx as i64 + 1));
+        }
+    }
+}
+
+/// Build the full-managed catalog: unprefixed Tako rows only (no official
+/// section, no `tako-` prefix, no `[Tako]` display badge). Falls back to rows
+/// already on disk when no fresh upstream catalog is supplied, so a transient
+/// outage cannot empty the picker.
+pub fn build_codex_managed_catalog(paths: &AppPaths, tako_catalog: Option<&Value>) -> Value {
+    let mut rows: Vec<Value> = Vec::new();
+    let mut seen_slugs: HashSet<String> = HashSet::new();
+
+    let push_rows = |catalog: &Value, rows: &mut Vec<Value>, seen: &mut HashSet<String>| {
+        let Some(models) = catalog.get("models").and_then(Value::as_array) else {
+            return;
+        };
+        for row in models {
+            let mut obj = match row.as_object().cloned() {
+                Some(o) => o,
+                None => continue,
+            };
+            let slug = obj
+                .get("slug")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches(TAKO_MODEL_PREFIX)
+                .to_string();
+            if slug.is_empty() || !seen.insert(slug.to_ascii_lowercase()) {
+                continue;
+            }
+            obj.insert("slug".to_string(), Value::String(slug));
+            if let Some(name) = obj.get("display_name").and_then(Value::as_str).map(str::to_string) {
+                let stripped = strip_tako_display_prefix(&name).to_string();
+                obj.insert("display_name".to_string(), Value::String(stripped));
+            }
+            rows.push(Value::Object(obj));
+        }
+    };
+
+    if let Some(catalog) = tako_catalog {
+        push_rows(catalog, &mut rows, &mut seen_slugs);
+    } else {
+        let existing = crate::adapters::codex::CodexAdapter::managed_catalog_path(paths);
+        if let Ok(bytes) = fs::read(&existing) {
+            if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                push_rows(&val, &mut rows, &mut seen_slugs);
+            }
+        }
+    }
+
+    finalize_local_catalog_rows(&mut rows);
+    json!({ "models": rows })
+}
+
+/// Fetch the Tako model list and rewrite the full-managed catalog file
+/// (unprefixed rows). Codex reads the file only at startup; callers surface
+/// the restart hint themselves. Row count is returned for diagnostics.
+pub async fn refresh_codex_managed_catalog(paths: &AppPaths) -> Result<usize, String> {
+    sanitize_codex_models_cache(paths);
+    let state = read_switch_state(paths);
+    let base_url = state.normalized_base_url();
+    let api_key = read_main_api_key(paths)
+        .ok_or_else(|| "未登录 Tako 账号或缺少 API Key".to_string())?;
+    let cache = shared_catalog_cache();
+
+    let (models_res, pricing_res) = tokio::join!(
+        cache.get_or_fetch_models_list(
+            false,
+            &base_url,
+            state.bypass_system_proxy,
+            &api_key,
+            false
+        ),
+        cache.get_or_fetch_pricing(&base_url, state.bypass_system_proxy, false, true)
+    );
+
+    let json_body = models_res?;
+    let pricing = pricing_res.map(|s| s.parsed).unwrap_or_default();
+    let full = build_codex_models_catalog(&json_body, &pricing, None);
+    let codex_filter = state.effective_model_filter_for(AppId::Codex);
+    let filtered = filter_codex_models_catalog(&full, &codex_filter);
+
+    let merged = build_codex_managed_catalog(paths, Some(&filtered));
+    let count = merged
+        .get("models")
+        .and_then(Value::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let bytes = serde_json::to_vec_pretty(&merged).map_err(|e| e.to_string())?;
+    write_atomic(
+        &crate::adapters::codex::CodexAdapter::managed_catalog_path(paths),
+        &bytes,
+        false,
+    )?;
+    Ok(count)
 }
 
 /// Fetch the Tako model list (and official ChatGPT models when logged in),
@@ -6459,7 +6566,36 @@ async fn handle_request(
 
     let mut strip_content_encoding = false;
     let (client_kind, target_path_and_query, outbound_body, body_done) =
-        if path == "/codex" || path.starts_with("/codex/") {
+        if path == "/codex-managed" || path.starts_with("/codex-managed/") {
+            // Full-managed (Tako) mode: the built-in OpenAI provider is
+            // detoured here via openai_base_url. EVERYTHING routes to Tako —
+            // no official upstream exists in this mode. The body is still
+            // inspected so a stray `tako-` prefix (leftover fusion selection)
+            // is stripped before hitting the upstream, which only knows
+            // unprefixed ids.
+            let stripped = strip_route_prefix(&path_and_query, "/codex-managed");
+            let bytes = match collect_body(incoming_body).await {
+                Ok(b) => b,
+                Err(resp) => return Ok(resp),
+            };
+            match strip_tako_model_prefix_for_request(&incoming_headers, &bytes) {
+                Some(rewritten) => {
+                    strip_content_encoding = true;
+                    (
+                        ClientKind::Codex,
+                        stripped,
+                        reqwest::Body::from(Bytes::from(rewritten)),
+                        BodyDoneSignal::new(true),
+                    )
+                }
+                None => (
+                    ClientKind::Codex,
+                    stripped,
+                    reqwest::Body::from(bytes),
+                    BodyDoneSignal::new(true),
+                ),
+            }
+        } else if path == "/codex" || path.starts_with("/codex/") {
             let stripped = strip_route_prefix(&path_and_query, "/codex");
             let fusion = crate::adapters::codex::CodexAdapter::is_fusion_active(&state.paths);
             if fusion {

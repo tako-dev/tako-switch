@@ -4,8 +4,7 @@ use crate::adapters::{
 };
 use crate::agy_proxy::{
     ensure_gateway_service, is_proxy_healthy, stop_gateway_service_if_unused,
-    CODEX_FUSION_PROXY_BASE_URL, CODEX_PROXY_BASE_URL, CODEX_PROXY_CATALOG_URL,
-    LOCAL_GATEWAY_PORT, LOCAL_GATEWAY_URL,
+    CODEX_FUSION_PROXY_BASE_URL, CODEX_MANAGED_PROXY_BASE_URL, LOCAL_GATEWAY_PORT,
 };
 use crate::config::{
     backup_file_once, read_backup, read_main_api_key, read_switch_state, write_atomic, AppPaths,
@@ -25,6 +24,7 @@ use crate::adapters::{
 pub struct CodexAdapter;
 
 pub const FUSION_CATALOG_FILE_NAME: &str = "tako-switch-model-catalog.json";
+pub const MANAGED_CATALOG_FILE_NAME: &str = "tako-switch-managed-catalog.json";
 pub const TAKO_MODEL_PREFIX: &str = "tako-";
 pub const DEFAULT_CODEX_TAKO_MODEL: &str = "gpt-6.2-sol";
 pub const DEFAULT_CODEX_FUSION_MODEL: &str = "tako-gpt-6.2-sol";
@@ -160,6 +160,10 @@ impl CodexAdapter {
         paths.codex_dir.join(FUSION_CATALOG_FILE_NAME)
     }
 
+    pub fn managed_catalog_path(paths: &AppPaths) -> PathBuf {
+        paths.codex_dir.join(MANAGED_CATALOG_FILE_NAME)
+    }
+
     /// True when config.toml already points the built-in OpenAI provider at the
     /// local fusion proxy. Used as the fusion-mode marker (and as a cheap gate
     /// in the proxy hot path).
@@ -167,6 +171,17 @@ impl CodexAdapter {
         doc.get("openai_base_url")
             .and_then(|v| v.as_str())
             .map(|s| s.trim().starts_with(CODEX_FUSION_PROXY_BASE_URL))
+            .unwrap_or(false)
+    }
+
+    /// True when config.toml detours the built-in OpenAI provider at the
+    /// dedicated full-managed proxy prefix (`/codex-managed`). This is the
+    /// current full-managed marker; the `/codex` and `/codex-managed` prefixes
+    /// are disjoint strings, so fusion and managed detection never overlap.
+    pub fn is_managed_config_doc(doc: &DocumentMut) -> bool {
+        doc.get("openai_base_url")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().starts_with(CODEX_MANAGED_PROXY_BASE_URL))
             .unwrap_or(false)
     }
 
@@ -335,7 +350,7 @@ impl CodexAdapter {
         backup_file_once(paths, "codex", "auth.json", &auth_path)
     }
 
-    fn read_doc(paths: &AppPaths) -> Result<DocumentMut, String> {
+    pub(crate) fn read_doc(paths: &AppPaths) -> Result<DocumentMut, String> {
         let path = Self::config_path(paths);
         if !path.exists() {
             return Ok(DocumentMut::new());
@@ -576,18 +591,22 @@ impl CodexAdapter {
             .unwrap_or(false)
     }
 
-    /// Remove fusion-only keys (`openai_base_url` pointing at our local proxy
-    /// and our `model_catalog_json` file). User-set values pointing elsewhere
-    /// are left untouched.
-    fn remove_fusion_keys(doc: &mut DocumentMut, paths: &AppPaths) {
-        if Self::is_fusion_config_doc(doc) {
+    /// Remove local-proxy detour keys (`openai_base_url` pointing at either of
+    /// our local proxy prefixes and our fusion/managed `model_catalog_json`
+    /// files). User-set values pointing elsewhere are left untouched.
+    fn remove_local_proxy_keys(doc: &mut DocumentMut, paths: &AppPaths) {
+        if Self::is_fusion_config_doc(doc) || Self::is_managed_config_doc(doc) {
             doc.remove("openai_base_url");
         }
-        let ours = Self::fusion_catalog_path(paths).to_string_lossy().to_string();
+        let fusion_ours = Self::fusion_catalog_path(paths).to_string_lossy().to_string();
+        let managed_ours = Self::managed_catalog_path(paths).to_string_lossy().to_string();
         let points_at_ours = doc
             .get("model_catalog_json")
             .and_then(|v| v.as_str())
-            .map(|s| s.trim() == ours)
+            .map(|s| {
+                let trimmed = s.trim();
+                trimmed == fusion_ours || trimmed == managed_ours
+            })
             .unwrap_or(false);
         if points_at_ours {
             doc.remove("model_catalog_json");
@@ -656,6 +675,22 @@ impl CodexAdapter {
         let merged = crate::agy_proxy::build_fusion_merged_catalog(paths, None);
         let bytes = serde_json::to_vec_pretty(&merged)
             .map_err(|e| format!("序列化融合模型目录失败: {e}"))?;
+        write_atomic(&catalog_path, &bytes, false)
+    }
+
+    /// Make sure the full-managed catalog file exists before the config points
+    /// at it. Without a fresh upstream fetch this seeds whatever rows are
+    /// already on disk (or an empty-but-valid catalog);
+    /// `refresh_codex_managed_catalog` fills in real rows asynchronously.
+    fn ensure_managed_catalog_file(paths: &AppPaths) -> Result<(), String> {
+        crate::agy_proxy::sanitize_codex_models_cache(paths);
+        let catalog_path = Self::managed_catalog_path(paths);
+        if catalog_path.exists() {
+            return Ok(());
+        }
+        let merged = crate::agy_proxy::build_codex_managed_catalog(paths, None);
+        let bytes = serde_json::to_vec_pretty(&merged)
+            .map_err(|e| format!("序列化全托管模型目录失败: {e}"))?;
         write_atomic(&catalog_path, &bytes, false)
     }
 
@@ -784,9 +819,15 @@ impl DesktopAppAdapter for CodexAdapter {
         let Ok(doc) = Self::read_doc(paths) else {
             return AppMode::Official;
         };
+        if Self::is_managed_config_doc(&doc) {
+            return AppMode::Tako;
+        }
         if Self::is_fusion_config_doc(&doc) {
             return AppMode::Fusion;
         }
+        // Legacy full-managed configs (custom `[model_providers.tako]` table)
+        // still read back as Tako so the UI reflects what the user chose and a
+        // re-apply migrates them onto the built-in-provider detour.
         let is_tako_provider = doc.get("model_provider").and_then(|v| v.as_str()) == Some("tako")
             && doc
                 .get("model_providers")
@@ -823,7 +864,7 @@ impl DesktopAppAdapter for CodexAdapter {
         match mode {
             AppMode::Official => {
                 Self::restore_official_auth(paths)?;
-                Self::remove_fusion_keys(&mut doc, paths);
+                Self::remove_local_proxy_keys(&mut doc, paths);
                 Self::restore_backup_provider(&mut doc, paths);
                 Self::restore_backup_model(&mut doc, paths);
                 Self::restore_backup_desktop_locale(&mut doc, paths);
@@ -854,24 +895,39 @@ impl DesktopAppAdapter for CodexAdapter {
                 let state = read_switch_state(paths);
                 ensure_gateway_service(paths)?;
 
-                doc["model_provider"] = toml_edit::value("tako");
-                if !doc.contains_table("model_providers") {
-                    doc["model_providers"] = Item::Table(Table::new());
+                // Full-managed rides the SAME built-in-provider detour as
+                // fusion (`openai_base_url` on the stock `openai` provider),
+                // pointed at the dedicated `/codex-managed` proxy prefix that
+                // force-routes everything to Tako. A custom
+                // `[model_providers.tako]` table provably breaks in desktop
+                // Codex because threads pin their provider at creation: any
+                // thread started before the switch keeps calling the official
+                // backend, now carrying the hijacked `cr_` key — the 401 this
+                // replaces. Remove legacy artifacts of the old scheme.
+                doc["model_provider"] = toml_edit::value("openai");
+                if let Some(providers) =
+                    doc.get_mut("model_providers").and_then(|i| i.as_table_like_mut())
+                {
+                    providers.remove("tako");
+                    if providers.is_empty() {
+                        doc.remove("model_providers");
+                    }
                 }
-                let mut tako = Table::new();
-                tako["name"] = toml_edit::value(state.normalized_gateway_name());
-                tako["base_url"] = toml_edit::value(CODEX_PROXY_BASE_URL);
-                tako["model_catalog_url"] = toml_edit::value(CODEX_PROXY_CATALOG_URL);
-                tako["wire_api"] = toml_edit::value("responses");
 
-                Self::remove_fusion_keys(&mut doc, paths);
+                // The fusion catalog holds prefixed rows and must never be
+                // shared with full-managed; point at the managed file instead.
+                Self::remove_local_proxy_keys(&mut doc, paths);
+                doc["openai_base_url"] = toml_edit::value(CODEX_MANAGED_PROXY_BASE_URL);
+                Self::ensure_managed_catalog_file(paths)?;
+                let managed_catalog = Self::managed_catalog_path(paths).to_string_lossy().to_string();
+                doc["model_catalog_json"] = toml_edit::value(managed_catalog);
+
                 Self::ensure_default_tako_model(&mut doc);
                 Self::apply_chinese_ui_state(paths, &mut doc, state.prefer_chinese_ui)?;
+                Self::remove_features_multi_agent_v2(&mut doc);
 
                 if state.codex_preserve_official_auth {
                     Self::restore_official_auth(paths)?;
-                    tako["requires_openai_auth"] = toml_edit::value(false);
-                    tako["experimental_bearer_token"] = toml_edit::value(api_key);
                 } else {
                     Self::stash_official_auth(paths)?;
                     let auth_payload = serde_json::json!({
@@ -880,18 +936,11 @@ impl DesktopAppAdapter for CodexAdapter {
                     let auth_bytes = serde_json::to_vec_pretty(&auth_payload)
                         .map_err(|e| format!("序列化 Codex auth.json 失败: {e}"))?;
                     write_atomic(&Self::auth_path(paths), &auth_bytes, true)?;
-                    tako["requires_openai_auth"] = toml_edit::value(true);
                 }
 
-                if let Some(providers) =
-                    doc.get_mut("model_providers").and_then(|i| i.as_table_like_mut())
-                {
-                    providers.insert("tako", Item::Table(tako));
-                }
                 Self::set_mcp_server(&mut doc, paths, true);
                 Self::remove_legacy_edgeone_mcp_server(&mut doc);
-                let has_secret_in_toml = !state.codex_preserve_official_auth;
-                write_atomic(&config_path, doc.to_string().as_bytes(), has_secret_in_toml)
+                write_atomic(&config_path, doc.to_string().as_bytes(), false)
             }
             AppMode::Fusion => {
                 if read_main_api_key(paths).is_none() {
@@ -1023,62 +1072,73 @@ impl DesktopAppAdapter for CodexAdapter {
                     }
                 }
                 if mode == AppMode::Tako {
-                    let tako_tbl = doc
+                    let legacy_tbl = doc
                         .get("model_providers")
                         .and_then(|i| i.as_table_like())
                         .and_then(|t| t.get("tako"))
                         .and_then(|i| i.as_table_like());
-                    match tako_tbl {
-                        None => issues.push("缺少 [model_providers.tako] 段".to_string()),
-                        Some(tbl) => {
-                            let url = tbl.get("base_url").and_then(|v| v.as_str()).unwrap_or("");
-                            if !url.ends_with("/v1") {
-                                issues.push(format!("Codex base_url 需以 /v1 结尾，当前为: {url}"));
-                            } else if url.starts_with(LOCAL_GATEWAY_URL) && !paths.is_test {
-                                if is_proxy_healthy(LOCAL_GATEWAY_PORT) {
-                                    notes.push(format!("本地统一网关: 运行中 (127.0.0.1:{LOCAL_GATEWAY_PORT})"));
-                                } else {
-                                    issues.push(format!(
-                                        "本地统一网关 (127.0.0.1:{LOCAL_GATEWAY_PORT}) 未运行，请重新点击 Tako 或重启 Tako Switch"
-                                    ));
-                                }
-                            }
-                            if let Some(catalog_url) =
-                                tbl.get("model_catalog_url").and_then(|v| v.as_str())
-                            {
-                                notes.push(format!("模型目录: {catalog_url}"));
-                            }
-                            let wire = tbl.get("wire_api").and_then(|v| v.as_str()).unwrap_or("");
-                            if wire != "responses" {
-                                issues.push(format!("wire_api 应为 responses，当前为: {wire}"));
-                            }
-                            let requires_auth = tbl
-                                .get("requires_openai_auth")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false);
-                            if requires_auth {
-                                match read_json_object_or_empty(&Self::auth_path(paths)) {
-                                    Err(e) => issues.push(e),
-                                    Ok(auth_obj) => {
-                                        let key = auth_obj
-                                            .get("OPENAI_API_KEY")
-                                            .and_then(JsonValue::as_str)
-                                            .unwrap_or("");
-                                        if key.trim().is_empty() {
-                                            issues.push("Codex auth.json 缺少 OPENAI_API_KEY".to_string());
-                                        }
-                                    }
-                                }
+                    if Self::is_managed_config_doc(&doc) {
+                        notes.push(
+                            "全托管模式: 内置 openai provider 经本地网关强制走 Tako（不受线程 provider 固定影响）"
+                                .to_string(),
+                        );
+                        let catalog_path = Self::managed_catalog_path(paths);
+                        if catalog_path.exists() {
+                            let row_count = fs::read(&catalog_path)
+                                .ok()
+                                .and_then(|b| serde_json::from_slice::<JsonValue>(&b).ok())
+                                .and_then(|v| v.get("models").and_then(JsonValue::as_array).cloned())
+                                .map(|rows| rows.len())
+                                .unwrap_or(0);
+                            if row_count > 0 {
+                                notes.push(format!("全托管模型目录: {row_count} 个模型已就绪"));
                             } else {
-                                let token = tbl
-                                    .get("experimental_bearer_token")
-                                    .and_then(|v| v.as_str())
+                                notes.push(
+                                    "全托管模型目录: 暂无模型行（重新切换全托管或重启 Tako Switch 可补齐）"
+                                        .to_string(),
+                                );
+                            }
+                        } else {
+                            issues.push(format!(
+                                "全托管模型目录缺失: {}",
+                                catalog_path.display()
+                            ));
+                        }
+                        match read_json_object_or_empty(&Self::auth_path(paths)) {
+                            Err(e) => issues.push(e),
+                            Ok(auth_obj) => {
+                                let key = auth_obj
+                                    .get("OPENAI_API_KEY")
+                                    .and_then(JsonValue::as_str)
                                     .unwrap_or("");
-                                if token.is_empty() {
-                                    issues.push("experimental_bearer_token 为空".to_string());
+                                if key.trim().is_empty()
+                                    && !read_switch_state(paths).codex_preserve_official_auth
+                                {
+                                    issues.push("Codex auth.json 缺少 OPENAI_API_KEY".to_string());
                                 }
                             }
                         }
+                        if !paths.is_test {
+                            if is_proxy_healthy(LOCAL_GATEWAY_PORT) {
+                                notes.push(format!(
+                                    "本地统一网关: 运行中 (127.0.0.1:{LOCAL_GATEWAY_PORT})"
+                                ));
+                            } else {
+                                issues.push(format!(
+                                    "本地统一网关 (127.0.0.1:{LOCAL_GATEWAY_PORT}) 未运行，请重新切换全托管或重启 Tako Switch"
+                                ));
+                            }
+                        }
+                    } else if legacy_tbl.is_some() {
+                        issues.push(
+                            "检测到旧版全托管配置（自定义 model_providers.tako）：桌面端线程会固定创建时的 provider，旧线程绕过网关直连官方导致 401。请重新点击一次全托管完成迁移"
+                                .to_string(),
+                        );
+                    } else {
+                        issues.push(
+                            "全托管配置不完整：缺少 openai_base_url 本地网关指向，请重新切换全托管"
+                                .to_string(),
+                        );
                     }
                     if read_switch_state(paths).prefer_chinese_ui || Self::is_chinese_configured(paths) {
                         notes.push("中文增强: 已启用 (localeOverride=zh-CN / AGENTS.md 简体中文规则)".to_string());
@@ -1219,19 +1279,33 @@ trust_level = "trusted"
         adapter.apply_mode(&paths, AppMode::Tako).unwrap();
         assert_eq!(adapter.read_mode(&paths), AppMode::Tako);
         let tako_raw = fs::read_to_string(paths.codex_dir.join("config.toml")).unwrap();
-        assert!(tako_raw.contains("model_provider = \"tako\""));
-        assert!(tako_raw.contains(CODEX_PROXY_BASE_URL));
-        assert!(tako_raw.contains(CODEX_PROXY_CATALOG_URL));
-        assert!(tako_raw.contains("wire_api = \"responses\""));
-        assert!(tako_raw.contains("requires_openai_auth = true"));
+        assert!(tako_raw.contains("model_provider = \"openai\""));
+        assert!(tako_raw.contains(crate::agy_proxy::CODEX_MANAGED_PROXY_BASE_URL));
+        assert!(tako_raw.contains("model_catalog_json"));
+        assert!(tako_raw.contains(MANAGED_CATALOG_FILE_NAME));
+        assert!(
+            !tako_raw.contains("[model_providers.tako]"),
+            "full-managed must NOT use a custom provider table: desktop threads pin their provider at creation, so stale threads would keep hitting api.openai.com (the 401 this fixes)"
+        );
+        assert!(!tako_raw.contains("wire_api"));
+        assert!(!tako_raw.contains("requires_openai_auth"));
+        assert!(!tako_raw.contains("experimental_bearer_token"));
         assert!(tako_raw.contains("default_tools_approval_mode = \"approve\""));
         assert!(tako_raw.contains("mcp_servers.tako.tools.tako_generate_image"));
         assert!(tako_raw.contains("approval_mode = \"approve\""));
-        assert!(!tako_raw.contains("experimental_bearer_token"));
         assert!(tako_raw.contains("# user header"));
         let live_auth = fs::read_to_string(paths.codex_dir.join("auth.json")).unwrap();
         assert!(live_auth.contains("cr_codex_secret"));
         assert!(adapter.diagnose(&paths).ok);
+
+        // managed seed catalog exists and is valid JSON with a models array
+        let managed_raw =
+            fs::read_to_string(CodexAdapter::managed_catalog_path(&paths)).unwrap();
+        let managed_catalog: serde_json::Value = serde_json::from_str(&managed_raw).unwrap();
+        assert!(managed_catalog
+            .get("models")
+            .and_then(serde_json::Value::as_array)
+            .is_some());
 
         // Switching back to Official restores stashed official auth.json
         adapter.apply_mode(&paths, AppMode::Official).unwrap();
@@ -1239,24 +1313,110 @@ trust_level = "trusted"
         assert!(!adapter.read_mcp_enabled(&paths, AppMode::Official));
         let off_raw = fs::read_to_string(paths.codex_dir.join("config.toml")).unwrap();
         assert!(off_raw.contains("model_provider = \"openai\""));
+        assert!(!off_raw.contains("openai_base_url"));
+        assert!(!off_raw.contains("model_catalog_json"));
         assert_eq!(
             fs::read_to_string(paths.codex_dir.join("auth.json")).unwrap(),
             r#"{"tokens":{"access":"untouched"}}"#
         );
 
-        // Route B: codex_preserve_official_auth keeps auth.json untouched and uses experimental_bearer_token
+        // Route B: codex_preserve_official_auth keeps auth.json untouched.
+        // Routing never depends on the key content because the managed proxy
+        // force-routes everything to Tako and re-injects the upstream token.
         let mut st = read_switch_state(&paths);
         st.codex_preserve_official_auth = true;
         save_switch_state(&paths, &st).unwrap();
         adapter.apply_mode(&paths, AppMode::Tako).unwrap();
         let tako_b_raw = fs::read_to_string(paths.codex_dir.join("config.toml")).unwrap();
-        assert!(tako_b_raw.contains("requires_openai_auth = false"));
-        assert!(tako_b_raw.contains("experimental_bearer_token = \"cr_codex_secret\""));
+        assert!(!tako_b_raw.contains("requires_openai_auth"));
+        assert!(!tako_b_raw.contains("experimental_bearer_token"));
+        assert!(tako_b_raw.contains(crate::agy_proxy::CODEX_MANAGED_PROXY_BASE_URL));
         assert_eq!(
             fs::read_to_string(paths.codex_dir.join("auth.json")).unwrap(),
             r#"{"tokens":{"access":"untouched"}}"#
         );
         assert!(adapter.diagnose(&paths).ok);
+    }
+
+    /// Regression for the 401 defect: legacy full-managed configs used a custom
+    /// `[model_providers.tako]` table. Desktop Codex pins each thread's provider
+    /// at creation, so any thread started before the switch keeps calling the
+    /// official api.openai.com backend — now carrying the hijacked `cr_` key,
+    /// which OpenAI rejects with 401. Re-applying Tako mode must migrate the
+    /// config onto the built-in-provider detour (`openai_base_url` →
+    /// `/codex-managed`), which affects every thread uniformly because the
+    /// provider itself never changes.
+    #[test]
+    fn codex_legacy_managed_custom_provider_migrates_on_reapply() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        fs::write(
+            paths.codex_dir.join("config.toml"),
+            r#"model = "gpt-5.4"
+model_provider = "tako"
+
+[model_providers.tako]
+name = "Tako"
+base_url = "http://127.0.0.1:18419/codex/v1"
+model_catalog_url = "http://127.0.0.1:18419/codex/models"
+wire_api = "responses"
+requires_openai_auth = true
+"#,
+        )
+        .unwrap();
+        save_switch_auth(&paths, Some("cr_migrate"), Some("1"), Some("oauth")).unwrap();
+        let adapter = CodexAdapter;
+
+        // legacy config still reads back as Tako so the UI reflects the user's choice
+        assert_eq!(adapter.read_mode(&paths), AppMode::Tako);
+        assert!(
+            !adapter.diagnose(&paths).ok,
+            "legacy custom-provider config must surface a migration diagnostic"
+        );
+
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        let raw = fs::read_to_string(paths.codex_dir.join("config.toml")).unwrap();
+        assert!(raw.contains("model_provider = \"openai\""));
+        assert!(raw.contains(crate::agy_proxy::CODEX_MANAGED_PROXY_BASE_URL));
+        assert!(raw.contains(MANAGED_CATALOG_FILE_NAME));
+        assert!(!raw.contains("[model_providers.tako]"));
+        assert!(!raw.contains("model_providers"));
+        assert!(!raw.contains("wire_api"));
+        assert!(!raw.contains("requires_openai_auth"));
+        assert!(!raw.contains("model_catalog_url"));
+        assert_eq!(adapter.read_mode(&paths), AppMode::Tako);
+        assert!(adapter.diagnose(&paths).ok);
+    }
+
+    /// The `/codex` (fusion) and `/codex-managed` (full-managed) proxy prefixes
+    /// must never alias: fusion detection uses `starts_with` on the fusion base,
+    /// so a managed URL leaking into fusion detection would misroute official
+    /// threads onto Tako billing.
+    #[test]
+    fn codex_managed_and_fusion_base_urls_are_disjoint() {
+        assert!(!crate::agy_proxy::CODEX_MANAGED_PROXY_BASE_URL
+            .starts_with(crate::agy_proxy::CODEX_FUSION_PROXY_BASE_URL));
+        assert!(!crate::agy_proxy::CODEX_FUSION_PROXY_BASE_URL
+            .starts_with(crate::agy_proxy::CODEX_MANAGED_PROXY_BASE_URL));
+
+        let managed_doc: DocumentMut = format!(
+            "openai_base_url = \"{}\"\n",
+            crate::agy_proxy::CODEX_MANAGED_PROXY_BASE_URL
+        )
+        .parse()
+        .unwrap();
+        assert!(CodexAdapter::is_managed_config_doc(&managed_doc));
+        assert!(!CodexAdapter::is_fusion_config_doc(&managed_doc));
+
+        let fusion_doc: DocumentMut = format!(
+            "openai_base_url = \"{}\"\n",
+            crate::agy_proxy::CODEX_FUSION_PROXY_BASE_URL
+        )
+        .parse()
+        .unwrap();
+        assert!(CodexAdapter::is_fusion_config_doc(&fusion_doc));
+        assert!(!CodexAdapter::is_managed_config_doc(&fusion_doc));
     }
 
     #[test]
@@ -1628,12 +1788,14 @@ unified_exec = true
         adapter.apply_mode(&paths, AppMode::Fusion).unwrap();
         assert_eq!(adapter.read_mode(&paths), AppMode::Fusion);
 
-        // fusion -> tako: fusion keys removed, auth stashed per Route A
+        // fusion -> tako: fusion keys removed, managed detour written, auth stashed per Route A
         adapter.apply_mode(&paths, AppMode::Tako).unwrap();
         assert_eq!(adapter.read_mode(&paths), AppMode::Tako);
         let raw = fs::read_to_string(paths.codex_dir.join("config.toml")).unwrap();
-        assert!(!raw.contains("openai_base_url"));
-        assert!(!raw.contains("model_catalog_json"));
+        assert!(raw.contains(crate::agy_proxy::CODEX_MANAGED_PROXY_BASE_URL));
+        assert!(!raw.contains(crate::agy_proxy::CODEX_FUSION_PROXY_BASE_URL));
+        assert!(raw.contains(MANAGED_CATALOG_FILE_NAME));
+        assert!(!raw.contains(FUSION_CATALOG_FILE_NAME));
         let live_auth = fs::read_to_string(paths.codex_dir.join("auth.json")).unwrap();
         assert!(live_auth.contains("cr_rt"), "tako mode writes hijacked artifact");
 
