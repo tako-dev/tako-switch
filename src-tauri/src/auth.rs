@@ -757,6 +757,155 @@ pub async fn exchange_desktop_token(
     save_switch_auth(paths, Some(key), api_id.as_deref(), Some("oauth"))
 }
 
+const DESKTOP_REGISTER_REDIRECT_URI: &str = "takoswitch://v1/import";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisterRequirements {
+    pub register_enabled: bool,
+    pub password_register_enabled: bool,
+    pub email_verification: bool,
+}
+
+pub async fn fetch_register_requirements(paths: &AppPaths) -> Result<RegisterRequirements, String> {
+    let state = read_switch_state(paths);
+    let client = build_http_client(state.bypass_system_proxy)?;
+    let payload: serde_json::Value = client
+        .get(format!("{}/api/status", state.normalized_base_url()))
+        .send()
+        .await
+        .map_err(|e| format!("读取注册配置失败: {e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("解析注册配置失败: {e}"))?;
+    let data = payload.get("data");
+    let flag = |key: &str| {
+        data.and_then(|d| d.get(key))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    };
+    Ok(RegisterRequirements {
+        register_enabled: flag("register_enabled"),
+        password_register_enabled: flag("password_register_enabled"),
+        email_verification: flag("email_verification"),
+    })
+}
+
+pub async fn send_register_verification_code(paths: &AppPaths, email: &str) -> Result<(), String> {
+    let state = read_switch_state(paths);
+    let client = build_http_client(state.bypass_system_proxy)?;
+    let payload: serde_json::Value = client
+        .get(format!(
+            "{}/api/desktop/verification",
+            state.normalized_base_url()
+        ))
+        .query(&[("email", email)])
+        .send()
+        .await
+        .map_err(|e| format!("发送验证码请求失败: {e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("解析验证码响应失败: {e}"))?;
+    if payload.get("success").and_then(|v| v.as_bool()) != Some(true) {
+        return Err(response_message(&payload, "发送验证码失败"));
+    }
+    Ok(())
+}
+
+/// Recovers the invite code from the file name of the installer this app was
+/// installed from. Invite download links serve the Windows installer as
+/// `Tako-Switch_<version>_windows-x64-setup_<invite code>.exe`.
+pub fn read_install_invite_code(paths: &AppPaths) -> Option<String> {
+    let raw = std::fs::read_to_string(paths.install_invite_path()).ok()?;
+    let file_name = raw.trim().rsplit(['\\', '/']).next()?;
+    let stem = file_name
+        .strip_suffix(".exe")
+        .or_else(|| file_name.strip_suffix(".EXE"))?;
+    // Release builds name the installer `..._windows-x64-setup_<code>.exe`
+    // (hyphen before `setup`); accept the all-underscore variant too in case a
+    // mirror or manual rename normalizes separators.
+    let code = stem
+        .rsplit_once("-setup_")
+        .or_else(|| stem.rsplit_once("_setup_"))?
+        .1;
+    // Browsers append " (n)" when the same download is saved more than once.
+    let code = code.split_whitespace().next()?;
+    if code.is_empty() || code.len() > 32 || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(code.to_string())
+}
+
+pub async fn register_account(
+    paths: &AppPaths,
+    username: &str,
+    password: &str,
+    email: Option<&str>,
+    verification_code: Option<&str>,
+    aff_code: Option<&str>,
+) -> Result<AccountStatus, String> {
+    let state = read_switch_state(paths);
+    let base_url = state.normalized_base_url();
+    let client = build_http_client(state.bypass_system_proxy)?;
+    let code_verifier = generate_random_url_safe(48);
+    let code_challenge = pkce_s256_challenge(&code_verifier);
+    let device_name = crate::config::build_desktop_device_name(paths);
+
+    let payload: serde_json::Value = client
+        .post(format!("{base_url}/api/desktop/register"))
+        .json(&serde_json::json!({
+            "username": username,
+            "password": password,
+            "email": email.unwrap_or_default(),
+            "verification_code": verification_code.unwrap_or_default(),
+            "aff_code": aff_code.unwrap_or_default(),
+            "client_id": DESKTOP_OAUTH_CLIENT_ID,
+            "redirect_uri": DESKTOP_REGISTER_REDIRECT_URI,
+            "code_challenge": code_challenge,
+            "code_challenge_method": "S256",
+            "device_name": device_name,
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("注册请求失败: {e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("解析注册响应失败: {e}"))?;
+
+    if payload.get("success").and_then(|v| v.as_bool()) != Some(true) {
+        return Err(response_message(&payload, "注册失败"));
+    }
+    let redirect_to = payload
+        .pointer("/data/redirect_to")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "注册响应缺少授权码".to_string())?;
+    let query = redirect_to.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let code = parse_query_params(query)
+        .get("code")
+        .cloned()
+        .ok_or_else(|| "注册响应缺少授权码".to_string())?;
+
+    exchange_desktop_token(
+        paths,
+        &base_url,
+        &code,
+        &code_verifier,
+        DESKTOP_REGISTER_REDIRECT_URI,
+    )
+    .await?;
+    Ok(fetch_account_status(paths).await)
+}
+
+fn response_message(payload: &serde_json::Value, fallback: &str) -> String {
+    payload
+        .get("message")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
 fn json_value_to_id_string(val: Option<&serde_json::Value>) -> Option<String> {
     let v = val?;
     if let Some(s) = v.as_str() {
@@ -1606,5 +1755,60 @@ mod tests {
 
         let code = callback_task.await.unwrap().unwrap();
         assert_eq!(code, "code_987");
+    }
+
+    #[test]
+    fn read_install_invite_code_parses_release_file_names() {
+        use tempfile::TempDir;
+
+        fn write_invite_file(content: &str) -> (TempDir, AppPaths) {
+            let tmp = TempDir::new().unwrap();
+            let paths = AppPaths::for_test(tmp.path());
+            std::fs::create_dir_all(paths.switch_dir()).unwrap();
+            std::fs::write(paths.install_invite_path(), content).unwrap();
+            (tmp, paths)
+        }
+
+        // Documented release artifact name: hyphen before `setup`.
+        let (_t, paths) = write_invite_file(
+            r"C:\Users\alice\Downloads\Tako-Switch_2.4.7_windows-x64-setup_ABC123.exe",
+        );
+        assert_eq!(read_install_invite_code(&paths).as_deref(), Some("ABC123"));
+
+        // Forward-slash path variant.
+        let (_t, paths) = write_invite_file(
+            "/Users/alice/Downloads/Tako-Switch_2.4.7_windows-x64-setup_ABC123.exe",
+        );
+        assert_eq!(read_install_invite_code(&paths).as_deref(), Some("ABC123"));
+
+        // All-underscore variant keeps working for renamed copies.
+        let (_t, paths) =
+            write_invite_file(r"C:\dl\Tako-Switch_2.4.7_windows_x64_setup_ABC123.exe");
+        assert_eq!(read_install_invite_code(&paths).as_deref(), Some("ABC123"));
+
+        // Browser duplicate suffix " (n)" is stripped.
+        let (_t, paths) =
+            write_invite_file(r"C:\dl\Tako-Switch_2.4.7_windows-x64-setup_ABC123 (1).exe");
+        assert_eq!(read_install_invite_code(&paths).as_deref(), Some("ABC123"));
+
+        // Official installer without invite code yields nothing.
+        let (_t, paths) = write_invite_file(r"C:\dl\Tako-Switch_2.4.7_windows-x64-setup.exe");
+        assert_eq!(read_install_invite_code(&paths), None);
+
+        // Non-whitelist characters and oversized codes are rejected.
+        let (_t, paths) =
+            write_invite_file(r"C:\dl\Tako-Switch_2.4.7_windows-x64-setup_ABC%2E123.exe");
+        assert_eq!(read_install_invite_code(&paths), None);
+        let long = format!(
+            r"C:\dl\Tako-Switch_2.4.7_windows-x64-setup_{}.exe",
+            "A".repeat(33)
+        );
+        let (_t, paths) = write_invite_file(&long);
+        assert_eq!(read_install_invite_code(&paths), None);
+
+        // Missing file yields nothing.
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        assert_eq!(read_install_invite_code(&paths), None);
     }
 }

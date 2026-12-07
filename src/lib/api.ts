@@ -830,6 +830,20 @@ export interface ReferralInvite {
   netRebateUsd: number;
 }
 
+export interface RegisterRequirements {
+  registerEnabled: boolean;
+  passwordRegisterEnabled: boolean;
+  emailVerification: boolean;
+}
+
+export interface RegisterAccountInput {
+  username: string;
+  password: string;
+  email?: string | null;
+  verificationCode?: string | null;
+  affCode?: string | null;
+}
+
 export interface DesktopReferral {
   schemaVersion: number;
   code: string;
@@ -1270,6 +1284,13 @@ export const api = {
     invoke<Record<AppId, boolean>>("get_running_states"),
   loginOAuth: () => invoke<AccountStatus>("login_oauth"),
   loginWithKey: (key: string) => invoke<AccountStatus>("login_with_key", { key }),
+  getInstallInviteCode: () => invoke<string | null>("get_install_invite_code"),
+  getRegisterRequirements: () =>
+    invoke<RegisterRequirements>("get_register_requirements"),
+  sendRegisterVerificationCode: (email: string) =>
+    invoke<void>("send_register_verification_code", { email }),
+  registerAccount: (input: RegisterAccountInput) =>
+    invoke<AccountStatus>("register_account", { ...input }),
   addSavedKey: (key: string, alias?: string | null, activate = true) =>
     invoke<AccountStatus>("add_saved_key", {
       key,

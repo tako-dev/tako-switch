@@ -73,6 +73,20 @@ export function buildInviteLink(
   return withUtm;
 }
 
+// Invite download page: detects the visitor's OS, serves the matching installer
+// and shows the invite code, so one shared link covers download and referral.
+export function buildInviteDownloadLink(
+  baseUrl: string | null | undefined,
+  code: string,
+): string {
+  const origin = normalizeOrigin(baseUrl);
+  const cleanCode = extractReferralCode(code);
+  if (!cleanCode) {
+    return `${origin}/tako-switch/download`;
+  }
+  return `${origin}/tako-switch/download?aff=${encodeURIComponent(cleanCode)}`;
+}
+
 export function buildSignUpUrl(
   baseUrl?: string | null,
   rawCode?: string | null,

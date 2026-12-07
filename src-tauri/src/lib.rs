@@ -21,9 +21,10 @@ use adapters::{
 use auth::{
     add_saved_key as auth_add_saved_key, build_local_account_status, fetch_account_status,
     format_usd, list_saved_key_summaries, login_with_key as auth_login_with_key,
-    logout as auth_logout, open_external_url, read_balance_cache,
-    remove_saved_key as auth_remove_saved_key, rename_saved_key_alias as auth_rename_saved_key_alias,
-    start_oauth_login, switch_saved_key as auth_switch_saved_key, AccountStatus,
+    logout as auth_logout, open_external_url, read_balance_cache, read_install_invite_code,
+    register_account as auth_register_account, remove_saved_key as auth_remove_saved_key,
+    rename_saved_key_alias as auth_rename_saved_key_alias, start_oauth_login,
+    switch_saved_key as auth_switch_saved_key, AccountStatus, RegisterRequirements,
 };
 use config::{
     read_switch_state, save_switch_state, AppPaths, McpToolsConfig, SwitchState,
@@ -802,6 +803,54 @@ async fn sync_after_key_change(paths: &AppPaths) {
 async fn login_oauth(app: AppHandle) -> Result<AccountStatus, String> {
     let paths = AppPaths::detect()?;
     let status = start_oauth_login(&paths).await?;
+    sync_after_key_change(&paths).await;
+    update_account_and_tray(&app, &paths, status.clone(), false);
+    Ok(status)
+}
+
+#[tauri::command]
+fn get_install_invite_code() -> Result<Option<String>, String> {
+    let paths = AppPaths::detect()?;
+    Ok(read_install_invite_code(&paths))
+}
+
+#[tauri::command]
+async fn get_register_requirements() -> Result<RegisterRequirements, String> {
+    let paths = AppPaths::detect()?;
+    auth::fetch_register_requirements(&paths).await
+}
+
+#[tauri::command]
+async fn send_register_verification_code(email: String) -> Result<(), String> {
+    let paths = AppPaths::detect()?;
+    auth::send_register_verification_code(&paths, email.trim()).await
+}
+
+#[tauri::command]
+async fn register_account(
+    app: AppHandle,
+    username: String,
+    password: String,
+    email: Option<String>,
+    verification_code: Option<String>,
+    aff_code: Option<String>,
+) -> Result<AccountStatus, String> {
+    let paths = AppPaths::detect()?;
+    let status = auth_register_account(
+        &paths,
+        username.trim(),
+        &password,
+        email.as_deref().map(str::trim).filter(|v| !v.is_empty()),
+        verification_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty()),
+        aff_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty()),
+    )
+    .await?;
     sync_after_key_change(&paths).await;
     update_account_and_tray(&app, &paths, status.clone(), false);
     Ok(status)
@@ -3995,6 +4044,10 @@ pub fn run() {
             get_running_states,
             login_oauth,
             login_with_key,
+            get_install_invite_code,
+            get_register_requirements,
+            send_register_verification_code,
+            register_account,
             add_saved_key,
             switch_saved_key,
             remove_saved_key,

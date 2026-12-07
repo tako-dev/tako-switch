@@ -67,6 +67,7 @@ interface TopHeaderBarProps {
   onToggleTheme: () => void;
   onRefresh: () => void;
   onOAuthLogin: () => void;
+  onOpenRegister?: () => void;
   onOpenKeyModal: () => void;
   onSwitchKey: (keyId: string) => void;
   onRemoveKey: (keyId: string) => void;
@@ -138,6 +139,7 @@ export function TopHeaderBar({
   onToggleTheme,
   onRefresh,
   onOAuthLogin,
+  onOpenRegister,
   onOpenKeyModal,
   onSwitchKey,
   onRemoveKey,
@@ -758,6 +760,16 @@ export function TopHeaderBar({
                 <KeyRound className="h-3.5 w-3.5" />
                 <span>Key 登录</span>
               </button>
+              {onOpenRegister && (
+                <button
+                  type="button"
+                  data-testid="header-register"
+                  onClick={onOpenRegister}
+                  className="h-8 px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
+                >
+                  注册
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onOAuthLogin}

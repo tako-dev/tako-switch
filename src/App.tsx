@@ -54,6 +54,7 @@ import {
   type SimpleModelTier,
 } from "./components/SimpleOverviewPanel";
 import { WebPagePanel } from "./components/WebPagePanel";
+import { RegisterModal } from "./components/RegisterModal";
 import { TopHeaderBar } from "./components/TopHeaderBar";
 import { UiPatchPermissionModal } from "./components/UiPatchPermissionModal";
 import {
@@ -321,6 +322,7 @@ export default function App() {
   const [statusNote, setStatusNote] = useState<string | null>(null);
 
   const [showKeyModal, setShowKeyModal] = useState(false);
+  const [showRegisterModal, setShowRegisterModal] = useState(false);
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [apiKeyAliasInput, setApiKeyAliasInput] = useState("");
   const [activateNewKey, setActivateNewKey] = useState(true);
@@ -417,6 +419,7 @@ export default function App() {
       if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
       if (
         showKeyModal ||
+        showRegisterModal ||
         showChangelogModal ||
         updatePreviewTarget !== null ||
         modelModalApp !== null ||
@@ -432,7 +435,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeRoute, showKeyModal, showChangelogModal, updatePreviewTarget, modelModalApp, permissionPrompts.length, navigate]);
+  }, [activeRoute, showKeyModal, showRegisterModal, showChangelogModal, updatePreviewTarget, modelModalApp, permissionPrompts.length, navigate]);
 
   const selfUpdateNoteLines = useMemo(
     () => parseReleaseNotesLines(selfUpdate?.notes),
@@ -2430,6 +2433,7 @@ export default function App() {
         onToggleTheme={toggleThemeQuick}
         onRefresh={() => void handleRefresh()}
         onOAuthLogin={() => void handleOAuthLogin()}
+        onOpenRegister={() => setShowRegisterModal(true)}
         onOpenKeyModal={handleOpenKeyModal}
         onSwitchKey={(keyId) => void handleSwitchSavedKey(keyId)}
         onRemoveKey={handleRequestRemoveSavedKey}
@@ -3070,6 +3074,19 @@ export default function App() {
             {statusNote}
           </div>
         </div>
+      )}
+
+      {/* Register Tako account Modal */}
+      {showRegisterModal && (
+        <RegisterModal
+          baseUrl={dashboard?.state.baseUrl}
+          onClose={() => setShowRegisterModal(false)}
+          onRegistered={async () => {
+            await loadDashboard(true);
+            showTransientNote("注册成功，已自动登录");
+          }}
+          onToast={showTransientNote}
+        />
       )}
 
       {/* Add / Login API Key Modal */}

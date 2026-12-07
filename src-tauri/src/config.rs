@@ -225,6 +225,12 @@ impl AppPaths {
         self.switch_dir().join("device-id")
     }
 
+    /// Written by the Windows installer hook with the installer file name, which
+    /// carries the invite code for downloads that came from an invite link.
+    pub fn install_invite_path(&self) -> PathBuf {
+        self.switch_dir().join("install-invite.txt")
+    }
+
     pub fn backups_dir(&self, app_id: &str) -> PathBuf {
         self.switch_dir().join("backups").join(app_id)
     }

@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Check,
   Copy,
+  Download,
   Gift,
   Link2,
   Loader2,
@@ -10,6 +11,7 @@ import {
 } from "lucide-react";
 import { api, type DesktopReferral } from "../../lib/api";
 import {
+  buildInviteDownloadLink,
   buildInviteLink,
   buildInviteRuleSummary,
   copyTextWithFallback,
@@ -33,7 +35,9 @@ export function InviteCenter({
   onBindInviter,
   onToast,
 }: InviteCenterProps) {
-  const [copiedKind, setCopiedKind] = useState<"code" | "link" | null>(null);
+  const [copiedKind, setCopiedKind] = useState<
+    "code" | "link" | "download" | null
+  >(null);
   const [inviterCode, setInviterCode] = useState("");
   const [binding, setBinding] = useState(false);
   const [bindError, setBindError] = useState<string | null>(null);
@@ -44,16 +48,30 @@ export function InviteCenter({
     return buildInviteLink(baseUrl, referral.code, "copy", referral.signUpPath);
   }, [baseUrl, referral?.code, referral?.signUpPath]);
 
+  const downloadLink = useMemo(() => {
+    if (!referral?.code) return "";
+    return buildInviteDownloadLink(baseUrl, referral.code);
+  }, [baseUrl, referral?.code]);
+
   const ruleSummary = useMemo(() => buildInviteRuleSummary(referral), [referral]);
 
-  const handleCopy = async (kind: "code" | "link", value: string) => {
+  const handleCopy = async (
+    kind: "code" | "link" | "download",
+    value: string,
+  ) => {
     if (!value) return;
     const ok = await copyTextWithFallback(value);
     if (ok) {
       setManualCopyText(null);
       setCopiedKind(kind);
       window.setTimeout(() => setCopiedKind((prev) => (prev === kind ? null : prev)), 1800);
-      onToast(kind === "code" ? "邀请码已复制" : "邀请链接已复制");
+      onToast(
+        kind === "code"
+          ? "邀请码已复制"
+          : kind === "download"
+            ? "下载链接已复制"
+            : "邀请链接已复制",
+      );
       void api.trackGrowthShare("copy_link");
     } else {
       setManualCopyText(value);
@@ -225,6 +243,40 @@ export function InviteCenter({
                   <>
                     <Copy className="h-3 w-3" />
                     <span>复制链接</span>
+                  </>
+                )}
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 rounded-[8px] border border-[var(--border)] bg-[var(--bg-subtle)]/60 px-2.5 py-1.5 min-w-0">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <Download
+                  className="h-3.5 w-3.5 text-[var(--text-muted)] shrink-0"
+                  strokeWidth={1.9}
+                />
+                <span
+                  data-testid="growth-invite-download-link-preview"
+                  className="text-[11.5px] text-[var(--text-secondary)] truncate"
+                  title={downloadLink}
+                >
+                  {downloadLink}
+                </span>
+              </div>
+              <button
+                type="button"
+                data-testid="growth-copy-download-link"
+                onClick={() => void handleCopy("download", downloadLink)}
+                className="h-[24px] px-2 rounded-[6px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--on-accent)] text-[11px] font-medium inline-flex items-center gap-1 shrink-0 transition cursor-pointer"
+              >
+                {copiedKind === "download" ? (
+                  <>
+                    <Check className="h-3 w-3" />
+                    <span>已复制</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3" />
+                    <span>复制下载链接</span>
                   </>
                 )}
               </button>
