@@ -1304,9 +1304,17 @@ export default function App() {
         showTransientNote(`${APP_DISPLAY_NAMES[app.id]} 已固定为官方模式`);
       } else if (updated.running) {
         setNeedsRestart((prev) => ({ ...prev, [app.id]: true }));
-        showTransientNote(`${APP_DISPLAY_NAMES[app.id]} 已切换模式，重启应用后生效`);
+        showTransientNote(
+          app.id === "codex" && mode === "fusion"
+            ? "已切到融合模式，重启 Codex 后生效：模型列表选 [Tako] 前缀模型即走 Tako 余额"
+            : `${APP_DISPLAY_NAMES[app.id]} 已切换模式，重启应用后生效`,
+        );
       } else {
-        showTransientNote(`${APP_DISPLAY_NAMES[app.id]} 模式已切换`);
+        showTransientNote(
+          app.id === "codex" && mode === "fusion"
+            ? "已切到融合模式：打开 Codex 后在模型列表选 [Tako] 前缀模型即走 Tako 余额（官方额度用完也能用）"
+            : `${APP_DISPLAY_NAMES[app.id]} 模式已切换`,
+        );
       }
       return true;
     } catch (err) {

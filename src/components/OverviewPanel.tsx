@@ -150,7 +150,6 @@ const MODE_OPTIONS: { id: "official" | "tako"; label: string }[] = [
 const IDE_CODEX_MODE_OPTIONS: { id: AppMode; label: string }[] = [
   { id: "official", label: "官方" },
   { id: "fusion", label: "融合" },
-  { id: "tako", label: "全托管" },
 ];
 
 const DEFAULT_HOME_GROUPS: HomeEntryGroup[] = ["desktop", "cli", "ide"];
@@ -227,7 +226,7 @@ function briefIdePluginSummary(
         plugin.mode === "fusion"
           ? "融合 · 官方账号与 Tako 模型同列表 · 共用 ~/.codex"
           : plugin.mode === "tako"
-            ? "Tako 全托管 · 免官方登录 · 共用 ~/.codex"
+            ? "Tako 全托管 · 高级兜底 · 共用 ~/.codex"
             : "官方原版直连 · 未写入 Tako 代理",
       );
     } else {
@@ -254,10 +253,10 @@ function idePluginModeTooltip(pluginId: IdePluginId, mode: AppMode): string {
   }
   if (pluginId === "codex") {
     if (mode === "fusion") {
-      return "保留 OpenAI 官方账号与原版模型，同时在列表挂载 [Tako] 模型；与 Codex 桌面端共用 ~/.codex/config.toml。";
+      return "推荐：保留 OpenAI 官方账号与原版模型，同时在列表挂载 [Tako] 模型，选 [Tako] 模型走 Tako 余额（官方额度用完也能用）；与 Codex 桌面端共用 ~/.codex/config.toml。";
     }
     return mode === "tako"
-      ? "免官方登录全托管走 Tako 通道，无需安装 Codex 桌面端也能直接使用。"
+      ? "高级兜底：免官方登录，全部模型走 Tako 余额，无需安装 Codex 桌面端也能直接使用。"
       : "还原 ~/.codex/config.toml 官方直连配置。";
   }
   return mode === "tako"
@@ -267,9 +266,13 @@ function idePluginModeTooltip(pluginId: IdePluginId, mode: AppMode): string {
 
 function modeOptionTooltip(appId: AppId, mode: AppMode): string {
   if (appId === "codex") {
-    return mode === "fusion"
-      ? "保留 OpenAI 官方账号与原版模型，同时在列表里挂载 [Tako] 模型，按所选模型自动分流计费。"
-      : "免官方账号，所有模型统一走 Tako 通道。会临时收起官方登录（不删除），切回融合自动还原。";
+    if (mode === "fusion") {
+      return "推荐：不需要官方额度也能用。保留官方登录与历史，模型列表里选 [Tako] 前缀模型就走 Tako 余额；选官方模型才扣官方额度。";
+    }
+    if (mode === "tako") {
+      return "高级兜底（已收进设置）：无需官方账号，全部模型走 Tako 余额。官方登录会被临时收起（不删除），切回融合自动还原。";
+    }
+    return "还原为 Codex 官方原版配置，只使用你自己的 ChatGPT 账号与额度。";
   }
   if (appId === "dsh-tako") {
     return mode === "tako"
@@ -782,8 +785,8 @@ export function OverviewPanel({
               const modeChoices: { id: AppMode; label: string }[] =
                 app.id === "codex"
                   ? [
+                      { id: "official", label: "官方" },
                       { id: "fusion", label: "融合" },
-                      { id: "tako", label: "全托管" },
                     ]
                   : MODE_OPTIONS;
               const isDragOver = editingOrder && dragOverDesktopId === app.id && draggingDesktopId !== app.id;
@@ -876,6 +879,14 @@ export function OverviewPanel({
                         {!app.install.installed && (
                           <span className="text-[10.5px] font-medium px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--text-muted)] shrink-0">
                             未安装
+                          </span>
+                        )}
+                        {app.id === "codex" && app.mode === "tako" && (
+                          <span
+                            className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] shrink-0"
+                            title="当前为高级兜底的全托管模式：全部模型走 Tako 余额。日常使用推荐切到融合，官方账号与历史也能保留。"
+                          >
+                            全托管 · 高级
                           </span>
                         )}
                         {app.running && (
@@ -1377,7 +1388,7 @@ export function OverviewPanel({
                         {/* Mode Switcher Pill */}
                         <div
                           className={`${
-                            plugin.id === "codex" ? "w-[138px] min-[860px]:w-[152px] grid-cols-3" : "w-[108px] min-[860px]:w-[116px] grid-cols-2"
+                            plugin.id === "codex" ? "w-[116px] min-[860px]:w-[126px] grid-cols-2" : "w-[108px] min-[860px]:w-[116px] grid-cols-2"
                           } shrink-0 grid p-0.5 rounded-[9px] bg-[var(--bg-pill)] border border-[var(--border)]`}
                         >
                           {modeChoices.map((option) => {
