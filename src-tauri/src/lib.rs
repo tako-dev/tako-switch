@@ -397,8 +397,32 @@ fn build_tray_menu(app: &AppHandle, paths: &AppPaths) -> Result<Menu<tauri::Wry>
             MenuItem::with_id(app, "tray:active-key", text, false, None::<&str>).ok()
         });
 
+    let is_enterprise = acc_opt.map(|acc| acc.is_enterprise_mode()).unwrap_or(false);
     let summary_text = if let Some(acc) = acc_opt {
-        if let Some(rem) = acc.wallet_remain_usd {
+        if acc.is_enterprise_mode() {
+            if acc.is_token_unlimited() {
+                if let Some(used) = acc
+                    .wallet_used_usd
+                    .or_else(|| acc.token_quota.as_ref().map(|t| t.used_usd))
+                {
+                    format!("企业密钥 · 无限额  (已用 {})", format_usd(used))
+                } else {
+                    "企业密钥 · 无限额".to_string()
+                }
+            } else if let Some(rem) = acc.wallet_remain_usd {
+                if let Some(used) = acc.wallet_used_usd {
+                    format!(
+                        "企业密钥额度: {}  (已用 {})",
+                        format_usd(rem),
+                        format_usd(used)
+                    )
+                } else {
+                    format!("企业密钥额度: {}", format_usd(rem))
+                }
+            } else {
+                "Tako 企业模式 · 已登录".to_string()
+            }
+        } else if let Some(rem) = acc.wallet_remain_usd {
             if let Some(used) = acc.wallet_used_usd {
                 format!("Tako 余额: {}  (已用 {})", format_usd(rem), format_usd(used))
             } else {
@@ -415,6 +439,9 @@ fn build_tray_menu(app: &AppHandle, paths: &AppPaths) -> Result<Menu<tauri::Wry>
         .map_err(|e| format!("创建账户摘要项失败: {e}"))?;
 
     let plan_summary = acc_opt.and_then(|acc| {
+        if acc.is_enterprise_mode() {
+            return None;
+        }
         acc.quota
             .as_ref()
             .filter(|q| q.window_cost_limit > 0.0 || q.weekly_cost_limit > 0.0)
@@ -479,8 +506,14 @@ fn build_tray_menu(app: &AppHandle, paths: &AppPaths) -> Result<Menu<tauri::Wry>
     let sep0 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
     let show = MenuItem::with_id(app, "tray:show", "打开 Tako Switch", true, None::<&str>)
         .map_err(|e| format!("创建托盘菜单失败: {e}"))?;
-    let refresh_bal = MenuItem::with_id(app, "tray:refresh-balance", "刷新余额", true, None::<&str>)
-        .map_err(|e| format!("创建刷新余额菜单失败: {e}"))?;
+    let refresh_bal = MenuItem::with_id(
+        app,
+        "tray:refresh-balance",
+        if is_enterprise { "刷新密钥额度" } else { "刷新余额" },
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| format!("创建刷新余额菜单失败: {e}"))?;
 
     let switch_state = read_switch_state(paths);
     let visible_tray_apps: Vec<AppId> = {
@@ -611,13 +644,26 @@ fn update_tray(app: &AppHandle, paths: &AppPaths, rebuild_menu: bool) {
         }
         let st = read_switch_state(paths);
         let has_key = config::read_main_api_key(paths).is_some();
-        let rem_opt = if has_key {
-            current_cached_account(app, paths)
-                .filter(|a| a.logged_in)
-                .and_then(|a| a.wallet_remain_usd)
+        let cached_acc = if has_key {
+            current_cached_account(app, paths).filter(|a| a.logged_in)
         } else {
             None
         };
+        let is_enterprise = cached_acc
+            .as_ref()
+            .map(|a| a.is_enterprise_mode())
+            .unwrap_or(false);
+        let is_unlimited = cached_acc
+            .as_ref()
+            .map(|a| a.is_token_unlimited())
+            .unwrap_or(false);
+        let rem_opt = cached_acc
+            .as_ref()
+            .filter(|_| !(is_enterprise && is_unlimited))
+            .and_then(|a| a.wallet_remain_usd);
+        let used_opt = cached_acc
+            .as_ref()
+            .and_then(|a| a.wallet_used_usd.or_else(|| a.token_quota.as_ref().map(|t| t.used_usd)));
         let update_ver = current_tray_update_version(app);
 
         #[cfg(target_os = "macos")]
@@ -635,11 +681,30 @@ fn update_tray(app: &AppHandle, paths: &AppPaths, rebuild_menu: bool) {
         #[cfg(not(target_os = "macos"))]
         let _ = st.show_tray_balance;
 
-        let tip = match (update_ver.as_deref(), rem_opt) {
-            (Some(v), Some(rem)) => format!("Tako Switch (可更新 v{v}) · 余额 {}", format_usd(rem)),
-            (Some(v), None) => format!("Tako Switch · 发现新版 v{v}"),
-            (None, Some(rem)) => format!("Tako Switch · 余额 {}", format_usd(rem)),
-            (None, None) => "Tako Switch".to_string(),
+        let tip = if is_enterprise {
+            let detail = if is_unlimited {
+                match used_opt {
+                    Some(u) => format!("企业密钥 (已用 {})", format_usd(u)),
+                    None => "企业密钥 (无限额)".to_string(),
+                }
+            } else if let Some(rem) = rem_opt {
+                format!("企业密钥余 {}", format_usd(rem))
+            } else {
+                "企业模式".to_string()
+            };
+            match update_ver.as_deref() {
+                Some(v) => format!("Tako Switch (可更新 v{v}) · {detail}"),
+                None => format!("Tako Switch · {detail}"),
+            }
+        } else {
+            match (update_ver.as_deref(), rem_opt) {
+                (Some(v), Some(rem)) => {
+                    format!("Tako Switch (可更新 v{v}) · 余额 {}", format_usd(rem))
+                }
+                (Some(v), None) => format!("Tako Switch · 发现新版 v{v}"),
+                (None, Some(rem)) => format!("Tako Switch · 余额 {}", format_usd(rem)),
+                (None, None) => "Tako Switch".to_string(),
+            }
         };
         let _ = tray.set_tooltip(Some(tip));
     }
@@ -651,12 +716,17 @@ fn update_account_and_tray(
     status: AccountStatus,
     emit_event: bool,
 ) {
-    let prev_formatted = if let Some(cache) = app.try_state::<CachedAccount>() {
+    let status_sig = |s: &AccountStatus| {
+        (
+            s.is_enterprise_mode(),
+            s.is_token_unlimited(),
+            s.wallet_remain_usd.map(format_usd),
+            s.wallet_used_usd.map(format_usd),
+        )
+    };
+    let prev_sig = if let Some(cache) = app.try_state::<CachedAccount>() {
         if let Ok(mut guard) = cache.0.lock() {
-            let prev = guard
-                .as_ref()
-                .and_then(|s| s.wallet_remain_usd)
-                .map(format_usd);
+            let prev = guard.as_ref().map(status_sig);
             *guard = Some(status.clone());
             prev
         } else {
@@ -666,10 +736,11 @@ fn update_account_and_tray(
         None
     };
 
-    let next_formatted = status.wallet_remain_usd.map(format_usd);
-    if prev_formatted != next_formatted
+    let next_sig = Some(status_sig(&status));
+    let has_status_value = status.wallet_remain_usd.is_some() || status.is_enterprise_mode();
+    if prev_sig != next_sig
         && status.logged_in
-        && next_formatted.is_some()
+        && has_status_value
         && adapters::claude::ClaudeAdapter.read_mode(paths) == AppMode::Tako
     {
         let _ = adapters::claude::ClaudeAdapter.apply_mode(paths, AppMode::Tako);

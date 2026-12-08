@@ -11,9 +11,10 @@ interface TopModelsProps {
   usage: DesktopUsage | null;
   days: 7 | 30;
   loading: boolean;
+  scopeLabel?: string;
 }
 
-export function TopModels({ usage, days, loading }: TopModelsProps) {
+export function TopModels({ usage, days, loading, scopeLabel }: TopModelsProps) {
   const models = usage?.topModels?.slice(0, 5) ?? [];
   const totalRequests = usage?.summary.requests ?? 0;
 
@@ -30,6 +31,11 @@ export function TopModels({ usage, days, loading }: TopModelsProps) {
           <h2 className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
             Top 模型
           </h2>
+          {scopeLabel && (
+            <span className="text-[10.5px] font-medium px-1.5 py-0.5 rounded bg-[var(--system-soft)] text-[var(--system)] border border-[var(--system-border)] shrink-0">
+              {scopeLabel}
+            </span>
+          )}
           <span className="text-[11px] text-[var(--text-muted)] shrink-0">
             {days === 30 ? "近 30 天" : "近 7 天"}
           </span>

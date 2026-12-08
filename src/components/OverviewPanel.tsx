@@ -5,6 +5,7 @@ import {
   ArrowUpCircle,
   ArrowUpDown,
   BarChart3,
+  Building2,
   Check,
   CheckCircle2,
   Copy,
@@ -59,6 +60,10 @@ import {
   formatTrialUsd,
   formatUsd,
   hasUsageActivity,
+  isEnterpriseAccount,
+  isTokenUnlimited,
+  resolveEnterpriseRemainUsd,
+  resolveEnterpriseUsedUsd,
 } from "../lib/growth";
 import { AppBrandIcon, IdeEditorIcon, IdePluginIcon } from "./BrandIcons";
 import { CliToolsSection } from "./CliToolsSection";
@@ -1782,38 +1787,74 @@ export function OverviewPanel({
 
         const usage = growthSummary?.usage ?? null;
         const referral = growthSummary?.referral ?? null;
-        const trialText = formatTrialUsd(referral?.program);
-        const rebatePct = formatRebatePercent(referral?.program.rebateRateBps);
-        const canPoster = Boolean(usage && referral && hasUsageActivity(usage));
+        const isEnterprise = isEnterpriseAccount(dashboard?.account, growthSummary);
+        const tokenUnlimited = isEnterprise && isTokenUnlimited(dashboard?.account, usage);
+        const tokenRemainUsd = isEnterprise
+          ? resolveEnterpriseRemainUsd(dashboard?.account, usage)
+          : null;
+        const tokenUsedUsd = isEnterprise
+          ? resolveEnterpriseUsedUsd(dashboard?.account, usage)
+          : null;
+        const trialText = !isEnterprise ? formatTrialUsd(referral?.program) : null;
+        const rebatePct = !isEnterprise ? formatRebatePercent(referral?.program.rebateRateBps) : "";
+        const canPoster = Boolean(!isEnterprise && usage && referral && hasUsageActivity(usage));
         const sparkline = usage ? fillDailyGaps(usage.daily, usage.range, 7) : [];
         const sparkMax = sparkline.reduce((m, d) => Math.max(m, d.consumeUsd), 0);
 
         const promoParts: string[] = [];
-        if (trialText) {
-          promoParts.push(`新人注册领 ${trialText}`);
-        } else if (referral && referral.program.rebateRateBps > 0) {
-          promoParts.push(`好友付费返 ${rebatePct}`);
-        }
-        if (referral) {
-          promoParts.push(`已邀请 ${referral.stats.inviteeTotal} 人`);
-          promoParts.push(`本月返利 ${formatUsd(referral.stats.currentMonthRebateUsd)}`);
+        if (isEnterprise) {
+          promoParts.push("仅统计当前密钥消耗");
+          if (tokenUnlimited) {
+            promoParts.push("无限额");
+          } else if (tokenRemainUsd !== null) {
+            promoParts.push(`剩余额度 ${formatUsd(tokenRemainUsd)}`);
+          }
+          if (tokenUsedUsd !== null) {
+            promoParts.push(`累计已用 ${formatUsd(tokenUsedUsd)}`);
+          }
+        } else {
+          if (trialText) {
+            promoParts.push(`新人注册领 ${trialText}`);
+          } else if (referral && referral.program.rebateRateBps > 0) {
+            promoParts.push(`好友付费返 ${rebatePct}`);
+          }
+          if (referral) {
+            promoParts.push(`已邀请 ${referral.stats.inviteeTotal} 人`);
+            promoParts.push(`本月返利 ${formatUsd(referral.stats.currentMonthRebateUsd)}`);
+          }
         }
 
         return (
           <section
             data-testid="overview-growth-card"
+            data-account-mode={isEnterprise ? "enterprise" : "personal"}
             className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] hover:border-[var(--border-strong)] shadow-[var(--shadow-card)] px-[var(--density-card-px)] py-2.5 flex flex-col min-[680px]:flex-row min-[680px]:items-center justify-between gap-2.5 min-w-0 transition-colors"
           >
             <div className="flex items-center gap-2.5 min-w-0 flex-1">
-              <span className="h-7 w-7 rounded-[8px] bg-[var(--accent-soft)] text-[var(--accent)] inline-flex items-center justify-center shrink-0">
+              <span
+                className={`h-7 w-7 rounded-[8px] inline-flex items-center justify-center shrink-0 ${
+                  isEnterprise
+                    ? "bg-[var(--system-soft)] text-[var(--system)]"
+                    : "bg-[var(--accent-soft)] text-[var(--accent)]"
+                }`}
+              >
                 <BarChart3 className="h-3.5 w-3.5" strokeWidth={1.9} />
               </span>
 
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2 flex-wrap min-w-0">
                   <h2 className="text-[13px] font-semibold text-[var(--text-primary)] shrink-0">
-                    用量与邀请
+                    {isEnterprise ? "当前密钥用量" : "用量与邀请"}
                   </h2>
+                  {isEnterprise && (
+                    <span
+                      data-testid="overview-enterprise-badge"
+                      className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[var(--system-soft)] text-[var(--system)] border border-[var(--system-border)] shrink-0"
+                    >
+                      <Building2 className="h-2.5 w-2.5" />
+                      <span>企业模式</span>
+                    </span>
+                  )}
                   {usage && (
                     <div className="flex items-center gap-2 text-[11.5px] text-[var(--text-secondary)] tabular-nums min-w-0">
                       <span>
@@ -1873,13 +1914,15 @@ export function OverviewPanel({
                 <p className="text-[11.5px] text-[var(--text-secondary)] truncate mt-0.5 tabular-nums">
                   {promoParts.length > 0
                     ? promoParts.join(" · ")
-                    : "查看每日消耗趋势、Top 模型，邀请好友注册赚返利"}
+                    : isEnterprise
+                      ? "查看当前密钥的每日消耗趋势与 Top 模型"
+                      : "查看每日消耗趋势、Top 模型，邀请好友注册赚返利"}
                 </p>
               </div>
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
-              {referral?.code && (
+              {!isEnterprise && referral?.code && (
                 <button
                   type="button"
                   data-testid="overview-growth-copy-link"
@@ -1899,24 +1942,26 @@ export function OverviewPanel({
                   )}
                 </button>
               )}
-              <button
-                type="button"
-                data-testid="overview-growth-poster"
-                disabled={!canPoster}
-                title={canPoster ? "生成可脱敏的用量战报海报" : "有用量后可生成"}
-                onClick={() => onOpenGrowth(true)}
-                className="h-[28px] px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[11.5px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
-              >
-                <ImageIcon className="h-3 w-3 text-[var(--accent)]" />
-                <span>战报</span>
-              </button>
+              {!isEnterprise && (
+                <button
+                  type="button"
+                  data-testid="overview-growth-poster"
+                  disabled={!canPoster}
+                  title={canPoster ? "生成可脱敏的用量战报海报" : "有用量后可生成"}
+                  onClick={() => onOpenGrowth(true)}
+                  className="h-[28px] px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[11.5px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                >
+                  <ImageIcon className="h-3 w-3 text-[var(--accent)]" />
+                  <span>战报</span>
+                </button>
+              )}
               <button
                 type="button"
                 data-testid="overview-growth-detail"
                 onClick={() => onOpenGrowth(false)}
                 className="h-[28px] px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[11.5px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1 transition cursor-pointer"
               >
-                <span>详情 →</span>
+                <span>{isEnterprise ? "用量详情 →" : "详情 →"}</span>
               </button>
             </div>
           </section>

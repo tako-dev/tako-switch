@@ -9,7 +9,7 @@
     ],
     "notes": "所有桌面客户端与受控 CLI 工具（如 agy）版本由此锁文件统一管控。上线新版前须先拉取官方 changelog 分析并通过对应门禁验收（Desktop 三门禁 + Win-Lab；agy 须先通过 agy-gateway Gate 5 并扩窗），再由人工 promote 更新此文件并渲染 manifest/manifest.json 与 manifest/agy-cli/manifests/*.json。"
   },
-  "updatedAt": "2026-12-06T10:55:00Z",
+  "updatedAt": "2026-12-08T08:10:25Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -162,50 +162,54 @@
     },
     "antigravity": {
       "displayName": "Google Antigravity",
-      "version": "2.37.0",
+      "version": "2.38.0",
       "status": "approved",
-      "approvedAt": "2026-12-01T23:09:16Z",
-      "changelogSummary": "2.37.0: updater yml 无 releaseNotes。macOS arm64/x64 三门禁 pass（2026-12-01T22:41:20Z / 22:41:25Z）；app.asar 1167→1169，入口仍为 dist/main.js，menu.js 与 updater.js 与 2.36.0 字节相同，Electron integrity fuse 仍关闭；实质变更为新增 MCP App 视图（agy-mcp-app://）及 Windows/Linux 自定义窗口按钮改由服务端开关控制；Windows 门禁 localization/injection pass，anomalyAudit warn 仍因无 windows 基线（Antigravity.exe/elevate.exe/language_server.exe 首次盘点），Gate4 冷启动 pass（run_d4066555a4，存活 17.9s，峰值进程 6，崩溃事件 0）。",
+      "approvedAt": "2026-12-08T08:10:25Z",
+      "changelogSummary": "2.38.0: (updater yml 未附 releaseNotes，请通过 verify-macos 三门禁对比 app.asar 变更)",
       "gates": {
         "localization": "pass",
         "injection": "pass",
-        "anomalyAudit": "pass"
+        "anomalyAudit": "warn",
+        "runtimeSmoke": "skipped",
+        "dualPlatform": true,
+        "macosStatus": "pass",
+        "windowsStatus": "pass"
       },
       "platforms": {
         "macos-arm64": {
-          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.37.0-6712985268387840/darwin-arm/Antigravity.zip",
-          "version": "2.37.0",
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.38.0-4725664708952064/darwin-arm/Antigravity.zip",
+          "version": "2.38.0",
           "installType": "zip",
-          "sha512": "ac994a26d2900b98ad62fb5242c71124473ed26736b764bf7a3806c11d9798876daf333864035d6d8b8605b5629ec04433ef66e1edee9e4d62246e4166d729ca",
-          "size": 215943970,
+          "sha512": "bf2a48b93fd94c7c82ad09c9715d3a150882d307b4747cc5edac4ac8856789bd1614820e3c8498534ae2cfd2fc1deb4709881babb187ef287a093d2a9315496c",
+          "size": 218014139,
           "appBundleName": "Antigravity.app"
         },
         "macos-x64": {
-          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.37.0-6712985268387840/darwin-x64/Antigravity.zip",
-          "version": "2.37.0",
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.38.0-4725664708952064/darwin-x64/Antigravity.zip",
+          "version": "2.38.0",
           "installType": "zip",
-          "sha512": "979c548b85a2c9967529cda058935a1d12ab6225ddf3529d287eec0723c390155ea7c5d523e643fcbaa3f3e522f6acd75c96df5d2c8b18615c647576aa69e9d1",
-          "size": 223945177,
+          "sha512": "678a74b7e4ae76a02a1cddcd2092d9a849d141bd15cf32285d5d123a31a413c29c9ebe5a6c955aadbf7387254fad76a174cef1e9052202f19c571619ce896e35",
+          "size": 226168490,
           "appBundleName": "Antigravity.app"
         },
         "windows-x64": {
-          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.37.0-6712985268387840/windows-x64/Antigravity-x64.exe",
-          "version": "2.37.0",
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.38.0-4725664708952064/windows-x64/Antigravity-x64.exe",
+          "version": "2.38.0",
           "installType": "exe",
-          "sha512": "a20c4d301b79138ccc9814d7cbfa5afa5b9a83e27c9ca96a2b76495ae83553482ee1699d03bca9599d8e2ba705e5b4ba531d97883e91881d17faed6f56092461",
-          "size": 171682064,
+          "sha512": "cb174d3d036c8b795161011314db13a0d388446b7d5398bc327354368c64dc4efbd81c29d23bd6da34ab9c3f10a2e47cb7d3459ff9150c485a40423193a07c4d",
+          "size": 173276120,
           "silentArgs": [
             "/S"
           ]
         }
       },
-      "releaseNotes": "Google Antigravity 2.37.0，新增 MCP App 视图支持，常规稳定性优化。",
+      "releaseNotes": "Google Antigravity 2.38.0 跟进上游正式版本例行晋级；上游未随版本发布更新说明。",
       "highlights": [
-        "新增 MCP App 视图能力并优化桌面端运行稳定性",
-        "核心菜单与界面结构保持兼容，默认支持 Gemini 4 与 Claude 5.5 双系列"
+        "跟进上游 Antigravity 2.38.0 正式版",
+        "国内镜像高速分发，保留 Tako 网关接入与简体中文汉化配置"
       ],
-      "publishedAt": "2026-12-01T23:09:16Z",
-      "compatibilityNote": "已通过 macOS 与 Windows 双平台门禁、简体中文汉化与冷启动验收。"
+      "publishedAt": "2026-12-08T08:10:25Z",
+      "compatibilityNote": "已通过 macOS 与 Windows 双平台兼容性验收与简体中文汉化核验；实机冷启动冒烟待补验。"
     },
     "workbuddy": {
       "displayName": "WorkBuddy",

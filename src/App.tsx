@@ -662,6 +662,10 @@ export default function App() {
               walletRemainUsd: prev.account.walletRemainUsd,
               walletUsedUsd: prev.account.walletUsedUsd,
               quota: prev.account.quota,
+              accountMode: data.account.accountMode ?? prev.account.accountMode,
+              usageScope: data.account.usageScope ?? prev.account.usageScope,
+              referralEnabled: data.account.referralEnabled ?? prev.account.referralEnabled,
+              tokenQuota: data.account.tokenQuota ?? prev.account.tokenQuota,
             },
           };
         }
@@ -1058,7 +1062,7 @@ export default function App() {
   }, [dashboard?.state.autoCheckUpdates, runUpdateChecks, syncRunningStates]);
 
   const growthAccountIdentity = dashboard?.account.loggedIn
-    ? `${dashboard.account.activeKeyId ?? ""}|${dashboard.account.maskedKey ?? ""}|${dashboard.account.growthSupported === false ? "0" : "1"}`
+    ? `${dashboard.account.activeKeyId ?? ""}|${dashboard.account.maskedKey ?? ""}|${dashboard.account.growthSupported === false ? "0" : "1"}|${dashboard.account.accountMode ?? ""}`
     : "logged_out";
 
   const refreshGrowthSummary = useCallback(async () => {
@@ -2546,7 +2550,11 @@ export default function App() {
             onHideGrowthCard={() =>
               void handleSaveSettingsPatch(
                 { hideGrowthCard: true },
-                "已隐藏用量与邀请条，可在通用设置中恢复",
+                dashboard?.account.accountMode === "enterprise" ||
+                  dashboard?.account.referralEnabled === false ||
+                  growthSummary?.accountMode === "enterprise"
+                  ? "已隐藏当前密钥用量条，可在通用设置中恢复"
+                  : "已隐藏用量与邀请条，可在通用设置中恢复",
               )
             }
             onOpenModelSquare={() => openModelSquarePage("dsh-tako")}
@@ -3157,20 +3165,23 @@ export default function App() {
               )}
             </div>
             <div className="flex items-center justify-between gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => {
-                  const rawOrigin = (dashboard?.account.baseUrl || dashboard?.state.baseUrl || "https://tako.shiroha.tech")
-                    .trim()
-                    .replace(/\/+$/, "");
-                  const origin = rawOrigin.endsWith("/v1") ? rawOrigin.slice(0, -3) : rawOrigin;
-                  void api.openUrl(`${origin}/keys`);
-                }}
-                className="inline-flex items-center gap-1 text-[11.5px] text-[var(--text-muted)] hover:text-[var(--accent)] cursor-pointer"
-              >
-                <ExternalLink className="h-3 w-3" />
-                <span>去平台管理密钥</span>
-              </button>
+              {dashboard?.account.accountMode !== "enterprise" &&
+                dashboard?.account.referralEnabled !== false && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const rawOrigin = (dashboard?.account.baseUrl || dashboard?.state.baseUrl || "https://tako.shiroha.tech")
+                        .trim()
+                        .replace(/\/+$/, "");
+                      const origin = rawOrigin.endsWith("/v1") ? rawOrigin.slice(0, -3) : rawOrigin;
+                      void api.openUrl(`${origin}/keys`);
+                    }}
+                    className="inline-flex items-center gap-1 text-[11.5px] text-[var(--text-muted)] hover:text-[var(--accent)] cursor-pointer"
+                  >
+                    <ExternalLink className="h-3 w-3" />
+                    <span>去平台管理密钥</span>
+                  </button>
+                )}
               <div className="flex items-center gap-2">
                 <button
                   type="button"

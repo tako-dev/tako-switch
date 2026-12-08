@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
+  Building2,
   Check,
   CheckCircle2,
   Clock,
@@ -11,6 +12,7 @@ import {
   Loader2,
   LogIn,
   RefreshCw,
+  ShieldCheck,
   UserPlus,
   Users,
   Wallet,
@@ -26,10 +28,15 @@ import {
   buildSignUpUrl,
   copyTextWithFallback,
   formatResetCountdown,
+  formatTokenExpiryLabel,
   formatUnixDateShort,
   formatUnixTimeHHMM,
   formatUsd,
+  isEnterpriseAccount,
+  isTokenUnlimited,
   normalizeOrigin,
+  resolveEnterpriseRemainUsd,
+  resolveEnterpriseUsedUsd,
 } from "../lib/growth";
 import { calcPercent } from "./UiPrimitives";
 import { InviteCenter } from "./growth/InviteCenter";
@@ -151,7 +158,7 @@ export function GrowthPanel({
   const origin = normalizeOrigin(effectiveBaseUrl);
 
   const accountIdentity = isLoggedIn
-    ? `${account?.activeKeyId ?? ""}|${account?.maskedKey ?? ""}`
+    ? `${account?.activeKeyId ?? ""}|${account?.maskedKey ?? ""}|${account?.accountMode ?? ""}`
     : "logged_out";
 
   const activeIdentityRef = useRef(accountIdentity);
@@ -323,9 +330,17 @@ export function GrowthPanel({
     }
   };
 
+  const isEnterprise = isEnterpriseAccount(account, snapshot);
+
+  useEffect(() => {
+    if (autoOpenPoster && isEnterprise) {
+      onAutoOpenPosterHandled?.();
+    }
+  }, [autoOpenPoster, isEnterprise, onAutoOpenPosterHandled]);
+
   const windowBars = useMemo(
-    () => renderWindowBars(snapshot, account),
-    [snapshot, account],
+    () => (isEnterprise ? [] : renderWindowBars(snapshot, account)),
+    [isEnterprise, snapshot, account],
   );
 
   // --- Unauthenticated views (State C & State D) ---
@@ -515,12 +530,29 @@ export function GrowthPanel({
     snapshot?.supported === false ||
     (snapshot === null && account?.growthSupported === false);
 
-  const remainUsd =
-    snapshot?.usage?.account.remainUsd ?? account?.walletRemainUsd ?? null;
-  const usedUsd =
-    snapshot?.usage?.account.usedUsd ?? account?.walletUsedUsd ?? null;
-  const planName =
-    snapshot?.usage?.account.planName || account?.planName || null;
+  const tokenUnlimited = isEnterprise && isTokenUnlimited(account, snapshot?.usage);
+  const remainUsd = isEnterprise
+    ? resolveEnterpriseRemainUsd(account, snapshot?.usage)
+    : (snapshot?.usage?.account.remainUsd ?? account?.walletRemainUsd ?? null);
+  const usedUsd = isEnterprise
+    ? resolveEnterpriseUsedUsd(account, snapshot?.usage)
+    : (snapshot?.usage?.account.usedUsd ?? account?.walletUsedUsd ?? null);
+  const planName = isEnterprise
+    ? null
+    : snapshot?.usage?.account.planName || account?.planName || null;
+  const tokenExpiry = isEnterprise
+    ? formatTokenExpiryLabel(
+        snapshot?.usage?.token?.expiredTime ?? account?.tokenQuota?.expiredTime,
+      )
+    : null;
+  const enterpriseTotalUsd =
+    isEnterprise && !tokenUnlimited && remainUsd !== null && usedUsd !== null
+      ? remainUsd + usedUsd
+      : 0;
+  const enterpriseUsedPct =
+    enterpriseTotalUsd > 0
+      ? Math.min(100, Math.round(((usedUsd ?? 0) / enterpriseTotalUsd) * 100))
+      : 0;
   const todayConsumeUsd = snapshot?.usage?.todayConsumeUsd ?? null;
   const keyLabel =
     account?.keyName || account?.displayLabel || account?.maskedKey || "";
@@ -534,6 +566,7 @@ export function GrowthPanel({
   return (
     <div
       data-testid="growth-panel"
+      data-account-mode={isEnterprise ? "enterprise" : "personal"}
       className="tako-page-sub flex flex-col min-w-0"
     >
       {/* Key / Auth Error Banner */}
@@ -587,133 +620,243 @@ export function GrowthPanel({
         </div>
       )}
 
-      {/* Module A: Account Overview */}
+      {/* Module A: Account / Enterprise Key Overview */}
       <section
-        data-testid="growth-account-overview"
+        data-testid={isEnterprise ? "growth-enterprise-overview" : "growth-account-overview"}
         className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] px-[var(--density-card-px)] py-[var(--density-card-py)] flex flex-col gap-3 min-w-0"
       >
-        <div className="flex items-start justify-between gap-3 flex-wrap">
-          <div className="flex items-center flex-wrap gap-x-5 gap-y-2 min-w-0">
-            <div className="flex flex-col">
-              <span className="text-[11px] text-[var(--text-muted)]">
-                钱包余额
-              </span>
-              <span
-                data-testid="growth-wallet-remain"
-                className="text-[20px] font-bold text-[var(--text-primary)] tabular-nums leading-tight"
-              >
-                {remainUsd !== null ? formatUsd(remainUsd) : "—"}
+        {isEnterprise ? (
+          <>
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2 flex-wrap min-w-0">
+                <span
+                  data-testid="growth-enterprise-badge"
+                  className="inline-flex items-center gap-1.5 h-6 px-2.5 rounded-full bg-[var(--system-soft)] text-[var(--system)] border border-[var(--system-border)] text-[11.5px] font-semibold shrink-0"
+                >
+                  <Building2 className="h-3.5 w-3.5" />
+                  <span>企业模式 · 当前密钥独立统计</span>
+                </span>
+                {tokenExpiry ? (
+                  <span
+                    className={`inline-flex items-center h-6 px-2 rounded-full text-[11px] font-medium ${
+                      tokenExpiry.expired
+                        ? "bg-[var(--danger-soft)] text-[var(--danger)]"
+                        : "bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
+                    }`}
+                  >
+                    {tokenExpiry.label}
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center h-6 px-2 rounded-full bg-[var(--bg-subtle)] text-[var(--text-muted)] text-[11px]">
+                    永不过期
+                  </span>
+                )}
+              </div>
+              <span className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)] shrink-0">
+                <ShieldCheck className="h-3.5 w-3.5 text-[var(--system)]" />
+                <span>已隔离主账号钱包与邀请数据</span>
               </span>
             </div>
 
-            <div className="flex flex-col">
-              <span className="text-[11px] text-[var(--text-muted)]">
-                累计已用
-              </span>
-              <span className="text-[15px] font-semibold text-[var(--text-secondary)] tabular-nums leading-tight mt-0.5">
-                {usedUsd !== null ? formatUsd(usedUsd) : "—"}
-              </span>
-            </div>
-
-            {todayConsumeUsd !== null && (
+            <div className="flex items-center flex-wrap gap-x-6 gap-y-2 min-w-0">
               <div className="flex flex-col">
                 <span className="text-[11px] text-[var(--text-muted)]">
-                  今日消耗
+                  当前密钥剩余额度
                 </span>
-                <span className="text-[15px] font-semibold text-[var(--text-primary)] tabular-nums leading-tight mt-0.5">
-                  {formatUsd(todayConsumeUsd)}
+                <span
+                  data-testid="growth-token-remain"
+                  className={`text-[20px] font-bold tabular-nums leading-tight ${
+                    tokenUnlimited
+                      ? "text-[var(--system)]"
+                      : "text-[var(--text-primary)]"
+                  }`}
+                >
+                  {tokenUnlimited
+                    ? "无限额"
+                    : remainUsd !== null
+                      ? formatUsd(remainUsd)
+                      : "—"}
                 </span>
               </div>
-            )}
 
-            {planName && (
-              <span className="inline-flex items-center h-6 px-2.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[11.5px] font-semibold">
-                套餐 · {planName}
-              </span>
-            )}
-          </div>
+              <div className="flex flex-col">
+                <span className="text-[11px] text-[var(--text-muted)]">
+                  本密钥累计已用
+                </span>
+                <span
+                  data-testid="growth-token-used"
+                  className="text-[15px] font-semibold text-[var(--text-secondary)] tabular-nums leading-tight mt-0.5"
+                >
+                  {usedUsd !== null ? formatUsd(usedUsd) : "—"}
+                </span>
+              </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => void api.openUrl(`${origin}/wallet`)}
-              className="h-[29px] px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer"
-            >
-              <Wallet className="h-3.5 w-3.5 text-[var(--accent)]" />
-              <span>充值钱包</span>
-            </button>
-          </div>
-        </div>
+              {todayConsumeUsd !== null && (
+                <div className="flex flex-col">
+                  <span className="text-[11px] text-[var(--text-muted)]">
+                    本密钥今日消耗
+                  </span>
+                  <span className="text-[15px] font-semibold text-[var(--text-primary)] tabular-nums leading-tight mt-0.5">
+                    {formatUsd(todayConsumeUsd)}
+                  </span>
+                </div>
+              )}
+            </div>
 
-        {/* Subscription / Quota Window Bars */}
-        {(windowBars.length > 0 || snapshot?.usage?.mainQuota) && (
-          <div className="grid grid-cols-1 min-[640px]:grid-cols-2 gap-2.5 pt-1 border-t border-[var(--border)]">
-            {windowBars.map((bar) => (
-              <div key={bar.key} className="flex flex-col gap-1 min-w-0">
+            {!tokenUnlimited && enterpriseTotalUsd > 0 && (
+              <div className="flex flex-col gap-1 pt-1.5 border-t border-[var(--border)]">
                 <div className="flex items-center justify-between gap-2 text-[11.5px] tabular-nums">
-                  <span className="font-medium text-[var(--text-secondary)] truncate">
-                    {bar.label}
+                  <span className="font-medium text-[var(--text-secondary)]">
+                    密钥额度使用进度
                   </span>
                   <span className="text-[var(--text-primary)] font-medium shrink-0">
-                    {bar.percent}%
+                    {enterpriseUsedPct}%
                     <span className="text-[var(--text-muted)] font-normal ml-1.5">
-                      {bar.detail}
+                      {formatUsd(usedUsd)} / {formatUsd(enterpriseTotalUsd)}
                     </span>
                   </span>
                 </div>
                 <div className="h-1.5 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
                   <div
                     className={`h-full rounded-full transition-all ${
-                      bar.exceeded
+                      enterpriseUsedPct >= 95
                         ? "bg-[var(--danger)]"
-                        : bar.percent >= 80
+                        : enterpriseUsedPct >= 80
                           ? "bg-[var(--warning)]"
-                          : "bg-[var(--accent)]"
+                          : "bg-[var(--system)]"
                     }`}
-                    style={{ width: `${Math.max(2, bar.percent)}%` }}
+                    style={{ width: `${Math.max(2, enterpriseUsedPct)}%` }}
                   />
                 </div>
-                {bar.resetText && (
-                  <span className="text-[10.5px] text-[var(--text-muted)]">
-                    {bar.resetText}
+              </div>
+            )}
+          </>
+        ) : (
+          <>
+            <div className="flex items-start justify-between gap-3 flex-wrap">
+              <div className="flex items-center flex-wrap gap-x-5 gap-y-2 min-w-0">
+                <div className="flex flex-col">
+                  <span className="text-[11px] text-[var(--text-muted)]">
+                    钱包余额
+                  </span>
+                  <span
+                    data-testid="growth-wallet-remain"
+                    className="text-[20px] font-bold text-[var(--text-primary)] tabular-nums leading-tight"
+                  >
+                    {remainUsd !== null ? formatUsd(remainUsd) : "—"}
+                  </span>
+                </div>
+
+                <div className="flex flex-col">
+                  <span className="text-[11px] text-[var(--text-muted)]">
+                    累计已用
+                  </span>
+                  <span className="text-[15px] font-semibold text-[var(--text-secondary)] tabular-nums leading-tight mt-0.5">
+                    {usedUsd !== null ? formatUsd(usedUsd) : "—"}
+                  </span>
+                </div>
+
+                {todayConsumeUsd !== null && (
+                  <div className="flex flex-col">
+                    <span className="text-[11px] text-[var(--text-muted)]">
+                      今日消耗
+                    </span>
+                    <span className="text-[15px] font-semibold text-[var(--text-primary)] tabular-nums leading-tight mt-0.5">
+                      {formatUsd(todayConsumeUsd)}
+                    </span>
+                  </div>
+                )}
+
+                {planName && (
+                  <span className="inline-flex items-center h-6 px-2.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-[11.5px] font-semibold">
+                    套餐 · {planName}
                   </span>
                 )}
               </div>
-            ))}
 
-            {snapshot?.usage?.mainQuota &&
-              snapshot.usage.mainQuota.limitUsd > 0 && (
-                <div className="flex flex-col gap-1 min-w-0">
-                  <div className="flex items-center justify-between gap-2 text-[11.5px] tabular-nums">
-                    <span className="font-medium text-[var(--text-secondary)]">
-                      主套餐周期额度
-                    </span>
-                    <span className="text-[var(--text-primary)] font-medium shrink-0">
-                      {Math.min(
-                        100,
-                        Math.round(snapshot.usage.mainQuota.percent),
-                      )}
-                      %
-                      <span className="text-[var(--text-muted)] font-normal ml-1.5">
-                        {formatUsd(snapshot.usage.mainQuota.usedUsd)} /{" "}
-                        {formatUsd(snapshot.usage.mainQuota.limitUsd)}
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void api.openUrl(`${origin}/wallet`)}
+                  className="h-[29px] px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer"
+                >
+                  <Wallet className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  <span>充值钱包</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Subscription / Quota Window Bars */}
+            {(windowBars.length > 0 || snapshot?.usage?.mainQuota) && (
+              <div className="grid grid-cols-1 min-[640px]:grid-cols-2 gap-2.5 pt-1 border-t border-[var(--border)]">
+                {windowBars.map((bar) => (
+                  <div key={bar.key} className="flex flex-col gap-1 min-w-0">
+                    <div className="flex items-center justify-between gap-2 text-[11.5px] tabular-nums">
+                      <span className="font-medium text-[var(--text-secondary)] truncate">
+                        {bar.label}
                       </span>
-                    </span>
+                      <span className="text-[var(--text-primary)] font-medium shrink-0">
+                        {bar.percent}%
+                        <span className="text-[var(--text-muted)] font-normal ml-1.5">
+                          {bar.detail}
+                        </span>
+                      </span>
+                    </div>
+                    <div className="h-1.5 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+                      <div
+                        className={`h-full rounded-full transition-all ${
+                          bar.exceeded
+                            ? "bg-[var(--danger)]"
+                            : bar.percent >= 80
+                              ? "bg-[var(--warning)]"
+                              : "bg-[var(--accent)]"
+                        }`}
+                        style={{ width: `${Math.max(2, bar.percent)}%` }}
+                      />
+                    </div>
+                    {bar.resetText && (
+                      <span className="text-[10.5px] text-[var(--text-muted)]">
+                        {bar.resetText}
+                      </span>
+                    )}
                   </div>
-                  <div className="h-1.5 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
-                    <div
-                      className="h-full rounded-full bg-[var(--accent)]"
-                      style={{
-                        width: `${Math.max(
-                          2,
-                          Math.min(100, snapshot.usage.mainQuota.percent),
-                        )}%`,
-                      }}
-                    />
-                  </div>
-                </div>
-              )}
-          </div>
+                ))}
+
+                {snapshot?.usage?.mainQuota &&
+                  snapshot.usage.mainQuota.limitUsd > 0 && (
+                    <div className="flex flex-col gap-1 min-w-0">
+                      <div className="flex items-center justify-between gap-2 text-[11.5px] tabular-nums">
+                        <span className="font-medium text-[var(--text-secondary)]">
+                          主套餐周期额度
+                        </span>
+                        <span className="text-[var(--text-primary)] font-medium shrink-0">
+                          {Math.min(
+                            100,
+                            Math.round(snapshot.usage.mainQuota.percent),
+                          )}
+                          %
+                          <span className="text-[var(--text-muted)] font-normal ml-1.5">
+                            {formatUsd(snapshot.usage.mainQuota.usedUsd)} /{" "}
+                            {formatUsd(snapshot.usage.mainQuota.limitUsd)}
+                          </span>
+                        </span>
+                      </div>
+                      <div className="h-1.5 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-[var(--accent)]"
+                          style={{
+                            width: `${Math.max(
+                              2,
+                              Math.min(100, snapshot.usage.mainQuota.percent),
+                            )}%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
+              </div>
+            )}
+          </>
         )}
 
         <div className="flex items-center justify-between gap-2 flex-wrap text-[11px] text-[var(--text-muted)] pt-0.5">
@@ -741,30 +884,36 @@ export function GrowthPanel({
         >
           <div className="min-w-0">
             <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-              当前服务端暂未启用桌面端「用量与邀请」聚合接口
+              {isEnterprise
+                ? "当前服务端暂未启用桌面端「密钥用量」聚合接口"
+                : "当前服务端暂未启用桌面端「用量与邀请」聚合接口"}
             </h3>
             <p className="text-[12px] text-[var(--text-secondary)] mt-1">
-              你仍可在 Web 控制台查看完整消耗明细与邀请返利记录。
+              {isEnterprise
+                ? "请联系企业管理员升级服务端版本以启用当前密钥的趋势与模型统计。"
+                : "你仍可在 Web 控制台查看完整消耗明细与邀请返利记录。"}
             </p>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              data-testid="growth-legacy-open-referral"
-              onClick={() => void api.openUrl(`${origin}/referral-program`)}
-              className="h-[31px] px-3 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--on-accent)] text-[12px] font-medium inline-flex items-center gap-1.5 transition cursor-pointer"
-            >
-              <ExternalLink className="h-3.5 w-3.5" />
-              <span>打开 Web 返利页</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => void api.openUrl(`${origin}/wallet`)}
-              className="h-[31px] px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer"
-            >
-              <span>打开钱包</span>
-            </button>
-          </div>
+          {!isEnterprise && (
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                data-testid="growth-legacy-open-referral"
+                onClick={() => void api.openUrl(`${origin}/referral-program`)}
+                className="h-[31px] px-3 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--on-accent)] text-[12px] font-medium inline-flex items-center gap-1.5 transition cursor-pointer"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                <span>打开 Web 返利页</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void api.openUrl(`${origin}/wallet`)}
+                className="h-[31px] px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer"
+              >
+                <span>打开钱包</span>
+              </button>
+            </div>
+          )}
         </section>
       ) : (
         <>
@@ -773,149 +922,162 @@ export function GrowthPanel({
             usage={snapshot?.usage ?? null}
             days={days}
             loading={loading}
+            scopeLabel={isEnterprise ? "当前密钥" : undefined}
             onChangeDays={(nextDays) => setDays(nextDays)}
             onGoHome={onGoHome}
           />
 
-          {/* Module C + D: Top Models & Invite Center */}
-          <div className="grid grid-cols-1 min-[640px]:grid-cols-2 gap-[var(--density-section-gap)] min-w-0">
+          {isEnterprise ? (
+            /* Enterprise Mode: Full-width Top Models (strictly hides referral/share/invitees) */
             <TopModels
               usage={snapshot?.usage ?? null}
               days={days}
               loading={loading}
+              scopeLabel="当前密钥"
             />
-            <InviteCenter
-              referral={snapshot?.referral ?? null}
-              baseUrl={effectiveBaseUrl}
-              loading={loading}
-              onBindInviter={handleBindInviter}
-              onToast={onToast}
-            />
-          </div>
-
-          {/* Module E: Share Toolbox & Poster Modal */}
-          <ShareToolbox
-            usage={snapshot?.usage ?? null}
-            referral={snapshot?.referral ?? null}
-            account={account}
-            baseUrl={effectiveBaseUrl}
-            days={days}
-            autoOpenPoster={autoOpenPoster}
-            onAutoOpenPosterHandled={onAutoOpenPosterHandled}
-            onToast={onToast}
-          />
-
-          {/* Module F: Recent Invites */}
-          <section
-            data-testid="growth-invites-list"
-            className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] px-[var(--density-card-px)] py-[var(--density-card-py)] flex flex-col gap-3 min-w-0"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <span className="h-6 w-6 rounded-[7px] bg-[var(--success-soft)] text-[var(--success)] inline-flex items-center justify-center shrink-0">
-                  <Users className="h-3.5 w-3.5" strokeWidth={1.9} />
-                </span>
-                <h2 className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
-                  近期邀请
-                </h2>
-                {snapshot?.referral && (
-                  <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
-                    共 {snapshot.referral.stats.inviteeTotal} 人
-                  </span>
-                )}
+          ) : (
+            <>
+              {/* Module C + D: Top Models & Invite Center */}
+              <div className="grid grid-cols-1 min-[640px]:grid-cols-2 gap-[var(--density-section-gap)] min-w-0">
+                <TopModels
+                  usage={snapshot?.usage ?? null}
+                  days={days}
+                  loading={loading}
+                />
+                <InviteCenter
+                  referral={snapshot?.referral ?? null}
+                  baseUrl={effectiveBaseUrl}
+                  loading={loading}
+                  onBindInviter={handleBindInviter}
+                  onToast={onToast}
+                />
               </div>
 
-              <button
-                type="button"
-                onClick={() => void api.openUrl(`${origin}/referral-program`)}
-                className="text-[11.5px] font-medium text-[var(--accent)] hover:underline inline-flex items-center gap-1 shrink-0 cursor-pointer"
-              >
-                <span>在网页查看全部 →</span>
-              </button>
-            </div>
+              {/* Module E: Share Toolbox & Poster Modal */}
+              <ShareToolbox
+                usage={snapshot?.usage ?? null}
+                referral={snapshot?.referral ?? null}
+                account={account}
+                baseUrl={effectiveBaseUrl}
+                days={days}
+                autoOpenPoster={autoOpenPoster}
+                onAutoOpenPosterHandled={onAutoOpenPosterHandled}
+                onToast={onToast}
+              />
 
-            {loading && !snapshot?.referral ? (
-              <div className="h-[72px] rounded-[9px] bg-[var(--bg-subtle)] animate-pulse" />
-            ) : !snapshot?.referral || snapshot.referral.invites.length === 0 ? (
-              <div
-                data-testid="growth-invites-empty"
-                className="rounded-[9px] border border-dashed border-[var(--border)] bg-[var(--bg-subtle)]/50 px-4 py-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3"
+              {/* Module F: Recent Invites */}
+              <section
+                data-testid="growth-invites-list"
+                className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] px-[var(--density-card-px)] py-[var(--density-card-py)] flex flex-col gap-3 min-w-0"
               >
-                <p className="text-[12px] text-[var(--text-secondary)]">
-                  还没有好友通过你注册。第一位好友注册后会出现在这里。
-                </p>
-                {snapshot?.referral?.code && (
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="h-6 w-6 rounded-[7px] bg-[var(--success-soft)] text-[var(--success)] inline-flex items-center justify-center shrink-0">
+                      <Users className="h-3.5 w-3.5" strokeWidth={1.9} />
+                    </span>
+                    <h2 className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
+                      近期邀请
+                    </h2>
+                    {snapshot?.referral && (
+                      <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                        共 {snapshot.referral.stats.inviteeTotal} 人
+                      </span>
+                    )}
+                  </div>
+
                   <button
                     type="button"
-                    data-testid="growth-invites-empty-copy"
-                    onClick={() => void handleCopyEmptyInviteLink()}
-                    className="h-[28px] px-3 rounded-[7px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-hover)] text-[11.5px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 shrink-0 transition cursor-pointer"
+                    onClick={() => void api.openUrl(`${origin}/referral-program`)}
+                    className="text-[11.5px] font-medium text-[var(--accent)] hover:underline inline-flex items-center gap-1 shrink-0 cursor-pointer"
                   >
-                    {copiedEmptyLink ? (
-                      <>
-                        <Check className="h-3.5 w-3.5 text-[var(--success)]" />
-                        <span>已复制链接</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="h-3.5 w-3.5" />
-                        <span>复制邀请链接</span>
-                      </>
-                    )}
+                    <span>在网页查看全部 →</span>
                   </button>
-                )}
-              </div>
-            ) : (
-              <div className="divide-y divide-[var(--border)]">
-                {snapshot.referral.invites.map((inv) => (
-                  <div
-                    key={inv.inviteeKey || `${inv.maskedUsername}-${inv.registeredAt}`}
-                    className="py-2 flex items-center justify-between gap-3 flex-wrap text-[12px] tabular-nums"
-                  >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <span className="font-mono font-semibold text-[var(--text-primary)] w-[68px] truncate">
-                        {inv.maskedUsername || "***"}
-                      </span>
-                      <span className="text-[11.5px] text-[var(--text-muted)]">
-                        {formatUnixDateShort(inv.registeredAt)} 注册
-                      </span>
-                      {inv.trialUsd > 0 && (
-                        <span className="text-[11px] px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
-                          体验金 {formatUsd(inv.trialUsd)}
-                        </span>
-                      )}
-                    </div>
+                </div>
 
-                    <div className="flex items-center gap-3 shrink-0">
-                      {inv.paid || inv.subscriptionActive ? (
-                        <span className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--success)]">
-                          <CheckCircle2 className="h-3.5 w-3.5" />
-                          <span>
-                            {inv.subscriptionActive ? "订阅中" : "已付费"}
-                          </span>
-                        </span>
-                      ) : (
-                        <span className="text-[11.5px] text-[var(--text-muted)]">
-                          未付费
-                        </span>
-                      )}
-                      <span
-                        className={`text-[12px] font-semibold w-[84px] text-right ${
-                          inv.netRebateUsd > 0
-                            ? "text-[var(--success)]"
-                            : "text-[var(--text-muted)]"
-                        }`}
+                {loading && !snapshot?.referral ? (
+                  <div className="h-[72px] rounded-[9px] bg-[var(--bg-subtle)] animate-pulse" />
+                ) : !snapshot?.referral || snapshot.referral.invites.length === 0 ? (
+                  <div
+                    data-testid="growth-invites-empty"
+                    className="rounded-[9px] border border-dashed border-[var(--border)] bg-[var(--bg-subtle)]/50 px-4 py-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3"
+                  >
+                    <p className="text-[12px] text-[var(--text-secondary)]">
+                      还没有好友通过你注册。第一位好友注册后会出现在这里。
+                    </p>
+                    {snapshot?.referral?.code && (
+                      <button
+                        type="button"
+                        data-testid="growth-invites-empty-copy"
+                        onClick={() => void handleCopyEmptyInviteLink()}
+                        className="h-[28px] px-3 rounded-[7px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-hover)] text-[11.5px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 shrink-0 transition cursor-pointer"
                       >
-                        {inv.netRebateUsd > 0
-                          ? `返利 ${formatUsd(inv.netRebateUsd)}`
-                          : "—"}
-                      </span>
-                    </div>
+                        {copiedEmptyLink ? (
+                          <>
+                            <Check className="h-3.5 w-3.5 text-[var(--success)]" />
+                            <span>已复制链接</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3.5 w-3.5" />
+                            <span>复制邀请链接</span>
+                          </>
+                        )}
+                      </button>
+                    )}
                   </div>
-                ))}
-              </div>
-            )}
-          </section>
+                ) : (
+                  <div className="divide-y divide-[var(--border)]">
+                    {snapshot.referral.invites.map((inv) => (
+                      <div
+                        key={inv.inviteeKey || `${inv.maskedUsername}-${inv.registeredAt}`}
+                        className="py-2 flex items-center justify-between gap-3 flex-wrap text-[12px] tabular-nums"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <span className="font-mono font-semibold text-[var(--text-primary)] w-[68px] truncate">
+                            {inv.maskedUsername || "***"}
+                          </span>
+                          <span className="text-[11.5px] text-[var(--text-muted)]">
+                            {formatUnixDateShort(inv.registeredAt)} 注册
+                          </span>
+                          {inv.trialUsd > 0 && (
+                            <span className="text-[11px] px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
+                              体验金 {formatUsd(inv.trialUsd)}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-3 shrink-0">
+                          {inv.paid || inv.subscriptionActive ? (
+                            <span className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--success)]">
+                              <CheckCircle2 className="h-3.5 w-3.5" />
+                              <span>
+                                {inv.subscriptionActive ? "订阅中" : "已付费"}
+                              </span>
+                            </span>
+                          ) : (
+                            <span className="text-[11.5px] text-[var(--text-muted)]">
+                              未付费
+                            </span>
+                          )}
+                          <span
+                            className={`text-[12px] font-semibold w-[84px] text-right ${
+                              inv.netRebateUsd > 0
+                                ? "text-[var(--success)]"
+                                : "text-[var(--text-muted)]"
+                            }`}
+                          >
+                            {inv.netRebateUsd > 0
+                              ? `返利 ${formatUsd(inv.netRebateUsd)}`
+                              : "—"}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            </>
+          )}
         </>
       )}
     </div>
