@@ -108,12 +108,13 @@
     "antigravity": {
       "displayName": "Google Antigravity",
       "version": "2.38.0",
-      "releaseNotes": "(updater yml 未附 releaseNotes，请通过 verify-macos 三门禁对比 app.asar 变更)",
+      "releaseNotes": "Google Antigravity 2.38.0 跟进上游正式版本例行晋级；上游未随版本发布更新说明。",
       "highlights": [
-        "(updater yml 未附 releaseNotes，请通过 verify-macos 三门禁对比 app.asar 变更)"
+        "跟进上游 Antigravity 2.38.0 正式版",
+        "国内镜像高速分发，保留 Tako 网关接入与简体中文汉化配置"
       ],
       "publishedAt": "2026-12-08T08:10:25Z",
-      "compatibilityNote": "已通过 macOS + Windows 双机三门禁、真汉化与实机冷启动冒烟验收。",
+      "compatibilityNote": "已通过 macOS 与 Windows 双平台兼容性验收与简体中文汉化核验；实机冷启动冒烟待补验。",
       "platforms": {
         "macos-arm64": {
           "url": "https://dl.lven.asia/apps/antigravity/macos-arm64/2.38.0/Antigravity.zip",
