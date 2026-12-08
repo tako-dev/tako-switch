@@ -1,10 +1,103 @@
 import type {
+  AccountStatus,
   DesktopReferral,
   DesktopUsage,
+  GrowthSnapshot,
   ReferralProgram,
   UsageDaily,
   UsageRange,
 } from "./api";
+
+export function isEnterpriseAccount(
+  account?: AccountStatus | null,
+  snapshot?: GrowthSnapshot | null,
+): boolean {
+  if (account?.accountMode === "enterprise") return true;
+  if (account?.loggedIn && account?.referralEnabled === false) return true;
+  if (snapshot?.accountMode === "enterprise") return true;
+  if (snapshot?.usage?.accountMode === "enterprise") return true;
+  if (snapshot?.referral?.restricted === true) return true;
+  return false;
+}
+
+export function isTokenUnlimited(
+  account?: AccountStatus | null,
+  usage?: DesktopUsage | null,
+): boolean {
+  if (usage?.token) return Boolean(usage.token.unlimitedQuota);
+  if (account?.tokenQuota) return Boolean(account.tokenQuota.unlimitedQuota);
+  return false;
+}
+
+export function resolveEnterpriseRemainUsd(
+  account?: AccountStatus | null,
+  usage?: DesktopUsage | null,
+): number | null {
+  if (isTokenUnlimited(account, usage)) return null;
+  if (usage?.token && Number.isFinite(usage.token.remainUsd)) {
+    return Math.max(0, usage.token.remainUsd);
+  }
+  if (
+    account?.tokenQuota?.remainUsd !== undefined &&
+    account.tokenQuota.remainUsd !== null &&
+    Number.isFinite(account.tokenQuota.remainUsd)
+  ) {
+    return Math.max(0, account.tokenQuota.remainUsd);
+  }
+  if (
+    account?.walletRemainUsd !== undefined &&
+    account.walletRemainUsd !== null &&
+    Number.isFinite(account.walletRemainUsd)
+  ) {
+    return Math.max(0, account.walletRemainUsd);
+  }
+  return null;
+}
+
+export function resolveEnterpriseUsedUsd(
+  account?: AccountStatus | null,
+  usage?: DesktopUsage | null,
+): number | null {
+  if (usage?.token && Number.isFinite(usage.token.usedUsd)) {
+    return Math.max(0, usage.token.usedUsd);
+  }
+  if (usage?.account && Number.isFinite(usage.account.usedUsd)) {
+    return Math.max(0, usage.account.usedUsd);
+  }
+  if (
+    account?.tokenQuota &&
+    Number.isFinite(account.tokenQuota.usedUsd)
+  ) {
+    return Math.max(0, account.tokenQuota.usedUsd);
+  }
+  if (
+    account?.walletUsedUsd !== undefined &&
+    account.walletUsedUsd !== null &&
+    Number.isFinite(account.walletUsedUsd)
+  ) {
+    return Math.max(0, account.walletUsedUsd);
+  }
+  return null;
+}
+
+export function formatTokenExpiryLabel(
+  expiredTime?: number | null,
+  nowSecs = Math.floor(Date.now() / 1000),
+): { label: string; expired: boolean } | null {
+  if (!expiredTime || expiredTime <= 0) {
+    return null;
+  }
+  const ms = expiredTime * 1000 + 8 * 3600 * 1000;
+  const d = new Date(ms);
+  const yyyy = d.getUTCFullYear();
+  const mm = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(d.getUTCDate()).padStart(2, "0");
+  const expired = expiredTime <= nowSecs;
+  return {
+    label: expired ? `已过期 (${yyyy}-${mm}-${dd})` : `有效期至 ${yyyy}-${mm}-${dd}`,
+    expired,
+  };
+}
 
 export const DEFAULT_TAKO_ORIGIN = "https://tako.shiroha.tech";
 export const MAX_QR_URL_BYTES = 200;

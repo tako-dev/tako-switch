@@ -272,7 +272,7 @@ export function StatusPill({
   tone = "neutral",
   children,
 }: {
-  tone?: "ok" | "warn" | "accent" | "neutral";
+  tone?: "ok" | "warn" | "accent" | "neutral" | "system";
   children: React.ReactNode;
 }) {
   const toneClass =
@@ -282,7 +282,9 @@ export function StatusPill({
         ? "bg-[var(--warning-soft)] text-[var(--warning)]"
         : tone === "accent"
           ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-          : "bg-[var(--bg-subtle)] text-[var(--text-secondary)]";
+          : tone === "system"
+            ? "bg-[var(--system-soft)] text-[var(--system)] border border-[var(--system-border)]"
+            : "bg-[var(--bg-subtle)] text-[var(--text-secondary)]";
 
   return (
     <span

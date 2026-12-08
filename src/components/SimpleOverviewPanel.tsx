@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   ArrowUpCircle,
+  Building2,
   ChevronRight,
   Download,
   ExternalLink,
@@ -31,7 +32,10 @@ import {
   copyTextWithFallback,
   formatRebatePercent,
   formatUsd,
+  isEnterpriseAccount,
+  isTokenUnlimited,
   normalizeOrigin,
+  resolveEnterpriseRemainUsd,
 } from "../lib/growth";
 import { AppBrandIcon } from "./BrandIcons";
 import type { McpToolKey } from "./McpInlineTheater";
@@ -307,6 +311,11 @@ export function SimpleOverviewPanel({
 
   const usage = growthSummary?.usage ?? null;
   const referral = growthSummary?.referral ?? null;
+  const isEnterprise = isEnterpriseAccount(dashboard?.account, growthSummary);
+  const enterpriseUnlimited = isEnterprise && isTokenUnlimited(dashboard?.account, usage);
+  const enterpriseRemainUsd = isEnterprise
+    ? resolveEnterpriseRemainUsd(dashboard?.account, usage)
+    : null;
   const growthUnsupported = Boolean(
     growthSummary?.supported === false ||
       (growthSummary === null && dashboard?.account.growthSupported === false),
@@ -333,6 +342,7 @@ export function SimpleOverviewPanel({
         : `已开启 ${activeMcpLabels.join(" · ")} · 点右侧查看全部 5 项能力`;
   const showGrowthStrip = Boolean(
     loggedIn &&
+      !(isEnterprise && growthUnsupported) &&
       (growthSummary || growthUnsupported) &&
       !dashboard?.state.hideGrowthCard,
   );
@@ -826,15 +836,39 @@ export function SimpleOverviewPanel({
         </div>
       </section>
 
-      {/* Slim Bottom Usage & Referral Strip */}
+      {/* Slim Bottom Usage & Referral Strip (Enterprise: Token Usage Only) */}
       {showGrowthStrip && (
         <section
           data-testid="simple-growth-strip"
-          aria-label="今日用量与邀请好友"
+          data-account-mode={isEnterprise ? "enterprise" : "personal"}
+          aria-label={isEnterprise ? "当前密钥今日用量" : "今日用量与邀请好友"}
           className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] hover:border-[var(--border-strong)] shadow-[var(--shadow-card)] px-[var(--density-card-px)] py-2.5 flex flex-wrap items-center justify-between gap-2.5 min-w-0 transition-colors"
         >
           <div className="flex items-baseline gap-2 min-w-0 flex-1 tabular-nums">
-            {growthUnsupported ? (
+            {isEnterprise ? (
+              <>
+                <span
+                  data-testid="simple-enterprise-badge"
+                  className="inline-flex items-center gap-1 self-center text-[10.5px] font-semibold px-1.5 py-0.5 rounded bg-[var(--system-soft)] text-[var(--system)] border border-[var(--system-border)] shrink-0"
+                >
+                  <Building2 className="h-2.5 w-2.5 shrink-0" />
+                  <span>企业密钥</span>
+                </span>
+                <span className="text-[12px] font-medium text-[var(--text-secondary)] shrink-0 whitespace-nowrap">
+                  今日用量
+                </span>
+                <strong className="text-[15px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] shrink-0">
+                  {usage ? formatUsd(usage.todayConsumeUsd) : "$0.00"}
+                </strong>
+                <span className="hidden min-[560px]:inline text-[12px] text-[var(--text-secondary)] truncate">
+                  {enterpriseUnlimited
+                    ? "· 无限额 · 当前密钥独立统计"
+                    : enterpriseRemainUsd !== null
+                      ? `· 剩余额度 ${formatUsd(enterpriseRemainUsd)}`
+                      : "· 当前密钥独立统计"}
+                </span>
+              </>
+            ) : growthUnsupported ? (
               <>
                 <span className="text-[12.5px] font-medium text-[var(--text-primary)] shrink-0 whitespace-nowrap">
                   用量与邀请
@@ -862,34 +896,46 @@ export function SimpleOverviewPanel({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => void handleCopyInvite()}
-              title={
-                growthUnsupported
-                  ? "打开 Web 返利页"
-                  : `复制专属邀请链接 · 被邀请人充值永久返利 ${rebateRateText}`
-              }
-              className="tako-btn-press h-7 px-2.5 rounded-[7px] bg-[var(--accent-soft)] hover:bg-[var(--accent)] text-[var(--accent)] hover:text-white text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <Gift className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
-              <span>{growthUnsupported ? "Web 返利页" : "邀请好友"}</span>
-            </button>
+            {!isEnterprise && (
+              <button
+                type="button"
+                onClick={() => void handleCopyInvite()}
+                title={
+                  growthUnsupported
+                    ? "打开 Web 返利页"
+                    : `复制专属邀请链接 · 被邀请人充值永久返利 ${rebateRateText}`
+                }
+                className="tako-btn-press h-7 px-2.5 rounded-[7px] bg-[var(--accent-soft)] hover:bg-[var(--accent)] text-[var(--accent)] hover:text-white text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Gift className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
+                <span>{growthUnsupported ? "Web 返利页" : "邀请好友"}</span>
+              </button>
+            )}
 
             <button
               type="button"
               data-testid="simple-growth-detail-btn"
               onClick={() =>
-                growthUnsupported
+                !isEnterprise && growthUnsupported
                   ? void api.openUrl(`${takoOrigin}/wallet`)
                   : onOpenGrowth(false)
               }
               title={
-                growthUnsupported ? "打开 Web 钱包" : "前往用量与邀请查看详情"
+                !isEnterprise && growthUnsupported
+                  ? "打开 Web 钱包"
+                  : isEnterprise
+                    ? "前往当前密钥用量查看详情"
+                    : "前往用量与邀请查看详情"
               }
               className="tako-btn-press h-7 px-2 rounded-[7px] text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] inline-flex items-center gap-0.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
-              <span>{growthUnsupported ? "Web 钱包" : "查看详情"}</span>
+              <span>
+                {!isEnterprise && growthUnsupported
+                  ? "Web 钱包"
+                  : isEnterprise
+                    ? "用量详情"
+                    : "查看详情"}
+              </span>
               <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
             </button>
 
@@ -897,7 +943,7 @@ export function SimpleOverviewPanel({
               type="button"
               onClick={onHideGrowthCard}
               title="暂时收起"
-              aria-label="暂时收起邀请条"
+              aria-label={isEnterprise ? "暂时收起用量条" : "暂时收起邀请条"}
               className="h-7 w-7 -mr-1 rounded-[6px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] inline-flex items-center justify-center cursor-pointer transition-colors shrink-0"
             >
               <X className="h-3.5 w-3.5" />

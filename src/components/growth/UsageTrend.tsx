@@ -13,6 +13,7 @@ interface UsageTrendProps {
   usage: DesktopUsage | null;
   days: 7 | 30;
   loading: boolean;
+  scopeLabel?: string;
   onChangeDays: (days: 7 | 30) => void;
   onGoHome: () => void;
 }
@@ -21,6 +22,7 @@ export function UsageTrend({
   usage,
   days,
   loading,
+  scopeLabel,
   onChangeDays,
   onGoHome,
 }: UsageTrendProps) {
@@ -74,6 +76,11 @@ export function UsageTrend({
           <h2 className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
             消耗趋势
           </h2>
+          {scopeLabel && (
+            <span className="text-[10.5px] font-medium px-1.5 py-0.5 rounded bg-[var(--system-soft)] text-[var(--system)] border border-[var(--system-border)] shrink-0">
+              {scopeLabel}
+            </span>
+          )}
           <span className="text-[11px] text-[var(--text-muted)] shrink-0">
             按{bucketLabel}汇总
           </span>

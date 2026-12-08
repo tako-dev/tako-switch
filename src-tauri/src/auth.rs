@@ -55,6 +55,31 @@ pub struct SavedKeySummary {
     pub active: bool,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenQuotaInfo {
+    #[serde(default)]
+    pub id: Option<i64>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub unlimited_quota: bool,
+    #[serde(default)]
+    pub remain_quota: Option<i64>,
+    #[serde(default)]
+    pub used_quota: i64,
+    #[serde(default)]
+    pub remain_usd: Option<f64>,
+    #[serde(default)]
+    pub used_usd: f64,
+    #[serde(default)]
+    pub expired_time: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountStatus {
@@ -82,7 +107,34 @@ pub struct AccountStatus {
     pub quota: Option<QuotaSummary>,
     #[serde(default)]
     pub growth_supported: bool,
+    #[serde(default)]
+    pub account_mode: Option<String>,
+    #[serde(default)]
+    pub usage_scope: Option<String>,
+    #[serde(default = "default_true")]
+    pub referral_enabled: bool,
+    #[serde(default)]
+    pub token_quota: Option<TokenQuotaInfo>,
     pub error: Option<String>,
+}
+
+impl AccountStatus {
+    pub fn is_enterprise_mode(&self) -> bool {
+        self.logged_in
+            && (self
+                .account_mode
+                .as_deref()
+                .map(|s| s.eq_ignore_ascii_case("enterprise"))
+                .unwrap_or(false)
+                || !self.referral_enabled)
+    }
+
+    pub fn is_token_unlimited(&self) -> bool {
+        self.token_quota
+            .as_ref()
+            .map(|t| t.unlimited_quota)
+            .unwrap_or(false)
+    }
 }
 
 pub fn format_key_display_label(
@@ -160,6 +212,10 @@ pub fn build_local_account_status(
             wallet_used_usd: None,
             quota: None,
             growth_supported: false,
+            account_mode: None,
+            usage_scope: None,
+            referral_enabled: true,
+            token_quota: None,
             error: None,
         };
     };
@@ -175,6 +231,8 @@ pub fn build_local_account_status(
     });
 
     if let Some(c) = matching_cache {
+        let is_ent = c.is_enterprise_mode();
+        let is_ent_unlimited = is_ent && c.is_token_unlimited();
         let user_name = c
             .user_name
             .or_else(|| active_entry.and_then(|e| e.user_name.clone()));
@@ -199,17 +257,28 @@ pub fn build_local_account_status(
             active_key_alias,
             display_label,
             saved_keys,
-            plan_name: c.plan_name,
-            wallet_remain: c.wallet_remain,
+            plan_name: if is_ent { None } else { c.plan_name },
+            wallet_remain: if is_ent_unlimited {
+                None
+            } else {
+                c.wallet_remain
+            },
             wallet_used: c.wallet_used,
-            wallet_remain_usd: c
-                .wallet_remain_usd
-                .or_else(|| c.wallet_remain.map(quota_units_to_usd)),
+            wallet_remain_usd: if is_ent_unlimited {
+                None
+            } else {
+                c.wallet_remain_usd
+                    .or_else(|| c.wallet_remain.map(quota_units_to_usd))
+            },
             wallet_used_usd: c
                 .wallet_used_usd
                 .or_else(|| c.wallet_used.map(quota_units_to_usd)),
-            quota: c.quota,
+            quota: if is_ent { None } else { c.quota },
             growth_supported: c.growth_supported,
+            account_mode: c.account_mode,
+            usage_scope: c.usage_scope,
+            referral_enabled: c.referral_enabled,
+            token_quota: c.token_quota,
             error: c.error,
         }
     } else {
@@ -238,6 +307,10 @@ pub fn build_local_account_status(
             wallet_used_usd: None,
             quota: None,
             growth_supported: false,
+            account_mode: None,
+            usage_scope: None,
+            referral_enabled: true,
+            token_quota: None,
             error: None,
         }
     }
@@ -291,6 +364,25 @@ pub fn format_status_line_text(status: &AccountStatus, session_cost_usd: Option<
         return "Tako · 未登录".to_string();
     }
     let mut parts = Vec::new();
+    if status.is_enterprise_mode() {
+        parts.push("Tako 企业".to_string());
+        if status.is_token_unlimited() {
+            parts.push("无限额".to_string());
+            if let Some(used) = status
+                .wallet_used_usd
+                .or_else(|| status.token_quota.as_ref().map(|t| t.used_usd))
+            {
+                parts.push(format!("已用 {}", format_usd(used)));
+            }
+        } else if let Some(rem) = status.wallet_remain_usd {
+            parts.push(format!("额度余 {}", format_usd(rem)));
+        }
+        if let Some(cost) = session_cost_usd.filter(|c| *c > 0.0001) {
+            parts.push(format!("本次 {}", format_usd(cost)));
+        }
+        return parts.join(" · ");
+    }
+
     let label = status
         .plan_name
         .as_deref()
@@ -338,7 +430,7 @@ pub async fn render_status_line(paths: &AppPaths, stdin_json: Option<&str>) -> S
             format_status_line_text(&live, session_cost_usd)
         }
         Ok(live) => match cached {
-            Some(c) if c.status.wallet_remain_usd.is_some() => {
+            Some(c) if c.status.wallet_remain_usd.is_some() || c.status.is_enterprise_mode() => {
                 format_status_line_text(&c.status, session_cost_usd)
             }
             _ => format_status_line_text(&live, session_cost_usd),
@@ -1174,6 +1266,10 @@ pub async fn fetch_account_status(paths: &AppPaths) -> AccountStatus {
             wallet_used_usd: None,
             quota: None,
             growth_supported: false,
+            account_mode: None,
+            usage_scope: None,
+            referral_enabled: true,
+            token_quota: None,
             error: None,
         };
     };
@@ -1208,6 +1304,10 @@ pub async fn fetch_account_status(paths: &AppPaths) -> AccountStatus {
             wallet_used_usd: None,
             quota: None,
             growth_supported: false,
+            account_mode: None,
+            usage_scope: None,
+            referral_enabled: true,
+            token_quota: None,
             error: Some("无法初始化 HTTP 客户端".to_string()),
         };
     };
@@ -1221,6 +1321,10 @@ pub async fn fetch_account_status(paths: &AppPaths) -> AccountStatus {
     let mut wallet_remain = None;
     let mut wallet_used = None;
     let mut growth_supported = false;
+    let mut account_mode: Option<String> = None;
+    let mut usage_scope: Option<String> = None;
+    let mut referral_enabled = true;
+    let mut token_quota: Option<TokenQuotaInfo> = None;
     let mut err_msg = None;
 
     match client
@@ -1251,12 +1355,83 @@ pub async fn fetch_account_status(paths: &AppPaths) -> AccountStatus {
                     if let Some(tid) = json_value_to_id_string(val.pointer("/data/token/id")) {
                         token_id = Some(tid);
                     }
-                    plan_name = val
-                        .pointer("/data/plan/name")
+                    account_mode = val
+                        .pointer("/data/account_mode")
+                        .or_else(|| val.pointer("/data/features/account_mode"))
                         .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    wallet_remain = val.pointer("/data/quota/remain").and_then(|v| v.as_i64());
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| s == "personal" || s == "enterprise");
+                    usage_scope = val
+                        .pointer("/data/usage_scope")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| s == "account" || s == "token");
+                    let is_enterprise = account_mode.as_deref() == Some("enterprise");
+                    referral_enabled = val
+                        .pointer("/data/features/referral_enabled")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(!is_enterprise);
+                    if let Some(tok) = val.pointer("/data/token").and_then(|v| v.as_object()) {
+                        let unlimited = tok
+                            .get("unlimited_quota")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let t_remain_quota = if unlimited {
+                            None
+                        } else {
+                            tok.get("remain_quota").and_then(|v| v.as_i64())
+                        };
+                        let t_used_quota = tok
+                            .get("used_quota")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        let t_remain_usd = if unlimited {
+                            None
+                        } else {
+                            tok.get("remain_usd")
+                                .and_then(|v| v.as_f64())
+                                .or_else(|| t_remain_quota.map(quota_units_to_usd))
+                        };
+                        let t_used_usd = tok
+                            .get("used_usd")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or_else(|| quota_units_to_usd(t_used_quota));
+                        token_quota = Some(TokenQuotaInfo {
+                            id: tok.get("id").and_then(|v| v.as_i64()),
+                            name: tok
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string),
+                            unlimited_quota: unlimited,
+                            remain_quota: t_remain_quota,
+                            used_quota: t_used_quota,
+                            remain_usd: t_remain_usd,
+                            used_usd: t_used_usd,
+                            expired_time: tok
+                                .get("expired_time")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0),
+                        });
+                    }
+                    plan_name = if is_enterprise {
+                        None
+                    } else {
+                        val.pointer("/data/plan/name")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    };
+                    let token_unlimited = token_quota
+                        .as_ref()
+                        .map(|t| t.unlimited_quota)
+                        .unwrap_or(false);
+                    wallet_remain = if is_enterprise && token_unlimited {
+                        None
+                    } else {
+                        val.pointer("/data/quota/remain").and_then(|v| v.as_i64())
+                    };
                     wallet_used = val.pointer("/data/quota/used").and_then(|v| v.as_i64());
                     let usage_v = val
                         .pointer("/data/features/usage")
@@ -1266,7 +1441,7 @@ pub async fn fetch_account_status(paths: &AppPaths) -> AccountStatus {
                         .pointer("/data/features/referral")
                         .and_then(|v| v.as_i64())
                         .unwrap_or(0);
-                    growth_supported = usage_v >= 1 && referral_v >= 1;
+                    growth_supported = usage_v >= 1 && (referral_v >= 1 || is_enterprise);
                     if api_id.is_none() {
                         api_id = json_value_to_id_string(val.pointer("/data/user/id"));
                     }
@@ -1334,47 +1509,51 @@ pub async fn fetch_account_status(paths: &AppPaths) -> AccountStatus {
         key_name.as_deref(),
     );
 
+    let is_enterprise = account_mode.as_deref() == Some("enterprise") || !referral_enabled;
     let mut quota = None;
-    if let Some(ref uid) = api_id {
-        if let Ok(qresp) = client
-            .post(format!("{base_url}/apiStats/api/user-quota"))
-            .json(&serde_json::json!({ "apiId": uid }))
-            .send()
-            .await
-        {
-            if let Ok(val) = qresp.json::<serde_json::Value>().await {
-                if let Some(plan) = val.get("plan").and_then(|v| v.as_object()) {
-                    let usage = val.get("usage");
-                    quota = Some(QuotaSummary {
-                        window_cost_limit: plan
-                            .get("window_cost_limit")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(0.0),
-                        window_used: usage
-                            .and_then(|u| u.get("windowCost"))
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(0.0),
-                        window_minutes: plan
-                            .get("window_minutes")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(300.0),
-                        daily_cost_limit: plan
-                            .get("daily_cost_limit")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(0.0),
-                        daily_used: usage
-                            .and_then(|u| u.get("dailyCost"))
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(0.0),
-                        weekly_cost_limit: plan
-                            .get("weekly_cost_limit")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(0.0),
-                        weekly_used: usage
-                            .and_then(|u| u.get("weeklyCost"))
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(0.0),
-                    });
+    if !is_enterprise {
+        if let Some(ref uid) = api_id {
+            if let Ok(qresp) = client
+                .post(format!("{base_url}/apiStats/api/user-quota"))
+                .header("Authorization", format!("Bearer {key}"))
+                .json(&serde_json::json!({ "apiId": uid, "apiKey": &key }))
+                .send()
+                .await
+            {
+                if let Ok(val) = qresp.json::<serde_json::Value>().await {
+                    if let Some(plan) = val.get("plan").and_then(|v| v.as_object()) {
+                        let usage = val.get("usage");
+                        quota = Some(QuotaSummary {
+                            window_cost_limit: plan
+                                .get("window_cost_limit")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0),
+                            window_used: usage
+                                .and_then(|u| u.get("windowCost"))
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0),
+                            window_minutes: plan
+                                .get("window_minutes")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(300.0),
+                            daily_cost_limit: plan
+                                .get("daily_cost_limit")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0),
+                            daily_used: usage
+                                .and_then(|u| u.get("dailyCost"))
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0),
+                            weekly_cost_limit: plan
+                                .get("weekly_cost_limit")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0),
+                            weekly_used: usage
+                                .and_then(|u| u.get("weeklyCost"))
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0),
+                        });
+                    }
                 }
             }
         }
@@ -1404,6 +1583,10 @@ pub async fn fetch_account_status(paths: &AppPaths) -> AccountStatus {
         wallet_used_usd: wallet_used.map(quota_units_to_usd),
         quota,
         growth_supported,
+        account_mode,
+        usage_scope,
+        referral_enabled,
+        token_quota,
         error: err_msg,
     };
     if status.logged_in && status.error.is_none() {
@@ -1454,11 +1637,62 @@ mod tests {
             wallet_used_usd: Some(2.0),
             quota: None,
             growth_supported: false,
+            account_mode: None,
+            usage_scope: None,
+            referral_enabled: true,
+            token_quota: None,
             error: None,
         };
         assert_eq!(
             format_status_line_text(&balance_only, Some(0.32)),
             "Tako · 余额 $12.50 · 本次 $0.32"
+        );
+
+        let enterprise_capped = AccountStatus {
+            plan_name: None,
+            wallet_remain: Some(5_000_000),
+            wallet_used: Some(1_250_000),
+            wallet_remain_usd: Some(10.0),
+            wallet_used_usd: Some(2.5),
+            quota: None,
+            account_mode: Some("enterprise".to_string()),
+            usage_scope: Some("token".to_string()),
+            referral_enabled: false,
+            token_quota: Some(TokenQuotaInfo {
+                id: Some(7),
+                name: Some("员工A".to_string()),
+                unlimited_quota: false,
+                remain_quota: Some(5_000_000),
+                used_quota: 1_250_000,
+                remain_usd: Some(10.0),
+                used_usd: 2.5,
+                expired_time: 0,
+            }),
+            ..balance_only.clone()
+        };
+        assert_eq!(
+            format_status_line_text(&enterprise_capped, Some(0.32)),
+            "Tako 企业 · 额度余 $10.00 · 本次 $0.32"
+        );
+
+        let enterprise_unlimited = AccountStatus {
+            wallet_remain: None,
+            wallet_remain_usd: None,
+            token_quota: Some(TokenQuotaInfo {
+                id: Some(8),
+                name: Some("无限额密钥".to_string()),
+                unlimited_quota: true,
+                remain_quota: None,
+                used_quota: 1_250_000,
+                remain_usd: None,
+                used_usd: 2.5,
+                expired_time: 0,
+            }),
+            ..enterprise_capped
+        };
+        assert_eq!(
+            format_status_line_text(&enterprise_unlimited, None),
+            "Tako 企业 · 无限额 · 已用 $2.50"
         );
 
         let with_plan = AccountStatus {
@@ -1810,5 +2044,115 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let paths = AppPaths::for_test(tmp.path());
         assert_eq!(read_install_invite_code(&paths), None);
+    }
+
+    #[tokio::test]
+    async fn fetch_account_status_enterprise_capped_and_unlimited_modes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tempfile::TempDir;
+
+        let quota_hits = Arc::new(AtomicUsize::new(0));
+        let quota_hits_srv = Arc::clone(&quota_hits);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let quota_hits = Arc::clone(&quota_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let resp_body = if req.starts_with("GET /api/desktop/me ") {
+                        if req.contains("Bearer cr_ent_capped_11112222") {
+                            r#"{"success":true,"data":{"account_mode":"enterprise","usage_scope":"token","user":{"id":"88","name":"AcmeCorp"},"plan":{"name":""},"token":{"id":501,"name":"员工A","unlimited_quota":false,"remain_quota":5000000,"used_quota":1250000,"remain_usd":10.0,"used_usd":2.5,"expired_time":1893427200},"quota":{"remain":5000000,"used":1250000},"features":{"usage":1,"referral":1,"referral_enabled":false,"account_mode":"enterprise"}}}"#
+                        } else if req.contains("Bearer cr_ent_unlimited_33334444") {
+                            r#"{"success":true,"data":{"account_mode":"enterprise","usage_scope":"token","user":{"id":"88","name":"AcmeCorp"},"plan":{"name":""},"token":{"id":502,"name":"无限研发","unlimited_quota":true,"remain_quota":0,"used_quota":2500000,"remain_usd":0,"used_usd":5.0,"expired_time":0},"quota":{"remain":null,"used":2500000},"features":{"usage":1,"referral":1,"referral_enabled":false,"account_mode":"enterprise"}}}"#
+                        } else {
+                            r#"{"success":false}"#
+                        }
+                    } else if req.starts_with("POST /apiStats/api/user-quota ") {
+                        quota_hits.fetch_add(1, Ordering::SeqCst);
+                        r#"{"success":true,"plan":{"window_cost_limit":10.0}}"#
+                    } else {
+                        r#"{"success":false}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let mut st = read_switch_state(&paths);
+        st.base_url = format!("http://{addr}");
+        crate::config::save_switch_state(&paths, &st).unwrap();
+
+        // 1. Enterprise capped key
+        save_switch_auth(
+            &paths,
+            Some("cr_ent_capped_11112222"),
+            Some("88"),
+            Some("manual"),
+        )
+        .unwrap();
+        let capped = fetch_account_status(&paths).await;
+        assert!(capped.logged_in);
+        assert!(capped.is_enterprise_mode());
+        assert!(!capped.is_token_unlimited());
+        assert!(!capped.referral_enabled);
+        assert!(capped.growth_supported);
+        assert_eq!(capped.account_mode.as_deref(), Some("enterprise"));
+        assert_eq!(capped.usage_scope.as_deref(), Some("token"));
+        assert_eq!(capped.plan_name, None);
+        assert!(capped.quota.is_none());
+        assert_eq!(capped.wallet_remain_usd, Some(10.0));
+        assert_eq!(capped.wallet_used_usd, Some(2.5));
+        assert_eq!(
+            capped.token_quota.as_ref().map(|t| t.expired_time),
+            Some(1893427200)
+        );
+        assert_eq!(
+            quota_hits.load(Ordering::SeqCst),
+            0,
+            "enterprise mode must skip /apiStats/api/user-quota"
+        );
+
+        // 2. Enterprise unlimited key
+        save_switch_auth(
+            &paths,
+            Some("cr_ent_unlimited_33334444"),
+            Some("88"),
+            Some("manual"),
+        )
+        .unwrap();
+        let unlimited = fetch_account_status(&paths).await;
+        assert!(unlimited.logged_in);
+        assert!(unlimited.is_enterprise_mode());
+        assert!(unlimited.is_token_unlimited());
+        assert_eq!(unlimited.wallet_remain, None);
+        assert_eq!(unlimited.wallet_remain_usd, None);
+        assert_eq!(unlimited.wallet_used_usd, Some(5.0));
+
+        // Local cache rebuild preserves enterprise unlimited cleanly
+        let local = build_local_account_status(&paths, Some(unlimited.clone()));
+        assert!(local.is_enterprise_mode());
+        assert!(local.is_token_unlimited());
+        assert_eq!(local.wallet_remain_usd, None);
+        assert_eq!(local.wallet_used_usd, Some(5.0));
+
+        server.abort();
     }
 }

@@ -1,7 +1,7 @@
 use crate::auth::{build_http_client, mask_api_key, open_external_url, read_balance_cache};
 use crate::config::{
-    read_main_api_id, read_main_api_key, read_switch_auth, read_switch_state, write_atomic,
-    AppPaths,
+    key_profile_id, read_main_api_id, read_main_api_key, read_switch_auth, read_switch_state,
+    write_atomic, AppPaths,
 };
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
@@ -118,15 +118,42 @@ pub struct UsageModel {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct UsageToken {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub unlimited_quota: bool,
+    #[serde(default)]
+    pub remain_quota: i64,
+    #[serde(default)]
+    pub used_quota: i64,
+    #[serde(default)]
+    pub remain_usd: f64,
+    #[serde(default)]
+    pub used_usd: f64,
+    #[serde(default)]
+    pub expired_time: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct DesktopUsage {
     #[serde(default)]
     pub schema_version: u32,
+    #[serde(default)]
+    pub account_mode: String,
+    #[serde(default)]
+    pub usage_scope: String,
     #[serde(default)]
     pub generated_at: i64,
     #[serde(default)]
     pub quota_per_unit: f64,
     #[serde(default)]
     pub account: UsageAccount,
+    #[serde(default)]
+    pub token: Option<UsageToken>,
     #[serde(default)]
     pub windows: Vec<UsageWindow>,
     #[serde(default)]
@@ -208,6 +235,8 @@ pub struct DesktopReferral {
     #[serde(default)]
     pub schema_version: u32,
     #[serde(default)]
+    pub restricted: bool,
+    #[serde(default)]
     pub code: String,
     #[serde(default)]
     pub sign_up_path: String,
@@ -232,6 +261,10 @@ pub struct GrowthSnapshot {
     pub supported: bool,
     #[serde(default)]
     pub account_key: Option<String>,
+    #[serde(default)]
+    pub account_mode: Option<String>,
+    #[serde(default)]
+    pub usage_scope: Option<String>,
     #[serde(default)]
     pub fetched_at_unix: u64,
     #[serde(default)]
@@ -351,15 +384,41 @@ struct WireUsageModel {
 }
 
 #[derive(Debug, Default, Deserialize)]
+struct WireUsageToken {
+    #[serde(default)]
+    id: i64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    unlimited_quota: bool,
+    #[serde(default)]
+    remain_quota: i64,
+    #[serde(default)]
+    used_quota: i64,
+    #[serde(default)]
+    remain_usd: f64,
+    #[serde(default)]
+    used_usd: f64,
+    #[serde(default)]
+    expired_time: i64,
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct WireDesktopUsage {
     #[serde(default)]
     schema_version: u32,
+    #[serde(default)]
+    account_mode: String,
+    #[serde(default)]
+    usage_scope: String,
     #[serde(default)]
     generated_at: i64,
     #[serde(default)]
     quota_per_unit: f64,
     #[serde(default)]
     account: WireUsageAccount,
+    #[serde(default)]
+    token: Option<WireUsageToken>,
     #[serde(default)]
     windows: Vec<WireUsageWindow>,
     #[serde(default)]
@@ -382,6 +441,8 @@ impl From<WireDesktopUsage> for DesktopUsage {
     fn from(w: WireDesktopUsage) -> Self {
         Self {
             schema_version: w.schema_version,
+            account_mode: w.account_mode,
+            usage_scope: w.usage_scope,
             generated_at: w.generated_at,
             quota_per_unit: w.quota_per_unit,
             account: UsageAccount {
@@ -391,6 +452,16 @@ impl From<WireDesktopUsage> for DesktopUsage {
                 used_usd: w.account.used_usd,
                 plan_name: w.account.plan_name,
             },
+            token: w.token.map(|t| UsageToken {
+                id: t.id,
+                name: t.name,
+                unlimited_quota: t.unlimited_quota,
+                remain_quota: t.remain_quota,
+                used_quota: t.used_quota,
+                remain_usd: t.remain_usd,
+                used_usd: t.used_usd,
+                expired_time: t.expired_time,
+            }),
             windows: w
                 .windows
                 .into_iter()
@@ -507,6 +578,8 @@ struct WireDesktopReferral {
     #[serde(default)]
     schema_version: u32,
     #[serde(default)]
+    restricted: bool,
+    #[serde(default)]
     code: String,
     #[serde(default)]
     sign_up_path: String,
@@ -528,6 +601,7 @@ impl From<WireDesktopReferral> for DesktopReferral {
     fn from(w: WireDesktopReferral) -> Self {
         Self {
             schema_version: w.schema_version,
+            restricted: w.restricted,
             code: w.code,
             sign_up_path: w.sign_up_path,
             rewards_frozen: w.rewards_frozen,
@@ -693,9 +767,20 @@ pub fn prune_orphan_cache_buckets(paths: &AppPaths) {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        let pid = key_profile_id(key);
         valid_keys.insert(mask_api_key(key));
+        valid_keys.insert(pid.clone());
+        if let Some(id) = auth
+            .api_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            valid_keys.insert(format!("{id}:{pid}"));
+        }
     }
     for saved in &auth.saved_keys {
+        valid_keys.insert(saved.id.clone());
         if let Some(id) = saved
             .api_id
             .as_deref()
@@ -703,6 +788,7 @@ pub fn prune_orphan_cache_buckets(paths: &AppPaths) {
             .filter(|s| !s.is_empty())
         {
             valid_keys.insert(id.to_string());
+            valid_keys.insert(format!("{id}:{}", saved.id));
         }
         valid_keys.insert(mask_api_key(&saved.api_key));
     }
@@ -716,10 +802,14 @@ pub fn prune_orphan_cache_buckets(paths: &AppPaths) {
 }
 
 fn resolve_account_key(paths: &AppPaths, api_key: &str) -> String {
-    read_main_api_id(paths)
+    let pid = key_profile_id(api_key);
+    match read_main_api_id(paths)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| mask_api_key(api_key))
+    {
+        Some(id) => format!("{id}:{pid}"),
+        None => pid,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -744,6 +834,18 @@ fn cached_growth_capability(paths: &AppPaths, api_key: &str) -> CapabilityState 
     }
 }
 
+fn cached_enterprise_mode(paths: &AppPaths, api_key: &str) -> Option<bool> {
+    let cache = read_balance_cache(paths)?;
+    let masked = mask_api_key(api_key);
+    if !cache.status.logged_in || cache.status.masked_key.as_deref() != Some(masked.as_str()) {
+        return None;
+    }
+    if cache.status.account_mode.is_none() && cache.status.referral_enabled {
+        return None;
+    }
+    Some(cache.status.is_enterprise_mode())
+}
+
 #[derive(Debug)]
 enum FetchError {
     Unsupported,
@@ -755,7 +857,7 @@ async fn probe_growth_capability(
     client: &reqwest::Client,
     base_url: &str,
     api_key: &str,
-) -> Result<bool, String> {
+) -> Result<(bool, bool), String> {
     let resp = client
         .get(format!("{base_url}/api/desktop/me"))
         .header("Authorization", format!("Bearer {api_key}"))
@@ -778,7 +880,17 @@ async fn probe_growth_capability(
         .pointer("/data/features/referral")
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
-    Ok(usage_v >= 1 && referral_v >= 1)
+    let is_enterprise = val
+        .pointer("/data/account_mode")
+        .or_else(|| val.pointer("/data/features/account_mode"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().eq_ignore_ascii_case("enterprise"))
+        .unwrap_or(false)
+        || val
+            .pointer("/data/features/referral_enabled")
+            .and_then(|v| v.as_bool())
+            == Some(false);
+    Ok((usage_v >= 1 && (referral_v >= 1 || is_enterprise), is_enterprise))
 }
 
 async fn fetch_desktop_usage(
@@ -881,6 +993,8 @@ fn stale_fallback(
         GrowthSnapshot {
             supported: true,
             account_key: Some(account_key),
+            account_mode: None,
+            usage_scope: None,
             fetched_at_unix: 0,
             stale: true,
             usage: None,
@@ -888,6 +1002,22 @@ fn stale_fallback(
             error: Some(err_msg),
         }
     }
+}
+
+fn normalized_mode_from_usage(usage: &DesktopUsage, referral: Option<&DesktopReferral>) -> (String, String, bool) {
+    let is_enterprise = usage.account_mode.eq_ignore_ascii_case("enterprise")
+        || referral.map(|r| r.restricted).unwrap_or(false);
+    let account_mode = if is_enterprise {
+        "enterprise".to_string()
+    } else {
+        "personal".to_string()
+    };
+    let usage_scope = if is_enterprise || usage.usage_scope.eq_ignore_ascii_case("token") {
+        "token".to_string()
+    } else {
+        "account".to_string()
+    };
+    (account_mode, usage_scope, is_enterprise)
 }
 
 pub async fn get_growth_snapshot_for_paths(
@@ -900,6 +1030,8 @@ pub async fn get_growth_snapshot_for_paths(
         return GrowthSnapshot {
             supported: true,
             account_key: None,
+            account_mode: None,
+            usage_scope: None,
             fetched_at_unix: 0,
             stale: false,
             usage: None,
@@ -911,11 +1043,14 @@ pub async fn get_growth_snapshot_for_paths(
     let account_key = resolve_account_key(paths, &api_key);
     let cached = read_cached_snapshot(paths, &account_key, days);
     let cap = cached_growth_capability(paths, &api_key);
+    let mut known_enterprise = cached_enterprise_mode(paths, &api_key);
 
     if cap == CapabilityState::Unsupported {
         return GrowthSnapshot {
             supported: false,
             account_key: Some(account_key),
+            account_mode: None,
+            usage_scope: None,
             fetched_at_unix: 0,
             stale: false,
             usage: None,
@@ -926,12 +1061,32 @@ pub async fn get_growth_snapshot_for_paths(
 
     if !refresh {
         if let Some(mut snap) = cached {
-            snap.account_key = Some(account_key);
-            return snap;
+            let mode_matches = match known_enterprise {
+                Some(ent) => (snap.account_mode.as_deref() == Some("enterprise")) == ent,
+                None => true,
+            };
+            if mode_matches {
+                snap.account_key = Some(account_key);
+                return snap;
+            }
         }
         return GrowthSnapshot {
             supported: true,
             account_key: Some(account_key),
+            account_mode: known_enterprise.map(|e| {
+                if e {
+                    "enterprise".to_string()
+                } else {
+                    "personal".to_string()
+                }
+            }),
+            usage_scope: known_enterprise.map(|e| {
+                if e {
+                    "token".to_string()
+                } else {
+                    "account".to_string()
+                }
+            }),
             fetched_at_unix: 0,
             stale: false,
             usage: None,
@@ -957,10 +1112,12 @@ pub async fn get_growth_snapshot_for_paths(
 
     if cap == CapabilityState::Unknown {
         match probe_growth_capability(&client, &base_url, &api_key).await {
-            Ok(false) => {
+            Ok((false, _)) => {
                 return GrowthSnapshot {
                     supported: false,
                     account_key: Some(account_key),
+                    account_mode: None,
+                    usage_scope: None,
                     fetched_at_unix: 0,
                     stale: false,
                     usage: None,
@@ -968,8 +1125,112 @@ pub async fn get_growth_snapshot_for_paths(
                     error: None,
                 };
             }
-            Ok(true) => {}
+            Ok((true, probed_enterprise)) => {
+                known_enterprise = Some(probed_enterprise);
+            }
             Err(e) => return stale_fallback(cached, account_key, e),
+        }
+    }
+
+    if known_enterprise == Some(true) {
+        match fetch_desktop_usage(&client, &base_url, &api_key, days).await {
+            Ok(usage) => {
+                let (account_mode, usage_scope, is_enterprise) =
+                    normalized_mode_from_usage(&usage, None);
+                if is_enterprise {
+                    let snap = GrowthSnapshot {
+                        supported: true,
+                        account_key: Some(account_key.clone()),
+                        account_mode: Some(account_mode),
+                        usage_scope: Some(usage_scope),
+                        fetched_at_unix: unix_now_secs(),
+                        stale: false,
+                        usage: Some(usage),
+                        referral: None,
+                        error: None,
+                    };
+                    write_cached_snapshot(paths, &account_key, days, &snap);
+                    return snap;
+                }
+                // Account switched back to personal on Web; fetch referral now.
+                match fetch_desktop_referral(&client, &base_url, &api_key, 10).await {
+                    Ok(referral) => {
+                        let (account_mode, usage_scope, still_ent) =
+                            normalized_mode_from_usage(&usage, Some(&referral));
+                        let snap = GrowthSnapshot {
+                            supported: true,
+                            account_key: Some(account_key.clone()),
+                            account_mode: Some(account_mode),
+                            usage_scope: Some(usage_scope),
+                            fetched_at_unix: unix_now_secs(),
+                            stale: false,
+                            usage: Some(usage),
+                            referral: if still_ent { None } else { Some(referral) },
+                            error: None,
+                        };
+                        write_cached_snapshot(paths, &account_key, days, &snap);
+                        return snap;
+                    }
+                    Err(FetchError::Unsupported) => {
+                        return GrowthSnapshot {
+                            supported: false,
+                            account_key: Some(account_key),
+                            account_mode: None,
+                            usage_scope: None,
+                            fetched_at_unix: 0,
+                            stale: false,
+                            usage: None,
+                            referral: None,
+                            error: None,
+                        };
+                    }
+                    Err(FetchError::Unauthorized(msg)) => {
+                        return GrowthSnapshot {
+                            supported: true,
+                            account_key: Some(account_key),
+                            account_mode: None,
+                            usage_scope: None,
+                            fetched_at_unix: 0,
+                            stale: false,
+                            usage: None,
+                            referral: None,
+                            error: Some(msg),
+                        };
+                    }
+                    Err(FetchError::Transient(msg)) => {
+                        return stale_fallback(cached, account_key, msg);
+                    }
+                }
+            }
+            Err(FetchError::Unsupported) => {
+                return GrowthSnapshot {
+                    supported: false,
+                    account_key: Some(account_key),
+                    account_mode: None,
+                    usage_scope: None,
+                    fetched_at_unix: 0,
+                    stale: false,
+                    usage: None,
+                    referral: None,
+                    error: None,
+                };
+            }
+            Err(FetchError::Unauthorized(msg)) => {
+                return GrowthSnapshot {
+                    supported: true,
+                    account_key: Some(account_key),
+                    account_mode: None,
+                    usage_scope: None,
+                    fetched_at_unix: 0,
+                    stale: false,
+                    usage: None,
+                    referral: None,
+                    error: Some(msg),
+                };
+            }
+            Err(FetchError::Transient(msg)) => {
+                return stale_fallback(cached, account_key, msg);
+            }
         }
     }
 
@@ -980,13 +1241,32 @@ pub async fn get_growth_snapshot_for_paths(
 
     match (usage_res, referral_res) {
         (Ok(usage), Ok(referral)) => {
+            let (account_mode, usage_scope, is_enterprise) =
+                normalized_mode_from_usage(&usage, Some(&referral));
             let snap = GrowthSnapshot {
                 supported: true,
                 account_key: Some(account_key.clone()),
+                account_mode: Some(account_mode),
+                usage_scope: Some(usage_scope),
                 fetched_at_unix: unix_now_secs(),
                 stale: false,
                 usage: Some(usage),
-                referral: Some(referral),
+                referral: if is_enterprise { None } else { Some(referral) },
+                error: None,
+            };
+            write_cached_snapshot(paths, &account_key, days, &snap);
+            snap
+        }
+        (Ok(usage), _) if usage.account_mode.eq_ignore_ascii_case("enterprise") => {
+            let snap = GrowthSnapshot {
+                supported: true,
+                account_key: Some(account_key.clone()),
+                account_mode: Some("enterprise".to_string()),
+                usage_scope: Some("token".to_string()),
+                fetched_at_unix: unix_now_secs(),
+                stale: false,
+                usage: Some(usage),
+                referral: None,
                 error: None,
             };
             write_cached_snapshot(paths, &account_key, days, &snap);
@@ -995,6 +1275,8 @@ pub async fn get_growth_snapshot_for_paths(
         (Err(FetchError::Unsupported), _) | (_, Err(FetchError::Unsupported)) => GrowthSnapshot {
             supported: false,
             account_key: Some(account_key),
+            account_mode: None,
+            usage_scope: None,
             fetched_at_unix: 0,
             stale: false,
             usage: None,
@@ -1005,6 +1287,8 @@ pub async fn get_growth_snapshot_for_paths(
             GrowthSnapshot {
                 supported: true,
                 account_key: Some(account_key),
+                account_mode: None,
+                usage_scope: None,
                 fetched_at_unix: 0,
                 stale: false,
                 usage: None,
@@ -1023,6 +1307,8 @@ pub async fn get_growth_summary_for_paths(paths: &AppPaths) -> GrowthSnapshot {
         return GrowthSnapshot {
             supported: true,
             account_key: None,
+            account_mode: None,
+            usage_scope: None,
             fetched_at_unix: 0,
             stale: false,
             usage: None,
@@ -1036,6 +1322,8 @@ pub async fn get_growth_summary_for_paths(paths: &AppPaths) -> GrowthSnapshot {
         return GrowthSnapshot {
             supported: false,
             account_key: Some(account_key),
+            account_mode: None,
+            usage_scope: None,
             fetched_at_unix: 0,
             stale: false,
             usage: None,
@@ -1044,10 +1332,17 @@ pub async fn get_growth_summary_for_paths(paths: &AppPaths) -> GrowthSnapshot {
         };
     }
 
+    let known_enterprise = cached_enterprise_mode(paths, &api_key);
     let now = unix_now_secs();
     if let Some(cached) = read_cached_snapshot(paths, &account_key, 7) {
-        if cached.referral.is_some()
+        let cached_is_ent = cached.account_mode.as_deref() == Some("enterprise");
+        let mode_matches = match known_enterprise {
+            Some(ent) => cached_is_ent == ent,
+            None => true,
+        };
+        if mode_matches
             && cached.usage.is_some()
+            && (cached_is_ent || cached.referral.is_some())
             && now.saturating_sub(cached.fetched_at_unix) < SUMMARY_CACHE_TTL_SECS
         {
             return cached;
@@ -1088,9 +1383,17 @@ pub async fn bind_referral_inviter_for_paths(
     if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
         return Err("操作过于频繁，请稍后再试".to_string());
     }
-    if resp.status() == reqwest::StatusCode::UNAUTHORIZED
-        || resp.status() == reqwest::StatusCode::FORBIDDEN
-    {
+    if resp.status() == reqwest::StatusCode::FORBIDDEN {
+        if let Ok(env) = resp.json::<ApiEnvelope<serde_json::Value>>().await {
+            if env.error.as_deref() == Some("enterprise_mode_restricted") {
+                return Err(env
+                    .message
+                    .unwrap_or_else(|| "企业模式下不支持通过 API Key 绑定邀请人".to_string()));
+            }
+        }
+        return Err("当前密钥不可用，请切换可用密钥后再试".to_string());
+    }
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
         return Err("当前密钥不可用，请切换可用密钥后再试".to_string());
     }
     if !resp.status().is_success() {
@@ -1398,6 +1701,10 @@ mod tests {
                 wallet_used_usd: None,
                 quota: None,
                 growth_supported: true,
+                account_mode: None,
+                usage_scope: None,
+                referral_enabled: true,
+                token_quota: None,
                 error: None,
             },
         );
@@ -1419,6 +1726,8 @@ mod tests {
         let snap_a = GrowthSnapshot {
             supported: true,
             account_key: Some("101".to_string()),
+            account_mode: None,
+            usage_scope: None,
             fetched_at_unix: 1000,
             stale: false,
             usage: None,
@@ -1431,6 +1740,8 @@ mod tests {
         let snap_b = GrowthSnapshot {
             supported: true,
             account_key: Some("202".to_string()),
+            account_mode: None,
+            usage_scope: None,
             fetched_at_unix: 2000,
             stale: false,
             usage: None,
@@ -1518,5 +1829,177 @@ mod tests {
         let parsed: BalanceCache = serde_json::from_str(legacy_json).unwrap();
         assert!(parsed.status.logged_in);
         assert!(!parsed.status.growth_supported);
+        assert!(parsed.status.referral_enabled);
+        assert!(!parsed.status.is_enterprise_mode());
+    }
+
+    #[tokio::test]
+    async fn r7_enterprise_mode_skips_referral_and_isolates_same_user_keys() {
+        let referral_hits = Arc::new(AtomicUsize::new(0));
+        let referral_hits_srv = Arc::clone(&referral_hits);
+        let usage_hits = Arc::new(AtomicUsize::new(0));
+        let usage_hits_srv = Arc::clone(&usage_hits);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let referral_hits = Arc::clone(&referral_hits_srv);
+                let usage_hits = Arc::clone(&usage_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_string();
+                    let is_key_b = req.contains("Bearer cr_ent_key_b_999999");
+
+                    let (status, body) = if path.starts_with("/api/desktop/me") {
+                        (
+                            200,
+                            serde_json::json!({
+                                "success": true,
+                                "data": {
+                                    "account_mode": "enterprise",
+                                    "usage_scope": "token",
+                                    "features": {
+                                        "usage": 1,
+                                        "referral": 1,
+                                        "referral_enabled": false,
+                                        "account_mode": "enterprise"
+                                    }
+                                }
+                            })
+                            .to_string(),
+                        )
+                    } else if path.starts_with("/api/desktop/usage") {
+                        usage_hits.fetch_add(1, Ordering::SeqCst);
+                        let today = if is_key_b { 7.77 } else { 1.25 };
+                        let token_id = if is_key_b { 202 } else { 101 };
+                        let token_name = if is_key_b { "研发B" } else { "研发A" };
+                        (
+                            200,
+                            serde_json::json!({
+                                "success": true,
+                                "data": {
+                                    "schema_version": 1,
+                                    "account_mode": "enterprise",
+                                    "usage_scope": "token",
+                                    "generated_at": 1764565200,
+                                    "quota_per_unit": 500000,
+                                    "account": {
+                                        "remain_quota": 5000000,
+                                        "used_quota": 1250000,
+                                        "remain_usd": 10.0,
+                                        "used_usd": 2.5,
+                                        "plan_name": ""
+                                    },
+                                    "token": {
+                                        "id": token_id,
+                                        "name": token_name,
+                                        "unlimited_quota": false,
+                                        "remain_quota": 5000000,
+                                        "used_quota": 1250000,
+                                        "remain_usd": 10.0,
+                                        "used_usd": 2.5,
+                                        "expired_time": 0
+                                    },
+                                    "windows": [],
+                                    "main_quota": null,
+                                    "range": { "days": 7, "start": 1764000000, "end": 1764565200, "day_bucket": "Asia/Shanghai" },
+                                    "today_consume_usd": today,
+                                    "daily": [{ "date": "2026-12-01", "consume_usd": today, "credit_usd": 0.0 }],
+                                    "summary": { "total_consume_usd": today, "requests": 10 },
+                                    "top_models": [],
+                                    "top_models_truncated": false
+                                }
+                            })
+                            .to_string(),
+                        )
+                    } else if path.starts_with("/api/desktop/referral") {
+                        referral_hits.fetch_add(1, Ordering::SeqCst);
+                        (200, r#"{"success":true,"data":{"restricted":true}}"#.to_string())
+                    } else {
+                        (404, r#"{"success":false}"#.to_string())
+                    };
+
+                    let reason = if status == 200 { "OK" } else { "ERR" };
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let url = format!("http://{addr}");
+        let (_tmp, paths) = setup_test_paths(&url, "cr_ent_key_a_111111", "42");
+
+        let snap_a = get_growth_snapshot_for_paths(&paths, true, 7).await;
+        assert!(snap_a.supported);
+        assert_eq!(snap_a.account_mode.as_deref(), Some("enterprise"));
+        assert_eq!(snap_a.usage_scope.as_deref(), Some("token"));
+        assert!(snap_a.referral.is_none());
+        assert_eq!(
+            snap_a.usage.as_ref().map(|u| u.today_consume_usd),
+            Some(1.25)
+        );
+        assert_eq!(
+            referral_hits.load(Ordering::SeqCst),
+            0,
+            "enterprise mode must not request /api/desktop/referral"
+        );
+
+        // Summary call within TTL must hit cache even when referral is None
+        let hits_before_summary = usage_hits.load(Ordering::SeqCst);
+        let summary_a = get_growth_summary_for_paths(&paths).await;
+        assert_eq!(usage_hits.load(Ordering::SeqCst), hits_before_summary);
+        assert_eq!(
+            summary_a.usage.as_ref().map(|u| u.today_consume_usd),
+            Some(1.25)
+        );
+
+        // Switch to another key under the SAME enterprise user id "42": cache must stay isolated!
+        save_switch_auth(&paths, Some("cr_ent_key_b_999999"), Some("42"), Some("manual")).unwrap();
+        let cached_b = get_growth_snapshot_for_paths(&paths, false, 7).await;
+        assert!(
+            cached_b.usage.is_none(),
+            "different key under same user_id must not read previous key's cached usage"
+        );
+        let live_b = get_growth_snapshot_for_paths(&paths, true, 7).await;
+        assert_eq!(
+            live_b.usage.as_ref().map(|u| u.today_consume_usd),
+            Some(7.77)
+        );
+        assert_ne!(snap_a.account_key, live_b.account_key);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn r8_bind_inviter_surfaces_enterprise_mode_restricted_message() {
+        let (url, _, handle) = spawn_mock_server(move |path| {
+            if path.starts_with("/api/desktop/referral/bind-inviter") {
+                return (
+                    403,
+                    r#"{"success":false,"error":"enterprise_mode_restricted","message":"企业模式下不支持通过 API Key 绑定邀请人"}"#
+                        .to_string(),
+                );
+            }
+            (404, r#"{"success":false}"#.to_string())
+        })
+        .await;
+
+        let (_tmp, paths) = setup_test_paths(&url, "cr_ent_bind_test_1234", "42");
+        let err = bind_referral_inviter_for_paths(&paths, "FRIEND123")
+            .await
+            .unwrap_err();
+        assert_eq!(err, "企业模式下不支持通过 API Key 绑定邀请人");
+        handle.abort();
     }
 }

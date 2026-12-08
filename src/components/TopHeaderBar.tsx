@@ -3,6 +3,8 @@ import { isTauri } from "@tauri-apps/api/core";
 import {
   ArrowLeft,
   ArrowRight,
+  BarChart3,
+  Building2,
   Check,
   ChevronDown,
   ExternalLink,
@@ -28,9 +30,14 @@ import {
 } from "../lib/api";
 import {
   formatRebatePercent,
+  formatTokenExpiryLabel,
   formatTrialUsd,
   formatUsd,
+  isEnterpriseAccount,
+  isTokenUnlimited,
   normalizeOrigin,
+  resolveEnterpriseRemainUsd,
+  resolveEnterpriseUsedUsd,
 } from "../lib/growth";
 import { TakoBrandMark } from "./BrandIcons";
 import {
@@ -90,12 +97,12 @@ function resolvePrimaryKeyLabel(account?: AccountStatus): string {
   return user || key || account.maskedKey || "Tako 用户";
 }
 
-function subpageTitle(route: NavRoute): string {
+function subpageTitle(route: NavRoute, isEnterprise = false): string {
   if (route === "general") return "通用设置";
   if (route === "mcp") return "MCP 能力中心";
   if (route === "webpage") return "网站托管 · Tako Web Page";
   if (route === "extensions") return "通用扩展中心";
-  if (route === "growth") return "用量与邀请";
+  if (route === "growth") return isEnterprise ? "当前密钥用量" : "用量与邀请";
   if (route === "ide-plugins") return "IDE 插件管理";
   if (route === "model-square") return "模型广场";
   if (route === "overview") return "首页";
@@ -176,12 +183,24 @@ export function TopHeaderBar({
   const keysManageUrl = `${takoOrigin}/keys`;
   const savedKeys = account?.savedKeys ?? [];
   const primaryKeyLabel = resolvePrimaryKeyLabel(account);
-  const remainUsd = account?.walletRemainUsd;
-  const usedUsd = account?.walletUsedUsd;
+  const isEnterprise = isEnterpriseAccount(account, growthSummary);
+  const tokenUnlimited = isEnterprise && isTokenUnlimited(account, growthSummary?.usage);
+  const remainUsd = isEnterprise
+    ? resolveEnterpriseRemainUsd(account, growthSummary?.usage)
+    : account?.walletRemainUsd;
+  const usedUsd = isEnterprise
+    ? resolveEnterpriseUsedUsd(account, growthSummary?.usage)
+    : account?.walletUsedUsd;
+  const tokenExpiry = isEnterprise
+    ? formatTokenExpiryLabel(
+        growthSummary?.usage?.token?.expiredTime ?? account?.tokenQuota?.expiredTime,
+      )
+    : null;
   const pct5h = calcPercent(account?.quota?.windowUsed, account?.quota?.windowCostLimit);
   const pct7d = calcPercent(account?.quota?.weeklyUsed, account?.quota?.weeklyCostLimit);
   const hasSubQuota = Boolean(
-    account?.quota &&
+    !isEnterprise &&
+      account?.quota &&
       (account.quota.windowCostLimit > 0 || account.quota.weeklyCostLimit > 0),
   );
   const avatarChar = (account?.userName?.trim()?.[0] ?? "T").toUpperCase();
@@ -243,7 +262,7 @@ export function TopHeaderBar({
               </button>
               <span className="text-[var(--border-strong)] shrink-0">/</span>
               <span className="text-[13.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] truncate">
-                {subpageTitle(activeRoute)}
+                {subpageTitle(activeRoute, isEnterprise)}
               </span>
             </>
           ) : (
@@ -324,25 +343,36 @@ export function TopHeaderBar({
         >
           {account?.loggedIn ? (
             <>
-              <button
-                type="button"
-                data-testid="topbar-recharge"
-                onClick={() => void api.openUrl(walletUrl)}
-                title="前往 Tako 钱包充值"
-                className="h-8 px-2 min-[800px]:px-2.5 rounded-[9px] border border-[var(--accent)]/30 bg-[var(--accent-soft)] hover:bg-[var(--accent)] hover:text-white text-[var(--accent)] text-[12px] font-medium inline-flex items-center gap-1 min-[800px]:gap-1.5 transition cursor-pointer shrink-0 whitespace-nowrap"
-              >
-                <Wallet className="h-3.5 w-3.5 shrink-0" />
-                <span>充值</span>
-              </button>
+              {!isEnterprise && (
+                <button
+                  type="button"
+                  data-testid="topbar-recharge"
+                  onClick={() => void api.openUrl(walletUrl)}
+                  title="前往 Tako 钱包充值"
+                  className="h-8 px-2 min-[800px]:px-2.5 rounded-[9px] border border-[var(--accent)]/30 bg-[var(--accent-soft)] hover:bg-[var(--accent)] hover:text-white text-[var(--accent)] text-[12px] font-medium inline-flex items-center gap-1 min-[800px]:gap-1.5 transition cursor-pointer shrink-0 whitespace-nowrap"
+                >
+                  <Wallet className="h-3.5 w-3.5 shrink-0" />
+                  <span>充值</span>
+                </button>
+              )}
 
               <div className="relative min-w-0" ref={popoverRef}>
                 <button
                   type="button"
                   data-testid="topbar-key-switcher"
                   onClick={() => setAccountOpen((prev) => !prev)}
-                  title={`${primaryKeyLabel}${account.activeKeyAlias ? ` [${account.activeKeyAlias}]` : ""}${account.maskedKey ? ` · ${account.maskedKey}` : ""}（点击切换密钥或查看余额）`}
+                  title={`${primaryKeyLabel}${account.activeKeyAlias ? ` [${account.activeKeyAlias}]` : ""}${account.maskedKey ? ` · ${account.maskedKey}` : ""}${isEnterprise ? "（企业模式 · 点击切换密钥或查看当前密钥额度）" : "（点击切换密钥或查看余额）"}`}
                   className="h-8 w-full px-2 min-[800px]:px-2.5 rounded-[9px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] shadow-[var(--shadow-card)] inline-flex items-center gap-1.5 transition cursor-pointer"
                 >
+                  {isEnterprise && (
+                    <span
+                      data-testid="topbar-enterprise-badge"
+                      className="inline-flex items-center gap-1 text-[10.5px] font-semibold px-1.5 py-0.5 rounded bg-[var(--system-soft)] text-[var(--system)] border border-[var(--system-border)] shrink-0"
+                    >
+                      <Building2 className="h-2.5 w-2.5 shrink-0" />
+                      <span>企业</span>
+                    </span>
+                  )}
                   {account.activeKeyAlias && (
                     <span className="hidden min-[840px]:inline-flex text-[10.5px] font-semibold px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] shrink-0 max-w-[54px] truncate">
                       {account.activeKeyAlias}
@@ -357,21 +387,34 @@ export function TopHeaderBar({
                   >
                     {primaryKeyLabel}
                   </span>
-                  {account.planName && (
+                  {!isEnterprise && account.planName && (
                     <span className="hidden min-[900px]:inline max-w-[120px] truncate text-[11px] font-medium text-[var(--accent)]">
                       {account.planName}
                     </span>
                   )}
-                  {remainUsd !== null && remainUsd !== undefined && (
+                  {tokenUnlimited ? (
                     <>
                       <span className="h-3.5 w-px bg-[var(--border)] shrink-0" />
                       <span
-                        className="tabular-nums text-[12px] font-semibold shrink-0"
-                        style={{ color: balanceColor }}
+                        data-testid="topbar-token-unlimited"
+                        className="text-[11.5px] font-semibold text-[var(--system)] shrink-0 whitespace-nowrap"
                       >
-                        ${remainUsd.toFixed(2)}
+                        无限额
                       </span>
                     </>
+                  ) : (
+                    remainUsd !== null &&
+                    remainUsd !== undefined && (
+                      <>
+                        <span className="h-3.5 w-px bg-[var(--border)] shrink-0" />
+                        <span
+                          className="tabular-nums text-[12px] font-semibold shrink-0"
+                          style={{ color: balanceColor }}
+                        >
+                          ${remainUsd.toFixed(2)}
+                        </span>
+                      </>
+                    )
                   )}
                   <ChevronDown
                     className={`h-3.5 w-3.5 text-[var(--text-muted)] shrink-0 transition-transform ${
@@ -391,12 +434,21 @@ export function TopHeaderBar({
                           <span className="text-[12.5px] font-semibold text-[var(--text-primary)] break-all leading-snug">
                             {primaryKeyLabel}
                           </span>
+                          {isEnterprise && (
+                            <span
+                              data-testid="popover-enterprise-badge"
+                              className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[var(--system-soft)] text-[var(--system)] border border-[var(--system-border)] shrink-0"
+                            >
+                              <Building2 className="h-2.5 w-2.5" />
+                              <span>企业模式</span>
+                            </span>
+                          )}
                           {account.activeKeyAlias && (
                             <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] shrink-0">
                               {account.activeKeyAlias}
                             </span>
                           )}
-                          {account.planName && (
+                          {!isEnterprise && account.planName && (
                             <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--text-secondary)] shrink-0">
                               {account.planName}
                             </span>
@@ -410,77 +462,164 @@ export function TopHeaderBar({
                       </div>
                     </div>
 
-                    {remainUsd !== null && remainUsd !== undefined && (
-                      <div className="rounded-[9px] bg-[var(--bg-subtle)] px-3 py-2 flex items-center justify-between">
-                        <span className="text-[11.5px] text-[var(--text-secondary)]">
-                          钱包余额
-                        </span>
-                        <div className="text-right tabular-nums">
-                          <div
-                            className="text-[13.5px] font-semibold"
-                            style={{ color: balanceColor }}
-                          >
-                            ${remainUsd.toFixed(2)}
+                    {isEnterprise ? (
+                      <div
+                        data-testid="popover-enterprise-quota"
+                        className="rounded-[9px] bg-[var(--system-surface)] border border-[var(--system-border)]/60 px-3 py-2 flex flex-col gap-1.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex flex-col">
+                            <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">
+                              当前密钥额度
+                            </span>
+                            <span className="text-[10px] text-[var(--text-muted)]">
+                              单 Key 独立隔离统计
+                            </span>
                           </div>
-                          {usedUsd !== null && usedUsd !== undefined && (
-                            <div className="text-[10.5px] text-[var(--text-muted)]">
-                              已用 ${usedUsd.toFixed(2)}
+                          <div className="text-right tabular-nums">
+                            <div
+                              className="text-[13.5px] font-semibold"
+                              style={{
+                                color: tokenUnlimited
+                                  ? "var(--system)"
+                                  : balanceColor,
+                              }}
+                            >
+                              {tokenUnlimited
+                                ? "无限额"
+                                : remainUsd !== null && remainUsd !== undefined
+                                  ? `$${remainUsd.toFixed(2)}`
+                                  : "—"}
                             </div>
-                          )}
+                            {usedUsd !== null && usedUsd !== undefined && (
+                              <div className="text-[10.5px] text-[var(--text-muted)]">
+                                本 Key 已用 ${usedUsd.toFixed(2)}
+                              </div>
+                            )}
+                          </div>
                         </div>
+                        {tokenExpiry && (
+                          <div
+                            className={`text-[10.5px] pt-1 border-t border-[var(--border)]/70 ${
+                              tokenExpiry.expired
+                                ? "text-[var(--danger)] font-medium"
+                                : "text-[var(--text-muted)]"
+                            }`}
+                          >
+                            {tokenExpiry.label}
+                          </div>
+                        )}
                       </div>
+                    ) : (
+                      remainUsd !== null &&
+                      remainUsd !== undefined && (
+                        <div className="rounded-[9px] bg-[var(--bg-subtle)] px-3 py-2 flex items-center justify-between">
+                          <span className="text-[11.5px] text-[var(--text-secondary)]">
+                            钱包余额
+                          </span>
+                          <div className="text-right tabular-nums">
+                            <div
+                              className="text-[13.5px] font-semibold"
+                              style={{ color: balanceColor }}
+                            >
+                              ${remainUsd.toFixed(2)}
+                            </div>
+                            {usedUsd !== null && usedUsd !== undefined && (
+                              <div className="text-[10.5px] text-[var(--text-muted)]">
+                                已用 ${usedUsd.toFixed(2)}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      )
                     )}
 
-                    {growthSummary?.supported && growthSummary.referral && (() => {
-                      const refData = growthSummary.referral;
-                      const trialText = formatTrialUsd(refData.program);
-                      const rebatePct = formatRebatePercent(refData.program.rebateRateBps);
-                      const lowBalance =
-                        remainUsd !== null && remainUsd !== undefined && remainUsd < 2.0;
-                      const subCopy = lowBalance
-                        ? "余额不多了？邀请好友付费，返利直接进钱包"
-                        : trialText
-                          ? `已邀 ${refData.stats.inviteeTotal} 人 · 新人领 ${trialText}`
-                          : refData.program.rebateRateBps > 0
-                            ? `已邀 ${refData.stats.inviteeTotal} 人 · 付费返 ${rebatePct}`
-                            : `已邀 ${refData.stats.inviteeTotal} 人 · 查看用量与邀请`;
-                      return (
-                        <button
-                          type="button"
-                          data-testid="popover-growth-strip"
-                          onClick={() => {
-                            setAccountOpen(false);
-                            onOpenGrowth();
-                          }}
-                          className={`w-full rounded-[9px] border px-2.5 py-2 text-left flex items-center justify-between gap-2 transition cursor-pointer ${
-                            lowBalance
-                              ? "border-[var(--warning-border)] bg-[var(--warning-soft)]/80 hover:bg-[var(--warning-soft)]"
-                              : "border-[var(--accent-border)] bg-[var(--accent-soft)]/60 hover:bg-[var(--accent-soft)]"
-                          }`}
-                        >
-                          <div className="flex items-start gap-2 min-w-0">
-                            <Gift
-                              className={`h-3.5 w-3.5 mt-0.5 shrink-0 ${
-                                lowBalance ? "text-[var(--warning)]" : "text-[var(--accent)]"
-                              }`}
-                            />
-                            <div className="min-w-0">
-                              <div className="text-[11.5px] font-semibold text-[var(--text-primary)] truncate tabular-nums">
-                                邀请好友 · 本月返利{" "}
-                                {formatUsd(refData.stats.currentMonthRebateUsd)}
-                              </div>
-                              <div className="text-[10.5px] text-[var(--text-secondary)] truncate mt-0.5">
-                                {subCopy}
-                              </div>
+                    {isEnterprise && growthSummary?.supported !== false ? (
+                      <button
+                        type="button"
+                        data-testid="popover-enterprise-usage-strip"
+                        onClick={() => {
+                          setAccountOpen(false);
+                          onOpenGrowth();
+                        }}
+                        className="w-full rounded-[9px] border border-[var(--system-border)] bg-[var(--system-soft)]/70 hover:bg-[var(--system-soft)] px-2.5 py-2 text-left flex items-center justify-between gap-2 transition cursor-pointer"
+                      >
+                        <div className="flex items-start gap-2 min-w-0">
+                          <BarChart3 className="h-3.5 w-3.5 mt-0.5 shrink-0 text-[var(--system)]" />
+                          <div className="min-w-0">
+                            <div className="text-[11.5px] font-semibold text-[var(--text-primary)] truncate tabular-nums">
+                              当前密钥用量
+                              {growthSummary?.usage
+                                ? ` · 今日 ${formatUsd(growthSummary.usage.todayConsumeUsd)}`
+                                : ""}
+                            </div>
+                            <div className="text-[10.5px] text-[var(--text-secondary)] truncate mt-0.5 tabular-nums">
+                              {growthSummary?.usage
+                                ? `近 7 天消耗 ${formatUsd(growthSummary.usage.summary.totalConsumeUsd)} · 查看趋势与 Top 模型`
+                                : "查看本密钥消耗趋势与 Top 模型"}
                             </div>
                           </div>
-                          <span className="inline-flex items-center gap-0.5 text-[11px] font-medium text-[var(--accent)] shrink-0">
-                            <span>查看</span>
-                            <ArrowRight className="h-3 w-3" />
-                          </span>
-                        </button>
-                      );
-                    })()}
+                        </div>
+                        <span className="inline-flex items-center gap-0.5 text-[11px] font-medium text-[var(--system)] shrink-0">
+                          <span>查看</span>
+                          <ArrowRight className="h-3 w-3" />
+                        </span>
+                      </button>
+                    ) : (
+                      !isEnterprise &&
+                      growthSummary?.supported &&
+                      growthSummary.referral &&
+                      (() => {
+                        const refData = growthSummary.referral;
+                        const trialText = formatTrialUsd(refData.program);
+                        const rebatePct = formatRebatePercent(refData.program.rebateRateBps);
+                        const lowBalance =
+                          remainUsd !== null && remainUsd !== undefined && remainUsd < 2.0;
+                        const subCopy = lowBalance
+                          ? "余额不多了？邀请好友付费，返利直接进钱包"
+                          : trialText
+                            ? `已邀 ${refData.stats.inviteeTotal} 人 · 新人领 ${trialText}`
+                            : refData.program.rebateRateBps > 0
+                              ? `已邀 ${refData.stats.inviteeTotal} 人 · 付费返 ${rebatePct}`
+                              : `已邀 ${refData.stats.inviteeTotal} 人 · 查看用量与邀请`;
+                        return (
+                          <button
+                            type="button"
+                            data-testid="popover-growth-strip"
+                            onClick={() => {
+                              setAccountOpen(false);
+                              onOpenGrowth();
+                            }}
+                            className={`w-full rounded-[9px] border px-2.5 py-2 text-left flex items-center justify-between gap-2 transition cursor-pointer ${
+                              lowBalance
+                                ? "border-[var(--warning-border)] bg-[var(--warning-soft)]/80 hover:bg-[var(--warning-soft)]"
+                                : "border-[var(--accent-border)] bg-[var(--accent-soft)]/60 hover:bg-[var(--accent-soft)]"
+                            }`}
+                          >
+                            <div className="flex items-start gap-2 min-w-0">
+                              <Gift
+                                className={`h-3.5 w-3.5 mt-0.5 shrink-0 ${
+                                  lowBalance ? "text-[var(--warning)]" : "text-[var(--accent)]"
+                                }`}
+                              />
+                              <div className="min-w-0">
+                                <div className="text-[11.5px] font-semibold text-[var(--text-primary)] truncate tabular-nums">
+                                  邀请好友 · 本月返利{" "}
+                                  {formatUsd(refData.stats.currentMonthRebateUsd)}
+                                </div>
+                                <div className="text-[10.5px] text-[var(--text-secondary)] truncate mt-0.5">
+                                  {subCopy}
+                                </div>
+                              </div>
+                            </div>
+                            <span className="inline-flex items-center gap-0.5 text-[11px] font-medium text-[var(--accent)] shrink-0">
+                              <span>查看</span>
+                              <ArrowRight className="h-3 w-3" />
+                            </span>
+                          </button>
+                        );
+                      })()
+                    )}
 
                     {hasSubQuota && (
                       <div className="flex flex-col gap-1.5 px-0.5 text-[11px] text-[var(--text-secondary)]">
@@ -617,18 +756,20 @@ export function TopHeaderBar({
 
                     <div className="pt-2 border-t border-[var(--border)] flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setAccountOpen(false);
-                            void api.openUrl(keysManageUrl);
-                          }}
-                          title="前往 Tako 平台管理密钥"
-                          className="inline-flex items-center gap-1 text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--accent)] cursor-pointer"
-                        >
-                          <ExternalLink className="h-3 w-3" />
-                          <span>平台管理</span>
-                        </button>
+                        {!isEnterprise && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAccountOpen(false);
+                              void api.openUrl(keysManageUrl);
+                            }}
+                            title="前往 Tako 平台管理密钥"
+                            className="inline-flex items-center gap-1 text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--accent)] cursor-pointer"
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                            <span>平台管理</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => {
