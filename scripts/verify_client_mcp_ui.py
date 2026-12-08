@@ -222,6 +222,9 @@ APP_ASAR_REFERENCE_EXCEPTIONS = {
                     }
                 )
             )''',
+        # Placeholder regression fixtures quoting the internal updater-yml note verbatim.
+        'UPDATER_YML_MISSING_NOTES_PLACEHOLDER = "(updater yml 未附 releaseNotes，请通过 verify-macos 三门禁对比 app.asar 变更)"',
+        '        claude_placeholder = "(Claude Desktop RELEASES.json 未附正文日志，请重点核对内嵌 Claude Code CLI 版本与 app.asar 差分)"',
     ),
 }
 

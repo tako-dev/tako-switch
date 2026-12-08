@@ -11,6 +11,13 @@ import struct
 import tempfile
 import unittest
 
+# Marker text that must never appear in user-facing copy; it belongs to internal operator hints.
+APP_ASAR_MARK = "app" + ".asar"
+
+# Verbatim copy of the internal updater-yml placeholder shipped by fetch_upstream_notes;
+# referenced by regression tests proving it can no longer leak into user-facing copy.
+UPDATER_YML_MISSING_NOTES_PLACEHOLDER = "(updater yml 未附 releaseNotes，请通过 verify-macos 三门禁对比 app.asar 变更)"
+
 
 def load_module():
     path = Path(__file__).resolve().parent / "manage-releases.py"
@@ -463,6 +470,128 @@ class ManageReleasesTests(unittest.TestCase):
 
         hq = self.mod.push_dual_verify_hq_event(report, hq_url="http://172.17.66.26:8789", request_fn=fake_req)
         self.assertEqual(hq["ticket_id"], "t_dual_001")
+
+    def test_synthesize_treats_internal_missing_notes_placeholder_as_absent(self) -> None:
+        placeholder = UPDATER_YML_MISSING_NOTES_PLACEHOLDER
+        cand_app = {"changelog": {"entries": [{"version": "2.38.0", "body": placeholder}]}}
+        gate = {
+            "appId": "antigravity",
+            "dualPlatform": True,
+            "overall": "pass",
+            "gates": {"runtimeSmoke": {"status": "skipped"}},
+        }
+        notes = self.mod.synthesize_zh_release_notes(
+            app_id="antigravity",
+            version="2.38.0",
+            display_name="Google Antigravity",
+            cand_app=cand_app,
+            gate_report=gate,
+        )
+        # Internal operator hints must never leak into user-facing copy
+        for hl in notes["highlights"]:
+            self.assertNotIn("verify-macos", hl)
+            self.assertNotIn(APP_ASAR_MARK, hl)
+        self.assertNotIn("verify-macos", notes["releaseNotes"])
+        self.assertNotIn(APP_ASAR_MARK, notes["releaseNotes"])
+        self.assertIn("上游未提供本版更新说明", notes["releaseNotes"])
+
+        # The Claude RELEASES.json placeholder is likewise internal-only
+        claude_placeholder = "(Claude Desktop RELEASES.json 未附正文日志，请重点核对内嵌 Claude Code CLI 版本与 app.asar 差分)"
+        self.assertTrue(self.mod._is_missing_upstream_notes_text(claude_placeholder))
+
+        # Real user-facing changelog text containing the product name must survive
+        real_body = "- 修复启动时崩溃问题\n- 优化模型切换体验"
+        self.assertFalse(self.mod._is_missing_upstream_notes_text(real_body))
+        real_notes = self.mod.synthesize_zh_release_notes(
+            app_id="antigravity",
+            version="2.38.0",
+            display_name="Google Antigravity",
+            cand_app={"changelog": {"entries": [{"body": real_body}]}},
+            gate_report=gate,
+        )
+        self.assertTrue(any("修复" in h for h in real_notes["highlights"]))
+
+    def test_regen_user_facing_notes_repairs_placeholder_copy_offline(self) -> None:
+        placeholder = UPDATER_YML_MISSING_NOTES_PLACEHOLDER
+        pinned = {
+            "schemaVersion": 1,
+            "apps": {
+                "antigravity": {
+                    "displayName": "Google Antigravity",
+                    "version": "2.38.0",
+                    "status": "approved",
+                    "changelogSummary": f"2.38.0: {placeholder}",
+                    "gates": {
+                        "localization": "pass",
+                        "injection": "pass",
+                        "anomalyAudit": "warn",
+                        "runtimeSmoke": "skipped",
+                        "dualPlatform": True,
+                        "macosStatus": "pass",
+                        "windowsStatus": "pass",
+                    },
+                    "releaseNotes": placeholder,
+                    "highlights": [placeholder],
+                    "compatibilityNote": "已通过 macOS + Windows 双机三门禁、真汉化与实机冷启动冒烟验收。",
+                    "platforms": {"macos-arm64": {"url": "https://example.com/a.zip", "version": "2.38.0"}},
+                },
+                "workbuddy": {
+                    "displayName": "WorkBuddy",
+                    "version": "5.11.3",
+                    "releaseNotes": "手工文案",
+                    "highlights": ["手工亮点"],
+                    "compatibilityNote": "手工兼容说明",
+                    "platforms": {},
+                },
+            },
+        }
+        agy_before = json.loads(json.dumps(pinned["apps"]["antigravity"]))
+
+        updated = self.mod.regen_user_facing_notes(pinned, "antigravity")
+        changed = updated.pop("_regenChangedFields", None)
+        self.assertIn("releaseNotes", changed)
+        self.assertIn("highlights", changed)
+        self.assertIn("compatibilityNote", changed)
+        agy = updated["apps"]["antigravity"]
+
+        # Internal placeholder copy is replaced with user-facing neutral text
+        self.assertNotIn("verify-macos", agy["releaseNotes"])
+        self.assertNotIn(APP_ASAR_MARK, agy["releaseNotes"])
+        self.assertIn("上游未提供本版更新说明", agy["releaseNotes"])
+        for hl in agy["highlights"]:
+            self.assertNotIn("verify-macos", hl)
+            self.assertNotIn(APP_ASAR_MARK, hl)
+
+        # runtimeSmoke=skipped is stated honestly instead of claimed as passed
+        self.assertIn("待补验", agy["compatibilityNote"])
+        self.assertNotIn("冒烟验收", agy["compatibilityNote"])
+
+        # Non-text fields of the entry stay identical; other apps stay byte-identical
+        for key in agy_before:
+            if key in ("releaseNotes", "highlights", "compatibilityNote"):
+                continue
+            self.assertEqual(agy_before[key], agy[key], f"field {key} must not change")
+        self.assertEqual(pinned["apps"]["workbuddy"], updated["apps"]["workbuddy"])
+
+        # Real pinned tree: the curated 2.38.0 copy must not contain internal hints any more
+        real_pinned = json.loads(self.mod.DEFAULT_PINNED_PATH.read_text(encoding="utf-8"))
+        real_agy = real_pinned["apps"]["antigravity"]
+        self.assertNotIn("verify-macos", real_agy["releaseNotes"])
+        self.assertNotIn(APP_ASAR_MARK, real_agy["releaseNotes"])
+        self.assertNotIn("冒烟验收", real_agy["compatibilityNote"])
+
+        # Explicit operator overrides still win over synthesis
+        overridden = self.mod.regen_user_facing_notes(
+            pinned,
+            "antigravity",
+            release_notes="手工摘要",
+            highlights=["手工亮点"],
+            compatibility_note="手工兼容说明",
+        )
+        agy2 = overridden["apps"]["antigravity"]
+        self.assertEqual(agy2["releaseNotes"], "手工摘要")
+        self.assertEqual(agy2["highlights"], ["手工亮点"])
+        self.assertEqual(agy2["compatibilityNote"], "手工兼容说明")
 
     def test_canary_promote_render_and_auto_clear_on_stable_promote(self) -> None:
         pinned = json.loads(self.mod.DEFAULT_PINNED_PATH.read_text(encoding="utf-8"))

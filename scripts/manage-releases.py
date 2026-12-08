@@ -1063,6 +1063,25 @@ def _summarize_en_bullet_to_zh(bullet: str) -> str:
     return f"上游更新项：{short}"
 
 
+# Internal operator-facing notes emitted by fetch_upstream_notes when upstream ships no changelog.
+# These must never reach end users through releaseNotes / highlights.
+_MISSING_UPSTREAM_NOTES_RE = re.compile(r"未附\s*(releaseNotes|正文日志)")
+
+
+def _is_missing_upstream_notes_text(text: str) -> bool:
+    """True when the text is an internal placeholder meaning "upstream did not publish notes"."""
+    return bool(_MISSING_UPSTREAM_NOTES_RE.search(text or ""))
+
+
+def _upstream_notes_body(entries: list) -> str:
+    """Extract the real upstream changelog body, treating internal placeholder notes as absent."""
+    for ent in entries or []:
+        body = str((ent or {}).get("body") or "").strip()
+        if body and not _is_missing_upstream_notes_text(body):
+            return body
+    return ""
+
+
 def synthesize_zh_release_notes(
     *,
     app_id: str,
@@ -1074,12 +1093,7 @@ def synthesize_zh_release_notes(
     """Generate concise user-facing Chinese releaseNotes, highlights, and compatibilityNote."""
     cand_app = cand_app or {}
     entries = (cand_app.get("changelog") or {}).get("entries") or []
-    raw_body = ""
-    for ent in entries:
-        body = str((ent or {}).get("body") or "").strip()
-        if body:
-            raw_body = body
-            break
+    raw_body = _upstream_notes_body(entries)
 
     highlights: list[str] = []
     if raw_body:
@@ -1161,11 +1175,15 @@ def synthesize_zh_release_notes(
 
     if ccd_ver and app_id == "claude":
         release_notes = f"{display_name} {version}（内嵌 Claude Code CLI {ccd_ver}），已完成 Tako 兼容性校验。"
-    elif entries and _is_mostly_chinese(raw_body):
+    elif raw_body and _is_mostly_chinese(raw_body):
         first_line = _clean_bullet_line(raw_body.splitlines()[0])[:110]
         release_notes = first_line or f"{display_name} {version} 稳定更新版本。"
-    elif entries:
+    elif entries and raw_body:
         release_notes = f"{display_name} {version} 同步官方最新稳定版本，包含稳定性修复与交互优化。"
+    elif entries:
+        # Entries exist but carry only internal "upstream shipped no notes" placeholders;
+        # stay factual instead of leaking operator hints or inventing improvements.
+        release_notes = f"{display_name} {version}，上游未提供本版更新说明。"
     else:
         release_notes = f"{display_name} {version} 跟进上游正式版本例行晋级；上游未随版本发布更新说明。"
 
@@ -1665,6 +1683,111 @@ def promote_candidate(
             out["canaryApps"].pop(app_id, None)
             if not out["canaryApps"]:
                 out.pop("canaryApps", None)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# User-facing notes regeneration (offline, pinned-driven)
+# ---------------------------------------------------------------------------
+
+
+def _gate_report_shape_from_pinned_gates(gates: dict) -> dict:
+    """Rebuild the minimal verify-report shape needed by synthesize_zh_release_notes
+    from the flattened `gates` map stored in pinned-versions.json."""
+    gates = gates or {}
+    flat_keys = ("localization", "injection", "anomalyAudit", "runtimeSmoke")
+    nested_gates: dict[str, dict] = {}
+    gate_statuses: list[str] = []
+    for key in flat_keys:
+        st = str(gates.get(key) or "").strip()
+        if st:
+            nested_gates[key] = {"status": st}
+            if key != "runtimeSmoke":
+                gate_statuses.append(st)
+    macos_status = str(gates.get("macosStatus") or "").strip() or (gate_statuses[0] if gate_statuses else "unknown")
+    windows_status = str(gates.get("windowsStatus") or "").strip() or macos_status
+    dual = bool(gates.get("dualPlatform"))
+    overall = _worst_status(macos_status, windows_status) if dual else _worst_status(*(gate_statuses or ["unknown"]))
+    i18n_summary: dict[str, dict] = {}
+    for pname, key in (("macos", "macosI18nCoveragePct"), ("windows", "windowsI18nCoveragePct")):
+        cov = gates.get(key)
+        if isinstance(cov, (int, float)):
+            i18n_summary[pname] = {"coveragePct": cov}
+    return {
+        "appId": "unknown",
+        "dualPlatform": dual,
+        "overall": overall,
+        "gates": nested_gates,
+        "i18nSummary": i18n_summary,
+        "platforms": {"macos": {"status": macos_status}, "windows": {"status": windows_status}},
+    }
+
+
+def regen_user_facing_notes(
+    pinned: dict,
+    app_id: str,
+    *,
+    channel: str = "stable",
+    release_notes: str = "",
+    highlights: list[str] | None = None,
+    compatibility_note: str = "",
+) -> dict:
+    """Offline-regenerate user-facing releaseNotes / highlights / compatibilityNote for an
+    already-approved entry, using only data already present in pinned-versions.json.
+
+    Unlike `promote` this never re-fetches upstream changelogs or test-lab reports and never
+    bumps the version; it exists to repair template bugs in previously generated copy.
+    Explicit `--release-notes` / `--highlight` / `--compatibility-note` values win over synthesis.
+    """
+    bucket = (pinned.get("canaryApps") or {}) if channel == "canary" else (pinned.get("apps") or {})
+    existing = bucket.get(app_id)
+    if not existing or not existing.get("version"):
+        raise ValueError(f"pinned-versions.json has no '{app_id}' entry in channel '{channel}'")
+
+    gates = existing.get("gates") or {}
+    gate_report = _gate_report_shape_from_pinned_gates(gates)
+    gate_report["appId"] = app_id
+
+    # Reconstruct a synthetic changelog entry from the stored changelogSummary when it still
+    # carries useful upstream text. Placeholder summaries (missing upstream notes) count as absent.
+    entries: list[dict] = []
+    summary = str(existing.get("changelogSummary") or "").strip()
+    body_match = re.match(r"^[\w.\-+]+:\s*(.+)$", summary, flags=re.S)
+    summary_body = (body_match.group(1) if body_match else summary).strip()
+    if summary_body:
+        entries.append({"body": summary_body, "publishedAt": existing.get("publishedAt")})
+    cand_app = {"changelog": {"entries": entries}}
+
+    synthesized = synthesize_zh_release_notes(
+        app_id=app_id,
+        version=str(existing["version"]),
+        display_name=str(existing.get("displayName") or app_id),
+        cand_app=cand_app,
+        gate_report=gate_report,
+    )
+
+    out = json.loads(json.dumps(pinned))
+    target = ((out.get("canaryApps") or {}) if channel == "canary" else (out.get("apps") or {}))[app_id]
+    changes: list[str] = []
+
+    new_notes = release_notes.strip() or str(synthesized["releaseNotes"])
+    if new_notes != str(target.get("releaseNotes") or ""):
+        target["releaseNotes"] = new_notes
+        changes.append("releaseNotes")
+
+    clean_highlights = [str(h).strip() for h in (highlights or []) if str(h).strip()]
+    new_highlights = clean_highlights or list(synthesized["highlights"])
+    if new_highlights != list(target.get("highlights") or []):
+        target["highlights"] = new_highlights
+        changes.append("highlights")
+
+    new_compat = compatibility_note.strip() or str(synthesized["compatibilityNote"])
+    if new_compat != str(target.get("compatibilityNote") or ""):
+        target["compatibilityNote"] = new_compat
+        changes.append("compatibilityNote")
+
+    out["updatedAt"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    out["_regenChangedFields"] = changes  # consumed by cmd_regen_notes, stripped before write
     return out
 
 
@@ -2567,6 +2690,45 @@ def cmd_promote(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_regen_notes(args: argparse.Namespace) -> int:
+    pinned_path = Path(args.pinned)
+    pinned = json.loads(pinned_path.read_text(encoding="utf-8"))
+    channel = getattr(args, "channel", "stable") or "stable"
+    updated_pinned = regen_user_facing_notes(
+        pinned,
+        args.app,
+        channel=channel,
+        release_notes=getattr(args, "release_notes", ""),
+        highlights=getattr(args, "highlight", None),
+        compatibility_note=getattr(args, "compatibility_note", ""),
+    )
+    changed_fields = updated_pinned.pop("_regenChangedFields", [])
+    if not changed_fields:
+        print(f"No text changes needed for '{args.app}' in {pinned_path}; pinned file untouched.")
+    else:
+        pinned_path.write_text(
+            json.dumps(updated_pinned, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        print(f"Regenerated {', '.join(changed_fields)} for '{args.app}' in {pinned_path}")
+
+    # Re-render the public manifest, keeping generatedAt stable when nothing user-visible changed
+    # (same idempotence rule as `render-manifest`).
+    out_path = Path(args.manifest_out)
+    prev_generated = None
+    if out_path.is_file():
+        try:
+            prev = json.loads(out_path.read_text(encoding="utf-8"))
+            rendered_preview = render_manifest_from_pinned(updated_pinned, generated_at=prev.get("generatedAt"))
+            if prev.get("apps") == rendered_preview.get("apps"):
+                prev_generated = prev.get("generatedAt")
+        except Exception:
+            pass
+    manifest = render_manifest_from_pinned(updated_pinned, generated_at=prev_generated)
+    out_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"Rendered {out_path} from {pinned_path} ({len(manifest['apps'])} apps)")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Tako Switch controlled release manager & macOS 3-gate verifier")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -2662,6 +2824,19 @@ def main(argv: list[str] | None = None) -> int:
     p_promote.add_argument("--changelog-url", default="", help="Official changelog URL")
     p_promote.add_argument("--compatibility-note", default="", help="Tako compatibility verification note")
     p_promote.set_defaults(func=cmd_promote)
+
+    p_regen = sub.add_parser(
+        "regen-notes",
+        help="Offline-regenerate user-facing releaseNotes/highlights/compatibilityNote from pinned metadata",
+    )
+    p_regen.add_argument("--app", choices=APP_ORDER, required=True)
+    p_regen.add_argument("--channel", choices=("stable", "canary"), default="stable")
+    p_regen.add_argument("--pinned", default=str(DEFAULT_PINNED_PATH))
+    p_regen.add_argument("--manifest-out", default=str(DEFAULT_MANIFEST_PATH))
+    p_regen.add_argument("--release-notes", default="", help="Explicit user-facing release summary (overrides synthesis)")
+    p_regen.add_argument("--highlight", action="append", default=[], help="Explicit user-facing highlight (repeatable)")
+    p_regen.add_argument("--compatibility-note", default="", help="Explicit compatibility note (overrides synthesis)")
+    p_regen.set_defaults(func=cmd_regen_notes)
 
     p_clear_canary = sub.add_parser("clear-canary", help="Remove canary overrides from pinned-versions.json")
     p_clear_canary.add_argument("--app", choices=(*APP_ORDER, "all"), default="all")
