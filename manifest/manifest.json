@@ -84,22 +84,24 @@
       "compatibilityNote": "已通过 macOS 真汉化重签与 Windows 隔离沙箱三门禁验收；Gate 4 冷启动冒烟待合入镜像后按既有流程补验。",
       "platforms": {
         "macos-universal": {
-          "url": "https://downloads.claude.ai/releases/darwin/universal/18.35363.2/Claude-46c892d3651cef29a7cebafbbdd8b13e91f4be30.zip",
+          "url": "https://dl.lven.asia/apps/claude/macos-universal/18.35363.2/Claude-46c892d3651cef29a7cebafbbdd8b13e91f4be30.zip",
           "version": "18.35363.2",
           "installType": "zip",
           "appBundleName": "Claude.app",
           "size": 397915330,
-          "sha256": "ca154fdcc5547f2520c9a6235fb994d2f4cc259207fcbe350f319b1289eb23ae"
+          "sha256": "ca154fdcc5547f2520c9a6235fb994d2f4cc259207fcbe350f319b1289eb23ae",
+          "fallbackUrl": "https://downloads.claude.ai/releases/darwin/universal/18.35363.2/Claude-46c892d3651cef29a7cebafbbdd8b13e91f4be30.zip"
         },
         "windows-x64": {
-          "url": "https://downloads.claude.ai/releases/win32/x64/18.35363.2/Claude-46c892d3651cef29a7cebafbbdd8b13e91f4be30.exe",
+          "url": "https://dl.lven.asia/apps/claude/windows-x64/18.35363.2/Claude-46c892d3651cef29a7cebafbbdd8b13e91f4be30.exe",
           "version": "18.35363.2",
           "installType": "exe",
           "silentArgs": [
             "--silent"
           ],
           "size": 289163936,
-          "sha256": "a7571a29b19dc361d6c723f386adbae3368a107e409e29d1d0634e50078cc51c"
+          "sha256": "a7571a29b19dc361d6c723f386adbae3368a107e409e29d1d0634e50078cc51c",
+          "fallbackUrl": "https://downloads.claude.ai/releases/win32/x64/18.35363.2/Claude-46c892d3651cef29a7cebafbbdd8b13e91f4be30.exe"
         }
       }
     },
@@ -114,30 +116,36 @@
       "compatibilityNote": "已通过 macOS + Windows 双机三门禁、真汉化与实机冷启动冒烟验收。",
       "platforms": {
         "macos-arm64": {
-          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.38.0-4725664708952064/darwin-arm/Antigravity.zip",
+          "url": "https://dl.lven.asia/apps/antigravity/macos-arm64/2.38.0/Antigravity.zip",
           "version": "2.38.0",
           "installType": "zip",
           "sha512": "bf2a48b93fd94c7c82ad09c9715d3a150882d307b4747cc5edac4ac8856789bd1614820e3c8498534ae2cfd2fc1deb4709881babb187ef287a093d2a9315496c",
           "size": 218014139,
-          "appBundleName": "Antigravity.app"
+          "appBundleName": "Antigravity.app",
+          "sha256": "36e2d952cba680c392f54c69485202ebd25336c8e7a86e9e62467cc645611c07",
+          "fallbackUrl": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.38.0-4725664708952064/darwin-arm/Antigravity.zip"
         },
         "macos-x64": {
-          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.38.0-4725664708952064/darwin-x64/Antigravity.zip",
+          "url": "https://dl.lven.asia/apps/antigravity/macos-x64/2.38.0/Antigravity.zip",
           "version": "2.38.0",
           "installType": "zip",
           "sha512": "678a74b7e4ae76a02a1cddcd2092d9a849d141bd15cf32285d5d123a31a413c29c9ebe5a6c955aadbf7387254fad76a174cef1e9052202f19c571619ce896e35",
           "size": 226168490,
-          "appBundleName": "Antigravity.app"
+          "appBundleName": "Antigravity.app",
+          "sha256": "bf782af49b365139c6216e593ce0a9464f94a26fc8689316bd09ce39e0109812",
+          "fallbackUrl": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.38.0-4725664708952064/darwin-x64/Antigravity.zip"
         },
         "windows-x64": {
-          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.38.0-4725664708952064/windows-x64/Antigravity-x64.exe",
+          "url": "https://dl.lven.asia/apps/antigravity/windows-x64/2.38.0/Antigravity-x64.exe",
           "version": "2.38.0",
           "installType": "exe",
           "sha512": "cb174d3d036c8b795161011314db13a0d388446b7d5398bc327354368c64dc4efbd81c29d23bd6da34ab9c3f10a2e47cb7d3459ff9150c485a40423193a07c4d",
           "size": 173276120,
           "silentArgs": [
             "/S"
-          ]
+          ],
+          "sha256": "4f083e3856f7f4741baa797a355bac443ba4207e9d4b87ec8fae424842098d5d",
+          "fallbackUrl": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.38.0-4725664708952064/windows-x64/Antigravity-x64.exe"
         }
       }
     },
