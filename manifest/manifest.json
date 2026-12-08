@@ -73,35 +73,33 @@
     },
     "claude": {
       "displayName": "Claude Desktop",
-      "version": "18.35363.2",
-      "releaseNotes": "Claude Desktop 18.35363.2，内置 Claude Code CLI 2.1.335，已通过 macOS/Windows 双平台三门禁验收。",
+      "version": "18.57950.0",
+      "releaseNotes": "Claude Desktop 18.57950.0，内置 Claude Code CLI 2.1.337，已通过 macOS/Windows 双平台三门禁验收。",
       "highlights": [
-        "内嵌最新 Claude Code CLI 2.1.335，配套国内高速镜像分发",
-        "简体中文汉化词条 100% 覆盖，保留 3P 网关接入与超级 MCP 配置"
+        "内嵌最新 Claude Code CLI 2.1.337，配套国内高速镜像分发",
+        "简体中文汉化词条 98.5% 覆盖（新增 34 条待补译），保留 3P 网关接入与超级 MCP 配置"
       ],
-      "publishedAt": "2026-12-04T01:52:10.255Z",
+      "publishedAt": "2026-12-08T07:18:05.345Z",
       "changelogUrl": "https://github.com/anthropics/claude-code/releases",
       "compatibilityNote": "已通过 macOS 真汉化重签与 Windows 隔离沙箱三门禁验收；Gate 4 冷启动冒烟待合入镜像后按既有流程补验。",
       "platforms": {
         "macos-universal": {
-          "url": "https://dl.lven.asia/apps/claude/macos-universal/18.35363.2/Claude-46c892d3651cef29a7cebafbbdd8b13e91f4be30.zip",
-          "version": "18.35363.2",
+          "url": "https://downloads.claude.ai/releases/darwin/universal/18.57950.0/Claude-c454c0e7492ac348b5559823b4551e6815654124.zip",
+          "version": "18.57950.0",
           "installType": "zip",
           "appBundleName": "Claude.app",
-          "size": 397915330,
-          "sha256": "ca154fdcc5547f2520c9a6235fb994d2f4cc259207fcbe350f319b1289eb23ae",
-          "fallbackUrl": "https://downloads.claude.ai/releases/darwin/universal/18.35363.2/Claude-46c892d3651cef29a7cebafbbdd8b13e91f4be30.zip"
+          "size": 434069912,
+          "sha256": "63bd3a48f59deb1ef112fd6caafc39677c4efb1617d3a00a808e874d9b688756"
         },
         "windows-x64": {
-          "url": "https://dl.lven.asia/apps/claude/windows-x64/18.35363.2/Claude-46c892d3651cef29a7cebafbbdd8b13e91f4be30.exe",
-          "version": "18.35363.2",
+          "url": "https://downloads.claude.ai/releases/win32/x64/18.57950.0/Claude-c454c0e7492ac348b5559823b4551e6815654124.exe",
+          "version": "18.57950.0",
           "installType": "exe",
           "silentArgs": [
             "--silent"
           ],
-          "size": 289163936,
-          "sha256": "a7571a29b19dc361d6c723f386adbae3368a107e409e29d1d0634e50078cc51c",
-          "fallbackUrl": "https://downloads.claude.ai/releases/win32/x64/18.35363.2/Claude-46c892d3651cef29a7cebafbbdd8b13e91f4be30.exe"
+          "size": 297373344,
+          "sha256": "b974c8cfeba48131090dbf3aa745eec87558c2e5e9347906c8ede73f78d42bbe"
         }
       }
     },
