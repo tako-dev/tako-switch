@@ -618,6 +618,66 @@ class ManageReleasesTests(unittest.TestCase):
         self.assertIn("未随版本发布更新说明", out3["releaseNotes"])
         self.assertNotIn("稳定性修复", out3["releaseNotes"])
 
+    def test_internal_placeholder_catchall_covers_codex_appcast_variant(self) -> None:
+        # The codex Sparkle appcast placeholder shape uses "无正文更新日志…请核对" —
+        # it must be caught even if the marker literals (差分 / openai/codex CLI 变更)
+        # were reworded away, purely by the "更新日志 + 请核对/请通过" shape.
+        codex_variant = "(Sparkle appcast 无正文更新日志，请核对 openai/codex CLI 变更与本地包差分)"
+        self.assertTrue(self.mod._is_internal_placeholder_body(codex_variant))
+
+        # Marker-independent reworded variants of the same operator-instruction shape
+        reworded = "(appcast 未附更新日志，请核对上游发布记录后手工补写)"
+        self.assertTrue(self.mod._is_internal_placeholder_body(reworded))
+        self.assertTrue(
+            self.mod._is_internal_placeholder_body(
+                "(updater yml 未附 releaseNotes，请通过三门禁对比安装包变更)"
+            )
+        )
+
+        # Real upstream notes must not be misclassified: no operator instruction
+        self.assertFalse(
+            self.mod._is_internal_placeholder_body("全新多任务并行的智能体工作台，支持批量自动化处理")
+        )
+        self.assertFalse(self.mod._is_internal_placeholder_body(""))
+
+        # The codex variant body routes to the honest empty-upstream fallback in synthesis
+        cand = {
+            "displayName": "Codex",
+            "upstreamEntry": {"version": "26.1123.91003"},
+            "changelog": {"entries": [{"version": "26.1123.91003", "body": codex_variant}]},
+        }
+        out = self.mod.synthesize_zh_release_notes(
+            app_id="codex",
+            version="26.1123.91003",
+            display_name="Codex",
+            cand_app=cand,
+            gate_report=None,
+        )
+        self.assertIn("未随版本发布更新说明", out["releaseNotes"])
+        self.assertNotIn("请核对", out["releaseNotes"])
+        for h in out["highlights"]:
+            self.assertNotIn("请核对", h)
+            self.assertNotIn("appcast", h)
+
+        # Placeholder first entry must not shadow a real changelog body behind it
+        mixed = {
+            "changelog": {
+                "entries": [
+                    {"version": "26.1123.91003", "body": codex_variant},
+                    {"version": "26.1123.91003", "body": "本次发布包含若干问题修复与体验改进"},
+                ]
+            }
+        }
+        out2 = self.mod.synthesize_zh_release_notes(
+            app_id="codex",
+            version="26.1123.91003",
+            display_name="Codex",
+            cand_app=mixed,
+            gate_report=None,
+        )
+        self.assertNotIn("请核对", out2["releaseNotes"])
+        self.assertIn("问题修复", out2["releaseNotes"])
+
     def test_compatibility_note_follows_runtime_smoke_status(self) -> None:
         base_gate = {
             "appId": "antigravity",

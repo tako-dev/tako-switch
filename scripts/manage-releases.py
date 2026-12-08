@@ -1068,7 +1068,14 @@ _INTERNAL_BODY_MARKERS = ("verify-macos", "app.asar", "差分", "openai/codex CL
 
 def _is_internal_placeholder_body(body: str) -> bool:
     """True when a changelog body is internal pipeline jargon rather than upstream release notes."""
-    return any(marker in body for marker in _INTERNAL_BODY_MARKERS)
+    if any(marker in body for marker in _INTERNAL_BODY_MARKERS):
+        return True
+    # Catch-all: placeholder bodies follow the shape "…无/未附…更新日志/releaseNotes，请核对/请通过…"
+    # (internal instructions to the release operator). Marker-independent so reworded variants
+    # of any source-specific placeholder are still filtered.
+    mentions_notes = "更新日志" in body or "releaseNotes" in body
+    instructs_operator = "请核对" in body or "请通过" in body
+    return mentions_notes and instructs_operator
 
 
 def synthesize_zh_release_notes(
