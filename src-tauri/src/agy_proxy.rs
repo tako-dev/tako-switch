@@ -4582,6 +4582,28 @@ fn json_error_response(status: StatusCode, message: &str) -> Response<ProxyBody>
 /// Anything larger is passed through untouched (or wrapped verbatim-capped) so
 /// a hostile/huge upstream response cannot make the proxy buffer unboundedly.
 const GENAI_ERROR_REWRITE_MAX_BYTES: usize = 128 * 1024;
+
+/// Reads a response body with a hard byte cap. `resp.bytes()` buffers without
+/// any limit, so an error path using it can be forced into multi-hundred-megabyte
+/// allocations by a hostile upstream; this stops once the cap is exceeded.
+/// Returns the collected bytes (at most `cap`) plus whether truncation happened.
+async fn read_body_capped(
+    mut resp: reqwest::Response,
+    cap: usize,
+) -> Result<(Vec<u8>, bool), reqwest::Error> {
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len() + chunk.len() > cap {
+            truncated = true;
+            let room = cap.saturating_sub(buf.len());
+            buf.extend_from_slice(&chunk[..room]);
+            break;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok((buf, truncated))
+}
 /// Error message strings longer than this are truncated so pathological
 /// upstream payloads cannot flood the client UI with megabytes of text.
 const GENAI_ERROR_MESSAGE_MAX_CHARS: usize = 2000;
@@ -4643,23 +4665,107 @@ fn infer_http_status_from_error_type_and_message(err_type: &str, message: &str) 
     }
 }
 
-/// Scrubs credential-shaped tokens (`cr_…`, `sk-…`, `Bearer …`) out of an
-/// upstream error message before it is surfaced to the client UI, so a
-/// misbehaving upstream cannot leak API keys through rendered error text.
-fn sanitize_upstream_error_message(message: &str) -> String {
-    let mut scrubbed = String::with_capacity(message.len());
-    for token in message.split_whitespace() {
-        let redacted = token.strip_prefix("cr_").is_some()
-            || token.strip_prefix("sk-").is_some()
-            || token.to_ascii_lowercase().starts_with("bearer ");
-        if redacted {
-            scrubbed.push_str("***");
-        } else {
-            scrubbed.push_str(token);
+fn is_credential_boundary_byte(b: u8) -> bool {
+    // A credential prefix only counts at a token boundary, so words like
+    // "risk-management" never redact. Hyphens and underscores are excluded so
+    // `ask-sk-…` / `xcr_…` do not count, but JSON quotes, parens and `=` do.
+    !(b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn credential_token_end(rest: &[u8]) -> usize {
+    credential_token_end_with(rest, false)
+}
+
+/// Length of a credential-looking token at the start of `rest`. With
+/// `in_query` set, `&` and `;` also terminate the token so URL query strings
+/// keep their parameter separators.
+fn credential_token_end_with(rest: &[u8], in_query: bool) -> usize {
+    let trim_trailing = |mut end: usize| {
+        while end > 0 && matches!(rest[end - 1], b',' | b'.' | b';' | b':') {
+            end -= 1;
         }
-        scrubbed.push(' ');
+        end
+    };
+    rest.iter()
+        .position(|&b| {
+            b.is_ascii_whitespace()
+                || matches!(b, b'"' | b'\'' | b')' | b']' | b'(' | b'[')
+                || (in_query && matches!(b, b'&' | b';'))
+        })
+        .map(trim_trailing)
+        .unwrap_or_else(|| trim_trailing(rest.len()))
+}
+
+/// Scrubs credential-shaped tokens out of an upstream error message before it
+/// is surfaced to the client UI, so a misbehaving upstream cannot leak API
+/// keys through rendered error text. Pattern-based over the raw text (no
+/// whitespace tokenization) so `Bearer` schemes, quoted/parenthesized keys,
+/// `key=`-style assignments, URL query credentials and `user:pass@` userinfo
+/// are all caught regardless of wrapping characters.
+fn sanitize_upstream_error_message(message: &str) -> String {
+    let bytes = message.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    while i < len {
+        // 1. Case-insensitive "bearer <token>": redact the token, keep the
+        //    scheme word.
+        if bytes[i..].len() >= 7 && bytes[i..i + 7].eq_ignore_ascii_case(b"bearer ") {
+            let tok_start = i + 7;
+            let tok_len = credential_token_end(&bytes[tok_start..]);
+            out.push_str(&message[i..tok_start]);
+            if tok_len > 0 {
+                out.push_str("***");
+            }
+            i = tok_start + tok_len;
+            continue;
+        }
+        // 2. Key-material prefixes at a token boundary.
+        let boundary = i == 0 || is_credential_boundary_byte(bytes[i - 1]);
+        if boundary {
+            let prefix_len = if bytes[i..].starts_with(b"cr_") || bytes[i..].starts_with(b"sk-") {
+                3
+            } else if bytes[i..].starts_with(b"AIza") {
+                4
+            } else {
+                0
+            };
+            if prefix_len > 0 {
+                let tok_len = prefix_len + credential_token_end(&bytes[i + prefix_len..]);
+                out.push_str("***");
+                i += tok_len;
+                continue;
+            }
+        }
+        // 3. URL query credential: `?key=…` / `&key=…` — redact only the value.
+        if bytes[i..].starts_with(b"key=")
+            && i > 0
+            && (bytes[i - 1] == b'?' || bytes[i - 1] == b'&')
+        {
+            let tok_len = credential_token_end_with(&bytes[i + 4..], true);
+            out.push_str("key=***");
+            i += 4 + tok_len;
+            continue;
+        }
+        // 4. URL userinfo `scheme://user:pass@host` — redact the userinfo,
+        //    keep the host so the message stays debuggable.
+        if bytes[i..].starts_with(b"://") {
+            let auth_start = i + 3;
+            let auth_end = bytes[auth_start..]
+                .iter()
+                .position(|&b| b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'/' | b')' | b'('))
+                .map(|p| auth_start + p)
+                .unwrap_or(len);
+            if let Some(at) = bytes[auth_start..auth_end].iter().position(|&b| b == b'@') {
+                out.push_str("://***@");
+                out.push_str(&message[auth_start + at + 1..auth_end]);
+                i = auth_end;
+                continue;
+            }
+        }
+        out.push_str(&message[i..i + 1]);
+        i += 1;
     }
-    let out = scrubbed.trim_end().to_string();
     let mut chars = out.chars();
     if out.chars().count() > GENAI_ERROR_MESSAGE_MAX_CHARS {
         let truncated: String = chars.by_ref().take(GENAI_ERROR_MESSAGE_MAX_CHARS).collect();
@@ -4709,23 +4815,27 @@ fn rewrite_genai_error_body(body: &[u8], http_status: Option<u16>) -> Option<Vec
         .or_else(|| status_code_as_u16(error_obj.get("code")))
         .unwrap_or_else(|| infer_http_status_from_error_type_and_message(&err_type, &raw_message));
 
-    let message = if raw_message.is_empty() {
+    let unsanitized_message = if raw_message.is_empty() {
         err_type.clone()
     } else {
         raw_message
     };
-    let message = sanitize_upstream_error_message(&message);
+    let message = sanitize_upstream_error_message(&unsanitized_message);
     if message.is_empty() {
         return None;
     }
 
-    let has_google_shape = status_code_as_u16(error_obj.get("code")).is_some()
+    // Canonical Google wire format: numeric `code` plus non-empty string
+    // `status`. A string code (e.g. `"429"`) is NOT canonical for the Go genai
+    // client and must be rewritten. Even the canonical path must not skip
+    // credential scrubbing — forward verbatim only when the message needed no
+    // changes.
+    let has_google_shape = matches!(error_obj.get("code"), Some(Value::Number(n)) if n.as_u64().is_some())
         && error_obj
             .get("status")
             .and_then(Value::as_str)
             .is_some_and(|s| !s.is_empty());
-    if has_google_shape {
-        // Already canonical Google wire format: forward verbatim.
+    if has_google_shape && message == unsanitized_message {
         return Some(body.to_vec());
     }
 
@@ -4837,9 +4947,24 @@ where
                     // No complete frame yet; keep buffering. Guard against an
                     // unbounded single frame: once the pending buffer exceeds
                     // the rewrite cap, flush it verbatim so a never-terminated
-                    // stream cannot grow memory forever.
+                    // stream cannot grow memory forever. Trailing `\n`/`\r`
+                    // bytes stay in the pending buffer so a `\n\n` boundary
+                    // split exactly across the flush point is still recognized
+                    // when the next chunk arrives, instead of being glued to
+                    // the head of the following frame.
                     if self.pending.len() > GENAI_ERROR_REWRITE_MAX_BYTES {
+                        let mut keep = 0;
+                        for b in self.pending.iter().rev().take(2) {
+                            if matches!(b, b'\n' | b'\r') {
+                                keep += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        let split = self.pending.len() - keep;
+                        let tail: Vec<u8> = self.pending.drain(split..).collect();
                         let flush = std::mem::take(&mut self.pending);
+                        self.pending = tail;
                         return std::task::Poll::Ready(Some(Ok(flush.into())));
                     }
                 }
@@ -4858,22 +4983,43 @@ fn bytes_concat(a: Bytes, b: Vec<u8>) -> Bytes {
     buf.freeze()
 }
 
+/// Locates the end of one SSE event frame. SSE line endings may be `\n` or
+/// `\r\n` (and the spec also permits bare `\r`), so a frame boundary is a run
+/// of line-ending bytes — not only the strict `\n\n` pair. Returns the byte
+/// index just past the terminating newline bytes.
 fn find_sse_frame_boundary(buf: &[u8]) -> Option<usize> {
-    buf.windows(2)
-        .position(|w| w == b"\n\n")
-        .map(|pos| pos + 2)
+    for i in 0..buf.len() {
+        if buf[i] != b'\n' && buf[i] != b'\r' {
+            continue;
+        }
+        let mut j = i + 1;
+        while j < buf.len() && matches!(buf[j], b'\n' | b'\r') {
+            j += 1;
+        }
+        if j > i + 1 {
+            // j is either the end of the buffer (still not provably complete —
+            // a CR could yet be followed by an LF continuation) or the first
+            // byte of the next frame.
+            if j < buf.len() {
+                return Some(j);
+            }
+        }
+    }
+    None
 }
 
-/// Rewrites one complete SSE frame (all bytes up to and including the `\n\n`
-/// terminator). Only `data:` payloads that parse as error JSON are rewritten;
-/// comments, empty pings, `event:`/multiline framing are passed through.
+/// Rewrites one complete SSE frame (all bytes up to and including the blank
+/// line terminator). Only `data:` payloads that parse as error JSON are
+/// rewritten — including `event: error`-style frames, whose error payload
+/// matters most; comments and framing lines are preserved.
 fn rewrite_sse_segment(frame: &[u8]) -> Vec<u8> {
     let frame_str = match std::str::from_utf8(frame) {
         Ok(s) => s,
         Err(_) => return frame.to_vec(),
     };
     // SSE allows multi-line `data:` values which must be concatenated with
-    // `\n`; comments (`:`-prefixed) may appear anywhere and are preserved.
+    // `\n`; comments (`:`-prefixed) and `event:`/`id:`/`retry:` lines are
+    // preserved ahead of the rewritten payload.
     let mut data_parts: Vec<&str> = Vec::new();
     let mut non_data_lines: Vec<&str> = Vec::new();
     for line in frame_str.split_inclusive('\n') {
@@ -4881,13 +5027,10 @@ fn rewrite_sse_segment(frame: &[u8]) -> Vec<u8> {
         if stripped.is_empty() {
             continue;
         }
-        if stripped.starts_with(':') {
-            non_data_lines.push(stripped);
-        } else if let Some(rest) = stripped.strip_prefix("data:") {
+        if let Some(rest) = stripped.strip_prefix("data:") {
             data_parts.push(rest.trim_start_matches(' '));
         } else {
-            // event:/id:/retry: or other framing — leave untouched.
-            return frame.to_vec();
+            non_data_lines.push(stripped);
         }
     }
     if data_parts.is_empty() {
@@ -5052,6 +5195,28 @@ fn copy_response_headers(
         }
     }
     b
+}
+
+/// Builds the downstream response for a rewritten upstream error body. The
+/// upstream's original `content-type` (frequently `text/html` on a 502) must
+/// be removed before attaching the JSON one — `Builder::header` *appends*, so
+/// without the removal the response carries two conflicting content-type
+/// values and strict clients parse neither.
+fn build_rewritten_error_response(
+    upstream_headers: &reqwest::header::HeaderMap,
+    status: StatusCode,
+    rewritten: Vec<u8>,
+) -> Response<ProxyBody> {
+    let mut builder = copy_response_headers(upstream_headers, Response::builder().status(status));
+    if let Some(headers) = builder.headers_mut() {
+        headers.remove("content-type");
+    }
+    builder
+        .header("content-type", "application/json; charset=utf-8")
+        .body(full_body(rewritten))
+        .unwrap_or_else(|_| {
+            json_error_response(StatusCode::INTERNAL_SERVER_ERROR, "构建响应失败")
+        })
 }
 
 fn resolve_model_metrics(
@@ -7162,7 +7327,9 @@ async fn handle_request(
 
     let status = StatusCode::from_u16(resp.status().as_u16())
         .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let is_error = !status.is_success() && status != StatusCode::NOT_MODIFIED;
+    // Only true error statuses go through the body-rewriting path — 3xx
+    // redirects and HEAD-style bodyless responses must not be mangled.
+    let is_error = status.is_client_error() || status.is_server_error();
     let is_sse = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -7197,26 +7364,17 @@ async fn handle_request(
             .any(|k| k.as_str().eq_ignore_ascii_case("content-encoding"));
         if is_error && content_encoding_is_identity {
             let resp_headers = resp.headers().clone();
-            match resp.bytes().await {
-                Ok(bytes) if bytes.len() <= GENAI_ERROR_REWRITE_MAX_BYTES => {
+            match read_body_capped(resp, GENAI_ERROR_REWRITE_MAX_BYTES).await {
+                Ok((bytes, _truncated)) => {
+                    // Bodies at or above the cap are treated as truncated
+                    // content: they are wrapped rather than parsed, and the
+                    // original request context is conveyed via the HTTP status
+                    // note inside the envelope.
                     let rewritten = match rewrite_genai_error_body(&bytes, Some(status.as_u16())) {
                         Some(rewritten) => rewritten,
                         None => wrap_genai_non_json_error(&bytes, status.as_u16()),
                     };
-                    let builder = copy_response_headers(&resp_headers, Response::builder().status(status));
-                    return Ok(builder
-                        .header("content-type", "application/json; charset=utf-8")
-                        .body(full_body(rewritten))
-                        .unwrap_or_else(|_| {
-                            json_error_response(StatusCode::INTERNAL_SERVER_ERROR, "构建响应失败")
-                        }));
-                }
-                Ok(bytes) => {
-                    // Oversized error body: pass through verbatim.
-                    let builder = copy_response_headers(&resp_headers, Response::builder().status(status));
-                    return Ok(builder.body(full_body(bytes)).unwrap_or_else(|_| {
-                        json_error_response(StatusCode::INTERNAL_SERVER_ERROR, "构建响应失败")
-                    }));
+                    return Ok(build_rewritten_error_response(&resp_headers, status, rewritten));
                 }
                 Err(err) => {
                     return Ok(json_error_response(
@@ -8620,6 +8778,207 @@ mod tests {
         assert!(text.contains("\"candidates\""), "content frame must survive: {text}");
         assert!(text.contains("\"status\":\"RESOURCE_EXHAUSTED\""), "error frame rewritten: {text}");
         assert!(text.contains("user quota is not enough"));
+    }
+
+    #[test]
+    fn sanitize_upstream_error_message_redacts_bearer_tokens() {
+        // The dead-code regression this protects against: whitespace splitting
+        // can never yield a token containing a space, so the bearer check must
+        // be pattern-based over the raw text.
+        let scrubbed = sanitize_upstream_error_message(
+            "401 unauthorized: Bearer abcdef1234567890token expired",
+        );
+        assert!(!scrubbed.contains("abcdef1234567890token"), "bearer token leaked: {scrubbed}");
+        assert!(scrubbed.contains("Bearer ***"), "scheme word kept: {scrubbed}");
+        // Case-insensitive scheme match.
+        let lower = sanitize_upstream_error_message("bearer sk-live987654321abcdef x");
+        assert!(!lower.contains("sk-live987654321abcdef"));
+    }
+
+    #[test]
+    fn sanitize_upstream_error_message_redacts_wrapped_keys() {
+        // Quote/paren/bracket-wrapped and key=-assigned tokens.
+        let scrubbed = sanitize_upstream_error_message(
+            r#"channel key "sk-abcdef0123456789" failed (cr_0123456789abcdef) [cr_short]"#,
+        );
+        assert!(!scrubbed.contains("sk-abcdef0123456789"), "quoted sk- leaked: {scrubbed}");
+        assert!(!scrubbed.contains("cr_0123456789abcdef"), "paren cr_ leaked: {scrubbed}");
+        assert!(!scrubbed.contains("cr_short"), "bracket cr_ leaked: {scrubbed}");
+        assert!(scrubbed.contains('"'), "surrounding quotes preserved: {scrubbed}");
+        let kv = sanitize_upstream_error_message("token=sk-abcdef0123456789 trailing");
+        assert!(!kv.contains("sk-abcdef0123456789"), "key=-assigned sk- leaked: {kv}");
+    }
+
+    #[test]
+    fn sanitize_upstream_error_message_redacts_url_credentials() {
+        // Query-string `?key=` / `&key=` values are fully redacted.
+        let scrubbed = sanitize_upstream_error_message(
+            "upstream rejected https://api.example.com/v1/chat?key=AIzaSySecretKey123456789012345&model=x",
+        );
+        assert!(!scrubbed.contains("AIzaSySecretKey123456789012345"), "query key leaked: {scrubbed}");
+        assert!(scrubbed.contains("key=***&model=x"), "rest of query kept: {scrubbed}");
+        // user:pass@ userinfo redacted, host preserved.
+        let ui = sanitize_upstream_error_message("proxy https://user:passw0rdsecret@host.example.com/path failed");
+        assert!(!ui.contains("user:passw0rdsecret"), "userinfo leaked: {ui}");
+        assert!(ui.contains("host.example.com"), "host must survive: {ui}");
+    }
+
+    #[test]
+    fn sanitize_upstream_error_message_redacts_aiza_keys_and_keeps_prose() {
+        let scrubbed = sanitize_upstream_error_message("google key AIzaSy0123456789012345678901234567890123 rejected");
+        assert!(!scrubbed.contains("AIzaSy0123456789012345678901234567890123"), "AIza key leaked: {scrubbed}");
+        // Ordinary prose containing hyphenated words must survive unmangled.
+        let prose = sanitize_upstream_error_message("upstream risk-management task-skipped by policy");
+        assert_eq!(prose, "upstream risk-management task-skipped by policy");
+    }
+
+    #[test]
+    fn rewrite_genai_error_body_rewrites_string_code_shape() {
+        // A string `code` is not canonical Google wire format — the Go genai
+        // client expects a number — so it must be rewritten, not passed through.
+        let upstream = br#"{"error":{"code":"429","message":"quota exhausted","status":"RESOURCE_EXHAUSTED"}}"#;
+        let rewritten = rewrite_genai_error_body(upstream, Some(429)).expect("must rewrite");
+        assert_ne!(rewritten, upstream.to_vec(), "string code must not pass verbatim");
+        let parsed: Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(parsed["error"]["code"].as_u64(), Some(429));
+    }
+
+    #[test]
+    fn rewrite_genai_error_body_scrubs_canonical_shape_messages() {
+        // Even an upstream error that is already in canonical Google shape must
+        // not leak credentials verbatim through the passthrough fast-path.
+        let canonical = br#"{"error":{"code":401,"message":"bad key sk-abcdef0123456789 given","status":"UNAUTHENTICATED"}}"#;
+        let rewritten = rewrite_genai_error_body(canonical, Some(401)).expect("must rewrite");
+        let parsed: Value = serde_json::from_slice(&rewritten).unwrap();
+        let msg = parsed["error"]["message"].as_str().unwrap();
+        assert!(!msg.contains("sk-abcdef0123456789"), "canonical path skipped scrubbing: {msg}");
+        assert_eq!(parsed["error"]["code"].as_u64(), Some(401));
+        assert_eq!(parsed["error"]["status"].as_str(), Some("UNAUTHENTICATED"));
+    }
+
+    #[test]
+    fn rewrite_genai_error_body_rejects_empty_error_object() {
+        assert!(rewrite_genai_error_body(br#"{"error":{}}"#, Some(500)).is_none());
+        assert!(rewrite_genai_error_body(br#"{"error":{"code":500}}"#, Some(500)).is_none());
+    }
+
+    #[test]
+    fn find_sse_frame_boundary_recognizes_crlf_and_mixed_endings() {
+        // Return index is just past the terminating newline run: "data: x" is
+        // 7 bytes, then the 4 CRLF bytes end the frame at index 11.
+        assert_eq!(find_sse_frame_boundary(b"data: x\r\n\r\nrest"), Some(11));
+        assert_eq!(find_sse_frame_boundary(b"data: x\n\nrest"), Some(9));
+        // Mixed LF-then-CRLF boundary.
+        assert_eq!(find_sse_frame_boundary(b"data: x\n\r\nrest"), Some(10));
+        // A run of newline bytes at the buffer tail is not provably complete —
+        // more newline bytes might still arrive.
+        assert_eq!(find_sse_frame_boundary(b"data: x\n\r\n"), None);
+        assert_eq!(find_sse_frame_boundary(b"data: x"), None);
+    }
+
+    #[test]
+    fn rewrite_sse_segment_rewrites_crlf_error_frames() {
+        let err_frame = b"data: {\"error\":{\"message\":\"user quota is not enough (request id: r11)\",\"type\":\"insufficient_quota\"}}\r\n\r\n";
+        let out = rewrite_sse_segment(err_frame);
+        let out_str = String::from_utf8(out).unwrap();
+        assert!(out_str.contains("\"status\":\"RESOURCE_EXHAUSTED\""), "crlf error rewritten: {out_str}");
+        // CRLF content frames pass through byte-identical.
+        let content = b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}]}\r\n\r\n";
+        assert_eq!(rewrite_sse_segment(content), content.to_vec());
+    }
+
+    #[test]
+    fn rewrite_sse_segment_rewrites_event_error_frames() {
+        // new-api style mid-stream failures may arrive as `event: error` —
+        // those frames must be rewritten, not skipped.
+        let frame = b"event: error\ndata: {\"error\":{\"message\":\"user quota is not enough (request id: r12)\",\"type\":\"insufficient_quota\"}}\n\n";
+        let out = rewrite_sse_segment(frame);
+        let out_str = String::from_utf8(out).unwrap();
+        assert!(out_str.contains("event: error"), "event line preserved: {out_str}");
+        assert!(out_str.contains("\"status\":\"RESOURCE_EXHAUSTED\""), "error payload rewritten: {out_str}");
+        assert!(out_str.contains("user quota is not enough"));
+        // Non-error event frames pass through unchanged.
+        let benign = b"event: message\ndata: {\"candidates\":[]}\n\n";
+        assert_eq!(rewrite_sse_segment(benign), benign.to_vec());
+    }
+
+    #[tokio::test]
+    async fn sse_error_rewrite_stream_handles_crlf_frames() {
+        let frame = b"data: {\"error\":{\"message\":\"user quota is not enough (request id: r13)\",\"type\":\"new_api_error\"}}\r\n\r\n";
+        let mut chunks: Vec<Result<Bytes, std::io::Error>> = Vec::new();
+        for piece in frame.chunks(5) {
+            chunks.push(Ok(Bytes::copy_from_slice(piece)));
+        }
+        let stream = futures_util::stream::iter(chunks);
+        let mut rewritten = SseErrorRewriteStream {
+            inner: Box::pin(stream),
+            pending: Vec::new(),
+        };
+        let mut collected = Vec::new();
+        while let Some(item) = rewritten.next().await {
+            collected.extend_from_slice(&item.unwrap());
+        }
+        let text = String::from_utf8(collected).unwrap();
+        assert!(text.contains("\"status\":\"RESOURCE_EXHAUSTED\""), "crlf stream rewritten: {text}");
+        assert!(text.contains("user quota is not enough"));
+    }
+
+    #[tokio::test]
+    async fn sse_error_rewrite_stream_preserves_newline_split_across_cap_flush() {
+        // A huge non-error frame flushed verbatim at the size cap must not glue
+        // a `\n` at the flush point to the following frame head: trailing
+        // newline bytes stay buffered so the boundary still forms.
+        let mut big = vec![b'x'; GENAI_ERROR_REWRITE_MAX_BYTES + 64];
+        big.push(b'\n');
+        let err = b"\ndata: {\"error\":{\"message\":\"user quota is not enough (request id: r14)\",\"type\":\"new_api_error\"}}\n\n";
+        let chunks: Vec<Result<Bytes, std::io::Error>> = vec![
+            Ok(Bytes::from(big.clone())),
+            Ok(Bytes::copy_from_slice(err)),
+        ];
+        let stream = futures_util::stream::iter(chunks);
+        let mut rewritten = SseErrorRewriteStream {
+            inner: Box::pin(stream),
+            pending: Vec::new(),
+        };
+        let mut collected = Vec::new();
+        while let Some(item) = rewritten.next().await {
+            collected.extend_from_slice(&item.unwrap());
+        }
+        // The verbatim big frame survives byte-identical at the head (the
+        // rewrite only applies to the trailing error frame, which changes
+        // length), and the error frame is still rewritten after the flush.
+        assert!(collected.starts_with(&big), "verbatim big frame corrupted at cap flush");
+        let text = String::from_utf8_lossy(&collected);
+        assert!(text.contains("\"status\":\"RESOURCE_EXHAUSTED\""), "error frame after cap flush rewritten");
+        assert!(text.contains("user quota is not enough"));
+    }
+
+    #[test]
+    fn build_rewritten_error_response_replaces_content_type_exactly_once() {
+        // Regression for the double content-type bug: the upstream's original
+        // content-type (e.g. text/html on a 502) must be removed before the
+        // JSON one is attached, not appended alongside it.
+        let mut upstream_headers = reqwest::header::HeaderMap::new();
+        upstream_headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        upstream_headers.insert(
+            reqwest::header::HeaderName::from_static("x-upstream-id"),
+            reqwest::header::HeaderValue::from_static("abc"),
+        );
+        let resp = build_rewritten_error_response(
+            &upstream_headers,
+            StatusCode::BAD_GATEWAY,
+            b"{}".to_vec(),
+        );
+        let content_types: Vec<_> = resp.headers().get_all("content-type").iter().collect();
+        assert_eq!(content_types.len(), 1, "exactly one content-type: {content_types:?}");
+        assert_eq!(
+            content_types[0].to_str().unwrap(),
+            "application/json; charset=utf-8"
+        );
+        assert_eq!(resp.headers().get("x-upstream-id").unwrap(), "abc");
     }
 
     #[test]
