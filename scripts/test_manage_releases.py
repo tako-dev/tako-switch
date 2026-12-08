@@ -523,6 +523,101 @@ class ManageReleasesTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.mod.promote_candidate(pinned, "claude", cand, failed_gate, channel="canary")
 
+    def test_fetch_changelogs_never_injects_internal_placeholder_bodies(self) -> None:
+        # Upstream sources that ship no release notes must yield empty bodies —
+        # internal pipeline jargon (e.g. "请通过 verify-macos 三门禁对比 app.asar 变更")
+        # must never land in entries, since synthesize/promote consume bodies downstream.
+        def fake_json(url: str, timeout: int = 15):
+            if "dsh-tako-desktop" in url or "claude-code" in url or "openai/codex" in url:
+                return []
+            if "downloads.claude.ai" in url:
+                return {"releases": [{"version": "1.0.0", "updateTo": {"version": "1.0.0", "pub_date": "2026-12-01", "notes": ""}}]}
+            raise AssertionError(f"unexpected url {url}")
+
+        def fake_text(url: str, timeout: int = 15, headers=None) -> str:
+            if "appcast.xml" in url:
+                return (
+                    "<rss><channel>"
+                    "<item><title>1.2.3</title><pubDate>Mon, 01 Dec 2026</pubDate></item>"
+                    "</channel></rss>"
+                )
+            if "antigravity-hub-auto-updater" in url:
+                return "version: 2.38.0\nreleaseDate: '2026-12-01'\nsha512: abc\n"
+            if "workbuddy.cn" in url:
+                return "<html><body>2.0.1 版本发布（2026-12-01）</body></html>"
+            raise AssertionError(f"unexpected url {url}")
+
+        orig_json, orig_text = self.mod.http_get_json, self.mod.http_get_text
+        self.mod.http_get_json = fake_json
+        self.mod.http_get_text = fake_text
+        try:
+            notes = self.mod.fetch_changelogs({})
+        finally:
+            self.mod.http_get_json, self.mod.http_get_text = orig_json, orig_text
+
+        for app_id, info in notes.items():
+            for entry in info.get("entries") or []:
+                body = str(entry.get("body") or "")
+                self.assertFalse(
+                    self.mod._is_internal_placeholder_body(body),
+                    f"{app_id} entry body contains internal placeholder jargon: {body[:80]}",
+                )
+        # Sources without notes carry version/date but an empty body
+        self.assertIn("antigravity", notes)
+        agy_entries = notes["antigravity"]["entries"]
+        self.assertEqual(len(agy_entries), 1)
+        self.assertEqual(agy_entries[0]["version"], "2.38.0")
+        self.assertEqual(agy_entries[0]["body"], "")
+
+    def test_synthesize_never_copies_internal_placeholder_into_user_copy(self) -> None:
+        placeholder = "(updater yml 未附 releaseNotes，请通过 verify-macos 三门禁对比 app.asar 变更)"
+        cand = {
+            "displayName": "Google Antigravity",
+            "upstreamEntry": {"version": "2.38.0"},
+            "changelog": {"entries": [{"version": "2.38.0", "body": placeholder}]},
+        }
+        out = self.mod.synthesize_zh_release_notes(
+            app_id="antigravity",
+            version="2.38.0",
+            display_name="Google Antigravity",
+            cand_app=cand,
+            gate_report=None,
+        )
+        # Placeholder-shaped bodies route to the empty-upstream fallback, never verbatim copy
+        self.assertIn("未随版本发布更新说明", out["releaseNotes"])
+        self.assertNotIn("verify-macos", out["releaseNotes"])
+        self.assertNotIn("app.asar", out["releaseNotes"])
+        for h in out["highlights"]:
+            self.assertNotIn("verify-macos", h)
+            self.assertNotIn("app.asar", h)
+
+        # Legitimate mostly-Chinese upstream notes keep the verbatim first-line copy path
+        legit = {
+            "changelog": {
+                "entries": [{"version": "2.0.1", "body": "全新多任务并行的智能体工作台，支持批量自动化处理"}]
+            }
+        }
+        out2 = self.mod.synthesize_zh_release_notes(
+            app_id="workbuddy",
+            version="2.0.1",
+            display_name="WorkBuddy",
+            cand_app=legit,
+            gate_report=None,
+        )
+        self.assertIn("智能体工作台", out2["releaseNotes"])
+
+        # Entries present but all bodies empty must not claim invented feature fixes
+        empty_body_cand = {"changelog": {"entries": [{"version": "2.38.0", "body": ""}]}}
+        out3 = self.mod.synthesize_zh_release_notes(
+            app_id="antigravity",
+            version="2.38.0",
+            display_name="Google Antigravity",
+            cand_app=empty_body_cand,
+            gate_report=None,
+        )
+        self.assertIn("未随版本发布更新说明", out3["releaseNotes"])
+        self.assertNotIn("稳定性修复", out3["releaseNotes"])
+
     def test_compatibility_note_follows_runtime_smoke_status(self) -> None:
         base_gate = {
             "appId": "antigravity",
