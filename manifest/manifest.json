@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-06T12:48:09Z",
+  "generatedAt": "2026-12-08T08:10:25Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -84,69 +84,60 @@
       "compatibilityNote": "已通过 macOS 真汉化重签与 Windows 隔离沙箱三门禁验收；Gate 4 冷启动冒烟待合入镜像后按既有流程补验。",
       "platforms": {
         "macos-universal": {
-          "url": "https://dl.lven.asia/apps/claude/macos-universal/18.35363.2/Claude-46c892d3651cef29a7cebafbbdd8b13e91f4be30.zip",
+          "url": "https://downloads.claude.ai/releases/darwin/universal/18.35363.2/Claude-46c892d3651cef29a7cebafbbdd8b13e91f4be30.zip",
           "version": "18.35363.2",
           "installType": "zip",
           "appBundleName": "Claude.app",
           "size": 397915330,
-          "sha256": "ca154fdcc5547f2520c9a6235fb994d2f4cc259207fcbe350f319b1289eb23ae",
-          "fallbackUrl": "https://downloads.claude.ai/releases/darwin/universal/18.35363.2/Claude-46c892d3651cef29a7cebafbbdd8b13e91f4be30.zip"
+          "sha256": "ca154fdcc5547f2520c9a6235fb994d2f4cc259207fcbe350f319b1289eb23ae"
         },
         "windows-x64": {
-          "url": "https://dl.lven.asia/apps/claude/windows-x64/18.35363.2/Claude-46c892d3651cef29a7cebafbbdd8b13e91f4be30.exe",
+          "url": "https://downloads.claude.ai/releases/win32/x64/18.35363.2/Claude-46c892d3651cef29a7cebafbbdd8b13e91f4be30.exe",
           "version": "18.35363.2",
           "installType": "exe",
           "silentArgs": [
             "--silent"
           ],
           "size": 289163936,
-          "sha256": "a7571a29b19dc361d6c723f386adbae3368a107e409e29d1d0634e50078cc51c",
-          "fallbackUrl": "https://downloads.claude.ai/releases/win32/x64/18.35363.2/Claude-46c892d3651cef29a7cebafbbdd8b13e91f4be30.exe"
+          "sha256": "a7571a29b19dc361d6c723f386adbae3368a107e409e29d1d0634e50078cc51c"
         }
       }
     },
     "antigravity": {
       "displayName": "Google Antigravity",
-      "version": "2.37.0",
-      "releaseNotes": "Google Antigravity 2.37.0，新增 MCP App 视图支持，常规稳定性优化。",
+      "version": "2.38.0",
+      "releaseNotes": "(updater yml 未附 releaseNotes，请通过 verify-macos 三门禁对比 app.asar 变更)",
       "highlights": [
-        "新增 MCP App 视图能力并优化桌面端运行稳定性",
-        "核心菜单与界面结构保持兼容，默认支持 Gemini 4 与 Claude 5.5 双系列"
+        "(updater yml 未附 releaseNotes，请通过 verify-macos 三门禁对比 app.asar 变更)"
       ],
-      "publishedAt": "2026-12-01T23:09:16Z",
-      "compatibilityNote": "已通过 macOS 与 Windows 双平台门禁、简体中文汉化与冷启动验收。",
+      "publishedAt": "2026-12-08T08:10:25Z",
+      "compatibilityNote": "已通过 macOS + Windows 双机三门禁、真汉化与实机冷启动冒烟验收。",
       "platforms": {
         "macos-arm64": {
-          "url": "https://dl.lven.asia/apps/antigravity/macos-arm64/2.37.0/Antigravity.zip",
-          "version": "2.37.0",
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.38.0-4725664708952064/darwin-arm/Antigravity.zip",
+          "version": "2.38.0",
           "installType": "zip",
-          "sha512": "ac994a26d2900b98ad62fb5242c71124473ed26736b764bf7a3806c11d9798876daf333864035d6d8b8605b5629ec04433ef66e1edee9e4d62246e4166d729ca",
-          "size": 215943970,
-          "appBundleName": "Antigravity.app",
-          "sha256": "63aeacbc6b1462d919fd50562abad668ca2de54f20e56b5ea00629a49118ff90",
-          "fallbackUrl": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.37.0-6712985268387840/darwin-arm/Antigravity.zip"
+          "sha512": "bf2a48b93fd94c7c82ad09c9715d3a150882d307b4747cc5edac4ac8856789bd1614820e3c8498534ae2cfd2fc1deb4709881babb187ef287a093d2a9315496c",
+          "size": 218014139,
+          "appBundleName": "Antigravity.app"
         },
         "macos-x64": {
-          "url": "https://dl.lven.asia/apps/antigravity/macos-x64/2.37.0/Antigravity.zip",
-          "version": "2.37.0",
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.38.0-4725664708952064/darwin-x64/Antigravity.zip",
+          "version": "2.38.0",
           "installType": "zip",
-          "sha512": "979c548b85a2c9967529cda058935a1d12ab6225ddf3529d287eec0723c390155ea7c5d523e643fcbaa3f3e522f6acd75c96df5d2c8b18615c647576aa69e9d1",
-          "size": 223945177,
-          "appBundleName": "Antigravity.app",
-          "sha256": "08a9525b19b7a20cb5dfc3c97546b603a3a5883336b5547750170ad3719fa212",
-          "fallbackUrl": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.37.0-6712985268387840/darwin-x64/Antigravity.zip"
+          "sha512": "678a74b7e4ae76a02a1cddcd2092d9a849d141bd15cf32285d5d123a31a413c29c9ebe5a6c955aadbf7387254fad76a174cef1e9052202f19c571619ce896e35",
+          "size": 226168490,
+          "appBundleName": "Antigravity.app"
         },
         "windows-x64": {
-          "url": "https://dl.lven.asia/apps/antigravity/windows-x64/2.37.0/Antigravity-x64.exe",
-          "version": "2.37.0",
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.38.0-4725664708952064/windows-x64/Antigravity-x64.exe",
+          "version": "2.38.0",
           "installType": "exe",
-          "sha512": "a20c4d301b79138ccc9814d7cbfa5afa5b9a83e27c9ca96a2b76495ae83553482ee1699d03bca9599d8e2ba705e5b4ba531d97883e91881d17faed6f56092461",
-          "size": 171682064,
+          "sha512": "cb174d3d036c8b795161011314db13a0d388446b7d5398bc327354368c64dc4efbd81c29d23bd6da34ab9c3f10a2e47cb7d3459ff9150c485a40423193a07c4d",
+          "size": 173276120,
           "silentArgs": [
             "/S"
-          ],
-          "sha256": "0c39c2d75357323b744a3a1d3776c25155875bd591f81918d47f7d7f644ba849",
-          "fallbackUrl": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.37.0-6712985268387840/windows-x64/Antigravity-x64.exe"
+          ]
         }
       }
     },
