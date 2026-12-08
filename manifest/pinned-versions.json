@@ -129,23 +129,23 @@
       },
       "companionArtifacts": {
         "claude-code": {
-          "version": "2.1.335",
-          "notes": "Claude Desktop 18.35363.0 Code 模式内嵌要求的 Claude Code CLI 2.1.335。macOS 在 hostPolicy 未开启时走 <platform>/claude.app.tar.zst（bundle 校验和），Windows 走 win32-x64/claude.exe.zst。合入后须跑 mirror-pinned，把这三份伴随包镜像到 dl.lven.asia/apps/claude-code/2.1.335/。",
+          "version": "2.1.337",
+          "notes": "Claude Desktop 18.57950.0 Code 模式内嵌要求的 Claude Code CLI 2.1.337。macOS 在 hostPolicy 未开启时走 <platform>/claude.app.tar.zst（bundle 校验和），Windows 走 win32-x64/claude.exe.zst。sha256/size 取自 18.57950.0 安装包（官方 sha256 已校验）内嵌 claude-code-releases 清单：darwin 用 bundle 口径，win32 用 binary 口径。",
           "platforms": {
             "darwin-arm64": {
-              "url": "https://downloads.claude.ai/claude-code-releases/2.1.335/darwin-arm64/claude.app.tar.zst",
-              "sha256": "b86f1352acdc2fe831f7b57c7d8cf95996dcf2e7dbdde70b618c116fb778c181",
-              "size": 137375653
+              "url": "https://downloads.claude.ai/claude-code-releases/2.1.337/darwin-arm64/claude.app.tar.zst",
+              "sha256": "f5064fa63cce3c1c8672d1043f0581b1f655cf3b6e4b90898ebd01ac8c9a5984",
+              "size": 139372412
             },
             "darwin-x64": {
-              "url": "https://downloads.claude.ai/claude-code-releases/2.1.335/darwin-x64/claude.app.tar.zst",
-              "sha256": "9ad37478a307f8a578b87cd94fe931d49d49652f8e19f948d91dd81cfac52360",
-              "size": 145449239
+              "url": "https://downloads.claude.ai/claude-code-releases/2.1.337/darwin-x64/claude.app.tar.zst",
+              "sha256": "56ff900bf913a3edb2ae331edd40f2c4371529513768aa803eb614ec5c9e7d05",
+              "size": 147100681
             },
             "win32-x64": {
-              "url": "https://downloads.claude.ai/claude-code-releases/2.1.335/win32-x64/claude.exe.zst",
-              "sha256": "b4d854cb6e07653fc991876cd5af2fbf848ffdc2a6e1fea49672671a3c5af550",
-              "size": 150971625
+              "url": "https://downloads.claude.ai/claude-code-releases/2.1.337/win32-x64/claude.exe.zst",
+              "sha256": "898e4a1935aea454a0c3f14cdf70b359403f554cdd2e3dad66d6a0aa712de375",
+              "size": 133164633
             }
           }
         }
