@@ -4578,6 +4578,338 @@ fn json_error_response(status: StatusCode, message: &str) -> Response<ProxyBody>
         .unwrap_or_else(|_| Response::new(full_body(Bytes::new())))
 }
 
+/// Upper bound for upstream error bodies the Gemini error rewriter will parse.
+/// Anything larger is passed through untouched (or wrapped verbatim-capped) so
+/// a hostile/huge upstream response cannot make the proxy buffer unboundedly.
+const GENAI_ERROR_REWRITE_MAX_BYTES: usize = 128 * 1024;
+/// Error message strings longer than this are truncated so pathological
+/// upstream payloads cannot flood the client UI with megabytes of text.
+const GENAI_ERROR_MESSAGE_MAX_CHARS: usize = 2000;
+
+/// Canonical Google RPC status string for an HTTP status code. Matches the
+/// wire contract Antigravity's Go genai client parses into `error.status`.
+fn google_status_for_http(http_status: u16) -> &'static str {
+    match http_status {
+        400 => "INVALID_ARGUMENT",
+        401 => "UNAUTHENTICATED",
+        403 => "PERMISSION_DENIED",
+        404 => "NOT_FOUND",
+        409 => "ABORTED",
+        412 => "FAILED_PRECONDITION",
+        413 => "RESOURCE_EXHAUSTED",
+        429 => "RESOURCE_EXHAUSTED",
+        499 => "CANCELLED",
+        500 => "INTERNAL",
+        501 => "UNIMPLEMENTED",
+        502 | 503 | 504 => "UNAVAILABLE",
+        _ => "UNKNOWN",
+    }
+}
+
+/// Best-effort HTTP status inference for mid-stream SSE error frames, where
+/// the original HTTP status was already committed as 200 and the upstream
+/// (new-api style `{"error":{"message","type"}}` frame) does not carry a code.
+/// Falls back to message keywords when the type is the generic `new_api_error`.
+fn infer_http_status_from_error_type_and_message(err_type: &str, message: &str) -> u16 {
+    let lower = err_type.to_ascii_lowercase();
+    if lower.contains("insufficient_quota") || lower.contains("quota") || lower.contains("rate_limit") {
+        return 429;
+    }
+    if lower.contains("authentication") || lower.contains("invalid_token") || lower.contains("unauth") {
+        return 401;
+    }
+    if lower.contains("permission") || lower.contains("access") {
+        return 403;
+    }
+    if lower.contains("invalid") || lower.contains("bad_request") {
+        return 400;
+    }
+    if lower.contains("not_found") {
+        return 404;
+    }
+    if lower.contains("timeout") || lower.contains("unavailable") {
+        return 503;
+    }
+    let msg = message.to_ascii_lowercase();
+    if msg.contains("quota") || msg.contains("rate limit") || msg.contains("too many requests")
+        || msg.contains("额度")
+    {
+        429
+    } else if msg.contains("invalid token") || msg.contains("unauthorized")
+        || msg.contains("令牌")
+    {
+        401
+    } else {
+        500
+    }
+}
+
+/// Scrubs credential-shaped tokens (`cr_…`, `sk-…`, `Bearer …`) out of an
+/// upstream error message before it is surfaced to the client UI, so a
+/// misbehaving upstream cannot leak API keys through rendered error text.
+fn sanitize_upstream_error_message(message: &str) -> String {
+    let mut scrubbed = String::with_capacity(message.len());
+    for token in message.split_whitespace() {
+        let redacted = token.strip_prefix("cr_").is_some()
+            || token.strip_prefix("sk-").is_some()
+            || token.to_ascii_lowercase().starts_with("bearer ");
+        if redacted {
+            scrubbed.push_str("***");
+        } else {
+            scrubbed.push_str(token);
+        }
+        scrubbed.push(' ');
+    }
+    let out = scrubbed.trim_end().to_string();
+    let mut chars = out.chars();
+    if out.chars().count() > GENAI_ERROR_MESSAGE_MAX_CHARS {
+        let truncated: String = chars.by_ref().take(GENAI_ERROR_MESSAGE_MAX_CHARS).collect();
+        format!("{truncated}…(truncated)")
+    } else {
+        out
+    }
+}
+
+fn status_code_as_u16(value: Option<&Value>) -> Option<u16> {
+    match value {
+        Some(Value::Number(n)) => n.as_u64().and_then(|v| u16::try_from(v).ok()),
+        Some(Value::String(s)) => s.parse::<u16>().ok(),
+        _ => None,
+    }
+}
+
+/// Rewrites one upstream error JSON payload into the canonical Google API
+/// error shape `{"error":{"code":int,"message":string,"status":string}}` that
+/// Antigravity's Go genai client parses for display. Returns `None` when the
+/// body is not JSON carrying an `error` object (caller falls back to wrapping
+/// or passthrough). `http_status` is the upstream HTTP status; pass `None` for
+/// mid-stream SSE frames whose real status was already committed as 200.
+fn rewrite_genai_error_body(body: &[u8], http_status: Option<u16>) -> Option<Vec<u8>> {
+    if body.len() > GENAI_ERROR_REWRITE_MAX_BYTES {
+        return None;
+    }
+    let parsed: Value = serde_json::from_slice(body).ok()?;
+    let error_obj = parsed.get("error")?.as_object()?;
+    if error_obj.is_empty() {
+        return None;
+    }
+
+    let raw_message = error_obj
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let err_type = error_obj
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let resolved_status = http_status
+        .or_else(|| status_code_as_u16(error_obj.get("code")))
+        .unwrap_or_else(|| infer_http_status_from_error_type_and_message(&err_type, &raw_message));
+
+    let message = if raw_message.is_empty() {
+        err_type.clone()
+    } else {
+        raw_message
+    };
+    let message = sanitize_upstream_error_message(&message);
+    if message.is_empty() {
+        return None;
+    }
+
+    let has_google_shape = status_code_as_u16(error_obj.get("code")).is_some()
+        && error_obj
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+    if has_google_shape {
+        // Already canonical Google wire format: forward verbatim.
+        return Some(body.to_vec());
+    }
+
+    let status_text = error_obj
+        .get("status")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| google_status_for_http(resolved_status).to_string());
+
+    let rewritten = json!({
+        "error": {
+            "code": resolved_status,
+            "message": message,
+            "status": status_text,
+        }
+    });
+    serde_json::to_vec(&rewritten).ok()
+}
+
+/// Wraps a non-JSON upstream error body (plain text / HTML / empty) into the
+/// canonical Google error envelope so Antigravity still renders something
+/// meaningful instead of a bare status code.
+fn wrap_genai_non_json_error(body: &[u8], http_status: u16) -> Vec<u8> {
+    let text = String::from_utf8_lossy(body);
+    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let message = if collapsed.is_empty() {
+        format!("上游返回错误 (HTTP {http_status})")
+    } else {
+        sanitize_upstream_error_message(&collapsed)
+    };
+    let rewritten = json!({
+        "error": {
+            "code": http_status,
+            "message": message,
+            "status": google_status_for_http(http_status),
+        }
+    });
+    serde_json::to_vec(&rewritten).unwrap_or_default()
+}
+
+/// Rewrites a single SSE `data:` frame payload when it carries a JSON error
+/// object into the canonical Google error shape. Non-error frames pass through
+/// verbatim. `http_status_hint` is normally `None` (headers already committed).
+fn rewrite_genai_sse_data(data: &[u8]) -> Vec<u8> {
+    let trimmed = {
+        let mut slice = data;
+        while let Some(rest) = slice.strip_suffix(b"\n") {
+            slice = rest;
+        }
+        while let Some(rest) = slice.strip_suffix(b"\r") {
+            slice = rest;
+        }
+        slice
+    };
+    if trimmed.is_empty() || !trimmed.contains(&b'{') {
+        return data.to_vec();
+    }
+    match rewrite_genai_error_body(trimmed, None) {
+        Some(rewritten) if rewritten != trimmed => rewritten,
+        _ => data.to_vec(),
+    }
+}
+
+/// Streaming adapter that rewrites upstream SSE error frames into canonical
+/// Google error JSON on the fly. Everything else is passed through unbuffered:
+/// frames end at `\n\n` boundaries, so non-error payloads stream through with
+/// at most one partial frame of latency.
+struct SseErrorRewriteStream<S> {
+    inner: S,
+    pending: Vec<u8>,
+}
+
+impl<S, E> futures_util::Stream for SseErrorRewriteStream<S>
+where
+    S: futures_util::Stream<Item = Result<Bytes, E>> + Unpin,
+{
+    type Item = Result<Bytes, E>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use futures_util::StreamExt as _;
+        loop {
+            match self.inner.poll_next_unpin(cx) {
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+                std::task::Poll::Ready(None) => {
+                    if self.pending.is_empty() {
+                        return std::task::Poll::Ready(None);
+                    }
+                    let tail = std::mem::take(&mut self.pending);
+                    return std::task::Poll::Ready(Some(Ok(rewrite_sse_segment(&tail).into())));
+                }
+                std::task::Poll::Ready(Some(Err(err))) => {
+                    return std::task::Poll::Ready(Some(Err(err)));
+                }
+                std::task::Poll::Ready(Some(Ok(chunk))) => {
+                    self.pending.extend_from_slice(&chunk);
+                    let mut out = Bytes::new();
+                    while let Some(pos) = find_sse_frame_boundary(&self.pending) {
+                        let frame: Vec<u8> = self.pending.drain(..pos).collect();
+                        let rewritten = rewrite_sse_segment(&frame);
+                        out = bytes_concat(out, rewritten);
+                    }
+                    if !out.is_empty() {
+                        return std::task::Poll::Ready(Some(Ok(out)));
+                    }
+                    // No complete frame yet; keep buffering. Guard against an
+                    // unbounded single frame: once the pending buffer exceeds
+                    // the rewrite cap, flush it verbatim so a never-terminated
+                    // stream cannot grow memory forever.
+                    if self.pending.len() > GENAI_ERROR_REWRITE_MAX_BYTES {
+                        let flush = std::mem::take(&mut self.pending);
+                        return std::task::Poll::Ready(Some(Ok(flush.into())));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn bytes_concat(a: Bytes, b: Vec<u8>) -> Bytes {
+    if a.is_empty() {
+        return Bytes::from(b);
+    }
+    let mut buf = bytes::BytesMut::with_capacity(a.len() + b.len());
+    buf.extend_from_slice(&a);
+    buf.extend_from_slice(&b);
+    buf.freeze()
+}
+
+fn find_sse_frame_boundary(buf: &[u8]) -> Option<usize> {
+    buf.windows(2)
+        .position(|w| w == b"\n\n")
+        .map(|pos| pos + 2)
+}
+
+/// Rewrites one complete SSE frame (all bytes up to and including the `\n\n`
+/// terminator). Only `data:` payloads that parse as error JSON are rewritten;
+/// comments, empty pings, `event:`/multiline framing are passed through.
+fn rewrite_sse_segment(frame: &[u8]) -> Vec<u8> {
+    let frame_str = match std::str::from_utf8(frame) {
+        Ok(s) => s,
+        Err(_) => return frame.to_vec(),
+    };
+    // SSE allows multi-line `data:` values which must be concatenated with
+    // `\n`; comments (`:`-prefixed) may appear anywhere and are preserved.
+    let mut data_parts: Vec<&str> = Vec::new();
+    let mut non_data_lines: Vec<&str> = Vec::new();
+    for line in frame_str.split_inclusive('\n') {
+        let stripped = line.trim_end_matches(['\n', '\r']);
+        if stripped.is_empty() {
+            continue;
+        }
+        if stripped.starts_with(':') {
+            non_data_lines.push(stripped);
+        } else if let Some(rest) = stripped.strip_prefix("data:") {
+            data_parts.push(rest.trim_start_matches(' '));
+        } else {
+            // event:/id:/retry: or other framing — leave untouched.
+            return frame.to_vec();
+        }
+    }
+    if data_parts.is_empty() {
+        return frame.to_vec();
+    }
+    let data_joined = data_parts.join("\n");
+    let rewritten = rewrite_genai_sse_data(data_joined.as_bytes());
+    if rewritten == data_joined.as_bytes() {
+        return frame.to_vec();
+    }
+    let mut out = Vec::with_capacity(rewritten.len() + 8);
+    for line in non_data_lines {
+        out.extend_from_slice(line.as_bytes());
+        out.push(b'\n');
+    }
+    out.extend_from_slice(b"data: ");
+    out.extend_from_slice(&rewritten);
+    out.extend_from_slice(b"\n\n");
+    out
+}
+
 async fn get_pricing_cache(
     _state: &ProxyState,
     base_url: &str,
@@ -6831,7 +7163,72 @@ async fn handle_request(
 
     let status = StatusCode::from_u16(resp.status().as_u16())
         .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let is_error = !status.is_success() && status != StatusCode::NOT_MODIFIED;
+    let is_sse = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().starts_with("text/event-stream"));
     let builder = copy_response_headers(resp.headers(), Response::builder().status(status));
+
+    // Antigravity genai traffic: upstream Tako (new-api) business errors arrive
+    // in OpenAI shape `{"error":{"message","type"}}`, which the IDE's Go genai
+    // client cannot parse — the real "user quota is not enough" text then
+    // collapses into a bare status code and the user only sees a generic
+    // execution failure. Rewrite non-2xx bodies (and mid-stream SSE error
+    // frames) into the canonical Google error shape the client renders.
+    if client_kind == ClientKind::Antigravity && (is_error || is_sse) {
+        if is_sse {
+            let stream = resp.bytes_stream();
+            let rewritten = SseErrorRewriteStream {
+                inner: stream,
+                pending: Vec::new(),
+            };
+            let stream = rewritten
+                .map(|chunk| chunk.map(Frame::data).map_err(std::io::Error::other));
+            let body: ProxyBody = http_body_util::BodyExt::boxed(StreamBody::new(stream));
+            return Ok(builder.body(body).unwrap_or_else(|_| {
+                json_error_response(StatusCode::INTERNAL_SERVER_ERROR, "构建响应失败")
+            }));
+        }
+        // Non-streaming error: buffer the body (bounded) and rewrite it.
+        let content_encoding_is_identity = !resp
+            .headers()
+            .keys()
+            .any(|k| k.as_str().eq_ignore_ascii_case("content-encoding"));
+        if is_error && content_encoding_is_identity {
+            let resp_headers = resp.headers().clone();
+            match resp.bytes().await {
+                Ok(bytes) if bytes.len() <= GENAI_ERROR_REWRITE_MAX_BYTES => {
+                    let rewritten = match rewrite_genai_error_body(&bytes, Some(status.as_u16())) {
+                        Some(rewritten) => rewritten,
+                        None => wrap_genai_non_json_error(&bytes, status.as_u16()),
+                    };
+                    let builder = copy_response_headers(&resp_headers, Response::builder().status(status));
+                    return Ok(builder
+                        .header("content-type", "application/json; charset=utf-8")
+                        .body(full_body(rewritten))
+                        .unwrap_or_else(|_| {
+                            json_error_response(StatusCode::INTERNAL_SERVER_ERROR, "构建响应失败")
+                        }));
+                }
+                Ok(bytes) => {
+                    // Oversized error body: pass through verbatim.
+                    let builder = copy_response_headers(&resp_headers, Response::builder().status(status));
+                    return Ok(builder.body(full_body(bytes)).unwrap_or_else(|_| {
+                        json_error_response(StatusCode::INTERNAL_SERVER_ERROR, "构建响应失败")
+                    }));
+                }
+                Err(err) => {
+                    return Ok(json_error_response(
+                        StatusCode::BAD_GATEWAY,
+                        &format!("读取上游错误响应失败: {err}"),
+                    ));
+                }
+            }
+        }
+    }
+
     let stream = resp
         .bytes_stream()
         .map(|chunk| chunk.map(Frame::data).map_err(std::io::Error::other));
@@ -8076,6 +8473,154 @@ mod tests {
 
         let plain = br#"{"model":"claude-sonnet-5-5","max_tokens":64}"#;
         assert_eq!(normalize_claude_request_body(plain), plain);
+    }
+
+    #[test]
+    fn rewrite_genai_error_body_maps_openai_quota_error_to_google_shape() {
+        // Real Tako (new-api) insufficient-quota body shape, captured format:
+        // {"error":{"message":"user quota is not enough, ... (request id: X)","type":"new_api_error"}}
+        let upstream = br#"{"error":{"message":"user quota is not enough, user quota: 0, need quota: 500000 (request id: abc123)","type":"new_api_error"}}"#;
+        let rewritten = rewrite_genai_error_body(upstream, Some(429)).expect("must rewrite");
+        let parsed: Value = serde_json::from_slice(&rewritten).unwrap();
+        let err = &parsed["error"];
+        assert_eq!(err["code"].as_u64(), Some(429));
+        assert_eq!(err["status"].as_str(), Some("RESOURCE_EXHAUSTED"));
+        assert_eq!(
+            err["message"].as_str(),
+            Some("user quota is not enough, user quota: 0, need quota: 500000 (request id: abc123)")
+        );
+    }
+
+    #[test]
+    fn rewrite_genai_error_body_maps_invalid_token_to_unauthenticated() {
+        let upstream = br#"{"error":{"code":"","message":"Invalid token (request id: xyz)","type":"new_api_error"}}"#;
+        let rewritten = rewrite_genai_error_body(upstream, Some(401)).expect("must rewrite");
+        let parsed: Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(parsed["error"]["code"].as_u64(), Some(401));
+        assert_eq!(parsed["error"]["status"].as_str(), Some("UNAUTHENTICATED"));
+        assert!(parsed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Invalid token"));
+    }
+
+    #[test]
+    fn rewrite_genai_error_body_infers_status_for_midstream_sse_frames() {
+        // Mid-stream frames arrive with HTTP 200 already committed; the error
+        // type must drive the inferred code/status.
+        let frame = br#"{"error":{"message":"user quota is not enough (request id: r1)","type":"insufficient_quota"}}"#;
+        let rewritten = rewrite_genai_error_body(frame, None).expect("must rewrite");
+        let parsed: Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(parsed["error"]["code"].as_u64(), Some(429));
+        assert_eq!(parsed["error"]["status"].as_str(), Some("RESOURCE_EXHAUSTED"));
+    }
+
+    #[test]
+    fn rewrite_genai_error_body_passes_canonical_google_shape_verbatim() {
+        let canonical = br#"{"error":{"code":429,"message":"quota exhausted","status":"RESOURCE_EXHAUSTED"}}"#;
+        let rewritten = rewrite_genai_error_body(canonical, Some(429)).expect("must keep");
+        assert_eq!(rewritten, canonical.to_vec());
+    }
+
+    #[test]
+    fn rewrite_genai_error_body_scrubs_credential_tokens() {
+        let upstream = br#"{"error":{"message":"upstream channel key sk-abc123def456 failed for cr_xyz789 (request id: r2)","type":"new_api_error"}}"#;
+        let rewritten = rewrite_genai_error_body(upstream, Some(500)).expect("must rewrite");
+        let parsed: Value = serde_json::from_slice(&rewritten).unwrap();
+        let msg = parsed["error"]["message"].as_str().unwrap();
+        assert!(!msg.contains("sk-abc123def456"), "openai key must be scrubbed: {msg}");
+        assert!(!msg.contains("cr_xyz789"), "tako key must be scrubbed: {msg}");
+        assert!(msg.contains("***"));
+    }
+
+    #[test]
+    fn rewrite_genai_error_body_truncates_pathological_messages() {
+        let long_msg = "x".repeat(10_000);
+        let upstream = format!(r#"{{"error":{{"message":"{long_msg}","type":"new_api_error"}}}}"#);
+        let rewritten = rewrite_genai_error_body(upstream.as_bytes(), Some(500)).expect("must rewrite");
+        let parsed: Value = serde_json::from_slice(&rewritten).unwrap();
+        let msg = parsed["error"]["message"].as_str().unwrap();
+        assert!(msg.len() < 2100, "must truncate: len={}", msg.len());
+        assert!(msg.ends_with("…(truncated)"));
+    }
+
+    #[test]
+    fn rewrite_genai_error_body_rejects_non_error_json_and_oversized() {
+        let not_error = br#"{"candidates":[{"content":{}}]}"#;
+        assert!(rewrite_genai_error_body(not_error, Some(200)).is_none());
+        let huge = vec![b' '; GENAI_ERROR_REWRITE_MAX_BYTES + 1];
+        assert!(rewrite_genai_error_body(&huge, Some(500)).is_none());
+    }
+
+    #[test]
+    fn wrap_genai_non_json_error_produces_canonical_shape() {
+        let html = b"<html><body>502 Bad Gateway from upstream</body></html>";
+        let wrapped = wrap_genai_non_json_error(html, 502);
+        let parsed: Value = serde_json::from_slice(&wrapped).unwrap();
+        assert_eq!(parsed["error"]["code"].as_u64(), Some(502));
+        assert_eq!(parsed["error"]["status"].as_str(), Some("UNAVAILABLE"));
+        assert!(parsed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("502 Bad Gateway"));
+
+        let empty = wrap_genai_non_json_error(b"", 500);
+        let parsed: Value = serde_json::from_slice(&empty).unwrap();
+        assert!(parsed["error"]["message"].as_str().unwrap().contains("HTTP 500"));
+    }
+
+    #[test]
+    fn rewrite_sse_segment_rewrites_error_frames_and_passes_content_frames() {
+        // Error frame (OpenAI shape) rewritten to canonical Google shape.
+        let err_frame = b"data: {\"error\":{\"message\":\"user quota is not enough (request id: r9)\",\"type\":\"insufficient_quota\"}}\n\n";
+        let out = rewrite_sse_segment(err_frame);
+        let out_str = String::from_utf8(out).unwrap();
+        assert!(out_str.starts_with("data: {"), "frame shape: {out_str}");
+        assert!(out_str.ends_with("\n\n"));
+        let payload = out_str
+            .strip_prefix("data: ")
+            .unwrap()
+            .trim_end_matches('\n');
+        let parsed: Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(parsed["error"]["code"].as_u64(), Some(429));
+        assert_eq!(parsed["error"]["status"].as_str(), Some("RESOURCE_EXHAUSTED"));
+        assert!(parsed["error"]["message"].as_str().unwrap().contains("user quota"));
+
+        // Normal content frames pass through byte-identical.
+        let content_frame = b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}]}\n\n";
+        assert_eq!(rewrite_sse_segment(content_frame), content_frame.to_vec());
+
+        // Keepalive empty frames and comment pings pass through.
+        let ping = b"data: {}\n\n";
+        assert_eq!(rewrite_sse_segment(ping), ping.to_vec());
+    }
+
+    #[tokio::test]
+    async fn sse_error_rewrite_stream_rewrites_across_chunk_boundaries() {
+        // Simulate an upstream SSE error frame split across arbitrary TCP chunk
+        // boundaries — the rewriter must buffer partial frames.
+        let frame = b"data: {\"error\":{\"message\":\"user quota is not enough (request id: r10)\",\"type\":\"new_api_error\"}}\n\n";
+        let mut chunks: Vec<Result<Bytes, std::io::Error>> = Vec::new();
+        // normal content frame first
+        chunks.push(Ok(Bytes::from_static(
+            b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"a\"}]}}]}\n\n",
+        )));
+        for piece in frame.chunks(7) {
+            chunks.push(Ok(Bytes::copy_from_slice(piece)));
+        }
+        let stream = futures_util::stream::iter(chunks);
+        let mut rewritten = SseErrorRewriteStream {
+            inner: Box::pin(stream),
+            pending: Vec::new(),
+        };
+        let mut collected = Vec::new();
+        while let Some(item) = rewritten.next().await {
+            collected.extend_from_slice(&item.unwrap());
+        }
+        let text = String::from_utf8(collected).unwrap();
+        assert!(text.contains("\"candidates\""), "content frame must survive: {text}");
+        assert!(text.contains("\"status\":\"RESOURCE_EXHAUSTED\""), "error frame rewritten: {text}");
+        assert!(text.contains("user quota is not enough"));
     }
 
     #[test]
@@ -9780,6 +10325,114 @@ mod tests {
         assert_eq!(upstream_auth.as_deref(), Some("Bearer cr_real_tako_key_999"));
         assert!(upstream_x_key.is_none(), "placeholder x-api-key must be stripped");
         assert_eq!(upstream_body["model"], "claude-sonnet-4-5");
+
+        proxy_task.abort();
+        backend_task.abort();
+    }
+
+    #[tokio::test]
+    async fn antigravity_quota_error_is_rewritten_to_google_shape_end_to_end() {
+        // Mock upstream that mimics real Tako (new-api) behavior: 429 with an
+        // OpenAI-shaped error body for both unary and SSE error frames.
+        let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend_listener.local_addr().unwrap();
+        let backend_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = backend_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| async move {
+                        let path = req.uri().path().to_string();
+                        let resp = if path.contains("streamGenerateContent") {
+                            // Mid-stream failure shape: HTTP 200 SSE whose terminal
+                            // frame carries the OpenAI-format error object.
+                            let sse = concat!(
+                                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"working\"}]}}]}\n\n",
+                                "data: {\"error\":{\"message\":\"user quota is not enough, user quota: 0, need quota: 500000 (request id: mid123)\",\"type\":\"insufficient_quota\"}}\n\n"
+                            );
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "text/event-stream")
+                                .body(full_body(sse))
+                                .unwrap()
+                        } else {
+                            Response::builder()
+                                .status(StatusCode::TOO_MANY_REQUESTS)
+                                .header("content-type", "application/json; charset=utf-8")
+                                .body(full_body(r#"{"error":{"code":"","message":"user quota is not enough, user quota: 0, need quota: 500000 (request id: abc123)","type":"new_api_error"}}"#))
+                                .unwrap()
+                        };
+                        Ok::<_, Infallible>(resp)
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let mut st = read_switch_state(&paths);
+        st.base_url = format!("http://{backend_addr}");
+        crate::config::save_switch_state(&paths, &st).unwrap();
+        crate::config::save_switch_auth(&paths, Some("cr_real_tako_key_999"), None, Some("api_key"))
+            .unwrap();
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_task = tokio::spawn(async move {
+            let _ = serve_proxy_on_listener(proxy_listener, paths).await;
+        });
+
+        let client = Client::builder().no_proxy().build().unwrap();
+
+        // 1. Non-streaming 429 business error: body must surface the real Tako
+        //    message in canonical Google shape so the IDE can render it.
+        let resp = client
+            .post(format!(
+                "http://{proxy_addr}/v1beta/models/gemini-3.1-flash-lite-preview:generateContent"
+            ))
+            .header("content-type", "application/json")
+            .body(r#"{"contents":[{"parts":[{"text":"hi"}]}]}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("application/json"));
+        let err_json: Value = resp.json().await.unwrap();
+        assert_eq!(err_json["error"]["code"].as_u64(), Some(429));
+        assert_eq!(err_json["error"]["status"].as_str(), Some("RESOURCE_EXHAUSTED"));
+        assert_eq!(
+            err_json["error"]["message"].as_str(),
+            Some("user quota is not enough, user quota: 0, need quota: 500000 (request id: abc123)")
+        );
+
+        // 2. Mid-stream SSE error frame: rewritten into canonical Google shape
+        //    while content frames pass through.
+        let resp = client
+            .post(format!(
+                "http://{proxy_addr}/v1beta/models/gemini-3.1-flash-lite-preview:streamGenerateContent?alt=sse"
+            ))
+            .header("content-type", "application/json")
+            .body(r#"{"contents":[{"parts":[{"text":"hi"}]}]}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sse_text = resp.text().await.unwrap();
+        assert!(sse_text.contains("\"candidates\""), "content frame survives: {sse_text}");
+        assert!(
+            sse_text.contains("\"status\":\"RESOURCE_EXHAUSTED\""),
+            "error frame rewritten: {sse_text}"
+        );
+        assert!(sse_text.contains("user quota is not enough"));
+        assert!(sse_text.contains("\"code\":429"), "429 inferred for quota type: {sse_text}");
 
         proxy_task.abort();
         backend_task.abort();
