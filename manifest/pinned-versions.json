@@ -9,7 +9,7 @@
     ],
     "notes": "所有桌面客户端与受控 CLI 工具（如 agy）版本由此锁文件统一管控。上线新版前须先拉取官方 changelog 分析并通过对应门禁验收（Desktop 三门禁 + Win-Lab；agy 须先通过 agy-gateway Gate 5 并扩窗），再由人工 promote 更新此文件并渲染 manifest/manifest.json 与 manifest/agy-cli/manifests/*.json。"
   },
-  "updatedAt": "2026-12-08T08:10:25Z",
+  "updatedAt": "2026-12-08T19:20:00Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -98,10 +98,10 @@
     },
     "claude": {
       "displayName": "Claude Desktop",
-      "version": "18.35363.2",
+      "version": "18.57950.0",
       "status": "approved",
-      "approvedAt": "2026-12-06T10:55:00Z",
-      "changelogSummary": "Claude Desktop 18.35363.2（内嵌 Claude Code CLI 2.1.335 与 18.35363.0 一致，companionArtifacts 无需变更）；macOS/Windows 双平台三门禁已过（testbench run-20261206-002 / run-20261206-003），合入后需 mirror-pinned 镜像安装包。",
+      "approvedAt": "2026-12-08T19:20:00Z",
+      "changelogSummary": "Claude Desktop 18.57950.0（内嵌 Claude Code CLI 2.1.337；桌面安装包官方 RELEASES 无正文更新日志，风险结论来自 18.35363.2 解包差分与双平台门禁实测）；macOS/Windows 双平台三门禁已过（testbench run-20261208-005 / run-20261208-006），合入后需 mirror-pinned 镜像安装包并同步 claude-code 2.1.337 伴随二进制。",
       "gates": {
         "localization": "pass",
         "injection": "pass",
@@ -109,22 +109,22 @@
       },
       "platforms": {
         "macos-universal": {
-          "url": "https://downloads.claude.ai/releases/darwin/universal/18.35363.2/Claude-46c892d3651cef29a7cebafbbdd8b13e91f4be30.zip",
-          "version": "18.35363.2",
+          "url": "https://downloads.claude.ai/releases/darwin/universal/18.57950.0/Claude-c454c0e7492ac348b5559823b4551e6815654124.zip",
+          "version": "18.57950.0",
           "installType": "zip",
           "appBundleName": "Claude.app",
-          "size": 397915330,
-          "sha256": "ca154fdcc5547f2520c9a6235fb994d2f4cc259207fcbe350f319b1289eb23ae"
+          "size": 434069912,
+          "sha256": "63bd3a48f59deb1ef112fd6caafc39677c4efb1617d3a00a808e874d9b688756"
         },
         "windows-x64": {
-          "url": "https://downloads.claude.ai/releases/win32/x64/18.35363.2/Claude-46c892d3651cef29a7cebafbbdd8b13e91f4be30.exe",
-          "version": "18.35363.2",
+          "url": "https://downloads.claude.ai/releases/win32/x64/18.57950.0/Claude-c454c0e7492ac348b5559823b4551e6815654124.exe",
+          "version": "18.57950.0",
           "installType": "exe",
           "silentArgs": [
             "--silent"
           ],
-          "size": 289163936,
-          "sha256": "a7571a29b19dc361d6c723f386adbae3368a107e409e29d1d0634e50078cc51c"
+          "size": 297373344,
+          "sha256": "b974c8cfeba48131090dbf3aa745eec87558c2e5e9347906c8ede73f78d42bbe"
         }
       },
       "companionArtifacts": {
@@ -150,13 +150,13 @@
           }
         }
       },
-      "gateNotes": "macOS 三门禁全 pass：i18n 1897/1897=100% 覆盖率、真汉化沙箱重签通过（patchVersion=2.ec5921fe），异常审计对照基线零新增权限/Helper/LoginItem/Entitlements；Windows localization/injection pass、Authenticode 签名有效（Anthropic, PBC / DigiCert），anomalyAudit 仅 warn 因尚无 claude.windows.json 基线档案（与 18.35363.0/18.19841.1 验收同况）。内嵌 claude-code 版本仍为 2.1.335，与 18.35363.0 一致，companionArtifacts 与镜像无需变更。",
-      "releaseNotes": "Claude Desktop 18.35363.2，内置 Claude Code CLI 2.1.335，已通过 macOS/Windows 双平台三门禁验收。",
+      "gateNotes": "macOS 三门禁全 pass：i18n 2272/2306=98.5%（34 条新增未翻译，真汉化沙箱重签 codesign=True，patchVersion=2.ec5921fe）；injection 五项 3P 契约字段完整，检测到内嵌 claude-code 2.1.337。macOS anomalyAudit warn 仅为 claudeCodeVersion 2.1.335→2.1.337 预期变化。Windows localization/injection pass、真汉化 patchVersion=2.ec5921fe，anomalyAudit warn 仅因尚无 claude.windows.json 基线档案（与 18.35363.x 验收同况）。解包差分：claude-code baseUrl 与自动更新 JSON feed/Squirrel 结构不变，managedConfigSchemas 键名零新增；auth/config_mcp 风险词对应企业托管登录与配置的增量能力/修复，无区域锁或破坏性配置变更。伴随包 companionArtifacts 仍为 2.1.335，需镜像分发阶段同步 2.1.337。",
+      "releaseNotes": "Claude Desktop 18.57950.0，内置 Claude Code CLI 2.1.337，已通过 macOS/Windows 双平台三门禁验收。",
       "highlights": [
-        "内嵌最新 Claude Code CLI 2.1.335，配套国内高速镜像分发",
-        "简体中文汉化词条 100% 覆盖，保留 3P 网关接入与超级 MCP 配置"
+        "内嵌最新 Claude Code CLI 2.1.337，配套国内高速镜像分发",
+        "简体中文汉化词条 98.5% 覆盖（新增 34 条待补译），保留 3P 网关接入与超级 MCP 配置"
       ],
-      "publishedAt": "2026-12-04T01:52:10.255Z",
+      "publishedAt": "2026-12-08T07:18:05.345Z",
       "changelogUrl": "https://github.com/anthropics/claude-code/releases",
       "compatibilityNote": "已通过 macOS 真汉化重签与 Windows 隔离沙箱三门禁验收；Gate 4 冷启动冒烟待合入镜像后按既有流程补验。"
     },
