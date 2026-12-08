@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import packageJson from "../../package.json";
 import {
   ArrowUpCircle,
+  Building2,
   Check,
   ChevronDown,
   ExternalLink,
@@ -29,6 +30,13 @@ import {
   type InstallProgressEvent,
   type SettingsPatch,
 } from "../lib/api";
+import {
+  formatTokenExpiryLabel,
+  isEnterpriseAccount,
+  isTokenUnlimited,
+  resolveEnterpriseRemainUsd,
+  resolveEnterpriseUsedUsd,
+} from "../lib/growth";
 import { AppBrandIcon } from "./BrandIcons";
 import {
   APP_DISPLAY_NAMES,
@@ -184,12 +192,22 @@ export function GeneralSettingsPanel({
   const takoOrigin = normalizeTakoOrigin(account?.baseUrl ?? dashboard?.state.baseUrl);
   const keysManageUrl = `${takoOrigin}/keys`;
   const primaryKeyLabel = resolveAccountKeyLabel(account);
-  const remainUsd = account?.walletRemainUsd;
-  const usedUsd = account?.walletUsedUsd;
+  const isEnterprise = isEnterpriseAccount(account);
+  const tokenUnlimited = isEnterprise && isTokenUnlimited(account);
+  const remainUsd = isEnterprise
+    ? resolveEnterpriseRemainUsd(account)
+    : account?.walletRemainUsd;
+  const usedUsd = isEnterprise
+    ? resolveEnterpriseUsedUsd(account)
+    : account?.walletUsedUsd;
+  const tokenExpiry = isEnterprise
+    ? formatTokenExpiryLabel(account?.tokenQuota?.expiredTime)
+    : null;
   const pct5h = calcPercent(account?.quota?.windowUsed, account?.quota?.windowCostLimit);
   const pct7d = calcPercent(account?.quota?.weeklyUsed, account?.quota?.weeklyCostLimit);
   const hasSubQuota = Boolean(
-    account?.quota &&
+    !isEnterprise &&
+      account?.quota &&
       (account.quota.windowCostLimit > 0 || account.quota.weeklyCostLimit > 0),
   );
   const avatarChar = (account?.userName?.trim()?.[0] ?? "T").toUpperCase();
@@ -274,10 +292,16 @@ export function GeneralSettingsPanel({
                     <span className="text-[14px] font-semibold text-[var(--text-primary)] break-all">
                       {primaryKeyLabel}
                     </span>
+                    {isEnterprise && (
+                      <StatusPill tone="system">
+                        <Building2 className="h-3 w-3" />
+                        <span>企业模式</span>
+                      </StatusPill>
+                    )}
                     {account.activeKeyAlias && (
                       <StatusPill tone="accent">{account.activeKeyAlias}</StatusPill>
                     )}
-                    {account.planName && (
+                    {!isEnterprise && account.planName && (
                       <StatusPill tone="neutral">{account.planName}</StatusPill>
                     )}
                   </div>
@@ -287,18 +311,51 @@ export function GeneralSettingsPanel({
                 </div>
               </div>
 
-              {remainUsd !== null && remainUsd !== undefined && (
-                <div className="pl-4 border-l border-[var(--border)] tabular-nums shrink-0">
-                  <div className="text-[10.5px] text-[var(--text-muted)]">钱包余额</div>
+              {isEnterprise ? (
+                <div
+                  data-testid="settings-enterprise-quota"
+                  className="pl-4 border-l border-[var(--border)] tabular-nums shrink-0"
+                >
+                  <div className="text-[10.5px] text-[var(--text-muted)]">当前密钥额度</div>
                   <div className="text-[16px] font-semibold text-[var(--text-primary)] mt-0.5">
-                    ${remainUsd.toFixed(2)}
+                    {tokenUnlimited
+                      ? "无限额"
+                      : remainUsd !== null && remainUsd !== undefined
+                        ? `$${remainUsd.toFixed(2)}`
+                        : "—"}
                   </div>
                   {usedUsd !== null && usedUsd !== undefined && (
                     <div className="text-[10.5px] text-[var(--text-muted)]">
-                      累计已用 ${usedUsd.toFixed(2)}
+                      本 Key 累计已用 ${usedUsd.toFixed(2)}
+                    </div>
+                  )}
+                  {tokenExpiry && (
+                    <div
+                      className={`text-[10.5px] mt-0.5 ${
+                        tokenExpiry.expired
+                          ? "text-[var(--danger)] font-medium"
+                          : "text-[var(--text-muted)]"
+                      }`}
+                    >
+                      {tokenExpiry.label}
                     </div>
                   )}
                 </div>
+              ) : (
+                remainUsd !== null &&
+                remainUsd !== undefined && (
+                  <div className="pl-4 border-l border-[var(--border)] tabular-nums shrink-0">
+                    <div className="text-[10.5px] text-[var(--text-muted)]">钱包余额</div>
+                    <div className="text-[16px] font-semibold text-[var(--text-primary)] mt-0.5">
+                      ${remainUsd.toFixed(2)}
+                    </div>
+                    {usedUsd !== null && usedUsd !== undefined && (
+                      <div className="text-[10.5px] text-[var(--text-muted)]">
+                        累计已用 ${usedUsd.toFixed(2)}
+                      </div>
+                    )}
+                  </div>
+                )
               )}
 
               <div className="flex items-center gap-2 shrink-0">
@@ -396,14 +453,16 @@ export function GeneralSettingsPanel({
                 </p>
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => void api.openUrl(keysManageUrl)}
-                  className="h-7 px-2.5 rounded-[7px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer"
-                >
-                  <ExternalLink className="h-3 w-3" />
-                  <span>平台密钥管理</span>
-                </button>
+                {!isEnterprise && (
+                  <button
+                    type="button"
+                    onClick={() => void api.openUrl(keysManageUrl)}
+                    className="h-7 px-2.5 rounded-[7px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <ExternalLink className="h-3 w-3" />
+                    <span>平台密钥管理</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   data-testid="settings-add-key"
@@ -981,20 +1040,28 @@ export function GeneralSettingsPanel({
             <div className="tako-setting-row flex items-center justify-between gap-3">
               <div className="min-w-0 flex-1">
                 <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
-                  菜单栏显示实时余额
+                  {isEnterprise ? "菜单栏显示密钥剩余额度" : "菜单栏显示实时余额"}
                 </div>
                 <div className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug">
-                  在系统状态栏轻量化展示当前余额。
+                  {isEnterprise
+                    ? "在系统状态栏轻量化展示当前密钥剩余额度（无限额密钥自动隐藏）。"
+                    : "在系统状态栏轻量化展示当前余额。"}
                 </div>
               </div>
               <ToggleSwitch
                 checked={dashboard?.state.showTrayBalance ?? true}
                 disabled={savingSettings || !dashboard}
-                ariaLabel="菜单栏显示实时余额"
+                ariaLabel={isEnterprise ? "菜单栏显示密钥剩余额度" : "菜单栏显示实时余额"}
                 onChange={(next) =>
                   void onSavePatch(
                     { showTrayBalance: next },
-                    next ? "已开启菜单栏实时余额" : "已关闭菜单栏实时余额",
+                    next
+                      ? isEnterprise
+                        ? "已开启菜单栏密钥剩余额度"
+                        : "已开启菜单栏实时余额"
+                      : isEnterprise
+                        ? "已关闭菜单栏密钥剩余额度"
+                        : "已关闭菜单栏实时余额",
                   )
                 }
               />
@@ -1003,21 +1070,35 @@ export function GeneralSettingsPanel({
             <div className="tako-setting-row flex items-center justify-between gap-3">
               <div className="min-w-0 flex-1">
                 <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
-                  首页显示「用量与邀请」卡片
+                  {isEnterprise
+                    ? "首页显示「当前密钥用量」卡片"
+                    : "首页显示「用量与邀请」卡片"}
                 </div>
                 <div className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug">
-                  在首页概览展示近 7 天消耗趋势、快捷邀请链接与战报入口。关闭后仍可从顶栏账号下拉进入。
+                  {isEnterprise
+                    ? "在首页概览展示当前密钥的近 7 天消耗趋势与详情入口。关闭后仍可从顶栏账号下拉进入。"
+                    : "在首页概览展示近 7 天消耗趋势、快捷邀请链接与战报入口。关闭后仍可从顶栏账号下拉进入。"}
                 </div>
               </div>
               <ToggleSwitch
                 checked={!(dashboard?.state.hideGrowthCard ?? false)}
                 disabled={savingSettings || !dashboard}
-                ariaLabel="首页显示用量与邀请卡片"
+                ariaLabel={
+                  isEnterprise
+                    ? "首页显示当前密钥用量卡片"
+                    : "首页显示用量与邀请卡片"
+                }
                 testId="setting-show-growth-card"
                 onChange={(next) =>
                   void onSavePatch(
                     { hideGrowthCard: !next },
-                    next ? "已恢复首页「用量与邀请」卡片" : "已隐藏首页「用量与邀请」卡片",
+                    next
+                      ? isEnterprise
+                        ? "已恢复首页「当前密钥用量」卡片"
+                        : "已恢复首页「用量与邀请」卡片"
+                      : isEnterprise
+                        ? "已隐藏首页「当前密钥用量」卡片"
+                        : "已隐藏首页「用量与邀请」卡片",
                   )
                 }
               />

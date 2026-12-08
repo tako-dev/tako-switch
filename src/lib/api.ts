@@ -183,6 +183,20 @@ export interface SavedKeySummary {
   active: boolean;
 }
 
+export type AccountMode = "personal" | "enterprise";
+export type UsageScope = "account" | "token";
+
+export interface TokenQuotaInfo {
+  id?: number | null;
+  name?: string | null;
+  unlimitedQuota: boolean;
+  remainQuota?: number | null;
+  usedQuota: number;
+  remainUsd?: number | null;
+  usedUsd: number;
+  expiredTime: number;
+}
+
 export interface AccountStatus {
   loggedIn: boolean;
   baseUrl: string;
@@ -200,6 +214,10 @@ export interface AccountStatus {
   walletUsedUsd: number | null;
   quota: QuotaSummary | null;
   growthSupported?: boolean;
+  accountMode?: AccountMode | null;
+  usageScope?: UsageScope | null;
+  referralEnabled?: boolean;
+  tokenQuota?: TokenQuotaInfo | null;
   error: string | null;
 }
 
@@ -785,11 +803,25 @@ export interface UsageModel {
   share: number;
 }
 
+export interface UsageToken {
+  id: number;
+  name: string;
+  unlimitedQuota: boolean;
+  remainQuota: number;
+  usedQuota: number;
+  remainUsd: number;
+  usedUsd: number;
+  expiredTime: number;
+}
+
 export interface DesktopUsage {
   schemaVersion: number;
+  accountMode?: AccountMode | string;
+  usageScope?: UsageScope | string;
   generatedAt: number;
   quotaPerUnit: number;
   account: UsageAccount;
+  token?: UsageToken | null;
   windows: UsageWindow[];
   mainQuota: UsageMainQuota | null;
   range: UsageRange;
@@ -846,6 +878,7 @@ export interface RegisterAccountInput {
 
 export interface DesktopReferral {
   schemaVersion: number;
+  restricted?: boolean;
   code: string;
   signUpPath: string;
   rewardsFrozen: boolean;
@@ -859,6 +892,8 @@ export interface DesktopReferral {
 export interface GrowthSnapshot {
   supported: boolean;
   accountKey: string | null;
+  accountMode?: AccountMode | null;
+  usageScope?: UsageScope | null;
   fetchedAtUnix: number;
   stale: boolean;
   usage: DesktopUsage | null;

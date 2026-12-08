@@ -210,7 +210,7 @@ function installGrowthMock(config) {
 
   const makeUsage = (overrides = {}) => ({
     schemaVersion: 1,
-    generatedAt: 1764565200,
+    generatedAt: 1796101200,
     quotaPerUnit: 500000,
     account: {
       remainQuota: 6170000,
@@ -244,8 +244,8 @@ function installGrowthMock(config) {
     mainQuota: null,
     range: {
       days: 7,
-      start: 1764000000,
-      end: 1764565200,
+      start: 1795536000,
+      end: 1796101200,
       dayBucket: "Asia/Shanghai",
     },
     todayConsumeUsd: 0.84,
@@ -340,6 +340,9 @@ function installGrowthMock(config) {
   });
 
   const scenario = config.scenario ?? "normal";
+  const isEnterpriseScenario =
+    scenario === "enterprise_capped" || scenario === "enterprise_unlimited";
+  const isEnterpriseUnlimited = scenario === "enterprise_unlimited";
   const baseOrigin = config.baseUrl ?? "https://tako.shiroha.tech";
   let activeKeyId = config.initialKeyId ?? "key-a";
 
@@ -349,10 +352,20 @@ function installGrowthMock(config) {
       baseUrl: baseOrigin,
       maskedKey: scenario === "guest" ? null : "cr_aaaa…1111",
       userName: scenario === "guest" ? null : "ShirohaAlice",
-      keyName: scenario === "guest" ? null : "takoswitch@mac-a1b2",
+      keyName:
+        scenario === "guest"
+          ? null
+          : isEnterpriseScenario
+            ? "研发A-专属Key"
+            : "takoswitch@mac-a1b2",
       activeKeyId: scenario === "guest" ? null : "key-a",
       activeKeyAlias: null,
-      displayLabel: scenario === "guest" ? null : "ShirohaAlice - 主力密钥",
+      displayLabel:
+        scenario === "guest"
+          ? null
+          : isEnterpriseScenario
+            ? "ShirohaAlice - 研发A-专属Key"
+            : "ShirohaAlice - 主力密钥",
       savedKeys:
         scenario === "guest"
           ? []
@@ -361,10 +374,14 @@ function installGrowthMock(config) {
                 id: "key-a",
                 maskedKey: "cr_aaaa…1111",
                 userName: "ShirohaAlice",
-                keyName: "takoswitch@mac-a1b2",
+                keyName: isEnterpriseScenario
+                  ? "研发A-专属Key"
+                  : "takoswitch@mac-a1b2",
                 alias: null,
-                displayLabel: "ShirohaAlice - 主力密钥",
-                authSource: "oauth",
+                displayLabel: isEnterpriseScenario
+                  ? "ShirohaAlice - 研发A-专属Key"
+                  : "ShirohaAlice - 主力密钥",
+                authSource: isEnterpriseScenario ? "manual" : "oauth",
                 active: true,
               },
               {
@@ -378,14 +395,37 @@ function installGrowthMock(config) {
                 active: false,
               },
             ],
-      planName: scenario === "guest" ? null : "Pro",
-      walletRemain: scenario === "guest" ? null : 6170000,
-      walletUsed: scenario === "guest" ? null : 44050000,
-      walletRemainUsd:
-        scenario === "guest" ? null : config.walletRemainUsd ?? 12.34,
-      walletUsedUsd: scenario === "guest" ? null : 88.1,
-      quota:
+      planName: scenario === "guest" || isEnterpriseScenario ? null : "Pro",
+      walletRemain:
+        scenario === "guest" || isEnterpriseUnlimited
+          ? null
+          : isEnterpriseScenario
+            ? 5000000
+            : 6170000,
+      walletUsed:
         scenario === "guest"
+          ? null
+          : isEnterpriseUnlimited
+            ? 2500000
+            : isEnterpriseScenario
+              ? 1250000
+              : 44050000,
+      walletRemainUsd:
+        scenario === "guest" || isEnterpriseUnlimited
+          ? null
+          : isEnterpriseScenario
+            ? 10.0
+            : config.walletRemainUsd ?? 12.34,
+      walletUsedUsd:
+        scenario === "guest"
+          ? null
+          : isEnterpriseUnlimited
+            ? 5.0
+            : isEnterpriseScenario
+              ? 2.5
+              : 88.1,
+      quota:
+        scenario === "guest" || isEnterpriseScenario
           ? null
           : {
               windowCostLimit: 10,
@@ -397,6 +437,21 @@ function installGrowthMock(config) {
               weeklyUsed: 15.5,
             },
       growthSupported: scenario !== "unsupported",
+      accountMode: isEnterpriseScenario ? "enterprise" : "personal",
+      usageScope: isEnterpriseScenario ? "token" : "account",
+      referralEnabled: !isEnterpriseScenario,
+      tokenQuota: isEnterpriseScenario
+        ? {
+            id: isEnterpriseUnlimited ? 202 : 101,
+            name: "研发A-专属Key",
+            unlimitedQuota: isEnterpriseUnlimited,
+            remainQuota: isEnterpriseUnlimited ? null : 5000000,
+            usedQuota: isEnterpriseUnlimited ? 2500000 : 1250000,
+            remainUsd: isEnterpriseUnlimited ? null : 10.0,
+            usedUsd: isEnterpriseUnlimited ? 5.0 : 2.5,
+            expiredTime: isEnterpriseUnlimited ? 0 : 1893427200,
+          }
+        : null,
       error: null,
     },
     "key-b": {
@@ -453,6 +508,78 @@ function installGrowthMock(config) {
         error: null,
       };
     }
+    if (isEnterpriseScenario && keyId === "key-a") {
+      const unlimited = isEnterpriseUnlimited;
+      return {
+        supported: true,
+        accountKey: "101:ent",
+        accountMode: "enterprise",
+        usageScope: "token",
+        fetchedAtUnix: 1796101200,
+        stale: false,
+        usage: makeUsage({
+          accountMode: "enterprise",
+          usageScope: "token",
+          account: {
+            remainQuota: unlimited ? 0 : 5000000,
+            usedQuota: unlimited ? 2500000 : 1250000,
+            remainUsd: unlimited ? 0 : 10.0,
+            usedUsd: unlimited ? 5.0 : 2.5,
+            planName: "",
+          },
+          token: {
+            id: unlimited ? 202 : 101,
+            name: "研发A-专属Key",
+            unlimitedQuota: unlimited,
+            remainQuota: unlimited ? 0 : 5000000,
+            usedQuota: unlimited ? 2500000 : 1250000,
+            remainUsd: unlimited ? 0 : 10.0,
+            usedUsd: unlimited ? 5.0 : 2.5,
+            expiredTime: unlimited ? 0 : 1893427200,
+          },
+          windows: [],
+          mainQuota: null,
+          range: { days, start: 1795536000, end: 1796101200, dayBucket: "Asia/Shanghai" },
+          todayConsumeUsd: 0.62,
+          daily: [
+            { date: "2026-11-27", consumeUsd: 0.32, creditUsd: 0 },
+            { date: "2026-11-28", consumeUsd: 0.48, creditUsd: 0 },
+            { date: "2026-11-29", consumeUsd: 0.52, creditUsd: 0 },
+            { date: "2026-11-30", consumeUsd: 0.56, creditUsd: 0 },
+            { date: "2026-12-01", consumeUsd: 0.62, creditUsd: 0 },
+          ],
+          summary: { totalConsumeUsd: 2.5, requests: 210 },
+          topModels: [
+            {
+              model: "claude-sonnet-4-5",
+              requests: 126,
+              promptTokens: 3200000,
+              completionTokens: 165000,
+              costUsd: 1.55,
+              share: 0.62,
+            },
+            {
+              model: "gpt-5-codex",
+              requests: 54,
+              promptTokens: 1450000,
+              completionTokens: 78000,
+              costUsd: 0.65,
+              share: 0.26,
+            },
+            {
+              model: "gemini-2.5-pro",
+              requests: 30,
+              promptTokens: 720000,
+              completionTokens: 38000,
+              costUsd: 0.3,
+              share: 0.12,
+            },
+          ],
+        }),
+        referral: null,
+        error: null,
+      };
+    }
     if (keyId === "key-b") {
       return {
         supported: true,
@@ -467,7 +594,7 @@ function installGrowthMock(config) {
             usedUsd: 1.0,
             planName: "Lite",
           },
-          range: { days, start: 1764000000, end: 1764565200, dayBucket: "Asia/Shanghai" },
+          range: { days, start: 1795536000, end: 1796101200, dayBucket: "Asia/Shanghai" },
           todayConsumeUsd: 0.15,
           daily: [{ date: "2026-12-01", consumeUsd: 0.15, creditUsd: 0 }],
           summary: { totalConsumeUsd: 0.99, requests: 42 },
@@ -511,7 +638,7 @@ function installGrowthMock(config) {
     }
 
     let usage = makeUsage({
-      range: { days, start: 1764000000, end: 1764565200, dayBucket: "Asia/Shanghai" },
+      range: { days, start: 1795536000, end: 1796101200, dayBucket: "Asia/Shanghai" },
     });
     let referral = makeReferral();
 
@@ -1204,7 +1331,126 @@ try {
     await context.close();
   }
 
-  console.log("PASS: All Growth UI E2E checks (E1-E9) succeeded!");
+  // =========================================================================
+  // E10: Enterprise Mode (Capped Key) — Topbar, Popover, Overview, Usage Detail, Settings, Simple Mode
+  // =========================================================================
+  {
+    const { context, page, pageErrors } = await openPage(
+      {
+        scenario: "enterprise_capped",
+        uiMode: "developer",
+        theme: "light",
+        density: "compact",
+      },
+      { width: 980, height: 740 },
+    );
+
+    // Topbar: no recharge button, enterprise badge + remaining token quota visible
+    await page.getByTestId("topbar-enterprise-badge").waitFor({ state: "visible" });
+    assert.equal(
+      await page.getByTestId("topbar-recharge").count(),
+      0,
+      "E10: Enterprise mode must hide topbar recharge button",
+    );
+    const switcherText = await page.getByTestId("topbar-key-switcher").innerText();
+    assert.ok(switcherText.includes("企业"), `E10: switcher should show 企业 badge, got: ${switcherText}`);
+    assert.ok(switcherText.includes("$10.00"), `E10: switcher should show token remain $10.00, got: ${switcherText}`);
+
+    // Popover: shows enterprise quota + enterprise usage strip, hides master wallet/referral/platform link
+    await page.getByTestId("topbar-key-switcher").click();
+    await page.getByTestId("popover-enterprise-badge").waitFor({ state: "visible" });
+    const quotaBoxText = await page.getByTestId("popover-enterprise-quota").innerText();
+    assert.ok(quotaBoxText.includes("当前密钥额度") && quotaBoxText.includes("$10.00") && quotaBoxText.includes("$2.50"), `E10 popover quota unexpected: ${quotaBoxText}`);
+    assert.equal(await page.getByTestId("popover-growth-strip").count(), 0, "E10: must not show referral strip in popover");
+    await page.getByTestId("popover-enterprise-usage-strip").waitFor({ state: "visible" });
+    await page.keyboard.press("Escape");
+
+    // Developer Overview card: single-key usage only, no invite/poster buttons
+    const overviewCard = page.getByTestId("overview-growth-card");
+    await overviewCard.waitFor({ state: "visible" });
+    assert.equal(await overviewCard.getAttribute("data-account-mode"), "enterprise");
+    const overviewText = await overviewCard.innerText();
+    assert.ok(overviewText.includes("当前密钥用量"), `E10 overview title unexpected: ${overviewText}`);
+    assert.ok(overviewText.includes("剩余额度 $10.00"), `E10 overview remain unexpected: ${overviewText}`);
+    assert.ok(!overviewText.includes("邀请") && !overviewText.includes("返利"), `E10 overview must not mention referral/rebate: ${overviewText}`);
+    assert.equal(await page.getByTestId("overview-growth-copy-link").count(), 0);
+    assert.equal(await page.getByTestId("overview-growth-poster").count(), 0);
+
+    // Open Enterprise Usage Detail page
+    await page.getByTestId("overview-growth-detail").click();
+    const growthPanel = page.getByTestId("growth-panel");
+    await growthPanel.waitFor({ state: "visible" });
+    assert.equal(await growthPanel.getAttribute("data-account-mode"), "enterprise");
+    await page.getByTestId("growth-enterprise-overview").waitFor({ state: "visible" });
+    assert.equal(await page.getByTestId("growth-token-remain").innerText(), "$10.00");
+    assert.equal(await page.getByTestId("growth-token-used").innerText(), "$2.50");
+    await page.getByTestId("growth-usage-trend").waitFor({ state: "visible" });
+    await page.getByTestId("growth-top-models").waitFor({ state: "visible" });
+    assert.equal(await page.getByTestId("growth-invite-center").count(), 0, "E10: InviteCenter must be hidden in enterprise mode");
+    assert.equal(await page.getByTestId("growth-share-toolbox").count(), 0, "E10: ShareToolbox must be hidden in enterprise mode");
+    assert.equal(await page.getByTestId("growth-invites-list").count(), 0, "E10: Recent invites must be hidden in enterprise mode");
+    const detailText = await growthPanel.innerText();
+    assert.ok(!detailText.includes("充值钱包") && !detailText.includes("钱包余额"), `E10 detail must not show wallet/recharge: ${detailText}`);
+
+    await page.screenshot({
+      path: path.join(outputDir, "growth-enterprise-capped-light.png"),
+      fullPage: false,
+    });
+
+    // Check General Settings enterprise card & toggle labels
+    await page.getByTestId("topbar-key-switcher").click();
+    await page.getByRole("button", { name: "设置", exact: true }).click();
+    const settingsQuota = page.getByTestId("settings-enterprise-quota");
+    await settingsQuota.waitFor({ state: "visible" });
+    const settingsCardText = await page.getByTestId("settings-account-keys-card").innerText();
+    assert.ok(settingsCardText.includes("企业模式") && settingsCardText.includes("当前密钥额度") && settingsCardText.includes("$10.00"), `E10 settings unexpected: ${settingsCardText}`);
+    assert.ok(!settingsCardText.includes("平台密钥管理") && !settingsCardText.includes("钱包余额"), `E10 settings must hide master console links/wallet: ${settingsCardText}`);
+
+    assert.deepEqual(pageErrors, [], `Unexpected E10 errors: ${pageErrors.join("; ")}`);
+    await context.close();
+  }
+
+  // =========================================================================
+  // E11: Enterprise Mode (Unlimited Key + Simple Mode Strip)
+  // =========================================================================
+  {
+    const { context, page, pageErrors } = await openPage(
+      {
+        scenario: "enterprise_unlimited",
+        uiMode: "simple",
+        theme: "dark",
+        density: "compact",
+      },
+      { width: 980, height: 740 },
+    );
+
+    assert.equal(await page.getByTestId("topbar-recharge").count(), 0);
+    await page.getByTestId("topbar-token-unlimited").waitFor({ state: "visible" });
+    assert.equal(await page.getByTestId("topbar-token-unlimited").innerText(), "无限额");
+
+    const strip = page.getByTestId("simple-growth-strip");
+    await strip.waitFor({ state: "visible" });
+    assert.equal(await strip.getAttribute("data-account-mode"), "enterprise");
+    const stripText = await strip.innerText();
+    assert.ok(stripText.includes("企业密钥") && stripText.includes("$0.62") && stripText.includes("无限额"), `E11 simple strip unexpected: ${stripText}`);
+    assert.ok(!stripText.includes("邀请好友") && !stripText.includes("返利"), `E11 simple strip must not show referral: ${stripText}`);
+
+    await page.getByTestId("simple-growth-detail-btn").click();
+    await page.getByTestId("growth-enterprise-overview").waitFor({ state: "visible" });
+    assert.equal(await page.getByTestId("growth-token-remain").innerText(), "无限额");
+    assert.equal(await page.getByTestId("growth-token-used").innerText(), "$5.00");
+    assert.equal(await page.getByTestId("growth-invite-center").count(), 0);
+
+    await page.screenshot({
+      path: path.join(outputDir, "growth-enterprise-unlimited-dark.png"),
+      fullPage: false,
+    });
+
+    assert.deepEqual(pageErrors, [], `Unexpected E11 errors: ${pageErrors.join("; ")}`);
+    await context.close();
+  }
+
+  console.log("PASS: All Growth UI E2E checks (E1-E11) succeeded!");
 } finally {
   if (browser) await browser.close();
   await server.close();
