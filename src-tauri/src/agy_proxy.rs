@@ -4596,12 +4596,11 @@ fn google_status_for_http(http_status: u16) -> &'static str {
         404 => "NOT_FOUND",
         409 => "ABORTED",
         412 => "FAILED_PRECONDITION",
-        413 => "RESOURCE_EXHAUSTED",
-        429 => "RESOURCE_EXHAUSTED",
+        413 | 429 => "RESOURCE_EXHAUSTED",
         499 => "CANCELLED",
         500 => "INTERNAL",
         501 => "UNIMPLEMENTED",
-        502 | 503 | 504 => "UNAVAILABLE",
+        502..=504 => "UNAVAILABLE",
         _ => "UNKNOWN",
     }
 }
