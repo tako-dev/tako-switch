@@ -189,8 +189,7 @@ APP_ASAR_REFERENCE_EXCEPTIONS = {
         '\n        )\n        .unwrap();',
     ),
     "scripts/manage-releases.py": (
-        '                        or "(Claude Desktop RELEASES.json 未附正文日志，请重点核对内嵌 Claude Code CLI 版本与 app.asar 差分)",',
-        '                else "(updater yml 未附 releaseNotes，请通过 verify-macos 三门禁对比 app.asar 变更)",',
+        '_INTERNAL_BODY_MARKERS = ("verify-macos", "app.asar", "差分", "openai/codex CLI 变更")',
         '    if app_id == "claude":\n'
         '        app_asar_path = resources / "app.asar"',
         '            loc_details.append("缺少 app.asar 或 ion-dist.asar")',
@@ -222,6 +221,10 @@ APP_ASAR_REFERENCE_EXCEPTIONS = {
                     }
                 )
             )''',
+        '        # internal pipeline jargon (e.g. "请通过 verify-macos 三门禁对比 app.asar 变更")',
+        '        placeholder = "(updater yml 未附 releaseNotes，请通过 verify-macos 三门禁对比 app.asar 变更)"',
+        '        self.assertNotIn("app.asar", out["releaseNotes"])',
+        '            self.assertNotIn("app.asar", h)',
     ),
 }
 

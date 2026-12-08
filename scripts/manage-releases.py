@@ -228,7 +228,7 @@ def fetch_changelogs(upstream_apps: dict) -> dict[str, dict]:
                 {
                     "version": ver,
                     "publishedAt": pub,
-                    "body": desc[:800] if desc else "(Sparkle appcast 无正文更新日志，请核对 openai/codex CLI 变更与本地包差分)",
+                    "body": desc[:800] if desc else "",
                 }
             )
     except Exception as exc:
@@ -259,8 +259,7 @@ def fetch_changelogs(upstream_apps: dict) -> dict[str, dict]:
                     {
                         "version": str(rel.get("version") or upd.get("version") or ""),
                         "publishedAt": upd.get("pub_date"),
-                        "body": str(upd.get("notes") or "").strip()[:1000]
-                        or "(Claude Desktop RELEASES.json 未附正文日志，请重点核对内嵌 Claude Code CLI 版本与 app.asar 差分)",
+                        "body": str(upd.get("notes") or "").strip()[:1000],
                     }
                 )
     except Exception as exc:
@@ -293,9 +292,7 @@ def fetch_changelogs(upstream_apps: dict) -> dict[str, dict]:
             {
                 "version": ver_m.group(1) if ver_m else str((upstream_apps.get("antigravity") or {}).get("version") or ""),
                 "publishedAt": date_m.group(1).strip() if date_m else None,
-                "body": notes_m.group(1).strip()[:1000]
-                if notes_m
-                else "(updater yml 未附 releaseNotes，请通过 verify-macos 三门禁对比 app.asar 变更)",
+                "body": notes_m.group(1).strip()[:1000] if notes_m else "",
             }
         )
     except Exception as exc:
@@ -1063,6 +1060,17 @@ def _summarize_en_bullet_to_zh(bullet: str) -> str:
     return f"上游更新项：{short}"
 
 
+# Internal pipeline jargon markers that must never reach user-facing release copy.
+# Changelog fetchers no longer inject these, but stale candidate artifacts and any future
+# internal annotations are filtered defensively at synthesis time.
+_INTERNAL_BODY_MARKERS = ("verify-macos", "app.asar", "差分", "openai/codex CLI 变更")
+
+
+def _is_internal_placeholder_body(body: str) -> bool:
+    """True when a changelog body is internal pipeline jargon rather than upstream release notes."""
+    return any(marker in body for marker in _INTERNAL_BODY_MARKERS)
+
+
 def synthesize_zh_release_notes(
     *,
     app_id: str,
@@ -1077,7 +1085,7 @@ def synthesize_zh_release_notes(
     raw_body = ""
     for ent in entries:
         body = str((ent or {}).get("body") or "").strip()
-        if body:
+        if body and not _is_internal_placeholder_body(body):
             raw_body = body
             break
 
@@ -1161,10 +1169,10 @@ def synthesize_zh_release_notes(
 
     if ccd_ver and app_id == "claude":
         release_notes = f"{display_name} {version}（内嵌 Claude Code CLI {ccd_ver}），已完成 Tako 兼容性校验。"
-    elif entries and _is_mostly_chinese(raw_body):
+    elif raw_body and _is_mostly_chinese(raw_body):
         first_line = _clean_bullet_line(raw_body.splitlines()[0])[:110]
         release_notes = first_line or f"{display_name} {version} 稳定更新版本。"
-    elif entries:
+    elif raw_body:
         release_notes = f"{display_name} {version} 同步官方最新稳定版本，包含稳定性修复与交互优化。"
     else:
         release_notes = f"{display_name} {version} 跟进上游正式版本例行晋级；上游未随版本发布更新说明。"
@@ -1599,10 +1607,13 @@ def promote_candidate(
     display_name = upstream_entry.get("displayName") or existing.get("displayName") or app_id
 
     changelog_entries = (cand_app.get("changelog") or {}).get("entries") or []
+    first_body = str((changelog_entries[0] or {}).get("body") or "").strip() if changelog_entries else ""
+    if _is_internal_placeholder_body(first_body):
+        first_body = ""
     summary = (
-        f"Promoted {upstream_entry['version']} after review."
-        if not changelog_entries
-        else f"{upstream_entry['version']}: {(changelog_entries[0].get('body') or '')[:240]}"
+        f"{upstream_entry['version']}: {first_body[:240]}"
+        if first_body
+        else f"Promoted {upstream_entry['version']} after review."
     )
 
     synthesized = synthesize_zh_release_notes(
