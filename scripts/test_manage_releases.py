@@ -523,6 +523,55 @@ class ManageReleasesTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.mod.promote_candidate(pinned, "claude", cand, failed_gate, channel="canary")
 
+    def test_compatibility_note_follows_runtime_smoke_status(self) -> None:
+        base_gate = {
+            "appId": "antigravity",
+            "version": "2.38.0",
+            "dualPlatform": True,
+            "overall": "pass",
+            "platforms": {"macos": {"status": "pass"}, "windows": {"status": "pass"}},
+            "gates": {
+                "localization": {"status": "pass"},
+                "injection": {"status": "pass"},
+                "anomalyAudit": {"status": "warn"},
+            },
+        }
+        cand = {
+            "apps": {
+                "antigravity": {
+                    "displayName": "Google Antigravity",
+                    "upstreamEntry": {"version": "2.38.0"},
+                    "changelog": {"entries": []},
+                }
+            }
+        }
+
+        def synth(gate: dict) -> dict:
+            return self.mod.synthesize_zh_release_notes(
+                app_id="antigravity",
+                version="2.38.0",
+                display_name="Google Antigravity",
+                cand_app=cand["apps"]["antigravity"],
+                gate_report=gate,
+            )
+
+        smoke_pass = {**base_gate, "gates": {**base_gate["gates"], "runtimeSmoke": {"status": "pass"}}}
+        note_pass = synth(smoke_pass)["compatibilityNote"]
+        self.assertIn("冒烟", note_pass)
+
+        smoke_skipped = {**base_gate, "gates": {**base_gate["gates"], "runtimeSmoke": {"status": "skipped"}}}
+        notes_skipped = synth(smoke_skipped)
+        self.assertNotIn("冒烟验收", notes_skipped["compatibilityNote"])
+        self.assertIn("待补验", notes_skipped["compatibilityNote"])
+
+        # runtimeSmoke absent entirely (legacy single-platform gate reports) must not claim smoke verification
+        notes_missing = synth(base_gate)
+        self.assertNotIn("冒烟验收", notes_missing["compatibilityNote"])
+
+        # Fallback release notes must not invent feature claims when upstream ships no changelog
+        self.assertIn("未随版本发布更新说明", notes_skipped["releaseNotes"])
+        self.assertNotIn("稳定性修复", notes_skipped["releaseNotes"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1127,12 +1127,33 @@ def synthesize_zh_release_notes(
             "保留原有 Tako 网关配置与账号登录态，平滑升级",
         ]
 
+    smoke_gate = (gate_obj.get("gates") or {}).get("runtimeSmoke") or {}
+    smoke_status = (
+        str(smoke_gate.get("status") or "").strip().lower()
+        if isinstance(smoke_gate, dict)
+        else str(smoke_gate or "").strip().lower()
+    )
     if dual_ok:
-        compat_note = "已通过 macOS + Windows 双机三门禁、真汉化与实机冷启动冒烟验收。"
-        if cov_vals:
-            compat_note = (
-                f"已通过 macOS + Windows 双机门禁与补丁后实机冷启动验收（简体中文词条覆盖率 {min(cov_vals):.1f}%）。"
-            )
+        if smoke_status == "pass":
+            compat_note = "已通过 macOS + Windows 双机三门禁、真汉化与实机冷启动冒烟验收。"
+            if cov_vals:
+                compat_note = (
+                    f"已通过 macOS + Windows 双机门禁与补丁后实机冷启动验收（简体中文词条覆盖率 {min(cov_vals):.1f}%）。"
+                )
+        elif smoke_status in ("skipped", "", "unknown"):
+            compat_note = "已通过 macOS + Windows 双平台兼容性验收与简体中文汉化核验；实机冷启动冒烟待补验。"
+            if cov_vals:
+                compat_note = (
+                    f"已通过 macOS + Windows 双平台门禁与简体中文汉化核验（词条覆盖率 {min(cov_vals):.1f}%）；"
+                    "实机冷启动冒烟待补验。"
+                )
+        else:
+            compat_note = "已通过 macOS + Windows 双平台兼容性验收与简体中文汉化核验；实机冷启动冒烟存在已知问题，持续跟进修复。"
+            if cov_vals:
+                compat_note = (
+                    f"已通过 macOS + Windows 双平台门禁与简体中文汉化核验（词条覆盖率 {min(cov_vals):.1f}%）；"
+                    "实机冷启动冒烟存在已知问题，持续跟进修复。"
+                )
     elif gate_obj and gate_obj.get("overall") in ("pass", "warn"):
         compat_note = "已通过 Tako 网关接入、汉化与兼容性门禁验收。"
     else:
@@ -1143,8 +1164,10 @@ def synthesize_zh_release_notes(
     elif entries and _is_mostly_chinese(raw_body):
         first_line = _clean_bullet_line(raw_body.splitlines()[0])[:110]
         release_notes = first_line or f"{display_name} {version} 稳定更新版本。"
-    else:
+    elif entries:
         release_notes = f"{display_name} {version} 同步官方最新稳定版本，包含稳定性修复与交互优化。"
+    else:
+        release_notes = f"{display_name} {version} 跟进上游正式版本例行晋级；上游未随版本发布更新说明。"
 
     return {
         "releaseNotes": release_notes,
