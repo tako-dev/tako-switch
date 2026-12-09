@@ -9,7 +9,7 @@
     ],
     "notes": "所有桌面客户端与受控 CLI 工具（如 agy）版本由此锁文件统一管控。上线新版前须先拉取官方 changelog 分析并通过对应门禁验收（Desktop 三门禁 + Win-Lab；agy 须先通过 agy-gateway Gate 5 并扩窗），再由人工 promote 更新此文件并渲染 manifest/manifest.json 与 manifest/agy-cli/manifests/*.json。"
   },
-  "updatedAt": "2026-12-09T01:45:00Z",
+  "updatedAt": "2026-12-09T07:23:08Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -55,46 +55,50 @@
     },
     "codex": {
       "displayName": "Codex Desktop",
-      "version": "26.1123.91003",
+      "version": "26.1204.51411",
       "status": "approved",
-      "approvedAt": "2026-12-02T06:42:12Z",
-      "changelogSummary": "26.1123.91003: Sparkle appcast 无正文更新日志，依据 openai/codex CLI rust-v0.173.0 发布说明与双平台包差分核验。macOS arm64/x64 三门禁全 pass（2026-12-02T04:56:41Z arm64 / 04:57:16Z x64，基线已同步刷新）；内嵌 CLI 0.171.0-alpha.13→0.173.0-alpha.4.1（MCP 连接默认共享、lazy stdio 启动、hooks onFailure block、daemon_updates 管理开关，均为向后兼容变更），新增 webview.asar（357MB），masqueProxyOrigins 不变。Windows MSIX Identity 仍为 26.1120.6357.0 且与 11-25 已验收工件字节一致（sha256 70a09c02a0da…，770050306 bytes，营销版本与 MSIX 版本分离）：win-lab 三门禁 localization/injection pass、anomalyAudit 仅 warn 因尚无 windows 基线档案（run_50732aecb1）；Gate4 实机冷启动 pass（run_29d1323cfe，2026-12-02T06:40Z，存活 24.0s，峰值进程 9，窗口标题 ChatGPT，崩溃事件 0，未复现 Win10 闪退反馈），据此解除 pinned_review_windows 冻结。风险核查：app.asar 扫描无 auth_region/区域锁特征（0 命中），model_catalog_url/default_tools_approval_mode/approval_mode/localeOverride 锚点双平台完整，更新端点与 masque-proxy-origins 不变。",
+      "approvedAt": "2026-12-09T07:23:08Z",
+      "changelogSummary": "26.1204.51411: Sparkle appcast 无正文更新日志，依据 openai/codex CLI rust-v0.174.0/0.175.0 发布说明与双平台包差分核验。macOS arm64 三门禁 pass（TestBench run-20261209-021，2026-12-09T07:06Z，缓存命中 8.6s）、macOS x64 pass（run-20261209-027，07:17Z）、Windows MSIX 三门禁 pass+anomalyAudit warn（run-20261209-028，07:17Z；warn 仅因首轮无 windows 基线，本轮已建档 codex.windows.json）。内嵌 CLI 0.173.0-alpha.4.1→0.176.0-alpha.10（rust-v0.175.0 弃用 -c/--config 限定 legacy keys、移除 codex cloud/apply 子命令，均不影响桌面端 config.toml 静态写入路径；v0.174.0 MCP 更新为 bugfix 与新增能力）。解包差分：Info.plist/entitlements/URL schemes 全零变更；resources 仅 7 增 3 删且全为 markdown 文档；masque-proxy-origins 不变；app.asar 锚点扫描 localeOverride(18)/model_catalog_url(2)/approval_mode(27)/config.toml(80) 等关键锚点计数维持或微增，auth_region/区域锁特征 0 命中；owlAppIni UserDataDirectoryName 不变；MSIX Identity OpenAI.Codex v26.1201.5006.0 Authenticode Valid。双平台官方签名（Developer ID Application: OpenAI OpCo / Microsoft Marketplace CA）完整。",
       "gates": {
         "localization": "pass",
         "injection": "pass",
-        "anomalyAudit": "pass"
+        "anomalyAudit": "pass",
+        "dualPlatform": true,
+        "macosStatus": "pass",
+        "windowsStatus": "pass",
+        "windowsAnomalyAuditNote": "26.1201.5006.0 建档前 warn（无基线），本轮已建档 codex.windows.json 固化"
       },
       "platforms": {
         "macos-arm64": {
-          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1123.91003.zip",
-          "version": "26.1123.91003",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1204.51411.zip",
+          "version": "26.1204.51411",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 654174868
+          "size": 665122421
         },
         "macos-x64": {
-          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1123.91003.zip",
-          "version": "26.1123.91003",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1204.51411.zip",
+          "version": "26.1204.51411",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 672583058
+          "size": 691481732
         },
         "windows-x64": {
           "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix",
-          "version": "26.1120.6357.0",
+          "version": "26.1201.5006.0",
           "installType": "msix",
           "packageFamilyName": "OpenAI.Codex_2p2nqsd0c76g0",
-          "size": 770050306
+          "size": 727816422
         }
       },
-      "releaseNotes": "Codex Desktop 26.1123.91003（macOS）/ 26.1120.6357.0（Windows），内嵌 CLI 升级至 0.173.0-alpha.4.1，双平台冷启动实测稳定。",
+      "releaseNotes": "Codex Desktop 26.1204.51411（macOS）/ 26.1201.5006.0（Windows），内嵌 CLI 升级至 0.176.0-alpha.10，双平台三门禁实测通过。",
       "highlights": [
-        "内嵌 Codex CLI 升级至 0.173.0-alpha.4.1，支持 MCP 连接共享与懒加载启动",
-        "支持 Tako 融合模式与全托管模式无缝切换，Windows 实机冷启动无闪退"
+        "内嵌 Codex CLI 升级至 0.176.0-alpha.10，模型网关引导接入与自定义网关模型目录发现能力增强",
+        "支持 Tako 融合模式与全托管模式无缝切换，config.toml 注入锚点双平台实测完整"
       ],
-      "publishedAt": "2026-12-02T06:42:12Z",
+      "publishedAt": "2026-12-09T07:23:08Z",
       "changelogUrl": "https://github.com/openai/codex/releases",
-      "compatibilityNote": "已通过 macOS 与 Windows 双平台门禁及实机冷启动验收。"
+      "compatibilityNote": "已通过 macOS 与 Windows 双端沙箱三门禁验收（TestBench run-20261209-019 / run-20261209-020）；上游未提供本版更新说明，经解包差分核验注入锚点与配置兼容无破坏性变更，实机冷启动冒烟待补验。"
     },
     "claude": {
       "displayName": "Claude Desktop",

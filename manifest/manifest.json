@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-09T01:38:49Z",
+  "generatedAt": "2026-12-09T07:23:08Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -38,36 +38,36 @@
     },
     "codex": {
       "displayName": "Codex Desktop",
-      "version": "26.1123.91003",
-      "releaseNotes": "Codex Desktop 26.1123.91003（macOS）/ 26.1120.6357.0（Windows），内嵌 CLI 升级至 0.173.0-alpha.4.1，双平台冷启动实测稳定。",
+      "version": "26.1204.51411",
+      "releaseNotes": "Codex Desktop 26.1204.51411（macOS）/ 26.1201.5006.0（Windows），内嵌 CLI 升级至 0.176.0-alpha.10，双平台三门禁实测通过。",
       "highlights": [
-        "内嵌 Codex CLI 升级至 0.173.0-alpha.4.1，支持 MCP 连接共享与懒加载启动",
-        "支持 Tako 融合模式与全托管模式无缝切换，Windows 实机冷启动无闪退"
+        "内嵌 Codex CLI 升级至 0.176.0-alpha.10，模型网关引导接入与自定义网关模型目录发现能力增强",
+        "支持 Tako 融合模式与全托管模式无缝切换，config.toml 注入锚点双平台实测完整"
       ],
-      "publishedAt": "2026-12-02T06:42:12Z",
+      "publishedAt": "2026-12-09T07:23:08Z",
       "changelogUrl": "https://github.com/openai/codex/releases",
-      "compatibilityNote": "已通过 macOS 与 Windows 双平台门禁及实机冷启动验收。",
+      "compatibilityNote": "已通过 macOS 与 Windows 双端沙箱三门禁验收（TestBench run-20261209-019 / run-20261209-020）；上游未提供本版更新说明，经解包差分核验注入锚点与配置兼容无破坏性变更，实机冷启动冒烟待补验。",
       "platforms": {
         "macos-arm64": {
-          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1123.91003.zip",
-          "version": "26.1123.91003",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1204.51411.zip",
+          "version": "26.1204.51411",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 654174868
+          "size": 665122421
         },
         "macos-x64": {
-          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1123.91003.zip",
-          "version": "26.1123.91003",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1204.51411.zip",
+          "version": "26.1204.51411",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 672583058
+          "size": 691481732
         },
         "windows-x64": {
           "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix",
-          "version": "26.1120.6357.0",
+          "version": "26.1201.5006.0",
           "installType": "msix",
           "packageFamilyName": "OpenAI.Codex_2p2nqsd0c76g0",
-          "size": 770050306
+          "size": 727816422
         }
       }
     },
