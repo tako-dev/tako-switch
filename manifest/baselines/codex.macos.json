@@ -1,11 +1,11 @@
 {
   "appId": "codex",
-  "capturedAt": "2026-12-02T04:56:41Z",
+  "capturedAt": "2026-12-09T07:05:22Z",
   "profile": {
     "bundleName": "ChatGPT.app",
     "bundleId": "com.openai.codex",
-    "shortVersion": "26.1123.91003",
-    "bundleVersion": "32706",
+    "shortVersion": "26.1204.51411",
+    "bundleVersion": "36969",
     "minSystemVersion": "13.0",
     "urlSchemes": [
       "codex",
@@ -24,6 +24,24 @@
       "NSRemindersFullAccessUsageDescription",
       "NSRemindersUsageDescription"
     ],
+    "entitlements": [
+      "com.apple.application-identifier",
+      "com.apple.developer.aps-environment",
+      "com.apple.developer.associated-domains",
+      "com.apple.developer.team-identifier",
+      "com.apple.developer.usernotifications.communication",
+      "com.apple.security.app-sandbox",
+      "com.apple.security.application-groups",
+      "com.apple.security.automation.apple-events",
+      "com.apple.security.cs.allow-jit",
+      "com.apple.security.cs.allow-unsigned-executable-memory",
+      "com.apple.security.device.audio-input",
+      "com.apple.security.device.camera",
+      "com.apple.security.files.user-selected.read-write",
+      "com.apple.security.network.client",
+      "com.apple.security.personal-information.calendars",
+      "keychain-access-groups"
+    ],
     "executables": [
       "ChatGPT"
     ],
@@ -35,8 +53,8 @@
     ]
   },
   "extraAudit": {
-    "owlAppIni": "[Owl]\nUserDataDirectoryName=Codex\nAppVersion=26.1123.91003",
-    "codexCliVersion": "0.173.0-alpha.4.1",
+    "owlAppIni": "[Owl]\nUserDataDirectoryName=Codex\nAppVersion=26.1204.51411",
+    "codexCliVersion": "0.176.0-alpha.10",
     "masqueProxyOrigins": "https://codex-portals.api.openai.com"
   }
 }
