@@ -27,7 +27,7 @@ import urllib.parse
 import urllib.request
 
 
-DEFAULT_MIRROR_APPS = ("dsh-tako", "claude", "antigravity")
+DEFAULT_MIRROR_APPS = ("dsh-tako", "claude", "codex", "antigravity")
 DEFAULT_KEY_PREFIX = "apps"
 DEFAULT_KEEP_VERSIONS = 2
 
@@ -829,7 +829,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--apps",
         default=os.environ.get("MIRROR_APPS", ",".join(DEFAULT_MIRROR_APPS)),
-        help="Comma-separated app IDs to mirror (default: dsh-tako,claude,antigravity)",
+        help="Comma-separated app IDs to mirror (default: dsh-tako,claude,codex,antigravity)",
     )
     parser.add_argument(
         "--key-prefix",

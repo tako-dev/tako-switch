@@ -122,6 +122,12 @@ class MirrorToR2Tests(unittest.TestCase):
         self.assertEqual(codex_mac["url"], "https://persistent.oaistatic.com/codex-app-prod/ChatGPT.zip")
         self.assertNotIn("fallbackUrl", codex_mac)
 
+    def test_codex_included_in_default_mirror_apps(self) -> None:
+        # Regression: codex Desktop is distributed from persistent.oaistatic.com, which is
+        # unreachable without a proxy for China users, so it must be mirrored by default.
+        self.assertIn("codex", mod.parse_app_filter(None))
+        self.assertIn("codex", mod.parse_app_filter(""))
+
     def test_dsh_tako_preserves_oss_as_fallback_when_mirrored(self) -> None:
         manifest = {
             "schemaVersion": 1,
