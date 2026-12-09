@@ -27,7 +27,7 @@ import urllib.parse
 import urllib.request
 
 
-DEFAULT_MIRROR_APPS = ("dsh-tako", "claude", "antigravity")
+DEFAULT_MIRROR_APPS = ("dsh-tako", "codex", "claude", "antigravity")
 DEFAULT_KEY_PREFIX = "apps"
 DEFAULT_KEEP_VERSIONS = 2
 
