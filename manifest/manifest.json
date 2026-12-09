@@ -107,46 +107,43 @@
     },
     "antigravity": {
       "displayName": "Google Antigravity",
-      "version": "2.38.0",
-      "releaseNotes": "Google Antigravity 2.38.0 跟进上游正式版本例行晋级；上游未随版本发布更新说明。",
+      "version": "2.39.0",
+      "releaseNotes": "Google Antigravity 2.39.0 跟进上游正式版本例行晋级；上游未附更新说明，经解包差分核验无权限/登录地区/自动更新端点变化，新增 Computer-Use 前台并排模式等子功能（Stable 默认关闭）。",
       "highlights": [
-        "跟进上游 Antigravity 2.38.0 正式版",
+        "跟进上游 Antigravity 2.39.0 正式版，Computer-Use 新增前台并排与后台输入子开关（默认关闭）",
         "国内镜像高速分发，保留 Tako 网关接入与简体中文汉化配置"
       ],
-      "publishedAt": "2026-12-08T08:10:25Z",
-      "compatibilityNote": "已通过 macOS 与 Windows 双平台兼容性验收与简体中文汉化核验；实机冷启动冒烟待补验。",
+      "publishedAt": "2026-12-09T01:10:49Z",
+      "compatibilityNote": "已通过 macOS 与 Windows 双端沙箱三门禁验收（TestBench run-20261209-001 / run-20261209-002），真汉化实测 patchVersion=2.73bd0e27 通过（macOS codesign=True）；实机冷启动冒烟待补验。",
       "platforms": {
         "macos-arm64": {
-          "url": "https://dl.lven.asia/apps/antigravity/macos-arm64/2.38.0/Antigravity.zip",
-          "version": "2.38.0",
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.39.0-6460267027103744/darwin-arm/Antigravity.zip",
+          "version": "2.39.0",
           "installType": "zip",
-          "sha512": "bf2a48b93fd94c7c82ad09c9715d3a150882d307b4747cc5edac4ac8856789bd1614820e3c8498534ae2cfd2fc1deb4709881babb187ef287a093d2a9315496c",
-          "size": 218014139,
+          "sha512": "a72ab19a2b4ada8a0805dfa936c3dd96904e9763450d16100e26e37da966080ab56139df226c07b2ae3a2bbdab31c5481e424607a00b6cd3a8463353b936ccb9",
+          "size": 219663416,
           "appBundleName": "Antigravity.app",
-          "sha256": "36e2d952cba680c392f54c69485202ebd25336c8e7a86e9e62467cc645611c07",
-          "fallbackUrl": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.38.0-4725664708952064/darwin-arm/Antigravity.zip"
+          "fallbackUrl": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.39.0-6460267027103744/darwin-arm/Antigravity.zip"
         },
         "macos-x64": {
-          "url": "https://dl.lven.asia/apps/antigravity/macos-x64/2.38.0/Antigravity.zip",
-          "version": "2.38.0",
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.39.0-6460267027103744/darwin-x64/Antigravity.zip",
+          "version": "2.39.0",
           "installType": "zip",
-          "sha512": "678a74b7e4ae76a02a1cddcd2092d9a849d141bd15cf32285d5d123a31a413c29c9ebe5a6c955aadbf7387254fad76a174cef1e9052202f19c571619ce896e35",
-          "size": 226168490,
+          "sha512": "68745e9f3481fc482b1a578f2664f8a1234570d834e487a77c2284009ecf0079342e3207aa6bf81d296461b5ef39d1143c6303ad5f25d1513091d3a348b60f78",
+          "size": 227995393,
           "appBundleName": "Antigravity.app",
-          "sha256": "bf782af49b365139c6216e593ce0a9464f94a26fc8689316bd09ce39e0109812",
-          "fallbackUrl": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.38.0-4725664708952064/darwin-x64/Antigravity.zip"
+          "fallbackUrl": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.39.0-6460267027103744/darwin-x64/Antigravity.zip"
         },
         "windows-x64": {
-          "url": "https://dl.lven.asia/apps/antigravity/windows-x64/2.38.0/Antigravity-x64.exe",
-          "version": "2.38.0",
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.39.0-6460267027103744/windows-x64/Antigravity-x64.exe",
+          "version": "2.39.0",
           "installType": "exe",
-          "sha512": "cb174d3d036c8b795161011314db13a0d388446b7d5398bc327354368c64dc4efbd81c29d23bd6da34ab9c3f10a2e47cb7d3459ff9150c485a40423193a07c4d",
-          "size": 173276120,
+          "sha512": "52605921297d76c68da425b52bd1c8de833801339ab70f6c2e61c6311fb477fdc1ad5f43b3ae879cf6c0c60ebff3cd9a950d683a827f40b7c36eb743df48cb68",
+          "size": 174387528,
           "silentArgs": [
             "/S"
           ],
-          "sha256": "4f083e3856f7f4741baa797a355bac443ba4207e9d4b87ec8fae424842098d5d",
-          "fallbackUrl": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.38.0-4725664708952064/windows-x64/Antigravity-x64.exe"
+          "fallbackUrl": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.39.0-6460267027103744/windows-x64/Antigravity-x64.exe"
         }
       }
     },
