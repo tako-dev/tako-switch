@@ -96,7 +96,7 @@
         "内嵌 Codex CLI 升级至 0.176.0-alpha.10，模型网关引导接入与自定义网关模型目录发现能力增强",
         "支持 Tako 融合模式与全托管模式无缝切换，config.toml 注入锚点双平台实测完整"
       ],
-      "publishedAt": "2026-12-09T07:23:08Z",
+      "publishedAt": "2026-12-09T03:25:16Z",
       "changelogUrl": "https://github.com/openai/codex/releases",
       "compatibilityNote": "已通过 macOS 与 Windows 双端沙箱三门禁验收（TestBench run-20261209-019 / run-20261209-020）；上游未提供本版更新说明，经解包差分核验注入锚点与配置兼容无破坏性变更，实机冷启动冒烟待补验。"
     },
