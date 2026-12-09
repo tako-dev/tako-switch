@@ -9,7 +9,7 @@
     ],
     "notes": "所有桌面客户端与受控 CLI 工具（如 agy）版本由此锁文件统一管控。上线新版前须先拉取官方 changelog 分析并通过对应门禁验收（Desktop 三门禁 + Win-Lab；agy 须先通过 agy-gateway Gate 5 并扩窗），再由人工 promote 更新此文件并渲染 manifest/manifest.json 与 manifest/agy-cli/manifests/*.json。"
   },
-  "updatedAt": "2026-12-09T01:10:49Z",
+  "updatedAt": "2026-12-09T01:45:00Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -98,10 +98,10 @@
     },
     "claude": {
       "displayName": "Claude Desktop",
-      "version": "18.57950.0",
+      "version": "18.57950.1",
       "status": "approved",
-      "approvedAt": "2026-12-08T19:20:00Z",
-      "changelogSummary": "Claude Desktop 18.57950.0（内嵌 Claude Code CLI 2.1.337；桌面安装包官方 RELEASES 无正文更新日志，风险结论来自 18.35363.2 解包差分与双平台门禁实测）；macOS/Windows 双平台三门禁已过（testbench run-20261208-005 / run-20261208-006），合入后需 mirror-pinned 镜像安装包并同步 claude-code 2.1.337 伴随二进制。",
+      "approvedAt": "2026-12-09T01:45:00Z",
+      "changelogSummary": "Claude Desktop 18.57950.1（内嵌 Claude Code CLI 2.1.337 与 18.57950.0 完全一致——manifest checksum/大小零变化，companionArtifacts 无需变更；上游 RELEASES 无正文更新日志，风险词 auth_region/config_mcp 经 app.asar 解包差分核验）；macOS/Windows 双平台三门禁已过（testbench run-20261209-003 / run-20261209-004，双端真汉化 realPatch 通过），合入后需 mirror-pinned 镜像安装包。",
       "gates": {
         "localization": "pass",
         "injection": "pass",
@@ -109,22 +109,22 @@
       },
       "platforms": {
         "macos-universal": {
-          "url": "https://downloads.claude.ai/releases/darwin/universal/18.57950.0/Claude-c454c0e7492ac348b5559823b4551e6815654124.zip",
-          "version": "18.57950.0",
+          "url": "https://downloads.claude.ai/releases/darwin/universal/18.57950.1/Claude-26d9be8bf6768a2be5278b66ded4d120ac7240a7.zip",
+          "version": "18.57950.1",
           "installType": "zip",
           "appBundleName": "Claude.app",
-          "size": 434069912,
-          "sha256": "63bd3a48f59deb1ef112fd6caafc39677c4efb1617d3a00a808e874d9b688756"
+          "size": 434395951,
+          "sha256": "b4d259b53747e8eed8e2c4c7410f1fd61e0c1980bc255482adf3538e6121f2db"
         },
         "windows-x64": {
-          "url": "https://downloads.claude.ai/releases/win32/x64/18.57950.0/Claude-c454c0e7492ac348b5559823b4551e6815654124.exe",
-          "version": "18.57950.0",
+          "url": "https://downloads.claude.ai/releases/win32/x64/18.57950.1/Claude-26d9be8bf6768a2be5278b66ded4d120ac7240a7.exe",
+          "version": "18.57950.1",
           "installType": "exe",
           "silentArgs": [
             "--silent"
           ],
-          "size": 297373344,
-          "sha256": "b974c8cfeba48131090dbf3aa745eec87558c2e5e9347906c8ede73f78d42bbe"
+          "size": 297396896,
+          "sha256": "2ce7fde72533b42220008cc347b81649d4ce8fcadd7f17001a0a19a802d64307"
         }
       },
       "companionArtifacts": {
@@ -150,13 +150,13 @@
           }
         }
       },
-      "gateNotes": "macOS 三门禁全 pass：i18n 2272/2306=98.5%（34 条新增未翻译，真汉化沙箱重签 codesign=True，patchVersion=2.ec5921fe）；injection 五项 3P 契约字段完整，检测到内嵌 claude-code 2.1.337。macOS anomalyAudit warn 仅为 claudeCodeVersion 2.1.335→2.1.337 预期变化。Windows localization/injection pass、真汉化 patchVersion=2.ec5921fe，anomalyAudit warn 仅因尚无 claude.windows.json 基线档案（与 18.35363.x 验收同况）。解包差分：claude-code baseUrl 与自动更新 JSON feed/Squirrel 结构不变，managedConfigSchemas 键名零新增；auth/config_mcp 风险词对应企业托管登录与配置的增量能力/修复，无区域锁或破坏性配置变更。伴随包 companionArtifacts 仍为 2.1.335，需镜像分发阶段同步 2.1.337。",
-      "releaseNotes": "Claude Desktop 18.57950.0，内置 Claude Code CLI 2.1.337，已通过 macOS/Windows 双平台三门禁验收。",
+      "gateNotes": "macOS 三门禁全 pass：i18n 2304/2306=99.9%（未翻译 2 条，较 18.57950.0 的 34 条回补 32 条），真汉化沙箱重签 codesign=True、patchVersion=2.ec5921fe；injection 五项 3P 契约字段完整，内嵌 claude-code 2.1.337。macOS anomalyAudit warn 仅为 claudeCodeVersion 2.1.335→2.1.337 预期变化。Windows localization/injection pass、真汉化 patchVersion=2.ec5921fe，anomalyAudit warn 仅因尚无 claude.windows.json 基线档案（与既往验收同况）。解包差分（18.57950.0→18.57950.1）：managedConfigSchemas 唯一新增键 projectCoordinatorEnabled（企业托管纯增量，零删除零变更）；auth/oauth/region 相关键与逻辑两版完全一致，无登录区域锁；claude-code baseUrl/embedded manifest（wrapper 0.3.337、checksum 3e6610f8…）与自动更新端点（downloads.claude.ai/releases.claude.com/updateFeedUrl 上下文）完全一致。伴随包 companionArtifacts 2.1.337 无需变更。",
+      "releaseNotes": "Claude Desktop 18.57950.1，内置 Claude Code CLI 2.1.337，已通过 macOS/Windows 双平台三门禁验收。",
       "highlights": [
-        "内嵌最新 Claude Code CLI 2.1.337，配套国内高速镜像分发",
-        "简体中文汉化词条 98.5% 覆盖（新增 34 条待补译），保留 3P 网关接入与超级 MCP 配置"
+        "内嵌 Claude Code CLI 2.1.337 不变，配套国内高速镜像分发",
+        "简体中文汉化词条 99.9% 覆盖（未翻译仅 2 条），保留 3P 网关接入与超级 MCP 配置"
       ],
-      "publishedAt": "2026-12-08T07:18:05.345Z",
+      "publishedAt": "2026-12-08T19:51:32.348Z",
       "changelogUrl": "https://github.com/anthropics/claude-code/releases",
       "compatibilityNote": "已通过 macOS 真汉化重签与 Windows 隔离沙箱三门禁验收；Gate 4 冷启动冒烟待合入镜像后按既有流程补验。"
     },
