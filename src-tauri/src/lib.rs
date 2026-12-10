@@ -13,6 +13,7 @@ pub mod installer;
 pub mod manifest;
 pub mod mcp_bridge;
 pub mod mcp_server;
+pub mod seat_bridge;
 pub mod telemetry;
 
 use adapters::{
@@ -196,6 +197,7 @@ pub struct DashboardPayload {
 pub struct SettingsPatch {
     pub base_url: Option<String>,
     pub agy_api_key: Option<String>,
+    pub agy_seat_gateway_url: Option<String>,
     pub manifest_url: Option<String>,
     pub fallback_manifest_url: Option<String>,
     pub release_channel: Option<config::ReleaseChannel>,
@@ -1371,6 +1373,10 @@ pub fn apply_settings_patch_for_paths(
         if !trimmed.is_empty() {
             state.base_url = trimmed;
         }
+    }
+    if let Some(seat_url) = input.agy_seat_gateway_url {
+        let trimmed = seat_url.trim().trim_end_matches('/').to_string();
+        state.agy_seat_gateway_url = if trimmed.is_empty() { None } else { Some(trimmed) };
     }
     if let Some(agy_key_raw) = input.agy_api_key {
         let trimmed = agy_key_raw.trim().to_string();
@@ -3820,6 +3826,80 @@ async fn get_sanitized_diagnostics_preview() -> Result<serde_json::Value, String
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+
+#[tauri::command]
+async fn agy_seat_status(
+    mgr: tauri::State<'_, seat_bridge::SeatBridgeManager>,
+) -> Result<seat_bridge::SeatStatusSnapshot, String> {
+    let paths = AppPaths::detect()?;
+    Ok(mgr.status(&paths).await)
+}
+
+#[tauri::command]
+async fn agy_seat_start(
+    app: AppHandle,
+    mgr: tauri::State<'_, seat_bridge::SeatBridgeManager>,
+    client_kind: Option<String>,
+    launch_app: Option<bool>,
+    restore_on_exit: Option<bool>,
+    gateway_url: Option<String>,
+) -> Result<seat_bridge::SeatStatusSnapshot, String> {
+    let paths = AppPaths::detect()?;
+    let app_for_alert = app.clone();
+    let alert_cb: seat_bridge::AlertCallback = std::sync::Arc::new(move |payload| {
+        let _ = app_for_alert.emit("agy-seat-alert", payload);
+    });
+    let snap = mgr
+        .start(
+            &paths,
+            client_kind.as_deref().unwrap_or("hub"),
+            launch_app.unwrap_or(true),
+            restore_on_exit.unwrap_or(false),
+            gateway_url.as_deref(),
+            Some(alert_cb),
+        )
+        .await?;
+    let _ = app.emit("agy-seat-status", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+async fn agy_seat_stop(
+    app: AppHandle,
+    mgr: tauri::State<'_, seat_bridge::SeatBridgeManager>,
+    release_remote: Option<bool>,
+    restore_personal: Option<bool>,
+) -> Result<seat_bridge::SeatStatusSnapshot, String> {
+    let paths = AppPaths::detect()?;
+    let snap = mgr
+        .stop(
+            &paths,
+            release_remote.unwrap_or(true),
+            restore_personal.unwrap_or(false),
+        )
+        .await?;
+    let _ = app.emit("agy-seat-status", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+fn agy_seat_inspect_personal() -> Result<seat_bridge::PersonalAuthInspection, String> {
+    let paths = AppPaths::detect()?;
+    Ok(seat_bridge::inspect_personal_google_auth(&paths))
+}
+
+#[tauri::command]
+async fn agy_seat_restore_personal(
+    app: AppHandle,
+    mgr: tauri::State<'_, seat_bridge::SeatBridgeManager>,
+) -> Result<seat_bridge::PersonalRestoreResult, String> {
+    let paths = AppPaths::detect()?;
+    let res = seat_bridge::restore_personal_or_clear_placeholder(&paths)?;
+    let snap = mgr.status(&paths).await;
+    let _ = app.emit("agy-seat-status", snap);
+    Ok(res)
+}
+
 pub fn run() {
     telemetry::install_panic_hook();
     let initial_cache = AppPaths::detect()
@@ -3835,6 +3915,7 @@ pub fn run() {
         .manage(edgeone::EdgeOneLoginGuard::new())
         .manage(edgeone::EdgeOneDeployGuard::new())
         .manage(edgeone::EdgeOneOpLock::default())
+        .manage(seat_bridge::SeatBridgeManager::new())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
@@ -4243,9 +4324,24 @@ pub fn run() {
             install_or_update_cli_tool,
             sync_tako_cli_auth,
             launch_cli_in_terminal,
+            agy_seat_status,
+            agy_seat_start,
+            agy_seat_stop,
+            agy_seat_inspect_personal,
+            agy_seat_restore_personal,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Tako Switch");
+        .build(tauri::generate_context!())
+        .expect("error while building Tako Switch")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let (Ok(paths), Some(mgr)) = (
+                    AppPaths::detect(),
+                    app_handle.try_state::<seat_bridge::SeatBridgeManager>(),
+                ) {
+                    mgr.shutdown_sync_on_exit(&paths);
+                }
+            }
+        });
 }
 
 #[cfg(test)]

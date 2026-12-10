@@ -27,6 +27,7 @@ import {
   type UiPatchProgressEvent,
 } from "../lib/api";
 import { AppBrandIcon } from "./BrandIcons";
+import { AgySeatCard } from "./AgySeatCard";
 import {
   APP_DISPLAY_NAMES,
   APP_SUBTITLES,
@@ -653,6 +654,25 @@ export function ClientSettingsPanel({
             </div>
           )}
         </div>
+      )}
+
+      {/* Antigravity Enterprise Cloud Seat Card */}
+      {app.id === "antigravity" && (
+        <AgySeatCard
+          installed={app.install.installed}
+          loggedIn={dashboard.account.loggedIn}
+          savedGatewayUrl={dashboard.state.agySeatGatewayUrl}
+          takoBaseUrl={dashboard.state.baseUrl}
+          onSaveGatewayUrl={async (url) => {
+            await onSaveInlineSettings(
+              { agySeatGatewayUrl: url },
+              url ? "已保存云端席位网关地址" : "已恢复默认云端席位网关地址",
+            );
+          }}
+          onOpenExternalUrl={(url) => {
+            void api.openUrl(url);
+          }}
+        />
       )}
 
       {/* Connection & Model Card */}

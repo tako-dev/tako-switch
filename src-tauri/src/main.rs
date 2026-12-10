@@ -42,6 +42,20 @@ fn main() {
         return;
     }
 
+    if subcmd.as_deref() == Some("seat-bridge") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("failed to build Tokio runtime for Tako seat-bridge");
+        if let Err(err) = rt.block_on(tako_switch_lib::seat_bridge::run_seat_bridge_cli(&args)) {
+            eprintln!("tako-switch seat-bridge error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if matches!(subcmd.as_deref(), Some("gateway-proxy") | Some("agy-proxy")) {
         let port = std::env::args()
             .skip(2)

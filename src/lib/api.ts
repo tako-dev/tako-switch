@@ -450,6 +450,7 @@ export type ReleaseChannel = "stable" | "canary";
 export interface SwitchState {
   baseUrl: string;
   agyApiKey?: string | null;
+  agySeatGatewayUrl?: string | null;
   manifestUrl: string;
   fallbackManifestUrl: string;
   releaseChannel?: ReleaseChannel;
@@ -748,6 +749,7 @@ export interface SettingsPatch {
   uiModeSelected?: boolean;
   preferredTerminal?: string | null;
   cliWorkDir?: string | null;
+  agySeatGatewayUrl?: string | null;
 }
 
 export interface UsageAccount {
@@ -1265,6 +1267,59 @@ export function parseOrganizeFailure(error: unknown): OrganizeFailure {
   };
 }
 
+
+export interface PersonalAuthInspection {
+  hasLivePersonalCliToken: boolean;
+  hasLivePersonalHubToken: boolean;
+  hasLivePlaceholder: boolean;
+  hasBackupCliToken: boolean;
+  hasBackupHubToken: boolean;
+  hasBackupInstallationId: boolean;
+  cliTokenPath: string;
+  hubTokenPath: string;
+  backupDir: string;
+}
+
+export interface PersonalRestoreResult {
+  restoredCli: boolean;
+  restoredHub: boolean;
+  restoredInstallationId: boolean;
+  clearedPlaceholders: number;
+}
+
+export interface SeatAlertPayload {
+  event: "quota_exhausted" | "reauth_required" | string;
+  httpStatus: number;
+  host: string;
+  path: string;
+  at: string;
+}
+
+export interface SeatLeaseSummary {
+  leaseId: number;
+  accountCode: string;
+  accountEmail: string;
+  slotNo: number;
+  clientKind: string;
+  expiresAt: string;
+  remainQuota: number;
+  remainCny: number;
+  reusedExisting: boolean;
+  personalBackedUp: boolean;
+}
+
+export interface SeatStatusSnapshot {
+  running: boolean;
+  gatewayUrl: string;
+  hasTakoCredential: boolean;
+  proxyUrl?: string | null;
+  caCertPath?: string | null;
+  restoreOnExit: boolean;
+  lease?: SeatLeaseSummary | null;
+  lastAlert?: SeatAlertPayload | null;
+  personalAuth: PersonalAuthInspection;
+}
+
 export const api = {
   getSkillsHubSnapshot: () => invoke<SkillsHubSnapshot>("get_skills_hub_snapshot"),
   toggleSkillPlatform: (id: string, platform: ExtPlatform, enabled: boolean) =>
@@ -1587,4 +1642,26 @@ export const api = {
       overrideModel: overrideModel ?? null,
       useSecondary: useSecondary ?? null,
     }),
+  agySeatStatus: () => invoke<SeatStatusSnapshot>("agy_seat_status"),
+  agySeatStart: (opts?: {
+    clientKind?: "hub" | "ide" | "cli";
+    launchApp?: boolean;
+    restoreOnExit?: boolean;
+    gatewayUrl?: string | null;
+  }) =>
+    invoke<SeatStatusSnapshot>("agy_seat_start", {
+      clientKind: opts?.clientKind ?? "hub",
+      launchApp: opts?.launchApp ?? true,
+      restoreOnExit: opts?.restoreOnExit ?? false,
+      gatewayUrl: opts?.gatewayUrl ?? null,
+    }),
+  agySeatStop: (opts?: { releaseRemote?: boolean; restorePersonal?: boolean }) =>
+    invoke<SeatStatusSnapshot>("agy_seat_stop", {
+      releaseRemote: opts?.releaseRemote ?? true,
+      restorePersonal: opts?.restorePersonal ?? false,
+    }),
+  agySeatInspectPersonal: () =>
+    invoke<PersonalAuthInspection>("agy_seat_inspect_personal"),
+  agySeatRestorePersonal: () =>
+    invoke<PersonalRestoreResult>("agy_seat_restore_personal"),
 };
