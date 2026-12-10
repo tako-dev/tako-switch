@@ -250,6 +250,7 @@ pub async fn build_live_snapshot(paths: &AppPaths) -> Value {
             "status": i18n.status,
             "patchVersion": i18n.patch_version,
             "updateAvailable": i18n.update_available,
+            "autoUpdateDisabled": crate::adapters::antigravity::AntigravityAdapter::is_upstream_auto_update_disabled(paths),
         },
         "capabilities": {
             "image": state.mcp.image,

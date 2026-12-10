@@ -431,6 +431,7 @@
         <span class="shield on">✓ 云端列表已隐藏</span>
         <span class="shield on">✓ 远程控机已禁用</span>
         <span class="shield on">✓ 号池邮箱已脱敏</span>
+        <span class="shield" id="autoupdate-shield">自动更新保护</span>
         <span class="shield" id="personal-backup-shield">个人登录态保护</span>
       </div>
       <div class="actions">
@@ -597,6 +598,16 @@
       $("seat-slot").textContent = "未占用（空闲）";
       $("seat-expiry").textContent = seat.error ? "网关离线" : "按需分配 · 闲置 30m 自动归还";
       $("btn-release").classList.add("hidden");
+    }
+
+    // Auto-update shield
+    const auShield = $("autoupdate-shield");
+    if (i18n.autoUpdateDisabled) {
+      auShield.className = "shield on";
+      auShield.textContent = "✓ 自动更新已禁用";
+    } else {
+      auShield.className = "shield";
+      auShield.textContent = "自动更新未禁用";
     }
 
     // Personal backup shield

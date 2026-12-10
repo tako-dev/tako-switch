@@ -2288,6 +2288,12 @@ pub fn patch_antigravity_ui_for_paths(paths: &AppPaths) -> Result<UiPatchInfo, S
         }
     }
 
+    // Pin Antigravity's native `autoCheckForUpdates` to "false" so silent background updates
+    // do not overwrite the patched app.asar behind the user's back.
+    let _ = crate::adapters::antigravity::AntigravityAdapter::set_upstream_auto_update_disabled(
+        paths, true,
+    );
+
     Ok(inspect_antigravity_ui_patch(paths))
 }
 

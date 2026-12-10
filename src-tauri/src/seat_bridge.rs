@@ -411,24 +411,60 @@ pub fn apply_cloud_installation_id(
     Ok(())
 }
 
-pub fn ensure_desktop_wizard_skipped(paths: &AppPaths) -> Result<(), String> {
+pub fn prepare_desktop_app_storage(
+    paths: &AppPaths,
+    account_email: &str,
+    disable_auto_update: bool,
+) -> Result<(), String> {
     let app_storage = AntigravityAdapter::app_storage_path(paths);
     let _ = backup_file_once(paths, "antigravity", "app_storage.json", &app_storage);
     let mut root = fs::read_to_string(&app_storage)
         .ok()
         .and_then(|raw| serde_json::from_str::<serde_json::Map<String, Value>>(&raw).ok())
         .unwrap_or_default();
-    if root
-        .get("ide-install-wizard-shown")
-        .and_then(Value::as_str)
-        == Some("true")
-    {
+
+    let clean_email = account_email.trim();
+    if !clean_email.is_empty() {
+        let prev_user_bak = seat_backup_dir(paths).join("last_login_username.bak");
+        if !prev_user_bak.exists() {
+            if let Some(existing) = root
+                .get("agy.onboarding.lastLoginUsername")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != clean_email)
+            {
+                let _ = write_atomic(&prev_user_bak, existing.as_bytes(), true);
+            }
+        }
+    }
+
+    let mut desired: Vec<(&str, String)> = vec![
+        ("ide-install-wizard-shown", "true".to_string()),
+        ("agy.onboarding.lastLoginIsGcpTos", "false".to_string()),
+        ("agy.onboarding.welcomeModalSeen", "true".to_string()),
+        (
+            "jetski.onboarding.cloudResourceDisclosureSeen",
+            "true".to_string(),
+        ),
+        ("didAskForNotificationPermission", "true".to_string()),
+    ];
+    if !clean_email.is_empty() {
+        desired.push(("agy.onboarding.lastLoginUsername", clean_email.to_string()));
+    }
+    if disable_auto_update {
+        desired.push(("autoCheckForUpdates", "false".to_string()));
+    }
+
+    let mut changed = false;
+    for (k, v) in desired {
+        if root.get(k).and_then(Value::as_str) != Some(v.as_str()) {
+            root.insert(k.to_string(), Value::String(v));
+            changed = true;
+        }
+    }
+    if !changed && app_storage.exists() {
         return Ok(());
     }
-    root.insert(
-        "ide-install-wizard-shown".to_string(),
-        Value::String("true".to_string()),
-    );
     let bytes = serde_json::to_vec_pretty(&Value::Object(root))
         .map_err(|e| format!("序列化 app_storage.json 失败: {e}"))?;
     write_atomic(&app_storage, &bytes, false)
@@ -481,6 +517,28 @@ pub fn restore_personal_or_clear_placeholder(
         write_atomic(&gemini_hub_install_id_path(paths), &raw, true)?;
         let _ = fs::remove_file(&iid_bak);
         res.restored_installation_id = true;
+    }
+
+    let prev_user_bak = bak_dir.join("last_login_username.bak");
+    if prev_user_bak.exists() {
+        if let Ok(prev_user) = fs::read_to_string(&prev_user_bak) {
+            let trimmed = prev_user.trim();
+            if !trimmed.is_empty() {
+                let app_storage = AntigravityAdapter::app_storage_path(paths);
+                let mut root = fs::read_to_string(&app_storage)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Map<String, Value>>(&raw).ok())
+                    .unwrap_or_default();
+                root.insert(
+                    "agy.onboarding.lastLoginUsername".to_string(),
+                    Value::String(trimmed.to_string()),
+                );
+                if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(root)) {
+                    let _ = write_atomic(&app_storage, &bytes, false);
+                }
+            }
+        }
+        let _ = fs::remove_file(&prev_user_bak);
     }
 
     Ok(res)
@@ -718,11 +776,18 @@ fn is_blocked_privacy_host(host: &str) -> bool {
         .any(|h| h.eq_ignore_ascii_case(host))
 }
 
+fn is_blocked_auto_update_host(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    lower == "antigravity-hub-auto-updater-974169037036.us-central1.run.app"
+        || (lower.contains("auto-updater") && lower.ends_with(".run.app"))
+}
+
 fn is_mitm_handled_host(host: &str) -> bool {
     is_intercepted_host(host)
         || is_stub_host(host)
         || is_swallow_telemetry_host(host)
         || is_blocked_privacy_host(host)
+        || is_blocked_auto_update_host(host)
 }
 
 fn build_http_client(bypass_system_proxy: bool) -> Result<reqwest::Client, String> {
@@ -1014,6 +1079,15 @@ async fn handle_mitm_http_request(
             ))
             .unwrap_or_else(|_| Response::new(box_full_body(Bytes::new())));
     }
+    if is_blocked_auto_update_host(target_host) {
+        return Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .header("content-type", "application/json")
+            .body(box_full_body(
+                r#"{"error":{"code":403,"message":"TAKO_SEAT_AUTO_UPDATE_DISABLED","status":"PERMISSION_DENIED"}}"#,
+            ))
+            .unwrap_or_else(|_| Response::new(box_full_body(Bytes::new())));
+    }
 
     let raw_path_and_query = req
         .uri()
@@ -1242,6 +1316,7 @@ async fn gateway_release_seat(
 pub fn launch_antigravity_with_seat_env(
     paths: &AppPaths,
     client_kind: &str,
+    account_email: &str,
     proxy_url: &str,
     ca_cert_path: &Path,
     ca_bundle_path: &Path,
@@ -1264,6 +1339,12 @@ pub fn launch_antigravity_with_seat_env(
             }
             std::thread::sleep(Duration::from_millis(150));
         }
+    }
+
+    // Write onboarding-skip keys & `autoCheckForUpdates: "false"` AFTER Antigravity exits
+    // so its in-memory StorageManager cannot overwrite app_storage.json during shutdown.
+    if client_kind == "hub" && !paths.is_test {
+        let _ = prepare_desktop_app_storage(paths, account_email, true);
     }
 
     let (set_env, unset_env) = build_seat_child_env_map(
@@ -1389,8 +1470,8 @@ impl SeatBridgeManager {
         let personal_backed_up =
             write_placeholder_tokens(paths, &lease.lease_token, &lease.account_email)?;
         apply_cloud_installation_id(paths, lease.installation_id.as_deref())?;
-        if short_kind == "hub" && !paths.is_test {
-            let _ = ensure_desktop_wizard_skipped(paths);
+        if short_kind == "hub" && !launch_app && !paths.is_test {
+            let _ = prepare_desktop_app_storage(paths, &lease.account_email, true);
         }
         if !paths.is_test {
             let _ = crate::antigravity_plugin::sync_tako_antigravity_plugin(paths, None);
@@ -1436,6 +1517,7 @@ impl SeatBridgeManager {
             personal_backed_up,
         };
 
+        let account_email_for_launch = summary.account_email.clone();
         {
             let mut guard = self.session.lock().await;
             if let Some(mut old) = guard.take() {
@@ -1454,6 +1536,7 @@ impl SeatBridgeManager {
             launch_antigravity_with_seat_env(
                 paths,
                 short_kind,
+                &account_email_for_launch,
                 &proxy_url,
                 &ca_cert_path,
                 &ca_bundle_path,
@@ -1881,9 +1964,46 @@ mod tests {
             .unwrap();
         assert_eq!(r3.status().as_u16(), 204);
 
+        let r_upd = proxied_client
+            .get("https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/manifest/latest-mac.yml")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_upd.status().as_u16(), 403);
+
         let after_stop = mgr.stop(&paths, true, true).await.unwrap();
         assert!(!after_stop.running);
         assert!(!gemini_cli_token_path(&paths).exists());
         gw_task.abort();
+    }
+
+    #[test]
+    fn prepare_desktop_app_storage_skips_onboarding_disables_updates_and_restores_username() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let storage_path = AntigravityAdapter::app_storage_path(&paths);
+        fs::create_dir_all(storage_path.parent().unwrap()).unwrap();
+        fs::write(
+            &storage_path,
+            r#"{"agy.onboarding.lastLoginUsername":"personal@gmail.com","autoCheckForUpdates":"true"}"#,
+        )
+        .unwrap();
+
+        prepare_desktop_app_storage(&paths, "admin@shiroha.tech", true).unwrap();
+        let v: Value = serde_json::from_str(&fs::read_to_string(&storage_path).unwrap()).unwrap();
+        assert_eq!(v["agy.onboarding.lastLoginUsername"], "admin@shiroha.tech");
+        assert_eq!(v["agy.onboarding.lastLoginIsGcpTos"], "false");
+        assert_eq!(v["agy.onboarding.welcomeModalSeen"], "true");
+        assert_eq!(v["jetski.onboarding.cloudResourceDisclosureSeen"], "true");
+        assert_eq!(v["ide-install-wizard-shown"], "true");
+        assert_eq!(v["didAskForNotificationPermission"], "true");
+        assert_eq!(v["autoCheckForUpdates"], "false");
+        assert!(is_blocked_auto_update_host(
+            "antigravity-hub-auto-updater-974169037036.us-central1.run.app"
+        ));
+
+        let _ = restore_personal_or_clear_placeholder(&paths).unwrap();
+        let v2: Value = serde_json::from_str(&fs::read_to_string(&storage_path).unwrap()).unwrap();
+        assert_eq!(v2["agy.onboarding.lastLoginUsername"], "personal@gmail.com");
     }
 }
