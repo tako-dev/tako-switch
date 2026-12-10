@@ -45,9 +45,17 @@ pub const INTERCEPTED_GOOGLE_HOSTS: &[&str] = &[
     "oauth2.googleapis.com",
 ];
 
-pub const STUB_EMPTY_HOSTS: &[&str] = &["lh3.googleusercontent.com"];
+pub const STUB_EMPTY_HOSTS: &[&str] = &[
+    "lh3.googleusercontent.com",
+    "fonts.googleapis.com",
+    "fonts.gstatic.com",
+];
 
-pub const SWALLOW_TELEMETRY_HOSTS: &[&str] = &["play.googleapis.com"];
+pub const SWALLOW_TELEMETRY_HOSTS: &[&str] = &[
+    "play.googleapis.com",
+    "feedback-pa.googleapis.com",
+    "safebrowsing.googleapis.com",
+];
 
 pub const BLOCKED_PRIVACY_HOSTS: &[&str] = &[
     "drive.googleapis.com",
@@ -735,10 +743,17 @@ pub struct LocalSeatBridgeHandle {
     pub port: u16,
     pub ca_cert_path: PathBuf,
     pub ca_bundle_path: PathBuf,
+    lease_token: Arc<std::sync::RwLock<String>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
 impl LocalSeatBridgeHandle {
+    pub fn update_lease_token(&self, next: String) {
+        if let Ok(mut guard) = self.lease_token.write() {
+            *guard = next;
+        }
+    }
+
     pub fn shutdown(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
@@ -835,7 +850,8 @@ pub async fn start_local_seat_bridge(
     let ca_bundle_path = ca.bundle_path.clone();
     let client = build_http_client(bypass_system_proxy)?;
     let gateway_base = gateway_url.trim_end_matches('/').to_string();
-    let lease_token_arc = Arc::new(lease_token);
+    let lease_token_arc = Arc::new(std::sync::RwLock::new(lease_token));
+    let lease_token_handle = Arc::clone(&lease_token_arc);
     let last_alert = Arc::new(Mutex::new(Option::<Instant>::None));
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
@@ -876,6 +892,7 @@ pub async fn start_local_seat_bridge(
         port,
         ca_cert_path,
         ca_bundle_path,
+        lease_token: lease_token_handle,
         shutdown_tx: Some(shutdown_tx),
     })
 }
@@ -885,7 +902,7 @@ async fn handle_proxy_connection(
     ca: Arc<SeatLocalCa>,
     http_client: reqwest::Client,
     gateway_base: String,
-    lease_token: Arc<String>,
+    lease_token: Arc<std::sync::RwLock<String>>,
     on_alert: Option<AlertCallback>,
     last_alert: Arc<Mutex<Option<Instant>>>,
 ) -> Result<(), String> {
@@ -969,12 +986,16 @@ async fn handle_proxy_connection(
             let alert_inner = on_alert.clone();
             let last_alert_inner = Arc::clone(&last_alert);
             async move {
+                let current_lease = lease_inner
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
                 Ok::<_, std::convert::Infallible>(
                     handle_mitm_http_request(
                         req,
                         &host_inner,
                         &gw_inner,
-                        &lease_inner,
+                        &current_lease,
                         client_inner,
                         alert_inner,
                         last_alert_inner,
@@ -1374,6 +1395,15 @@ pub fn launch_antigravity_with_seat_env(
     Ok(())
 }
 
+fn focus_running_antigravity() {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open")
+            .args(["-a", "Antigravity"])
+            .spawn();
+    }
+}
+
 fn resolve_antigravity_executable(install_path: &Path) -> Option<PathBuf> {
     if cfg!(target_os = "macos") {
         let macos_bin = install_path
@@ -1475,6 +1505,51 @@ impl SeatBridgeManager {
         }
         if !paths.is_test {
             let _ = crate::antigravity_plugin::sync_tako_antigravity_plugin(paths, None);
+        }
+
+        // Fast-path hot renewal: if a local bridge is already running for the same gateway &
+        // client kind, swap the lease token in place without changing port or restarting Antigravity!
+        {
+            let mut guard = self.session.lock().await;
+            if let Some(active) = guard.as_mut() {
+                if active.gateway_url == gateway_url {
+                    active.bridge.update_lease_token(lease.lease_token.clone());
+                    active.lease_token = lease.lease_token;
+                    active.restore_on_exit = restore_on_exit;
+                    active.summary = SeatLeaseSummary {
+                        lease_id: lease.lease_id,
+                        account_code: lease.account_code,
+                        account_email: lease.account_email.clone(),
+                        slot_no: lease.slot_no,
+                        client_kind: short_kind.to_string(),
+                        expires_at: lease.expires_at,
+                        remain_quota: lease.remain_quota,
+                        remain_cny: lease.remain_cny,
+                        reused_existing: lease.reused_existing,
+                        personal_backed_up,
+                    };
+                    let reuse_proxy = active.bridge.proxy_url.clone();
+                    let reuse_ca_cert = active.bridge.ca_cert_path.clone();
+                    let reuse_ca_bundle = active.bridge.ca_bundle_path.clone();
+                    drop(guard);
+
+                    if launch_app && !paths.is_test {
+                        if AntigravityAdapter.is_running(paths) {
+                            focus_running_antigravity();
+                        } else {
+                            launch_antigravity_with_seat_env(
+                                paths,
+                                short_kind,
+                                &lease.account_email,
+                                &reuse_proxy,
+                                &reuse_ca_cert,
+                                &reuse_ca_bundle,
+                            )?;
+                        }
+                    }
+                    return Ok(self.status(paths).await);
+                }
+            }
         }
 
         let ca = Arc::new(SeatLocalCa::load_or_create(&seat_ca_dir(paths))?);
@@ -1970,6 +2045,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r_upd.status().as_u16(), 403);
+
+        let r_font = proxied_client
+            .get("https://fonts.googleapis.com/css2?family=Inter")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_font.status().as_u16(), 204);
+
+        let r_fb = proxied_client
+            .post("https://feedback-pa.googleapis.com/v1/feedback")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_fb.status().as_u16(), 200);
+
+        // Hot-renew must keep the exact same running local proxy port!
+        let snap2 = mgr
+            .start(&paths, "hub", false, true, Some(&gw_url), None)
+            .await
+            .unwrap();
+        assert_eq!(snap2.proxy_url.as_deref(), Some(proxy_url.as_str()));
 
         let after_stop = mgr.stop(&paths, true, true).await.unwrap();
         assert!(!after_stop.running);
