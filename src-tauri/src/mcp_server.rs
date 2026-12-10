@@ -17,6 +17,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 const MAX_VOICE_SAMPLE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_REFERENCE_AUDIO_BYTES: usize = 40 * 1024 * 1024;
 const MAX_LIVE_DEMO_PREVIEW_BYTES: u64 = 15 * 1024 * 1024;
+/// Default image model: gpt-image-2.5-sunburst (shiroha 2026-12-10).
+const DEFAULT_IMAGE_MODEL: &str = "gpt-image-2.5-sunburst";
+/// Upper bound for `models[]` to avoid accidentally burning a lot of quota.
+const MAX_PARALLEL_IMAGE_MODELS: usize = 4;
 
 pub fn build_proxy_aware_client(timeout_secs: u64, bypass_system_proxy: bool) -> Result<Client, String> {
     crate::config::apply_proxy_policy(
@@ -130,6 +134,95 @@ fn resolve_target_file(
     dir.join(format!("{prefix}-{}.{ext}", timestamp_slug()))
 }
 
+/// Filesystem-safe model identifier used to keep parallel outputs distinct.
+fn image_model_slug(model: &str) -> String {
+    let mut slug = String::with_capacity(model.len());
+    let mut pending_dash = false;
+    for ch in model.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '.' {
+            if pending_dash && !slug.is_empty() {
+                slug.push('-');
+            }
+            pending_dash = false;
+            slug.push(ch.to_ascii_lowercase());
+        } else {
+            pending_dash = true;
+        }
+    }
+    if slug.is_empty() {
+        "model".to_string()
+    } else {
+        slug
+    }
+}
+
+/// Resolve the models requested by the caller.
+///
+/// - `models: ["a", "b"]` → parallel generation across each entry (deduped, max 4).
+/// - otherwise `model` (explicit user choice, never overridden) or the default.
+fn resolve_image_models(args: &Value) -> Result<Vec<String>, String> {
+    let mut models: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(raw_models) = args.get("models") {
+        if !raw_models.is_null() {
+            let arr = raw_models
+                .as_array()
+                .ok_or_else(|| "models 必须是模型 ID 字符串数组".to_string())?;
+            for item in arr {
+                // Whitespace-only entries are treated like an absent `model`, but a
+                // non-string entry is a caller bug worth surfacing.
+                let raw = item
+                    .as_str()
+                    .ok_or_else(|| "models 数组中的每一项都必须是非空模型 ID 字符串".to_string())?
+                    .trim();
+                if raw.is_empty() {
+                    continue;
+                }
+                if seen.insert(raw.to_string()) {
+                    models.push(raw.to_string());
+                }
+            }
+            if models.len() > MAX_PARALLEL_IMAGE_MODELS {
+                return Err(format!(
+                    "models 最多支持 {MAX_PARALLEL_IMAGE_MODELS} 个模型（避免一次消耗过多额度）"
+                ));
+            }
+        }
+    }
+    if models.is_empty() {
+        let single = args
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        models.push(single.unwrap_or(DEFAULT_IMAGE_MODEL).to_string());
+    }
+    Ok(models)
+}
+
+/// Multi-model outputs always carry a model suffix so files never overwrite each other.
+fn resolve_parallel_target_file(
+    paths: &AppPaths,
+    cfg: &McpToolsConfig,
+    explicit_path: Option<&str>,
+    prefix: &str,
+    ext: &str,
+    model: &str,
+) -> PathBuf {
+    let slug = image_model_slug(model);
+    if let Some(p) = explicit_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let base = expand_user_path(paths, p);
+        let stem = base
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(prefix);
+        let parent = base.parent().map(Path::to_path_buf).unwrap_or_else(|| paths.home.clone());
+        return parent.join(format!("{stem}-{slug}.{ext}"));
+    }
+    let dir = resolve_output_dir(paths, &cfg.output_dir);
+    dir.join(format!("{prefix}-{}-{slug}.{ext}", timestamp_slug()))
+}
+
 fn build_local_web_page_tools() -> Vec<Value> {
     vec![
         json!({
@@ -199,7 +292,7 @@ pub fn build_tools_catalog(cfg: &McpToolsConfig) -> Vec<Value> {
     if cfg.image {
         tools.push(json!({
             "name": "tako_generate_image",
-            "description": "Generate or edit an image via Tako and save it directly to local disk (per tako-skill). Supports gpt-image-2 (default), gpt-image-2.5-flare, gpt-image-2.5-sunburst, nano-banana-2.1 (Google Flow: up to 5 references, upscale 1k/2k/4k, thinking low/medium/high), gemini-3.1-flash-image, gemini-3-pro-image, grok-imagine-image-quality, wan2.7-image, wan2.7-image-pro. Preserve the user's explicit model choice and NEVER auto-retry paid calls on failure or timeout.",
+            "description": "Generate or edit an image via Tako and save it directly to local disk (per tako-skill). Defaults to gpt-image-2.5-sunburst; also supports gpt-image-2, gpt-image-2.5-flare, nano-banana-2.1 (Google Flow: up to 5 references, upscale 1k/2k/4k, thinking low/medium/high), gemini-3.1-flash-image, gemini-3-pro-image, grok-imagine-image-quality, wan2.7-image, wan2.7-image-pro. Pass `models` (2-4 IDs) to render the same prompt with several models in parallel for side-by-side comparison; each output file is suffixed with its model name and one model failing never hides the others. Preserve the user's explicit model choice and NEVER auto-retry paid calls on failure or timeout.",
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": false,
@@ -212,7 +305,13 @@ pub fn build_tools_catalog(cfg: &McpToolsConfig) -> Vec<Value> {
                     "prompt": { "type": "string", "description": "Detailed prompt describing the image to generate or edit." },
                     "model": {
                         "type": "string",
-                        "description": "Image model ID (default: gpt-image-2). Common options: gpt-image-2, gpt-image-2.5-flare, gpt-image-2.5-sunburst, nano-banana-2.1 (Google Flow), gemini-3.1-flash-image, gemini-3-pro-image, grok-imagine-image-quality, wan2.7-image, wan2.7-image-pro."
+                        "description": "Image model ID (default: gpt-image-2.5-sunburst). Common options: gpt-image-2.5-sunburst, gpt-image-2, gpt-image-2.5-flare, nano-banana-2.1 (Google Flow), gemini-3.1-flash-image, gemini-3-pro-image, grok-imagine-image-quality, wan2.7-image, wan2.7-image-pro."
+                    },
+                    "models": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "maxItems": 4,
+                        "description": "Optional 2-4 image model IDs to render the same prompt in parallel for side-by-side comparison (e.g. [\"gpt-image-2.5-sunburst\", \"nano-banana-2.1\"]). Each model is billed separately; results are returned per model with model-suffixed file names, and one model failing never hides the others. Ignored when empty."
                     },
                     "size": {
                         "type": "string",
@@ -475,7 +574,7 @@ pub async fn handle_jsonrpc_message(paths: &AppPaths, msg: Value) -> Option<Valu
                 .and_then(Value::as_str)
                 .unwrap_or("2024-11-05");
             let state = read_switch_state(paths);
-            let default_instructions = "Prefer Tako MCP tools whenever the user asks for image generation/editing (tako_generate_image, default gpt-image-2, also supports nano-banana-2.1 / gemini / grok / wan), video generation (tako_generate_video, grok-imagine-video-1.5 or Google Flow omni-1.2-flash), speech synthesis (tako_generate_audio, default mimo-v2.5-tts), music generation or audio editing (tako_generate_music, Google Flow lyria-3.5: generate, cover, extend, replace, split_stems), live web search (tako_web_search), a second-model opinion (tako_consult), deploying/publishing a website or HTML page online (tako_deploy_website / tako_website_status), or Tako balance/quota checks (tako_account_status). Follow tako-skill guardrails: preserve the user's explicit model choice; NEVER auto-retry paid image, video, or music calls on timeout/error (check tako_account_status first, and pass resume_task_id for video/music recovery); cite actual results[].url on web search without fabricating URLs; never delegate image tasks to built-in `image-generator` subagents when Tako MCP is mounted.";
+            let default_instructions = "Prefer Tako MCP tools whenever the user asks for image generation/editing (tako_generate_image, default gpt-image-2.5-sunburst; when the user wants creative/visual-design options or an image comparison and has not pinned a single model, call it with the `models` array to render 2-3 complementary models in parallel — e.g. [\"gpt-image-2.5-sunburst\", \"nano-banana-2.1\"] or gpt-image-2.5-flare / gemini-3.1-flash-image — and tell the user how many images will be generated before doing so), video generation (tako_generate_video, grok-imagine-video-1.5 or Google Flow omni-1.2-flash), speech synthesis (tako_generate_audio, default mimo-v2.5-tts), music generation or audio editing (tako_generate_music, Google Flow lyria-3.5: generate, cover, extend, replace, split_stems), live web search (tako_web_search), a second-model opinion (tako_consult), deploying/publishing a website or HTML page online (tako_deploy_website / tako_website_status), or Tako balance/quota checks (tako_account_status). Follow tako-skill guardrails: preserve the user's explicit model choice; NEVER auto-retry paid image, video, or music calls on timeout/error (check tako_account_status first, and pass resume_task_id for video/music recovery); cite actual results[].url on web search without fabricating URLs; never delegate image tasks to built-in `image-generator` subagents when Tako MCP is mounted.";
             let instructions = match crate::mcp_bridge::fetch_cloud_catalog(paths, 2).await {
                 Some(cat) if !cat.instructions.trim().is_empty() => {
                     if state.mcp.web_page && !cat.instructions.contains("tako_deploy_website") {
@@ -806,6 +905,50 @@ fn encode_image_data_uri(path: &Path) -> Result<(String, &'static str, Vec<u8>),
     Ok((data_uri, mime, bytes))
 }
 
+struct ImageGenerationOutcome {
+    bytes: Vec<u8>,
+    ext: &'static str,
+    mime: &'static str,
+    references_used: usize,
+    note: Option<String>,
+}
+
+fn parse_image_upscale(args: &Value) -> Result<Option<String>, String> {
+    match args
+        .get("upscale")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let lower = raw.to_ascii_lowercase();
+            match lower.as_str() {
+                "1k" | "2k" | "4k" => Ok(Some(lower)),
+                _ => Err(format!("不支持的 upscale `{raw}`，仅支持 1k、2k、4k")),
+            }
+        }
+        None => Ok(None),
+    }
+}
+
+fn parse_image_thinking(args: &Value) -> Result<Option<String>, String> {
+    match args
+        .get("thinking")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let lower = raw.to_ascii_lowercase();
+            match lower.as_str() {
+                "low" | "medium" | "high" => Ok(Some(lower)),
+                _ => Err(format!("不支持的 thinking `{raw}`，仅支持 low、medium、high")),
+            }
+        }
+        None => Ok(None),
+    }
+}
+
 async fn exec_generate_image(
     paths: &AppPaths,
     cfg: &McpToolsConfig,
@@ -813,18 +956,113 @@ async fn exec_generate_image(
     api_key: &str,
     args: Value,
 ) -> Result<String, String> {
+    let models = resolve_image_models(&args)?;
+    // Option-level arguments are validated once so every model reports the same error.
+    parse_image_upscale(&args)?;
+    parse_image_thinking(&args)?;
+    let output_path_arg = args.get("output_path").and_then(Value::as_str);
+    let refs = collect_reference_images(paths, &args);
+    let bypass_proxy = read_switch_state(paths).bypass_system_proxy;
+
+    if models.len() == 1 {
+        let model = models[0].clone();
+        let outcome =
+            generate_image_once(base_url, api_key, &args, &model, &refs, bypass_proxy).await?;
+        let target = resolve_target_file(paths, cfg, output_path_arg, "tako-image", outcome.ext);
+        write_atomic(&target, &outcome.bytes, false)?;
+        let mut summary = json!({
+            "saved_path": target.to_string_lossy(),
+            "model": model,
+            "mime_type": outcome.mime,
+            "bytes": outcome.bytes.len(),
+            "references_used": outcome.references_used,
+        });
+        if let Some(t) = outcome.note {
+            summary["note"] = Value::String(t);
+        }
+        return serde_json::to_string_pretty(&summary).map_err(|e| e.to_string());
+    }
+
+    // Each model is an independent paid request. Per-model failures are collected and
+    // never retried, and never cancel or hide the other models' successful images.
+    let outcomes = futures_util::future::join_all(models.iter().map(|model| {
+        let request = generate_image_once(base_url, api_key, &args, model, &refs, bypass_proxy);
+        async move { (model.to_string(), request.await) }
+    }))
+    .await;
+
+    let mut results = Vec::with_capacity(outcomes.len());
+    let mut succeeded = 0usize;
+    for (model, result) in outcomes {
+        match result {
+            Ok(outcome) => {
+                let target = resolve_parallel_target_file(
+                    paths,
+                    cfg,
+                    output_path_arg,
+                    "tako-image",
+                    outcome.ext,
+                    &model,
+                );
+                match write_atomic(&target, &outcome.bytes, false) {
+                    Ok(()) => {
+                        succeeded += 1;
+                        let mut item = json!({
+                            "model": model,
+                            "ok": true,
+                            "saved_path": target.to_string_lossy(),
+                            "mime_type": outcome.mime,
+                            "bytes": outcome.bytes.len(),
+                            "references_used": outcome.references_used,
+                        });
+                        if let Some(t) = outcome.note {
+                            item["note"] = Value::String(t);
+                        }
+                        results.push(item);
+                    }
+                    Err(err) => results.push(json!({
+                        "model": model,
+                        "ok": false,
+                        "error": err,
+                    })),
+                }
+            }
+            Err(err) => results.push(json!({
+                "model": model,
+                "ok": false,
+                "error": err,
+            })),
+        }
+    }
+
+    let failed = results.len() - succeeded;
+    let summary = json!({
+        "models": models,
+        "succeeded": succeeded,
+        "failed": failed,
+        "results": results,
+    });
+    let text = serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?;
+    if succeeded == 0 {
+        return Err(format!("全部模型生图失败（请勿自动重试）: {text}"));
+    }
+    Ok(text)
+}
+
+async fn generate_image_once(
+    base_url: &str,
+    api_key: &str,
+    args: &Value,
+    model: &str,
+    refs: &[PathBuf],
+    bypass_proxy: bool,
+) -> Result<ImageGenerationOutcome, String> {
     let prompt = args
         .get("prompt")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "缺少必需参数 prompt".to_string())?;
-    let model = args
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("gpt-image-2");
     let aspect_ratio = args
         .get("aspect_ratio")
         .and_then(Value::as_str)
@@ -835,44 +1073,8 @@ async fn exec_generate_image(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let upscale = match args
-        .get("upscale")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw) => {
-            let lower = raw.to_ascii_lowercase();
-            match lower.as_str() {
-                "1k" | "2k" | "4k" => Some(lower),
-                _ => {
-                    return Err(format!(
-                        "不支持的 upscale `{raw}`，仅支持 1k、2k、4k"
-                    ));
-                }
-            }
-        }
-        None => None,
-    };
-    let thinking = match args
-        .get("thinking")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw) => {
-            let lower = raw.to_ascii_lowercase();
-            match lower.as_str() {
-                "low" | "medium" | "high" => Some(lower),
-                _ => {
-                    return Err(format!(
-                        "不支持的 thinking `{raw}`，仅支持 low、medium、high"
-                    ));
-                }
-            }
-        }
-        None => None,
-    };
+    let upscale = parse_image_upscale(args)?;
+    let thinking = parse_image_thinking(args)?;
     let flow_model = is_flow_image_model(model);
     if flow_model {
         if let Some(ar) = aspect_ratio {
@@ -883,17 +1085,13 @@ async fn exec_generate_image(
             }
         }
     }
-    let output_path_arg = args.get("output_path").and_then(Value::as_str);
-    let refs = collect_reference_images(paths, &args);
     let mode = image_request_mode(model, refs.len())?;
-
-    let bypass_proxy = read_switch_state(paths).bypass_system_proxy;
     let api_client = build_api_client(240, bypass_proxy)?;
 
     match mode {
         ImageRequestMode::GeminiNative => {
             let mut parts = Vec::with_capacity(refs.len() + 1);
-            for ref_path in &refs {
+            for ref_path in refs {
                 let (_uri, mime, bytes) = encode_image_data_uri(ref_path)?;
                 parts.push(json!({
                     "inlineData": {
@@ -941,18 +1139,13 @@ async fn exec_generate_image(
                     ("png", "image/png")
                 }
             });
-            let target = resolve_target_file(paths, cfg, output_path_arg, "tako-image", ext);
-            write_atomic(&target, &img_bytes, false)?;
-            let mut summary = json!({
-                "saved_path": target.to_string_lossy(),
-                "model": model,
-                "mime_type": mime,
-                "bytes": img_bytes.len(),
-            });
-            if let Some(t) = notes {
-                summary["note"] = Value::String(t);
-            }
-            serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())
+            Ok(ImageGenerationOutcome {
+                bytes: img_bytes,
+                ext,
+                mime,
+                references_used: refs.len(),
+                note: notes,
+            })
         }
         ImageRequestMode::JsonGeneration | ImageRequestMode::MultipartEdit | ImageRequestMode::JsonEdits => {
             let resolved_size = if flow_model {
@@ -1003,7 +1196,7 @@ async fn exec_generate_image(
                 }
                 ImageRequestMode::JsonEdits => {
                     let mut images_arr = Vec::with_capacity(refs.len());
-                    for ref_path in &refs {
+                    for ref_path in refs {
                         let (data_uri, _, _) = encode_image_data_uri(ref_path)?;
                         images_arr.push(json!({ "image_url": data_uri }));
                     }
@@ -1102,16 +1295,13 @@ async fn exec_generate_image(
 
             let (ext, mime) = detect_image_format_from_bytes(&img_bytes)
                 .ok_or_else(|| "下载内容未通过 PNG/JPEG/WebP 文件头校验，请勿自动重试".to_string())?;
-            let target = resolve_target_file(paths, cfg, output_path_arg, "tako-image", ext);
-            write_atomic(&target, &img_bytes, false)?;
-            serde_json::to_string_pretty(&json!({
-                "saved_path": target.to_string_lossy(),
-                "model": model,
-                "mime_type": mime,
-                "bytes": img_bytes.len(),
-                "references_used": refs.len(),
-            }))
-            .map_err(|e| e.to_string())
+            Ok(ImageGenerationOutcome {
+                bytes: img_bytes,
+                ext,
+                mime,
+                references_used: refs.len(),
+                note: None,
+            })
         }
     }
 }
@@ -2781,7 +2971,7 @@ pub async fn execute_live_demo_for_paths(
                         .model
                         .clone()
                         .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| "gpt-image-2".to_string())
+                        .unwrap_or_else(|| DEFAULT_IMAGE_MODEL.to_string())
                 });
             let note = v.get("note").and_then(Value::as_str).map(str::to_string);
 
@@ -3200,7 +3390,8 @@ mod tests {
         .unwrap();
         let instr = init_resp["result"]["instructions"].as_str().unwrap_or("");
         assert!(instr.contains("tako_generate_image"));
-        assert!(instr.contains("gpt-image-2"));
+        assert!(instr.contains("gpt-image-2.5-sunburst"));
+        assert!(instr.contains("`models`"));
         assert!(instr.contains("resume_task_id"));
         assert!(instr.contains("tako_account_status"));
 
@@ -3218,9 +3409,14 @@ mod tests {
         assert_eq!(names_all.len(), 7);
 
         let img_tool = tools.iter().find(|t| t["name"] == "tako_generate_image").unwrap();
-        assert!(img_tool["description"].as_str().unwrap().contains("gpt-image-2"));
+        assert!(img_tool["description"].as_str().unwrap().contains("gpt-image-2.5-sunburst"));
         assert!(img_tool["description"].as_str().unwrap().contains("nano-banana-2.1"));
         assert!(img_tool["inputSchema"]["properties"].get("input_image_paths").is_some());
+        assert!(img_tool["inputSchema"]["properties"].get("models").is_some());
+        assert_eq!(
+            img_tool["inputSchema"]["properties"]["models"]["maxItems"],
+            json!(4)
+        );
         assert!(img_tool["inputSchema"]["properties"].get("size").is_some());
         assert!(img_tool["inputSchema"]["properties"].get("upscale").is_some());
         assert!(img_tool["inputSchema"]["properties"].get("thinking").is_some());
@@ -3485,6 +3681,125 @@ mod tests {
             Some(("webp", "image/webp"))
         );
         assert_eq!(detect_image_format_from_bytes(b"<html>err</html>"), None);
+    }
+
+    #[test]
+    fn image_default_model_is_sunburst_and_explicit_choice_is_preserved() {
+        assert_eq!(DEFAULT_IMAGE_MODEL, "gpt-image-2.5-sunburst");
+        assert_eq!(
+            resolve_image_models(&json!({"prompt": "x"})).unwrap(),
+            vec!["gpt-image-2.5-sunburst".to_string()]
+        );
+        // An explicit user choice is never overridden by the new default.
+        assert_eq!(
+            resolve_image_models(&json!({"model": "gpt-image-2"})).unwrap(),
+            vec!["gpt-image-2".to_string()]
+        );
+        assert_eq!(
+            resolve_image_models(&json!({"model": "wan2.7-image-pro"})).unwrap(),
+            vec!["wan2.7-image-pro".to_string()]
+        );
+    }
+
+    #[test]
+    fn image_models_array_resolves_parallel_requests() {
+        // models[] takes precedence over model, keeps order and dedupes repeated IDs.
+        assert_eq!(
+            resolve_image_models(&json!({
+                "model": "ignored",
+                "models": ["gpt-image-2.5-sunburst", "nano-banana-2.1", "gpt-image-2.5-sunburst"]
+            }))
+            .unwrap(),
+            vec![
+                "gpt-image-2.5-sunburst".to_string(),
+                "nano-banana-2.1".to_string()
+            ]
+        );
+        // Empty models[] is ignored and falls back to model/default.
+        assert_eq!(
+            resolve_image_models(&json!({"models": []})).unwrap(),
+            vec![DEFAULT_IMAGE_MODEL.to_string()]
+        );
+        assert_eq!(
+            resolve_image_models(&json!({"models": ["  "], "model": "gpt-image-2.5-flare"}))
+                .unwrap(),
+            vec!["gpt-image-2.5-flare".to_string()]
+        );
+        // At most 4 models to avoid accidentally burning quota.
+        assert!(resolve_image_models(&json!({
+            "models": ["a", "b", "c", "d", "e"]
+        }))
+        .is_err());
+        assert_eq!(
+            resolve_image_models(&json!({"models": ["a", "b", "c", "d"]}))
+                .unwrap()
+                .len(),
+            4
+        );
+        // Non-string entries and non-array values are rejected rather than silently dropped.
+        assert!(resolve_image_models(&json!({"models": [1]})).is_err());
+        assert!(resolve_image_models(&json!({"models": "gpt-image-2"})).is_err());
+        // Explicit null is treated like an absent value.
+        assert_eq!(
+            resolve_image_models(&json!({"models": null, "model": "gpt-image-2"}))
+                .unwrap(),
+            vec!["gpt-image-2".to_string()]
+        );
+    }
+
+    #[test]
+    fn parallel_image_file_names_carry_model_suffix_and_never_collide() {
+        assert_eq!(
+            image_model_slug("gpt-image-2.5-sunburst"),
+            "gpt-image-2.5-sunburst"
+        );
+        assert_eq!(image_model_slug("google/nano banana"), "google-nano-banana");
+        assert_eq!(image_model_slug("  "), "model");
+
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let cfg = read_switch_state(&paths).mcp;
+        let explicit = tmp.path().join("compare.png");
+        let explicit = explicit.to_string_lossy().to_string();
+        let a = resolve_parallel_target_file(
+            &paths,
+            &cfg,
+            Some(&explicit),
+            "tako-image",
+            "png",
+            "gpt-image-2.5-sunburst",
+        );
+        let b = resolve_parallel_target_file(
+            &paths,
+            &cfg,
+            Some(&explicit),
+            "tako-image",
+            "png",
+            "nano-banana-2.1",
+        );
+        assert_ne!(a, b);
+        assert_eq!(
+            a.file_name().and_then(|s| s.to_str()),
+            Some("compare-gpt-image-2.5-sunburst.png")
+        );
+        assert_eq!(
+            b.file_name().and_then(|s| s.to_str()),
+            Some("compare-nano-banana-2.1.png")
+        );
+        // Without an explicit path each model still gets its own file name.
+        let c = resolve_parallel_target_file(
+            &paths,
+            &cfg,
+            None,
+            "tako-image",
+            "png",
+            "gpt-image-2.5-sunburst",
+        );
+        assert!(c
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap()
+            .ends_with("-gpt-image-2.5-sunburst.png"));
     }
 
     #[test]
@@ -3958,5 +4273,193 @@ mod tests {
         .is_err());
 
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn parallel_image_models_collect_per_model_results_without_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let png_a: Vec<u8> = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0xAA];
+        let png_b: Vec<u8> = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0xBB];
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let png_a_srv = png_a.clone();
+        let png_b_srv = png_b.clone();
+
+        let server = tokio::spawn(async move {
+            // 3 parallel models + 1 default-model request, and nothing else (no retries).
+            for _ in 0..4 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let mut header_end: Option<usize> = None;
+                let mut content_len: usize = 0;
+                loop {
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let head_str = String::from_utf8_lossy(&raw[..pos + 4]);
+                            for line in head_str.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(hend) = header_end {
+                        if raw.len() >= hend + content_len {
+                            break;
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw).to_string();
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, ctype, body_bytes) = if first_line
+                    .starts_with("POST /v1beta/models/gemini-3.1-flash-image:generateContent ")
+                {
+                    (
+                        "500 Internal Server Error",
+                        "application/json",
+                        br#"{"error":{"message":"upstream exploded"}}"#.to_vec(),
+                    )
+                } else if first_line.starts_with("POST /v1/images/generations ") {
+                    if req.contains("default model probe") {
+                        assert!(req.contains("\"model\":\"gpt-image-2.5-sunburst\""));
+                        (
+                            "200 OK",
+                            "application/json",
+                            format!(
+                                r#"{{"data":[{{"b64_json":"{}"}}]}}"#,
+                                STANDARD.encode(&png_b_srv)
+                            )
+                            .into_bytes(),
+                        )
+                    } else if req.contains("\"model\":\"nano-banana-2.1\"") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            format!(
+                                r#"{{"data":[{{"b64_json":"{}"}}]}}"#,
+                                STANDARD.encode(&png_b_srv)
+                            )
+                            .into_bytes(),
+                        )
+                    } else {
+                        assert!(req.contains("\"model\":\"gpt-image-2.5-sunburst\""));
+                        (
+                            "200 OK",
+                            "application/json",
+                            format!(
+                                r#"{{"data":[{{"b64_json":"{}"}}]}}"#,
+                                STANDARD.encode(&png_a_srv)
+                            )
+                            .into_bytes(),
+                        )
+                    }
+                } else {
+                    panic!("unexpected request: {first_line}");
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body_bytes.len()
+                );
+                sock.write_all(head.as_bytes()).await.unwrap();
+                sock.write_all(&body_bytes).await.unwrap();
+            }
+            // Any further paid request would mean an automatic retry slipped in.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(250), listener.accept())
+                    .await
+                    .is_err(),
+                "unexpected extra image request (auto-retry?)"
+            );
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        crate::config::save_switch_auth(&paths, Some("cr_parallel_key"), None, None).unwrap();
+        let mut st = read_switch_state(&paths);
+        st.base_url = format!("http://{addr}");
+        save_switch_state(&paths, &st).unwrap();
+
+        let out_dir = tmp.path().join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let explicit = out_dir.join("compare.png");
+
+        let raw = call_tool(
+            &paths,
+            "tako_generate_image",
+            json!({
+                "prompt": "compare prompt",
+                "models": ["gpt-image-2.5-sunburst", "nano-banana-2.1", "gemini-3.1-flash-image"],
+                "output_path": explicit.to_string_lossy()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["succeeded"], json!(2));
+        assert_eq!(parsed["failed"], json!(1));
+        let results = parsed["results"].as_array().unwrap();
+        assert_eq!(results.len(), 3);
+        let by_model: std::collections::HashMap<&str, &Value> = results
+            .iter()
+            .map(|r| (r["model"].as_str().unwrap(), r))
+            .collect();
+        assert_eq!(by_model["gpt-image-2.5-sunburst"]["ok"], json!(true));
+        assert_eq!(by_model["nano-banana-2.1"]["ok"], json!(true));
+        assert_eq!(by_model["gemini-3.1-flash-image"]["ok"], json!(false));
+        assert!(by_model["gemini-3.1-flash-image"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("500"));
+
+        // One model failing must not hide the others' images; names carry the model id.
+        assert_eq!(
+            std::fs::read(out_dir.join("compare-gpt-image-2.5-sunburst.png")).unwrap(),
+            png_a
+        );
+        assert_eq!(
+            std::fs::read(out_dir.join("compare-nano-banana-2.1.png")).unwrap(),
+            png_b
+        );
+        assert!(!explicit.exists());
+
+        // No model argument → the new default, with the original single-image shape.
+        let single_raw = call_tool(
+            &paths,
+            "tako_generate_image",
+            json!({
+                "prompt": "default model probe",
+                "output_path": out_dir.join("single.png").to_string_lossy()
+            }),
+        )
+        .await
+        .unwrap();
+        let single: Value = serde_json::from_str(&single_raw).unwrap();
+        assert_eq!(single["model"], json!("gpt-image-2.5-sunburst"));
+        assert!(single["saved_path"]
+            .as_str()
+            .unwrap()
+            .ends_with("single.png"));
+        assert_eq!(std::fs::read(out_dir.join("single.png")).unwrap(), png_b);
+
+        server.await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
     }
 }

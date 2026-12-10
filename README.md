@@ -51,7 +51,7 @@ Tako Switch 在每次写入前都会自动备份原配置至 `~/.tako/switch/bac
 | 工具名 | 能力说明 | 默认后端 / 模型 |
 |---|---|---|
 | `tako_web_search` | 实时联网搜索，返回结构化摘要与可点击引用来源 | DeepSeek / Grok |
-| `tako_generate_image` | 文生图与参考图编辑，支持自动保存生成图片 | `gpt-image-2` |
+| `tako_generate_image` | 文生图与参考图编辑，支持自动保存生成图片；传入 `models` 可多模型并行出图对比 | `gpt-image-2.5-sunburst` |
 | `tako_generate_video` | 文生视频与图生视频，支持异步轮询与 MP4 下载 | `grok-imagine-video-1.5` (480p) |
 | `tako_generate_audio` | 多语种高表现力语音合成（TTS，默认「冰糖」音色，支持声音设计与克隆）与音频转写（ASR） | `mimo-v2.5-tts`（冰糖）/ `speech_tts` / `speech_asr` |
 | `tako_consult` | 向外部专家模型咨询疑难推理或获取第二意见 | `gpt-6.2-sol`（可配置） |
