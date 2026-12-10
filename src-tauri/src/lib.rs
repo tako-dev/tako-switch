@@ -1,5 +1,6 @@
 pub mod adapters;
 pub mod agy_proxy;
+pub mod antigravity_plugin;
 pub mod auth;
 pub mod cli_tools;
 pub mod client_monitor;
@@ -3889,6 +3890,12 @@ fn agy_seat_inspect_personal() -> Result<seat_bridge::PersonalAuthInspection, St
 }
 
 #[tauri::command]
+fn agy_sync_tako_plugin() -> Result<antigravity_plugin::TakoPluginInstallStatus, String> {
+    let paths = AppPaths::detect()?;
+    antigravity_plugin::sync_tako_antigravity_plugin(&paths, None)
+}
+
+#[tauri::command]
 async fn agy_seat_restore_personal(
     app: AppHandle,
     mgr: tauri::State<'_, seat_bridge::SeatBridgeManager>,
@@ -3924,6 +3931,9 @@ pub fn run() {
         ))
         .setup(|app| {
             let paths = AppPaths::detect().map_err(std::io::Error::other)?;
+            if !paths.is_test {
+                let _ = antigravity_plugin::sync_tako_antigravity_plugin(&paths, None);
+            }
             {
                 // Reconcile the OS-level autostart registration with the persisted
                 // preference on every GUI startup (default-on for first-time users,
@@ -4329,6 +4339,7 @@ pub fn run() {
             agy_seat_stop,
             agy_seat_inspect_personal,
             agy_seat_restore_personal,
+            agy_sync_tako_plugin,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Tako Switch")

@@ -1,0 +1,827 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Tako AI 工作台</title>
+<style>
+  :root {
+    --bg-1: var(--color-background-primary, #ffffff);
+    --bg-2: var(--color-background-secondary, #f6f7f9);
+    --bg-3: var(--color-background-tertiary, #eef0f4);
+    --tx-1: var(--color-text-primary, #17191c);
+    --tx-2: var(--color-text-secondary, #5a6270);
+    --tx-3: var(--color-text-tertiary, #8a93a2);
+    --bd-1: var(--color-border-primary, rgba(15, 23, 42, 0.10));
+    --bd-2: var(--color-border-secondary, rgba(15, 23, 42, 0.06));
+    --ok-bg: var(--color-background-success, rgba(16, 185, 129, 0.12));
+    --ok-tx: var(--color-text-success, #059669);
+    --warn-bg: var(--color-background-warning, rgba(245, 158, 11, 0.14));
+    --warn-tx: var(--color-text-warning, #b45309);
+    --err-bg: var(--color-background-danger, rgba(239, 68, 68, 0.12));
+    --err-tx: var(--color-text-danger, #dc2626);
+    --info-bg: var(--color-background-info, rgba(59, 130, 246, 0.12));
+    --info-tx: var(--color-text-info, #2563eb);
+    --accent: #6366f1;
+    --accent-soft: rgba(99, 102, 241, 0.12);
+    --font: var(--font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --radius: 12px;
+  }
+
+  html[data-theme="dark"] {
+    --bg-1: var(--color-background-primary, #111318);
+    --bg-2: var(--color-background-secondary, #181b22);
+    --bg-3: var(--color-background-tertiary, #222631);
+    --tx-1: var(--color-text-primary, #f3f4f6);
+    --tx-2: var(--color-text-secondary, #a1a9b8);
+    --tx-3: var(--color-text-tertiary, #6e7787);
+    --bd-1: var(--color-border-primary, rgba(255, 255, 255, 0.10));
+    --bd-2: var(--color-border-secondary, rgba(255, 255, 255, 0.06));
+    --ok-bg: var(--color-background-success, rgba(16, 185, 129, 0.16));
+    --ok-tx: var(--color-text-success, #34d399);
+    --warn-bg: var(--color-background-warning, rgba(245, 158, 11, 0.18));
+    --warn-tx: var(--color-text-warning, #fbbf24);
+    --err-bg: var(--color-background-danger, rgba(239, 68, 68, 0.18));
+    --err-tx: var(--color-text-danger, #f87171);
+    --info-bg: var(--color-background-info, rgba(59, 130, 246, 0.18));
+    --info-tx: var(--color-text-info, #60a5fa);
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg-1);
+    color: var(--tx-1);
+    font-family: var(--font);
+    font-size: 13px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .shell {
+    max-width: 920px;
+    margin: 0 auto;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .logo {
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+    background: linear-gradient(135deg, #6366f1 0%, #8b5cf6 100%);
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    color: #fff;
+    box-shadow: 0 2px 8px rgba(99, 102, 241, 0.25);
+  }
+
+  .brand-text h1 {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .brand-text p {
+    margin: 0;
+    font-size: 11.5px;
+    color: var(--tx-2);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .pill.ok { background: var(--ok-bg); color: var(--ok-tx); }
+  .pill.warn { background: var(--warn-bg); color: var(--warn-tx); }
+  .pill.err { background: var(--err-bg); color: var(--err-tx); }
+  .pill.info { background: var(--info-bg); color: var(--info-tx); }
+  .pill.muted { background: var(--bg-3); color: var(--tx-2); }
+
+  .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+
+  button {
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 550;
+    border-radius: 8px;
+    border: 1px solid var(--bd-1);
+    background: var(--bg-2);
+    color: var(--tx-1);
+    padding: 6px 10px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: background 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+  }
+  button:hover:not(:disabled) {
+    background: var(--bg-3);
+  }
+  button:disabled {
+    opacity: 0.52;
+    cursor: not-allowed;
+  }
+  button.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  button.primary:hover:not(:disabled) {
+    opacity: 0.92;
+  }
+  button.danger {
+    color: var(--err-tx);
+    border-color: rgba(239, 68, 68, 0.28);
+    background: var(--err-bg);
+  }
+
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 10px;
+  }
+
+  .card {
+    background: var(--bg-2);
+    border: 1px solid var(--bd-1);
+    border-radius: var(--radius);
+    padding: 13px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .card-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--tx-2);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .metric-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .big-num {
+    font-size: 24px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.02em;
+    line-height: 1.15;
+  }
+
+  .sub-num {
+    font-size: 11.5px;
+    color: var(--tx-2);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .meter {
+    height: 6px;
+    border-radius: 999px;
+    background: var(--bg-3);
+    overflow: hidden;
+  }
+  .meter > span {
+    display: block;
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #6366f1, #22c55e);
+    transition: width 0.25s ease;
+  }
+  .meter.low > span {
+    background: linear-gradient(90deg, #f59e0b, #ef4444);
+  }
+
+  .kv-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .kv {
+    background: var(--bg-1);
+    border: 1px solid var(--bd-2);
+    border-radius: 8px;
+    padding: 7px 9px;
+    min-width: 0;
+  }
+  .kv-k {
+    font-size: 10.5px;
+    color: var(--tx-3);
+    margin-bottom: 2px;
+  }
+  .kv-v {
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-variant-numeric: tabular-nums;
+  }
+  .mono { font-family: var(--mono); font-size: 11.5px; }
+
+  .shields {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .shield {
+    font-size: 11px;
+    padding: 3px 8px;
+    border-radius: 7px;
+    background: var(--bg-1);
+    border: 1px solid var(--bd-2);
+    color: var(--tx-2);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .shield.on {
+    color: var(--ok-tx);
+    border-color: rgba(16, 185, 129, 0.28);
+    background: var(--ok-bg);
+  }
+
+  .caps {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(128px, 1fr));
+    gap: 7px;
+  }
+
+  .cap-btn {
+    justify-content: flex-start;
+    padding: 8px 10px;
+    border-radius: 9px;
+    background: var(--bg-1);
+    border: 1px solid var(--bd-2);
+    text-align: left;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+  }
+  .cap-btn:hover:not(:disabled) {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .cap-name {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--tx-1);
+  }
+  .cap-desc {
+    font-size: 10.5px;
+    color: var(--tx-3);
+    font-weight: 400;
+  }
+
+  .banner {
+    border-radius: 9px;
+    padding: 8px 11px;
+    font-size: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .banner.warn { background: var(--warn-bg); color: var(--warn-tx); }
+  .banner.err { background: var(--err-bg); color: var(--err-tx); }
+  .banner.ok { background: var(--ok-bg); color: var(--ok-tx); }
+
+  .footer-note {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 11px;
+    color: var(--tx-3);
+    padding-top: 2px;
+  }
+
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div class="shell" id="app">
+  <div class="topbar">
+    <div class="brand">
+      <div class="logo" aria-hidden="true">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+          <circle cx="12" cy="10" r="6" fill="currentColor" opacity="0.95"/>
+          <circle cx="9.8" cy="9.8" r="1.15" fill="#4f46e5"/>
+          <circle cx="14.2" cy="9.8" r="1.15" fill="#4f46e5"/>
+          <path d="M7.5 14.5c-1.2 1.8-1 3.7.4 4.5M10.3 15.6c-.4 2 0 3.7.8 4.4M13.7 15.6c.4 2 0 3.7-.8 4.4M16.5 14.5c1.2 1.8 1 3.7-.4 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+        </svg>
+      </div>
+      <div class="brand-text">
+        <h1>Tako 企业 AI 中心 <span id="seat-pill" class="pill muted"><span class="dot"></span>连接中…</span></h1>
+        <p id="user-subtitle">正在同步 Tako 钱包与 Antigravity 云端席位状态…</p>
+      </div>
+    </div>
+    <div class="actions">
+      <button id="btn-refresh" type="button">刷新状态</button>
+      <button id="btn-topup" class="primary" type="button">钱包充值</button>
+    </div>
+  </div>
+
+  <div id="toast" class="banner hidden"></div>
+
+  <div class="grid">
+    <!-- Wallet & Balance -->
+    <div class="card">
+      <div class="card-head">
+        <span class="card-title">Tako 钱包与计费</span>
+        <span id="plan-pill" class="pill info">0.6x 席位倍率</span>
+      </div>
+      <div class="metric-row">
+        <div class="big-num" id="remain-usd">--</div>
+        <div class="sub-num" id="used-usd">已用 --</div>
+      </div>
+      <div id="balance-meter" class="meter"><span id="balance-bar" style="width: 0%"></span></div>
+      <div class="kv-list">
+        <div class="kv">
+          <div class="kv-k">Tako 账号</div>
+          <div class="kv-v" id="tako-user">--</div>
+        </div>
+        <div class="kv">
+          <div class="kv-k">席位网关</div>
+          <div class="kv-v mono" id="seat-gw">seat.shiroha.tech</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Cloud Seat & Multi-Tenant Isolation -->
+    <div class="card">
+      <div class="card-head">
+        <span class="card-title">Antigravity 云端席位与隔离</span>
+        <span id="i18n-pill" class="pill muted">汉化检测中</span>
+      </div>
+      <div class="kv-list">
+        <div class="kv">
+          <div class="kv-k">当前席位</div>
+          <div class="kv-v" id="seat-slot">未占用</div>
+        </div>
+        <div class="kv">
+          <div class="kv-k">租约到期 / 状态</div>
+          <div class="kv-v mono" id="seat-expiry">--</div>
+        </div>
+      </div>
+      <div class="shields" id="isolation-shields">
+        <span class="shield on">✓ 云端列表已隐藏</span>
+        <span class="shield on">✓ 远程控机已禁用</span>
+        <span class="shield on">✓ 号池邮箱已脱敏</span>
+        <span class="shield" id="personal-backup-shield">个人登录态保护</span>
+      </div>
+      <div class="actions">
+        <button id="btn-release" class="danger hidden" type="button">归还云端席位</button>
+        <button id="btn-restore" class="hidden" type="button">恢复个人 Google 登录态</button>
+        <button id="btn-inject-ctx" class="hidden" type="button">附带状态到对话</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Tako Multimodal Capabilities -->
+  <div class="card">
+    <div class="card-head">
+      <span class="card-title">Tako AI 能力中心</span>
+      <span class="sub-num" id="cap-hint">点击能力可直接向当前对话发起任务</span>
+    </div>
+    <div class="caps" id="caps-grid"></div>
+  </div>
+
+  <div class="footer-note">
+    <span>原生 Antigravity Plugin · SEP-1865 MCP App · 零改官方二进制</span>
+    <span id="updated-at">--</span>
+  </div>
+</div>
+
+<script>
+(() => {
+  const PROTOCOL_VERSION = "2026-01-26";
+  let nextId = 1;
+  const pending = new Map();
+  let hostCapabilities = {};
+  let latestSnapshot = null;
+
+  const $ = (id) => document.getElementById(id);
+
+  function postRpc(msg) {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage(msg, "*");
+    }
+  }
+
+  function callHost(method, params) {
+    return new Promise((resolve, reject) => {
+      const id = nextId++;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error("Host RPC timeout: " + method));
+      }, 15000);
+      pending.set(id, { resolve, reject, timer });
+      postRpc({ jsonrpc: "2.0", id, method, params: params || {} });
+    });
+  }
+
+  function notifyHost(method, params) {
+    postRpc({ jsonrpc: "2.0", method, params: params || {} });
+  }
+
+  function applyHostContext(ctx) {
+    if (!ctx || typeof ctx !== "object") return;
+    if (ctx.theme === "dark" || ctx.theme === "light") {
+      document.documentElement.setAttribute("data-theme", ctx.theme);
+    }
+    const vars = ctx.styles && ctx.styles.variables;
+    if (vars && typeof vars === "object") {
+      const root = document.documentElement.style;
+      for (const [k, v] of Object.entries(vars)) {
+        if (typeof v === "string" && k.startsWith("--")) {
+          root.setProperty(k, v);
+        }
+      }
+    }
+  }
+
+  function showToast(kind, text) {
+    const el = $("toast");
+    if (!text) {
+      el.className = "banner hidden";
+      el.textContent = "";
+      return;
+    }
+    el.className = "banner " + kind;
+    el.textContent = text;
+  }
+
+  function fmtUsd(v) {
+    if (typeof v !== "number" || !Number.isFinite(v)) return "--";
+    return "$" + v.toFixed(v >= 10 ? 2 : 4);
+  }
+
+  function fmtTime(iso) {
+    if (!iso || typeof iso !== "string") return "--";
+    try {
+      const d = new Date(iso);
+      if (isNaN(d.getTime())) return iso.slice(0, 19);
+      return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    } catch {
+      return iso;
+    }
+  }
+
+  const CAP_ITEMS = [
+    { key: "image", name: "AI 生图 / 修图", desc: "GPT Image · Nano Banana", prompt: "请用 tako_generate_image 帮我生成一组设计方案图：" },
+    { key: "video", name: "AI 生视频", desc: "Grok Imagine · Google Flow", prompt: "请用 tako_generate_video 帮我生成一段视频：" },
+    { key: "audio", name: "配音与音乐", desc: "TTS · Lyria 3.5 编曲", prompt: "请用 tako_generate_music / tako_generate_audio 帮我创作：" },
+    { key: "search", name: "实时联网搜索", desc: "带来源引用的实时检索", prompt: "请用 tako_web_search 帮我检索最新资料：" },
+    { key: "consult", name: "多模型会诊", desc: "第二意见与深度复核", prompt: "请用 tako_consult 对当前方案做一次跨模型深度复核。" },
+    { key: "webPage", name: "一键建站部署", desc: "本地网页一键发布公网", prompt: "请用 tako_deploy_website 把当前网页项目发布上线。" },
+  ];
+
+  function renderSnapshot(snap) {
+    if (!snap || typeof snap !== "object") return;
+    latestSnapshot = snap;
+
+    const acc = snap.account || {};
+    const seat = snap.seat || {};
+    const personal = snap.personalAuth || {};
+    const i18n = snap.i18n || {};
+    const caps = snap.capabilities || {};
+
+    // Header pill & subtitle
+    const pill = $("seat-pill");
+    if (!acc.loggedIn) {
+      pill.className = "pill warn";
+      pill.innerHTML = '<span class="dot"></span>未登录 Tako';
+      $("user-subtitle").textContent = "请先在 Tako Switch 登录账号以同步余额与云端席位";
+    } else if (seat.active) {
+      pill.className = "pill ok";
+      pill.innerHTML = '<span class="dot"></span>云端席位在线';
+      $("user-subtitle").textContent = (acc.user || "Tako 用户") + " · 共享号池已多租户隔离";
+    } else {
+      pill.className = "pill info";
+      pill.innerHTML = '<span class="dot"></span>Tako 已连接';
+      $("user-subtitle").textContent = (acc.user || "Tako 用户") + " · 可按需在 Tako Switch 开启云端席位";
+    }
+
+    // Wallet
+    const remainUsd = typeof acc.walletRemainUsd === "number" ? acc.walletRemainUsd : (seat.takoUser && typeof seat.takoUser.availableUsd === "number" ? seat.takoUser.availableUsd : null);
+    const usedUsd = typeof acc.walletUsedUsd === "number" ? acc.walletUsedUsd : null;
+    $("remain-usd").textContent = remainUsd !== null ? fmtUsd(remainUsd) : (acc.walletRemainDisplay || "--");
+    $("used-usd").textContent = usedUsd !== null ? ("累计已用 " + fmtUsd(usedUsd)) : (acc.plan || "按量计费");
+    $("tako-user").textContent = acc.user || (seat.takoUser && seat.takoUser.username) || (acc.loggedIn ? "已登录" : "未登录");
+    $("seat-gw").textContent = (snap.gatewayUrl || "https://seat.shiroha.tech").replace(/^https?:\/\//, "");
+
+    const pct = remainUsd !== null && usedUsd !== null && (remainUsd + usedUsd) > 0
+      ? Math.max(4, Math.min(100, Math.round((remainUsd / (remainUsd + usedUsd)) * 100)))
+      : (remainUsd !== null && remainUsd > 0 ? 78 : 0);
+    $("balance-bar").style.width = pct + "%";
+    $("balance-meter").className = (remainUsd !== null && remainUsd < 1.0) ? "meter low" : "meter";
+
+    if (remainUsd !== null && remainUsd <= 0) {
+      showToast("err", "Tako 余额已耗尽，云端席位已实时熔断保护，充值后立即恢复。");
+    } else if (remainUsd !== null && remainUsd < 1.0) {
+      showToast("warn", "当前 Tako 余额较低（" + fmtUsd(remainUsd) + "），建议及时充值以免中断任务。");
+    } else if (acc.error) {
+      showToast("warn", "钱包同步提示：" + acc.error);
+    }
+
+    // Seat info
+    if (seat.active && seat.lease) {
+      $("seat-slot").textContent = "槽位 #" + (seat.lease.slotNo || seat.lease.slot_no || 1) + " · 隔离运行中";
+      $("seat-expiry").textContent = "活跃至 " + fmtTime(seat.lease.expiresAt || seat.lease.expires_at);
+      $("btn-release").classList.remove("hidden");
+    } else {
+      $("seat-slot").textContent = "未占用（空闲）";
+      $("seat-expiry").textContent = seat.error ? "网关离线" : "按需分配 · 闲置 30m 自动归还";
+      $("btn-release").classList.add("hidden");
+    }
+
+    // Personal backup shield
+    const bShield = $("personal-backup-shield");
+    const hasBackup = !!(personal.hasBackupCliToken || personal.hasBackupHubToken);
+    if (hasBackup) {
+      bShield.className = "shield on";
+      bShield.textContent = "✓ 个人登录态已安全备份";
+      $("btn-restore").classList.remove("hidden");
+    } else if (personal.hasLivePlaceholder) {
+      bShield.className = "shield on";
+      bShield.textContent = "✓ 纯净云端占位态";
+      $("btn-restore").classList.remove("hidden");
+    } else {
+      bShield.className = "shield";
+      bShield.textContent = "个人登录态完整保留";
+      $("btn-restore").classList.add("hidden");
+    }
+
+    // i18n status
+    const i18nPill = $("i18n-pill");
+    if (i18n.status === "patched") {
+      i18nPill.className = "pill ok";
+      i18nPill.textContent = "中文界面已生效";
+    } else if (i18n.status === "outdated_after_upgrade") {
+      i18nPill.className = "pill warn";
+      i18nPill.textContent = "汉化待同步新版";
+    } else {
+      i18nPill.className = "pill muted";
+      i18nPill.textContent = "原生界面";
+    }
+
+    // Context attach button (only when host supports updateModelContext)
+    if (hostCapabilities.updateModelContext) {
+      $("btn-inject-ctx").classList.remove("hidden");
+    } else {
+      $("btn-inject-ctx").classList.add("hidden");
+    }
+
+    // Capabilities grid
+    const grid = $("caps-grid");
+    grid.innerHTML = "";
+    const canMsg = !!hostCapabilities.message;
+    $("cap-hint").textContent = canMsg ? "点击能力可直接向当前对话发起任务" : "已通过 Tako Super MCP 挂载到所有对话";
+    for (const item of CAP_ITEMS) {
+      const enabled = caps[item.key] !== false;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "cap-btn";
+      btn.disabled = !enabled || !canMsg;
+      btn.innerHTML =
+        '<span class="cap-name">' + item.name + (enabled ? "" : "（已关）") + "</span>" +
+        '<span class="cap-desc">' + item.desc + "</span>";
+      if (enabled && canMsg) {
+        btn.addEventListener("click", async () => {
+          try {
+            await callHost("ui/message", {
+              role: "user",
+              content: [{ type: "text", text: item.prompt }],
+            });
+            showToast("ok", "已向当前对话发送「" + item.name + "」快捷指令");
+          } catch (e) {
+            showToast("warn", "当前视图不支持直接发送对话消息");
+          }
+        });
+      }
+      grid.appendChild(btn);
+    }
+
+    $("updated-at").textContent = "更新于 " + new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    reportSize();
+  }
+
+  async function refreshSnapshot() {
+    $("btn-refresh").disabled = true;
+    try {
+      let res;
+      try {
+        res = await callHost("tools/call", { name: "tako_ui_get_snapshot", arguments: {} });
+      } catch {
+        res = await callHost("tools/call", { name: "tako_account_status", arguments: {} });
+      }
+      const snap = (res && res.structuredContent) || parseTextJson(res);
+      if (snap) {
+        showToast("", "");
+        renderSnapshot(snap);
+      }
+    } catch (err) {
+      showToast("warn", "刷新失败：" + (err && err.message ? err.message : String(err)));
+    } finally {
+      $("btn-refresh").disabled = false;
+    }
+  }
+
+  function parseTextJson(res) {
+    try {
+      const txt = res && Array.isArray(res.content) && res.content[0] && res.content[0].text;
+      if (typeof txt === "string" && txt.trim().startsWith("{")) {
+        return JSON.parse(txt);
+      }
+    } catch {}
+    return null;
+  }
+
+  function reportSize() {
+    const h = Math.min(800, Math.max(180, document.documentElement.scrollHeight));
+    notifyHost("ui/notifications/size-changed", { width: document.documentElement.scrollWidth, height: h });
+  }
+
+  $("btn-refresh").addEventListener("click", refreshSnapshot);
+  $("btn-topup").addEventListener("click", async () => {
+    const url = (latestSnapshot && latestSnapshot.account && latestSnapshot.account.baseUrl) || "https://tako.shiroha.tech";
+    try {
+      await callHost("ui/open-link", { url });
+    } catch {
+      window.open(url, "_blank", "noopener");
+    }
+  });
+  $("btn-release").addEventListener("click", async () => {
+    $("btn-release").disabled = true;
+    try {
+      const res = await callHost("tools/call", { name: "tako_ui_release_seat", arguments: {} });
+      const snap = (res && res.structuredContent) || parseTextJson(res);
+      if (snap) renderSnapshot(snap);
+      showToast("ok", "已归还当前云端席位回号池。");
+    } catch (e) {
+      showToast("err", "归还席位失败：" + (e.message || e));
+    } finally {
+      $("btn-release").disabled = false;
+    }
+  });
+  $("btn-restore").addEventListener("click", async () => {
+    $("btn-restore").disabled = true;
+    try {
+      const res = await callHost("tools/call", { name: "tako_ui_restore_personal", arguments: {} });
+      const snap = (res && res.structuredContent) || parseTextJson(res);
+      if (snap) renderSnapshot(snap);
+      showToast("ok", "已无损恢复原有个人 Google 登录态。");
+    } catch (e) {
+      showToast("err", "恢复失败：" + (e.message || e));
+    } finally {
+      $("btn-restore").disabled = false;
+    }
+  });
+  $("btn-inject-ctx").addEventListener("click", async () => {
+    if (!latestSnapshot) return;
+    try {
+      await callHost("ui/update-model-context", {
+        content: [{
+          type: "text",
+          text: "[Tako Workspace Status] " + JSON.stringify({
+            account: latestSnapshot.account,
+            seat: latestSnapshot.seat,
+            capabilities: latestSnapshot.capabilities,
+          }),
+        }],
+      });
+      showToast("ok", "已将当前 Tako 账户与席位状态附带到下一条对话上下文。");
+    } catch (e) {
+      showToast("warn", "附带上下文失败：" + (e.message || e));
+    }
+  });
+
+  window.addEventListener("message", (event) => {
+    const msg = event.data;
+    if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
+
+    // Host -> App request (e.g. ping)
+    if (msg.method && msg.id !== undefined) {
+      if (msg.method === "ping") {
+        postRpc({ jsonrpc: "2.0", id: msg.id, result: {} });
+      }
+      return;
+    }
+
+    // Response to App -> Host request
+    if (msg.id !== undefined && pending.has(msg.id)) {
+      const entry = pending.get(msg.id);
+      pending.delete(msg.id);
+      clearTimeout(entry.timer);
+      if (msg.error) {
+        entry.reject(new Error(msg.error.message || "RPC error"));
+      } else {
+        entry.resolve(msg.result);
+      }
+      return;
+    }
+
+    // Host -> App notifications
+    if (msg.method === "ui/notifications/host-context-changed") {
+      applyHostContext(msg.params);
+    } else if (msg.method === "ui/notifications/tool-result") {
+      const snap = (msg.params && msg.params.structuredContent) || parseTextJson(msg.params);
+      if (snap) renderSnapshot(snap);
+    }
+  });
+
+  if (typeof ResizeObserver !== "undefined") {
+    const ro = new ResizeObserver(() => reportSize());
+    ro.observe(document.body);
+  }
+
+  (async function boot() {
+    if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+      document.documentElement.setAttribute("data-theme", "dark");
+    }
+    try {
+      const initRes = await callHost("ui/initialize", {
+        appInfo: { name: "Tako", version: "1.0.0" },
+        appCapabilities: {},
+        protocolVersion: PROTOCOL_VERSION,
+      });
+      hostCapabilities = (initRes && initRes.hostCapabilities) || {};
+      applyHostContext(initRes && initRes.hostContext);
+      notifyHost("ui/notifications/initialized", {});
+      // If opened from global sidebar or aux_pane without an initial tool result, pull live snapshot immediately.
+      if (!latestSnapshot) {
+        await refreshSnapshot();
+      }
+    } catch {
+      // Standalone browser preview fallback
+      showToast("warn", "当前运行在独立预览环境（未接入 Antigravity 宿主）。");
+    }
+  })();
+})();
+</script>
+</body>
+</html>

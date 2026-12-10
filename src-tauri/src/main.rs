@@ -6,11 +6,16 @@ use std::io::{IsTerminal, Read};
 fn main() {
     let subcmd = std::env::args().nth(1);
     if subcmd.as_deref() == Some("mcp-server") {
+        let extra: Vec<String> = std::env::args().skip(2).collect();
+        let console_only = extra.windows(2).any(|w| w[0] == "--profile" && w[1] == "console")
+            || extra.iter().any(|a| a == "--profile=console" || a == "--console");
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("failed to build Tokio runtime for Tako MCP server");
-        if let Err(err) = rt.block_on(tako_switch_lib::mcp_server::run_stdio_server()) {
+        if let Err(err) =
+            rt.block_on(tako_switch_lib::mcp_server::run_stdio_server_with_profile(console_only))
+        {
             eprintln!("tako-switch mcp-server error: {err}");
             std::process::exit(1);
         }

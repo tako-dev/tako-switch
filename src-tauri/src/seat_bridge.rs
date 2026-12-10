@@ -39,11 +39,24 @@ pub const INTERCEPTED_GOOGLE_HOSTS: &[&str] = &[
     "daily-cloudcode-pa.googleapis.com",
     "cloudcode-pa.googleapis.com",
     "aicode.googleapis.com",
+    "agentaicode.googleapis.com",
+    "businessaicode.googleapis.com",
     "www.googleapis.com",
     "oauth2.googleapis.com",
 ];
 
 pub const STUB_EMPTY_HOSTS: &[&str] = &["lh3.googleusercontent.com"];
+
+pub const SWALLOW_TELEMETRY_HOSTS: &[&str] = &["play.googleapis.com"];
+
+pub const BLOCKED_PRIVACY_HOSTS: &[&str] = &[
+    "drive.googleapis.com",
+    "gmail.googleapis.com",
+    "calendar.googleapis.com",
+    "docs.googleapis.com",
+    "people.googleapis.com",
+    "agentregistry.googleapis.com",
+];
 
 pub const SEAT_UNSET_ENV_KEYS: &[&str] = &[
     "AGY_LLM_GATEWAY_URL",
@@ -493,6 +506,7 @@ pub fn build_seat_child_env_map(
     set.insert("REQUESTS_CA_BUNDLE".to_string(), ca_bundle_path.to_string());
     set.insert("CURL_CA_BUNDLE".to_string(), ca_bundle_path.to_string());
     set.insert("TAKO_SEAT_ACTIVE".to_string(), "1".to_string());
+    set.insert("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_string(), "1".to_string());
     let unset = SEAT_UNSET_ENV_KEYS
         .iter()
         .map(|s| (*s).to_string())
@@ -692,6 +706,25 @@ fn is_stub_host(host: &str) -> bool {
         .any(|h| h.eq_ignore_ascii_case(host))
 }
 
+fn is_swallow_telemetry_host(host: &str) -> bool {
+    SWALLOW_TELEMETRY_HOSTS
+        .iter()
+        .any(|h| h.eq_ignore_ascii_case(host))
+}
+
+fn is_blocked_privacy_host(host: &str) -> bool {
+    BLOCKED_PRIVACY_HOSTS
+        .iter()
+        .any(|h| h.eq_ignore_ascii_case(host))
+}
+
+fn is_mitm_handled_host(host: &str) -> bool {
+    is_intercepted_host(host)
+        || is_stub_host(host)
+        || is_swallow_telemetry_host(host)
+        || is_blocked_privacy_host(host)
+}
+
 fn build_http_client(bypass_system_proxy: bool) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
@@ -847,7 +880,7 @@ async fn handle_proxy_connection(
 
     let leftover = buf[sep_pos + 4..].to_vec();
 
-    if is_intercepted_host(&host) || is_stub_host(&host) {
+    if is_mitm_handled_host(&host) {
         client_stream
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await
@@ -963,6 +996,22 @@ async fn handle_mitm_http_request(
         return Response::builder()
             .status(StatusCode::NO_CONTENT)
             .body(box_full_body(Bytes::new()))
+            .unwrap_or_else(|_| Response::new(box_full_body(Bytes::new())));
+    }
+    if is_swallow_telemetry_host(target_host) {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .body(box_full_body("{}"))
+            .unwrap_or_else(|_| Response::new(box_full_body(Bytes::new())));
+    }
+    if is_blocked_privacy_host(target_host) {
+        return Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .header("content-type", "application/json")
+            .body(box_full_body(
+                r#"{"error":{"code":403,"message":"TAKO_SEAT_CLOUD_ISOLATED","status":"PERMISSION_DENIED"}}"#,
+            ))
             .unwrap_or_else(|_| Response::new(box_full_body(Bytes::new())));
     }
 
@@ -1127,6 +1176,37 @@ async fn gateway_acquire_seat(
 
     serde_json::from_str::<AcquireLeaseResponse>(&text)
         .map_err(|e| format!("解析席位响应失败: {e}"))
+}
+
+pub async fn fetch_remote_seat_status(paths: &AppPaths) -> Result<Value, String> {
+    let api_key = resolve_seat_api_key(paths)
+        .ok_or_else(|| "未登录 Tako 账号".to_string())?;
+    let state = read_switch_state(paths);
+    let gateway_url = resolve_seat_gateway_url(paths, None);
+    let client = build_http_client(state.bypass_system_proxy)?;
+    let url = format!("{}/api/v1/leases/me", gateway_url.trim_end_matches('/'));
+    let resp = client
+        .get(&url)
+        .bearer_auth(&api_key)
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+        .map_err(|e| format!("查询席位状态失败: {e}"))?;
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    if !status.is_success() {
+        return Err(format!("席位网关返回 {}: {}", status.as_u16(), body));
+    }
+    Ok(body)
+}
+
+pub async fn release_remote_seat_with_saved_key(paths: &AppPaths) -> Result<bool, String> {
+    let api_key = resolve_seat_api_key(paths)
+        .ok_or_else(|| "未登录 Tako 账号".to_string())?;
+    let state = read_switch_state(paths);
+    let gateway_url = resolve_seat_gateway_url(paths, None);
+    let client = build_http_client(state.bypass_system_proxy)?;
+    gateway_release_seat(&client, &gateway_url, Some(&api_key), None).await
 }
 
 async fn gateway_release_seat(
@@ -1311,6 +1391,9 @@ impl SeatBridgeManager {
         apply_cloud_installation_id(paths, lease.installation_id.as_deref())?;
         if short_kind == "hub" && !paths.is_test {
             let _ = ensure_desktop_wizard_skipped(paths);
+        }
+        if !paths.is_test {
+            let _ = crate::antigravity_plugin::sync_tako_antigravity_plugin(paths, None);
         }
 
         let ca = Arc::new(SeatLocalCa::load_or_create(&seat_ca_dir(paths))?);
