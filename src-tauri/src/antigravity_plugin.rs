@@ -1,5 +1,5 @@
 use crate::adapters::antigravity_i18n::inspect_antigravity_ui_patch;
-use crate::config::{read_switch_state, write_atomic, AppPaths};
+use crate::config::{read_switch_state, save_switch_state, write_atomic, AppPaths};
 use crate::seat_bridge::{
     fetch_remote_seat_status, inspect_personal_google_auth, release_remote_seat_with_saved_key,
     resolve_seat_gateway_url, restore_personal_or_clear_placeholder,
@@ -8,24 +8,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const TAKO_MCP_APP_URI: &str = "ui://tako/workspace.html";
 pub const TAKO_MCP_APP_MIME: &str = "text/html;profile=mcp-app";
 pub const TAKO_PLUGIN_DIR_NAME: &str = "tako";
 pub const TAKO_MCP_APP_EMBEDDED_HTML: &str = include_str!("tako_mcp_app.html");
 
-const TAKO_LOGO_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <defs>
-    <linearGradient id="tako-g" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#6366F1"/>
-      <stop offset="100%" stop-color="#8B5CF6"/>
-    </linearGradient>
-  </defs>
-  <rect x="4" y="4" width="56" height="56" rx="16" fill="url(#tako-g)"/>
-  <circle cx="32" cy="27" r="14" fill="#FFFFFF" fill-opacity="0.96"/>
-  <circle cx="27" cy="26.5" r="2.7" fill="#4F46E5"/>
-  <circle cx="37" cy="26.5" r="2.7" fill="#4F46E5"/>
-  <path d="M20.5 38.5c-3 4.5-2.4 9.5 1.1 11.4M27.6 41.2c-1 5 0 9.4 2 11.2M36.4 41.2c1 5 0 9.4-2 11.2M43.5 38.5c3 4.5 2.4 9.5-1.1 11.4" stroke="#FFFFFF" stroke-width="4" stroke-linecap="round"/>
+const TAKO_LOGO_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <rect x="1.5" y="1.5" width="21" height="21" rx="6" fill="#15171C" stroke="#323744" stroke-width="1"/>
+  <path d="M7.5 10.9a4.5 4.5 0 0 1 9 0v1a2.1 2.1 0 0 1-2.1 2.1H9.6a2.1 2.1 0 0 1-2.1-2.1v-1Z" fill="#F4F5F7"/>
+  <circle cx="10.4" cy="11.1" r="0.95" fill="#15171C"/>
+  <circle cx="13.6" cy="11.1" r="0.95" fill="#15171C"/>
+  <path d="M8.8 14.8c-.7 1.3-.5 2.7.5 3.3M12 15.1v3.1M15.2 14.8c.7 1.3.5 2.7-.5 3.3" stroke="#60A5FA" stroke-width="1.55" stroke-linecap="round"/>
 </svg>
 "##;
 
@@ -155,6 +150,44 @@ pub fn app_only_ui_tools() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "tako_ui_toggle_auto_update",
+            "description": "Toggle Antigravity upstream auto-update disable flag directly from Tako Workspace UI.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "disabled": { "type": "boolean" }
+                },
+                "required": ["disabled"],
+                "additionalProperties": false
+            },
+            "_meta": {
+                "ui": {
+                    "visibility": ["app"]
+                }
+            }
+        }),
+        json!({
+            "name": "tako_ui_toggle_capability",
+            "description": "Enable or disable a Tako MCP capability directly from Tako Workspace UI.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": {
+                        "type": "string",
+                        "enum": ["image", "video", "audio", "search", "consult", "webPage"]
+                    },
+                    "enabled": { "type": "boolean" }
+                },
+                "required": ["key", "enabled"],
+                "additionalProperties": false
+            },
+            "_meta": {
+                "ui": {
+                    "visibility": ["app"]
+                }
+            }
+        }),
     ]
 }
 
@@ -210,6 +243,8 @@ pub fn is_plugin_ui_tool(name: &str) -> bool {
             | "tako_ui_get_snapshot"
             | "tako_ui_release_seat"
             | "tako_ui_restore_personal"
+            | "tako_ui_toggle_auto_update"
+            | "tako_ui_toggle_capability"
     )
 }
 
@@ -219,9 +254,14 @@ pub async fn build_live_snapshot(paths: &AppPaths) -> Value {
     let personal = inspect_personal_google_auth(paths);
     let i18n = inspect_antigravity_ui_patch(paths);
 
-    let (account_status, remote_seat) = tokio::join!(
+    let (account_status, (remote_seat, gateway_latency_ms)) = tokio::join!(
         crate::auth::fetch_account_status(paths),
-        fetch_remote_seat_status(paths)
+        async {
+            let start = Instant::now();
+            let res = fetch_remote_seat_status(paths).await;
+            let elapsed = start.elapsed().as_millis() as u64;
+            (res, elapsed)
+        }
     );
 
     let seat_json = match remote_seat {
@@ -232,15 +272,29 @@ pub async fn build_live_snapshot(paths: &AppPaths) -> Value {
         }),
     };
 
+    let fetched_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
     json!({
+        "fetchedAt": fetched_at,
+        "pluginVersion": env!("CARGO_PKG_VERSION"),
         "gatewayUrl": gateway_url,
+        "gatewayLatencyMs": gateway_latency_ms,
         "account": {
             "loggedIn": account_status.logged_in,
             "user": account_status.user_name,
+            "displayLabel": account_status.display_label,
+            "maskedKey": account_status.masked_key,
             "plan": account_status.plan_name,
+            "accountMode": account_status.account_mode,
+            "savedKeysCount": account_status.saved_keys.len(),
             "walletRemainUsd": account_status.wallet_remain_usd,
             "walletUsedUsd": account_status.wallet_used_usd,
             "walletRemainDisplay": account_status.wallet_remain_usd.map(crate::auth::format_usd),
+            "quota": account_status.quota,
+            "tokenQuota": account_status.token_quota,
             "baseUrl": account_status.base_url,
             "error": account_status.error,
         },
@@ -249,6 +303,7 @@ pub async fn build_live_snapshot(paths: &AppPaths) -> Value {
         "i18n": {
             "status": i18n.status,
             "patchVersion": i18n.patch_version,
+            "targetPatchVersion": i18n.target_patch_version,
             "updateAvailable": i18n.update_available,
             "autoUpdateDisabled": crate::adapters::antigravity::AntigravityAdapter::is_upstream_auto_update_disabled(paths),
         },
@@ -263,7 +318,40 @@ pub async fn build_live_snapshot(paths: &AppPaths) -> Value {
     })
 }
 
-pub async fn execute_plugin_ui_tool(paths: &AppPaths, name: &str) -> Value {
+fn toggle_capability_in_state(paths: &AppPaths, key: &str, enabled: bool) -> Result<&'static str, String> {
+    let mut state = read_switch_state(paths);
+    let label = match key {
+        "image" => {
+            state.mcp.image = enabled;
+            "AI 图像生成"
+        }
+        "video" => {
+            state.mcp.video = enabled;
+            "AI 视频生成"
+        }
+        "audio" => {
+            state.mcp.audio = enabled;
+            "语音与音乐"
+        }
+        "search" => {
+            state.mcp.search = enabled;
+            "实时联网搜索"
+        }
+        "consult" => {
+            state.mcp.consult = enabled;
+            "多模型会诊"
+        }
+        "webPage" => {
+            state.mcp.web_page = enabled;
+            "一键建站部署"
+        }
+        other => return Err(format!("未知能力项: {other}")),
+    };
+    save_switch_state(paths, &state)?;
+    Ok(label)
+}
+
+pub async fn execute_plugin_ui_tool(paths: &AppPaths, name: &str, args: &Value) -> Value {
     let mut action_note: Option<String> = None;
     let mut is_error = false;
 
@@ -292,6 +380,52 @@ pub async fn execute_plugin_ui_tool(paths: &AppPaths, name: &str) -> Value {
             Err(err) => {
                 is_error = true;
                 action_note = Some(format!("恢复个人登录态失败: {err}"));
+            }
+        }
+    } else if name == "tako_ui_toggle_auto_update" {
+        match args.get("disabled").and_then(Value::as_bool) {
+            Some(disabled) => {
+                match crate::adapters::antigravity::AntigravityAdapter::set_upstream_auto_update_disabled(
+                    paths, disabled,
+                ) {
+                    Ok(()) => {
+                        action_note = Some(if disabled {
+                            "已禁用 Antigravity 上游自动更新。".to_string()
+                        } else {
+                            "已恢复 Antigravity 上游自动更新检测。".to_string()
+                        });
+                    }
+                    Err(err) => {
+                        is_error = true;
+                        action_note = Some(format!("切换自动更新开关失败: {err}"));
+                    }
+                }
+            }
+            None => {
+                is_error = true;
+                action_note = Some("缺少布尔参数 disabled。".to_string());
+            }
+        }
+    } else if name == "tako_ui_toggle_capability" {
+        let key = args.get("key").and_then(Value::as_str);
+        let enabled = args.get("enabled").and_then(Value::as_bool);
+        match (key, enabled) {
+            (Some(k), Some(en)) => match toggle_capability_in_state(paths, k, en) {
+                Ok(label) => {
+                    action_note = Some(format!(
+                        "{} {}",
+                        if en { "已启用" } else { "已关闭" },
+                        label
+                    ));
+                }
+                Err(err) => {
+                    is_error = true;
+                    action_note = Some(err);
+                }
+            },
+            _ => {
+                is_error = true;
+                action_note = Some("缺少参数 key 或 enabled。".to_string());
             }
         }
     }
@@ -463,6 +597,7 @@ mod tests {
         assert!(html.contains("--color-background-primary"));
 
         let tools = console_profile_tools();
+        assert_eq!(tools.len(), 6);
         let ws = &tools[0];
         assert_eq!(ws["name"], "tako_open_workspace");
         assert_eq!(ws["_meta"]["ui"]["resourceUri"], TAKO_MCP_APP_URI);
@@ -472,5 +607,18 @@ mod tests {
         assert_eq!(eps.len(), 2);
         assert_eq!(eps[0]["type"], "global");
         assert_eq!(eps[1]["type"], "aux_pane");
+        assert!(tools.iter().any(|t| t["name"] == "tako_ui_toggle_auto_update"));
+        assert!(tools.iter().any(|t| t["name"] == "tako_ui_toggle_capability"));
+    }
+
+    #[test]
+    fn toggle_capability_persists_to_switch_state() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        toggle_capability_in_state(&paths, "video", false).unwrap();
+        assert!(!read_switch_state(&paths).mcp.video);
+        toggle_capability_in_state(&paths, "video", true).unwrap();
+        assert!(read_switch_state(&paths).mcp.video);
+        assert!(toggle_capability_in_state(&paths, "unknown", true).is_err());
     }
 }

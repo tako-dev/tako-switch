@@ -656,7 +656,8 @@ pub async fn handle_jsonrpc_message_with_profile(
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             if crate::antigravity_plugin::is_plugin_ui_tool(name) {
-                Ok(crate::antigravity_plugin::execute_plugin_ui_tool(paths, name).await)
+                let args = normalize_tool_arguments(params.get("arguments"));
+                Ok(crate::antigravity_plugin::execute_plugin_ui_tool(paths, name, &args).await)
             } else if name == "tako_account_status" {
                 let snapshot = crate::antigravity_plugin::build_live_snapshot(paths).await;
                 let text = exec_account_status(paths)
