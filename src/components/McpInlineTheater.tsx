@@ -405,6 +405,7 @@ const CONSULT_MODEL_PRESETS = [
 ] as const;
 
 const IMAGE_MODELS = [
+  "gpt-image-2.5-sunburst",
   "gpt-image-2",
   "gemini-3.1-flash-image",
   "grok-imagine-image",
@@ -488,7 +489,7 @@ export function McpInlineTheater({
     search: TOOL_METAS[3].defaultLivePrompt,
     consult: TOOL_METAS[4].defaultLivePrompt,
   });
-  const [liveImageModel, setLiveImageModel] = useState<string>("gpt-image-2");
+  const [liveImageModel, setLiveImageModel] = useState<string>("gpt-image-2.5-sunburst");
   const [liveAspectRatio, setLiveAspectRatio] = useState<"1:1" | "16:9">("1:1");
   const [liveAudioVoice, setLiveAudioVoice] = useState<string>("冰糖");
   const [liveAudioTone, setLiveAudioTone] = useState<string>("温柔细腻");
