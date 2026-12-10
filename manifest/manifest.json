@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-10T01:16:08Z",
+  "generatedAt": "2026-12-10T01:47:15Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -90,22 +90,24 @@
       "compatibilityNote": "已通过 macOS 真汉化重签与 Windows 隔离沙箱三门禁验收；Gate 4 冷启动冒烟待合入镜像后按既有流程补验。",
       "platforms": {
         "macos-universal": {
-          "url": "https://downloads.claude.ai/releases/darwin/universal/18.57950.2/Claude-a2c398029e0bbd446dd069781ec3fae5d4c37b59.zip",
+          "url": "https://dl.lven.asia/apps/claude/macos-universal/18.57950.2/Claude-a2c398029e0bbd446dd069781ec3fae5d4c37b59.zip",
           "version": "18.57950.2",
           "installType": "zip",
           "appBundleName": "Claude.app",
           "size": 434300318,
-          "sha256": "124a5925238f007e130eee7e96cf2ce2cc56eedf8b7cf9742ed2034365784d80"
+          "sha256": "124a5925238f007e130eee7e96cf2ce2cc56eedf8b7cf9742ed2034365784d80",
+          "fallbackUrl": "https://downloads.claude.ai/releases/darwin/universal/18.57950.2/Claude-a2c398029e0bbd446dd069781ec3fae5d4c37b59.zip"
         },
         "windows-x64": {
-          "url": "https://downloads.claude.ai/releases/win32/x64/18.57950.2/Claude-a2c398029e0bbd446dd069781ec3fae5d4c37b59.exe",
+          "url": "https://dl.lven.asia/apps/claude/windows-x64/18.57950.2/Claude-a2c398029e0bbd446dd069781ec3fae5d4c37b59.exe",
           "version": "18.57950.2",
           "installType": "exe",
           "silentArgs": [
             "--silent"
           ],
           "size": 297326752,
-          "sha256": "0a8feae113bcbd4e4517fc070afbbe9c6fcb5345101024b003d7ea00842c1329"
+          "sha256": "0a8feae113bcbd4e4517fc070afbbe9c6fcb5345101024b003d7ea00842c1329",
+          "fallbackUrl": "https://downloads.claude.ai/releases/win32/x64/18.57950.2/Claude-a2c398029e0bbd446dd069781ec3fae5d4c37b59.exe"
         }
       }
     },
