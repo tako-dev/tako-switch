@@ -476,6 +476,7 @@ pub fn restore_personal_or_clear_placeholder(
 pub fn build_seat_child_env_map(
     proxy_url: &str,
     ca_cert_path: &str,
+    ca_bundle_path: &str,
 ) -> (BTreeMap<String, String>, Vec<String>) {
     let mut set = BTreeMap::new();
     set.insert("HTTPS_PROXY".to_string(), proxy_url.to_string());
@@ -484,16 +485,53 @@ pub fn build_seat_child_env_map(
     set.insert("http_proxy".to_string(), proxy_url.to_string());
     set.insert("NO_PROXY".to_string(), "localhost,127.0.0.1,::1".to_string());
     set.insert("no_proxy".to_string(), "localhost,127.0.0.1,::1".to_string());
+    // NODE_EXTRA_CA_CERTS appends to Node's built-in root pool; SSL_CERT_FILE/CURL_CA_BUNDLE/REQUESTS_CA_BUNDLE
+    // REPLACE the root pool in Go (Antigravity language_server), OpenSSL, curl, and Python, so they must
+    // point to the combined system-roots + Seat CA bundle to keep non-intercepted HTTPS hosts trusted.
     set.insert("NODE_EXTRA_CA_CERTS".to_string(), ca_cert_path.to_string());
-    set.insert("SSL_CERT_FILE".to_string(), ca_cert_path.to_string());
-    set.insert("REQUESTS_CA_BUNDLE".to_string(), ca_cert_path.to_string());
-    set.insert("CURL_CA_BUNDLE".to_string(), ca_cert_path.to_string());
+    set.insert("SSL_CERT_FILE".to_string(), ca_bundle_path.to_string());
+    set.insert("REQUESTS_CA_BUNDLE".to_string(), ca_bundle_path.to_string());
+    set.insert("CURL_CA_BUNDLE".to_string(), ca_bundle_path.to_string());
     set.insert("TAKO_SEAT_ACTIVE".to_string(), "1".to_string());
     let unset = SEAT_UNSET_ENV_KEYS
         .iter()
         .map(|s| (*s).to_string())
         .collect();
     (set, unset)
+}
+
+fn write_ca_bundle(bundle_path: &Path, seat_ca_pem: &str) -> Result<(), String> {
+    let mut combined = String::with_capacity(256 * 1024);
+    let native = rustls_native_certs::load_native_certs();
+    for cert in native.certs {
+        let encoded = pem::encode(&pem::Pem::new("CERTIFICATE", cert.as_ref()));
+        combined.push_str(&encoded);
+        if !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+    }
+    if combined.is_empty() {
+        for sys_path in [
+            "/etc/ssl/cert.pem",
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+        ] {
+            if let Ok(raw) = fs::read_to_string(sys_path) {
+                if raw.contains("BEGIN CERTIFICATE") {
+                    combined.push_str(&raw);
+                    if !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    combined.push_str(seat_ca_pem);
+    if !combined.ends_with('\n') {
+        combined.push('\n');
+    }
+    write_atomic(bundle_path, combined.as_bytes(), false)
 }
 
 fn ca_params() -> CertificateParams {
@@ -511,6 +549,7 @@ fn ca_params() -> CertificateParams {
 
 pub struct SeatLocalCa {
     pub cert_path: PathBuf,
+    pub bundle_path: PathBuf,
     ca_cert: Certificate,
     ca_key: KeyPair,
     server_configs: Mutex<HashMap<String, Arc<ServerConfig>>>,
@@ -520,6 +559,7 @@ impl SeatLocalCa {
     pub fn load_or_create(ca_dir: &Path) -> Result<Self, String> {
         let cert_path = ca_dir.join("ca.crt");
         let key_path = ca_dir.join("ca.key");
+        let bundle_path = ca_dir.join("ca-bundle.pem");
 
         if cert_path.exists() && key_path.exists() {
             if let (Ok(cert_pem), Ok(key_pem)) =
@@ -528,8 +568,10 @@ impl SeatLocalCa {
                 if cert_pem.contains("BEGIN CERTIFICATE") {
                     if let Ok(ca_key) = KeyPair::from_pem(&key_pem) {
                         if let Ok(ca_cert) = ca_params().self_signed(&ca_key) {
+                            write_ca_bundle(&bundle_path, &cert_pem)?;
                             return Ok(Self {
                                 cert_path,
+                                bundle_path,
                                 ca_cert,
                                 ca_key,
                                 server_configs: Mutex::new(HashMap::new()),
@@ -546,11 +588,14 @@ impl SeatLocalCa {
             .self_signed(&ca_key)
             .map_err(|e| format!("签发 Seat CA 证书失败: {e}"))?;
 
+        let cert_pem = ca_cert.pem();
         write_atomic(&key_path, ca_key.serialize_pem().as_bytes(), true)?;
-        write_atomic(&cert_path, ca_cert.pem().as_bytes(), false)?;
+        write_atomic(&cert_path, cert_pem.as_bytes(), false)?;
+        write_ca_bundle(&bundle_path, &cert_pem)?;
 
         Ok(Self {
             cert_path,
+            bundle_path,
             ca_cert,
             ca_key,
             server_configs: Mutex::new(HashMap::new()),
@@ -617,6 +662,7 @@ pub struct LocalSeatBridgeHandle {
     pub proxy_url: String,
     pub port: u16,
     pub ca_cert_path: PathBuf,
+    pub ca_bundle_path: PathBuf,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -674,6 +720,7 @@ fn box_full_body(data: impl Into<Bytes>) -> BoxBody<Bytes, std::io::Error> {
 
 pub async fn start_local_seat_bridge(
     gateway_url: String,
+    lease_token: String,
     ca: Arc<SeatLocalCa>,
     bypass_system_proxy: bool,
     on_alert: Option<AlertCallback>,
@@ -687,8 +734,10 @@ pub async fn start_local_seat_bridge(
         .port();
     let proxy_url = format!("http://127.0.0.1:{port}");
     let ca_cert_path = ca.cert_path.clone();
+    let ca_bundle_path = ca.bundle_path.clone();
     let client = build_http_client(bypass_system_proxy)?;
     let gateway_base = gateway_url.trim_end_matches('/').to_string();
+    let lease_token_arc = Arc::new(lease_token);
     let last_alert = Arc::new(Mutex::new(Option::<Instant>::None));
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
@@ -705,6 +754,7 @@ pub async fn start_local_seat_bridge(
                     let ca_cloned = Arc::clone(&ca);
                     let client_cloned = client.clone();
                     let gw_cloned = gateway_base.clone();
+                    let lease_cloned = Arc::clone(&lease_token_arc);
                     let alert_cloned = on_alert.clone();
                     let last_alert_cloned = Arc::clone(&last_alert);
                     tokio::spawn(async move {
@@ -713,6 +763,7 @@ pub async fn start_local_seat_bridge(
                             ca_cloned,
                             client_cloned,
                             gw_cloned,
+                            lease_cloned,
                             alert_cloned,
                             last_alert_cloned,
                         ).await;
@@ -726,6 +777,7 @@ pub async fn start_local_seat_bridge(
         proxy_url,
         port,
         ca_cert_path,
+        ca_bundle_path,
         shutdown_tx: Some(shutdown_tx),
     })
 }
@@ -735,6 +787,7 @@ async fn handle_proxy_connection(
     ca: Arc<SeatLocalCa>,
     http_client: reqwest::Client,
     gateway_base: String,
+    lease_token: Arc<String>,
     on_alert: Option<AlertCallback>,
     last_alert: Arc<Mutex<Option<Instant>>>,
 ) -> Result<(), String> {
@@ -809,9 +862,11 @@ async fn handle_proxy_connection(
 
         let host_arc = Arc::new(host);
         let gw_arc = Arc::new(gateway_base);
+        let lease_arc = Arc::clone(&lease_token);
         let service = service_fn(move |req: Request<Incoming>| {
             let host_inner = Arc::clone(&host_arc);
             let gw_inner = Arc::clone(&gw_arc);
+            let lease_inner = Arc::clone(&lease_arc);
             let client_inner = http_client.clone();
             let alert_inner = on_alert.clone();
             let last_alert_inner = Arc::clone(&last_alert);
@@ -821,6 +876,7 @@ async fn handle_proxy_connection(
                         req,
                         &host_inner,
                         &gw_inner,
+                        &lease_inner,
                         client_inner,
                         alert_inner,
                         last_alert_inner,
@@ -870,10 +926,35 @@ fn split_host_port(authority: &str) -> (String, u16) {
     (trimmed.to_ascii_lowercase(), 443)
 }
 
+fn rewrite_access_token_query(path_and_query: &str, lease_token: &str) -> String {
+    let Some((path, query)) = path_and_query.split_once('?') else {
+        return path_and_query.to_string();
+    };
+    let mut changed = false;
+    let rewritten: Vec<String> = query
+        .split('&')
+        .map(|part| {
+            if let Some((k, _)) = part.split_once('=') {
+                if k == "access_token" {
+                    changed = true;
+                    return format!("access_token={lease_token}");
+                }
+            }
+            part.to_string()
+        })
+        .collect();
+    if changed {
+        format!("{path}?{}", rewritten.join("&"))
+    } else {
+        path_and_query.to_string()
+    }
+}
+
 async fn handle_mitm_http_request(
     req: Request<Incoming>,
     target_host: &str,
     gateway_base: &str,
+    lease_token: &str,
     http_client: reqwest::Client,
     on_alert: Option<AlertCallback>,
     last_alert: Arc<Mutex<Option<Instant>>>,
@@ -885,38 +966,54 @@ async fn handle_mitm_http_request(
             .unwrap_or_else(|_| Response::new(box_full_body(Bytes::new())));
     }
 
-    let path_and_query = req
+    let raw_path_and_query = req
         .uri()
         .path_and_query()
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| "/".to_string());
+    let path_and_query = rewrite_access_token_query(&raw_path_and_query, lease_token);
     let forward_url = format!("{gateway_base}/proxy/{target_host}{path_and_query}");
 
     let method = reqwest::Method::from_bytes(req.method().as_str().as_bytes())
         .unwrap_or(reqwest::Method::GET);
+    let is_oauth_refresh = target_host.eq_ignore_ascii_case("oauth2.googleapis.com");
     let mut req_builder = http_client.request(method, &forward_url);
 
     for (name, value) in req.headers() {
         let lower = name.as_str().to_ascii_lowercase();
-        if HOP_BY_HOP_HEADERS.contains(&lower.as_str()) {
+        if HOP_BY_HOP_HEADERS.contains(&lower.as_str()) || lower == "authorization" {
+            continue;
+        }
+        if is_oauth_refresh && (lower == "content-length" || lower == "content-type") {
             continue;
         }
         req_builder = req_builder.header(name.as_str(), value.as_bytes());
     }
+    // Always inject the active Cloud Seat lease_token so personal tokens cached in
+    // macOS Keychain / Windows Credential Manager never leave localhost and never trigger 401.
+    req_builder = req_builder.header("authorization", format!("Bearer {lease_token}"));
 
-    let body_bytes = match req.into_body().collect().await {
-        Ok(collected) => collected.to_bytes(),
-        Err(e) => {
-            let msg = json!({ "error": format!("read client body failed: {e}") }).to_string();
-            return Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .header("content-type", "application/json")
-                .body(box_full_body(msg))
-                .unwrap_or_else(|_| Response::new(box_full_body(Bytes::new())));
+    if is_oauth_refresh {
+        // Drain client body without forwarding any personal refresh_token off-device.
+        let _ = req.into_body().collect().await;
+        req_builder = req_builder
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("grant_type=refresh_token&refresh_token={lease_token}"));
+    } else {
+        let body_bytes = match req.into_body().collect().await {
+            Ok(collected) => collected.to_bytes(),
+            Err(e) => {
+                let msg = json!({ "error": format!("read client body failed: {e}") }).to_string();
+                return Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .header("content-type", "application/json")
+                    .body(box_full_body(msg))
+                    .unwrap_or_else(|_| Response::new(box_full_body(Bytes::new())));
+            }
+        };
+        if !body_bytes.is_empty() {
+            req_builder = req_builder.body(body_bytes);
         }
-    };
-    if !body_bytes.is_empty() {
-        req_builder = req_builder.body(body_bytes);
     }
 
     let up_res = match req_builder.send().await {
@@ -1067,6 +1164,7 @@ pub fn launch_antigravity_with_seat_env(
     client_kind: &str,
     proxy_url: &str,
     ca_cert_path: &Path,
+    ca_bundle_path: &Path,
 ) -> Result<(), String> {
     let install = AntigravityAdapter.detect_install(paths);
     let install_path = install
@@ -1076,8 +1174,23 @@ pub fn launch_antigravity_with_seat_env(
     let executable = resolve_antigravity_executable(Path::new(&install_path))
         .ok_or_else(|| format!("未在 {} 找到可执行文件", install_path))?;
 
-    let (set_env, unset_env) =
-        build_seat_child_env_map(proxy_url, &ca_cert_path.to_string_lossy());
+    // Quit any already-running Antigravity desktop instance so Electron's single-instance
+    // lock does not swallow the fresh launch and keep stale proxy/auth environment vars.
+    if !paths.is_test && AntigravityAdapter.is_running(paths) {
+        let _ = AntigravityAdapter.quit_app(paths);
+        for _ in 0..24 {
+            if !AntigravityAdapter.is_running(paths) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+
+    let (set_env, unset_env) = build_seat_child_env_map(
+        proxy_url,
+        &ca_cert_path.to_string_lossy(),
+        &ca_bundle_path.to_string_lossy(),
+    );
 
     let mut cmd = std::process::Command::new(&executable);
     if client_kind == "hub" {
@@ -1216,6 +1329,7 @@ impl SeatBridgeManager {
 
         let bridge = start_local_seat_bridge(
             gateway_url.clone(),
+            lease.lease_token.clone(),
             ca,
             state.bypass_system_proxy,
             Some(combined_cb),
@@ -1224,6 +1338,7 @@ impl SeatBridgeManager {
 
         let proxy_url = bridge.proxy_url.clone();
         let ca_cert_path = bridge.ca_cert_path.clone();
+        let ca_bundle_path = bridge.ca_bundle_path.clone();
 
         let summary = SeatLeaseSummary {
             lease_id: lease.lease_id,
@@ -1253,7 +1368,13 @@ impl SeatBridgeManager {
         }
 
         if launch_app && !paths.is_test {
-            launch_antigravity_with_seat_env(paths, short_kind, &proxy_url, &ca_cert_path)?;
+            launch_antigravity_with_seat_env(
+                paths,
+                short_kind,
+                &proxy_url,
+                &ca_cert_path,
+                &ca_bundle_path,
+            )?;
         }
 
         Ok(self.status(paths).await)
@@ -1382,7 +1503,11 @@ pub async fn run_seat_bridge_cli(args: &[String]) -> Result<(), String> {
 
     let proxy_url = snap.proxy_url.clone().unwrap_or_default();
     let ca_cert = snap.ca_cert_path.clone().unwrap_or_default();
-    let (set_env, unset_env) = build_seat_child_env_map(&proxy_url, &ca_cert);
+    let ca_bundle = Path::new(&ca_cert)
+        .parent()
+        .map(|p| p.join("ca-bundle.pem").to_string_lossy().to_string())
+        .unwrap_or_else(|| ca_cert.clone());
+    let (set_env, unset_env) = build_seat_child_env_map(&proxy_url, &ca_cert, &ca_bundle);
 
     if json_out {
         let ready = json!({
@@ -1390,6 +1515,7 @@ pub async fn run_seat_bridge_cli(args: &[String]) -> Result<(), String> {
             "gatewayUrl": snap.gateway_url,
             "proxyUrl": proxy_url,
             "caCertPath": ca_cert,
+            "caBundlePath": ca_bundle,
             "lease": snap.lease,
             "env": set_env,
             "unsetEnv": unset_env,
@@ -1506,7 +1632,11 @@ mod tests {
                 };
                 tokio::spawn(async move {
                     let svc = service_fn(|req: Request<Incoming>| async move {
-                        let path = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/");
+                        let path = req
+                            .uri()
+                            .path_and_query()
+                            .map(|p| p.as_str().to_string())
+                            .unwrap_or_else(|| "/".to_string());
                         if path == "/api/v1/leases/acquire" {
                             let body = json!({
                                 "lease_id": 7,
@@ -1537,10 +1667,37 @@ mod tests {
                                 .unwrap());
                         }
                         if path.contains("/proxy/www.googleapis.com/oauth2/v3/tokeninfo") {
+                            let auth = req
+                                .headers()
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            // Must have rewritten any client personal token to the active lease_token!
+                            assert_eq!(auth, "Bearer ya29.tako-seat.mock7");
+                            assert!(path.contains("access_token=ya29.tako-seat.mock7"), "path={path}");
+                            assert!(!path.contains("personal_keychain"), "leaked personal token: {path}");
                             return Ok(Response::builder()
                                 .status(200)
                                 .header("content-type", "application/json")
                                 .body(box_full_body(r#"{"email":"ultra3@gmail.com","expires_in":3599}"#))
+                                .unwrap());
+                        }
+                        if path.contains("/proxy/oauth2.googleapis.com/token") {
+                            let auth = req
+                                .headers()
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_string();
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            let body_str = String::from_utf8_lossy(&body);
+                            assert_eq!(auth, "Bearer ya29.tako-seat.mock7");
+                            assert!(body_str.contains("refresh_token=ya29.tako-seat.mock7"), "body={body_str}");
+                            assert!(!body_str.contains("personal_rt"), "leaked personal refresh_token!");
+                            return Ok(Response::builder()
+                                .status(200)
+                                .header("content-type", "application/json")
+                                .body(box_full_body(r#"{"access_token":"ya29.tako-seat.mock7","token_type":"Bearer","expires_in":3599}"#))
                                 .unwrap());
                         }
                         if path.contains("exhausted") {
@@ -1582,7 +1739,8 @@ mod tests {
         assert!(snap.running);
         assert_eq!(snap.lease.as_ref().unwrap().account_code, "ultra-3");
         let proxy_url = snap.proxy_url.unwrap();
-        let ca_pem = fs::read(snap.ca_cert_path.unwrap()).unwrap();
+        let ca_cert_path = snap.ca_cert_path.unwrap();
+        let ca_pem = fs::read(&ca_cert_path).unwrap();
         let ca_cert = reqwest::Certificate::from_pem(&ca_pem).unwrap();
 
         // Real HTTPS request through CONNECT proxy verifying our rcgen CA + leaf SAN cert!
@@ -1592,14 +1750,37 @@ mod tests {
             .build()
             .unwrap();
 
+        // Simulate a client holding a stale personal token from macOS Keychain — bridge must
+        // rewrite both query access_token and Authorization header to the active lease_token!
         let r1 = proxied_client
-            .get("https://www.googleapis.com/oauth2/v3/tokeninfo?access_token=ya29.tako-seat.mock7")
+            .get("https://www.googleapis.com/oauth2/v3/tokeninfo?access_token=ya29.personal_keychain")
+            .header("Authorization", "Bearer ya29.personal_keychain")
             .send()
             .await
             .unwrap();
         assert_eq!(r1.status().as_u16(), 200);
         let body1: Value = r1.json().await.unwrap();
         assert_eq!(body1["email"], "ultra3@gmail.com");
+
+        // Simulate client OAuth2 refresh with personal refresh_token — bridge must scrub body!
+        let r_refresh = proxied_client
+            .post("https://oauth2.googleapis.com/token")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body("grant_type=refresh_token&refresh_token=1//personal_rt_secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_refresh.status().as_u16(), 200);
+        let refresh_json: Value = r_refresh.json().await.unwrap();
+        assert_eq!(refresh_json["access_token"], "ya29.tako-seat.mock7");
+
+        // Verify combined ca-bundle.pem exists and includes system roots + Seat CA
+        let bundle_path = Path::new(&ca_cert_path)
+            .parent()
+            .unwrap()
+            .join("ca-bundle.pem");
+        let bundle_txt = fs::read_to_string(&bundle_path).unwrap();
+        assert!(bundle_txt.matches("BEGIN CERTIFICATE").count() >= 2);
 
         let r2 = proxied_client
             .post("https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?exhausted=1")
