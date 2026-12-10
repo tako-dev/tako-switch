@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-10T19:18:07Z",
+  "generatedAt": "2026-12-10T19:33:42Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -16,19 +16,19 @@
       "compatibilityNote": "已通过 macOS 与 Windows 双平台三门禁验收（TestBench run-20261210-068 / run-20261210-069，2026-12-10T19:08Z）；自研原生简体中文客户端。Windows 异常审计仅因首次无基线档案提示 warn，不构成放行阻塞；国内加速镜像待合入后由 mirror-pinned 流水线补齐。",
       "platforms": {
         "macos-arm64": {
-          "url": "https://dsh-tako-dl.oss-cn-shanghai.aliyuncs.com/releases/v0.1.60/DSH-Tako-0.1.60-mac-arm64.dmg",
+          "url": "https://dl.lven.asia/apps/dsh-tako/macos-arm64/0.1.60/DSH-Tako-0.1.60-mac-arm64.dmg",
           "version": "0.1.60",
           "installType": "dmg",
-          "fallbackUrl": "https://github.com/tako-dev/dsh-tako-desktop/releases/download/v0.1.60/DSH-Tako-0.1.60-mac-arm64.dmg",
+          "fallbackUrl": "https://dsh-tako-dl.oss-cn-shanghai.aliyuncs.com/releases/v0.1.60/DSH-Tako-0.1.60-mac-arm64.dmg",
           "sha256": "cedf943bf123c0ba8630765cd3d27a629807d6ad0236214a6bc141ca813d6f90",
           "size": 285944700,
           "appBundleName": "DSH Tako.app"
         },
         "windows-x64": {
-          "url": "https://dsh-tako-dl.oss-cn-shanghai.aliyuncs.com/releases/v0.1.60/DSH-Tako-0.1.60-win-x64.exe",
+          "url": "https://dl.lven.asia/apps/dsh-tako/windows-x64/0.1.60/DSH-Tako-0.1.60-win-x64.exe",
           "version": "0.1.60",
           "installType": "exe",
-          "fallbackUrl": "https://github.com/tako-dev/dsh-tako-desktop/releases/download/v0.1.60/DSH-Tako-0.1.60-win-x64.exe",
+          "fallbackUrl": "https://dsh-tako-dl.oss-cn-shanghai.aliyuncs.com/releases/v0.1.60/DSH-Tako-0.1.60-win-x64.exe",
           "sha256": "121c576cf8d59796f08b20b09332a050a455c3b19797e601f846e6497837ab1f",
           "size": 329746627,
           "silentArgs": [
