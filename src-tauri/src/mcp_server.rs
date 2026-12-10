@@ -163,25 +163,30 @@ fn image_model_slug(model: &str) -> String {
 fn resolve_image_models(args: &Value) -> Result<Vec<String>, String> {
     let mut models: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
-    if let Some(arr) = args.get("models").and_then(Value::as_array) {
-        for item in arr {
-            // Whitespace-only entries are treated like an absent `model`, but a
-            // non-string entry is a caller bug worth surfacing.
-            let raw = item
-                .as_str()
-                .ok_or_else(|| "models 数组中的每一项都必须是非空模型 ID 字符串".to_string())?
-                .trim();
-            if raw.is_empty() {
-                continue;
+    if let Some(raw_models) = args.get("models") {
+        if !raw_models.is_null() {
+            let arr = raw_models
+                .as_array()
+                .ok_or_else(|| "models 必须是模型 ID 字符串数组".to_string())?;
+            for item in arr {
+                // Whitespace-only entries are treated like an absent `model`, but a
+                // non-string entry is a caller bug worth surfacing.
+                let raw = item
+                    .as_str()
+                    .ok_or_else(|| "models 数组中的每一项都必须是非空模型 ID 字符串".to_string())?
+                    .trim();
+                if raw.is_empty() {
+                    continue;
+                }
+                if seen.insert(raw.to_string()) {
+                    models.push(raw.to_string());
+                }
             }
-            if seen.insert(raw.to_string()) {
-                models.push(raw.to_string());
+            if models.len() > MAX_PARALLEL_IMAGE_MODELS {
+                return Err(format!(
+                    "models 最多支持 {MAX_PARALLEL_IMAGE_MODELS} 个模型（避免一次消耗过多额度）"
+                ));
             }
-        }
-        if models.len() > MAX_PARALLEL_IMAGE_MODELS {
-            return Err(format!(
-                "models 最多支持 {MAX_PARALLEL_IMAGE_MODELS} 个模型（避免一次消耗过多额度）"
-            ));
         }
     }
     if models.is_empty() {
@@ -3731,8 +3736,15 @@ mod tests {
                 .len(),
             4
         );
-        // Non-string entries are rejected rather than silently dropped.
+        // Non-string entries and non-array values are rejected rather than silently dropped.
         assert!(resolve_image_models(&json!({"models": [1]})).is_err());
+        assert!(resolve_image_models(&json!({"models": "gpt-image-2"})).is_err());
+        // Explicit null is treated like an absent value.
+        assert_eq!(
+            resolve_image_models(&json!({"models": null, "model": "gpt-image-2"}))
+                .unwrap(),
+            vec!["gpt-image-2".to_string()]
+        );
     }
 
     #[test]
