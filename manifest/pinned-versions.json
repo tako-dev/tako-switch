@@ -9,7 +9,7 @@
     ],
     "notes": "所有桌面客户端与受控 CLI 工具（如 agy）版本由此锁文件统一管控。上线新版前须先拉取官方 changelog 分析并通过对应门禁验收（Desktop 三门禁 + Win-Lab；agy 须先通过 agy-gateway Gate 5 并扩窗），再由人工 promote 更新此文件并渲染 manifest/manifest.json 与 manifest/agy-cli/manifests/*.json。"
   },
-  "updatedAt": "2026-12-11T01:55:00Z",
+  "updatedAt": "2026-12-11T19:23:54Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -60,51 +60,52 @@
     },
     "codex": {
       "displayName": "Codex Desktop",
-      "version": "26.1209.21055",
+      "version": "26.1209.22210",
       "status": "approved",
-      "approvedAt": "2026-12-11T01:17:33Z",
-      "changelogSummary": "26.1209.21055: Sparkle appcast 无正文更新日志，依据 openai/codex CLI rust-v0.177.0 发布说明与双平台包差分核验。macOS arm64 三门禁 pass（TestBench run-20261211-004）、macOS x64 pass（run-20261211-006）、Windows MSIX 三门禁全 pass（run-20261211-003，anomalyAudit 已有基线不再 warn）。内嵌 CLI 0.176.0-alpha.10→0.177.0-alpha.2.1（rust-v0.177.0 变更集中于插件搜索、会话切换状态保持、托管网关 OTel 导出与 MCP 测试基建，无 config.toml schema 破坏、无登录/计费行为变更）。解包差分（26.1204.51411 vs 26.1209.21055，darwin-arm64，run-20261211-005/007）：owlAppIni 仅 AppVersion 跟进；masque-proxy-origins 不变（https://codex-portals.api.openai.com）；privacy usage keys、entitlements、lproj 55 语言资源全零漂移；app.asar 锚点计数 model_catalog_url(2)/default_tools_approval_mode(6)/approval_mode(27)/config.toml(80)/model_provider(63) 完全维持，mcp_servers 40→46、localeOverride 18→17，auth_region/区域锁特征 0 命中；CFBundleURLTypes 移除 http/https 仅保留 codex（登录回调 codex:// 不受影响，注入链不依赖）；resources 仅 plugin-signatures/ 目录移除、skills 30→40；webview.asar/sqlite-writer 体积增长属正常功能演进。Windows MSIX 26.1201.5006.0 sha256 e0c287fb14ba… 与已验收锁定工件字节一致（727816422 bytes），Windows 侧无新增面。win11 Hyper-V 母盘缺位，Gate 4 冷启动冒烟按 2026-12-07 口径不阻塞。双平台官方签名（Developer ID Application: OpenAI OpCo, LLC (2DC432GLL2) / Microsoft Marketplace CA）完整。",
+      "approvedAt": "2026-12-11T19:23:54Z",
+      "changelogSummary": "26.1209.22210: Sparkle appcast 无正文更新日志，依据 openai/codex CLI rust-v0.177.1 发布说明与双平台包差分核验。macOS arm64 三门禁 pass（TestBench run-20261211-036）、macOS x64 pass（run-20261211-037）、Windows MSIX 三门禁 pass（run-20261211-038，anomalyAudit 仅 owlAppIni AppVersion 版本跟进 warn）。内嵌 CLI 0.177.0-alpha.2.1→0.177.1（rust-v0.177.1 仅音频上下文估算、安全缓冲 UI、Linux musl x86-64 兼容修复，无登录/计费/区域行为变更）。解包差分（26.1209.21055 vs 26.1209.22210，darwin-arm64，run-20261211-042）：owlAppIni 仅 AppVersion 跟进；masque-proxy-origins、privacy usage keys、entitlements、lproj 55 语言资源零漂移；app.asar 锚点 localeOverride(17)/model_catalog_url(2)/default_tools_approval_mode(6)/approval_mode(27)/config.toml(80)/model_provider(63)/mcp_servers(46) 完全维持；auth_region/region_lock 等区域锁特征 0 命中；CFBundleURLTypes 仅 codex（登录回调 codex:// 不变）；Sparkle.framework 2.9.1 与 Codex Framework 159.0.8154.59 不变，自动更新链无变化；resources 新增 plugin-signatures/（37 文件），app-server-host.js +373B 无新增/删除敏感文案。Windows MSIX 换新包 26.1209.2433.0（AppVersion 26.1209.21633，sha256 536a273b…，773610133 bytes），capabilities/protocols/启动入口/别名与注入锚点维持，zh-CN 语言包不变（run-20261211-043）。win11 Hyper-V 母盘缺位，Gate 4 冷启动冒烟按 2026-12-07 口径不阻塞。双平台官方签名（Developer ID Application: OpenAI OpCo, LLC (2DC432GLL2) / Microsoft Marketplace CA）完整。",
       "gates": {
         "localization": "pass",
         "injection": "pass",
-        "anomalyAudit": "pass",
+        "anomalyAudit": "warn",
         "runtimeSmoke": "skipped",
         "dualPlatform": true,
         "macosStatus": "pass",
-        "windowsStatus": "pass"
+        "windowsStatus": "warn",
+        "windowsAnomalyAuditNote": "owlAppIni AppVersion 26.1201.41126 -> 26.1209.21633，属版本跟进；capabilities/protocols/应用入口与注入锚点无新增异常"
       },
       "platforms": {
         "macos-arm64": {
-          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1209.21055.zip",
-          "version": "26.1209.21055",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1209.22210.zip",
+          "version": "26.1209.22210",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 677796849
+          "size": 687629384
         },
         "macos-x64": {
-          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1209.21055.zip",
-          "version": "26.1209.21055",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1209.22210.zip",
+          "version": "26.1209.22210",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 712822215
+          "size": 712814887
         },
         "windows-x64": {
           "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix",
-          "version": "26.1201.5006.0",
+          "version": "26.1209.2433.0",
           "installType": "msix",
           "packageFamilyName": "OpenAI.Codex_2p2nqsd0c76g0",
-          "size": 727816422
+          "size": 773610133
         }
       },
-      "releaseNotes": "Codex Desktop 26.1209.21055（macOS）/ 26.1201.5006.0（Windows MSIX，与锁定版字节一致），内嵌 CLI 升级至 0.177.0-alpha.2.1，双平台三门禁实测通过。",
+      "releaseNotes": "Codex Desktop 26.1209.22210（macOS）/ 26.1209.2433.0（Windows MSIX，AppVersion 26.1209.21633），内嵌 CLI 升级至 0.177.1，双平台三门禁实测通过。",
       "highlights": [
-        "内嵌 Codex CLI 升级至 0.177.0-alpha.2.1，新增插件搜索、会话切换状态保持与托管网关遥测导出",
-        "macOS 解包差分核验注入锚点完整、masque 代理源与 entitlements 零漂移，无区域锁特征",
-        "支持 Tako 融合模式与全托管模式无缝切换，config.toml 注入锚点双平台实测完整"
+        "内嵌 Codex CLI 升级至 0.177.1，包含音频上下文估算、安全缓冲 UI 与 Linux musl x86-64 兼容修复",
+        "macOS 解包差分核验登录回调 codex://、entitlements、masque 代理源与注入锚点零漂移，区域锁特征 0 命中",
+        "Windows MSIX 换新包 26.1209.2433.0，协议/能力/启动入口与 config.toml 注入锚点保持不变"
       ],
-      "publishedAt": "2026-12-10T23:46:39Z",
+      "publishedAt": "2026-12-11T16:59:42Z",
       "changelogUrl": "https://github.com/openai/codex/releases",
-      "compatibilityNote": "已通过 macOS（arm64 + x64）与 Windows 双端沙箱三门禁验收（TestBench run-20261211-003/004/006）；上游未提供本版更新说明，经解包差分核验注入锚点与配置兼容无破坏性变更。win11 Hyper-V 母盘缺位，实机冷启动冒烟按既定口径待补验。"
+      "compatibilityNote": "已通过 macOS（arm64 + x64）与 Windows 双端沙箱三门禁验收（TestBench run-20261211-036/037/038）；macOS 解包差分 run-20261211-042、Windows MSIX 差分 run-20261211-043。Windows anomalyAudit 仅因 owlAppIni AppVersion 版本跟进告警，不构成放行阻塞。win11 Hyper-V 母盘缺位，实机冷启动冒烟按既定口径待补验。"
     },
     "claude": {
       "displayName": "Claude Desktop",
