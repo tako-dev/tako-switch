@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-10T19:33:42Z",
+  "generatedAt": "2026-12-11T01:17:33Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -39,76 +39,70 @@
     },
     "codex": {
       "displayName": "Codex Desktop",
-      "version": "26.1204.51411",
-      "releaseNotes": "Codex Desktop 26.1204.51411（macOS）/ 26.1201.5006.0（Windows），内嵌 CLI 升级至 0.176.0-alpha.10，双平台三门禁实测通过。",
+      "version": "26.1209.21055",
+      "releaseNotes": "Codex Desktop 26.1209.21055（macOS）/ 26.1201.5006.0（Windows MSIX，与锁定版字节一致），内嵌 CLI 升级至 0.177.0-alpha.2.1，双平台三门禁实测通过。",
       "highlights": [
-        "内嵌 Codex CLI 升级至 0.176.0-alpha.10，模型网关引导接入与自定义网关模型目录发现能力增强",
+        "内嵌 Codex CLI 升级至 0.177.0-alpha.2.1，新增插件搜索、会话切换状态保持与托管网关遥测导出",
+        "macOS 解包差分核验注入锚点完整、masque 代理源与 entitlements 零漂移，无区域锁特征",
         "支持 Tako 融合模式与全托管模式无缝切换，config.toml 注入锚点双平台实测完整"
       ],
-      "publishedAt": "2026-12-09T07:23:08Z",
+      "publishedAt": "2026-12-10T23:46:39Z",
       "changelogUrl": "https://github.com/openai/codex/releases",
-      "compatibilityNote": "已通过 macOS 与 Windows 双端沙箱三门禁验收（TestBench run-20261209-019 / run-20261209-020）；上游未提供本版更新说明，经解包差分核验注入锚点与配置兼容无破坏性变更，实机冷启动冒烟待补验。",
+      "compatibilityNote": "已通过 macOS（arm64 + x64）与 Windows 双端沙箱三门禁验收（TestBench run-20261211-003/004/006）；上游未提供本版更新说明，经解包差分核验注入锚点与配置兼容无破坏性变更。win11 Hyper-V 母盘缺位，实机冷启动冒烟按既定口径待补验。",
       "platforms": {
         "macos-arm64": {
-          "url": "https://dl.lven.asia/apps/codex/macos-arm64/26.1204.51411/ChatGPT-darwin-arm64-26.1204.51411.zip",
-          "version": "26.1204.51411",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1209.21055.zip",
+          "version": "26.1209.21055",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 665122421,
-          "sha256": "9e41b762c79b4bb5463e5bc7b75cce30099394cb444f41be8c1b98a447802f0e",
-          "fallbackUrl": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1204.51411.zip"
+          "size": 677796849
         },
         "macos-x64": {
-          "url": "https://dl.lven.asia/apps/codex/macos-x64/26.1204.51411/ChatGPT-darwin-x64-26.1204.51411.zip",
-          "version": "26.1204.51411",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1209.21055.zip",
+          "version": "26.1209.21055",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 691481732,
-          "sha256": "199c4de424932332698a1d48e6a2536b32311a11815f11420857c2f044c40337",
-          "fallbackUrl": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1204.51411.zip"
+          "size": 712822215
         },
         "windows-x64": {
-          "url": "https://dl.lven.asia/apps/codex/windows-x64/26.1201.5006.0/ChatGPT-x64.msix",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix",
           "version": "26.1201.5006.0",
           "installType": "msix",
           "packageFamilyName": "OpenAI.Codex_2p2nqsd0c76g0",
-          "size": 727816422,
-          "sha256": "e0c287fb14ba150802b63814d632e6cd5288b362dddbd5b85c9d4317ebe22bff",
-          "fallbackUrl": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix"
+          "size": 727816422
         }
       }
     },
     "claude": {
       "displayName": "Claude Desktop",
-      "version": "18.57950.2",
-      "releaseNotes": "Claude Desktop 18.57950.2，内置 Claude Code CLI 2.1.341，已通过 macOS/Windows 双平台三门禁验收。",
+      "version": "19.9903.0",
+      "releaseNotes": "Claude Desktop 19.9903.0：界面新增听写、远程控制和从另一套 Claude 迁入插件/MCP 的提示；企业通道增加 AWS 与 Google Cloud 登录项。没有新增地区限制，网关、MCP 和禁止自动更新的注入点都还在。内嵌 Claude Code 仍是 2.1.341。",
       "highlights": [
-        "内嵌 Claude Code CLI 升级至 2.1.341，配套国内高速镜像分发",
-        "简体中文汉化词条 99.9% 覆盖（未翻译仅 2 条），保留 3P 网关接入与超级 MCP 配置"
+        "没有新增地区限制，登录和地区相关文案只是界面措辞变化",
+        "网关、MCP、模型目录和禁止自动更新五个注入点都还在",
+        "内嵌 Claude Code 仍是 2.1.341，不用额外镜像"
       ],
-      "publishedAt": "2026-12-09T20:06:23.018Z",
+      "publishedAt": "2026-12-10T07:16:09.364Z",
       "changelogUrl": "https://github.com/anthropics/claude-code/releases",
-      "compatibilityNote": "已通过 macOS 真汉化重签与 Windows 隔离沙箱三门禁验收；Gate 4 冷启动冒烟待合入镜像后按既有流程补验。",
+      "compatibilityNote": "2026-12-11 TestBench macos-sandbox run-20261210-076 与 win11-sandbox run-20261210-077 双平台三门禁通过，真汉化 codesign 通过。macOS 词典覆盖 2289/2344（97.7%），55 条新界面句子走既有补译，不挡放行。",
       "platforms": {
         "macos-universal": {
-          "url": "https://dl.lven.asia/apps/claude/macos-universal/18.57950.2/Claude-a2c398029e0bbd446dd069781ec3fae5d4c37b59.zip",
-          "version": "18.57950.2",
+          "url": "https://downloads.claude.ai/releases/darwin/universal/19.9903.0/Claude-12b14dcbe79700be693fe7914cb6e58b278f80f9.zip",
+          "version": "19.9903.0",
           "installType": "zip",
           "appBundleName": "Claude.app",
-          "size": 434300318,
-          "sha256": "124a5925238f007e130eee7e96cf2ce2cc56eedf8b7cf9742ed2034365784d80",
-          "fallbackUrl": "https://downloads.claude.ai/releases/darwin/universal/18.57950.2/Claude-a2c398029e0bbd446dd069781ec3fae5d4c37b59.zip"
+          "size": 437141559,
+          "sha256": "a490fc5cd37a2a84cb46bfa8a06290ab47b38ab3ff301417171560be910a370e"
         },
         "windows-x64": {
-          "url": "https://dl.lven.asia/apps/claude/windows-x64/18.57950.2/Claude-a2c398029e0bbd446dd069781ec3fae5d4c37b59.exe",
-          "version": "18.57950.2",
+          "url": "https://downloads.claude.ai/releases/win32/x64/19.9903.0/Claude-12b14dcbe79700be693fe7914cb6e58b278f80f9.exe",
+          "version": "19.9903.0",
           "installType": "exe",
           "silentArgs": [
             "--silent"
           ],
-          "size": 297326752,
-          "sha256": "0a8feae113bcbd4e4517fc070afbbe9c6fcb5345101024b003d7ea00842c1329",
-          "fallbackUrl": "https://downloads.claude.ai/releases/win32/x64/18.57950.2/Claude-a2c398029e0bbd446dd069781ec3fae5d4c37b59.exe"
+          "size": 298840736,
+          "sha256": "99669c09ac79d743834cd775d3790737f9489a29d365844e9d930c287e8f726f"
         }
       }
     },
@@ -124,36 +118,30 @@
       "compatibilityNote": "已通过 macOS 与 Windows 双端沙箱三门禁验收（TestBench run-20261209-001 / run-20261209-002），真汉化实测 patchVersion=2.73bd0e27 通过（macOS codesign=True）；实机冷启动冒烟待补验。",
       "platforms": {
         "macos-arm64": {
-          "url": "https://dl.lven.asia/apps/antigravity/macos-arm64/2.39.0/Antigravity.zip",
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.39.0-6460267027103744/darwin-arm/Antigravity.zip",
           "version": "2.39.0",
           "installType": "zip",
           "sha512": "a72ab19a2b4ada8a0805dfa936c3dd96904e9763450d16100e26e37da966080ab56139df226c07b2ae3a2bbdab31c5481e424607a00b6cd3a8463353b936ccb9",
           "size": 219663416,
-          "appBundleName": "Antigravity.app",
-          "sha256": "83a8cb609b69107e5a384c1aba22b4592b2b3781391aa1e3dbb39909fb34ad2c",
-          "fallbackUrl": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.39.0-6460267027103744/darwin-arm/Antigravity.zip"
+          "appBundleName": "Antigravity.app"
         },
         "macos-x64": {
-          "url": "https://dl.lven.asia/apps/antigravity/macos-x64/2.39.0/Antigravity.zip",
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.39.0-6460267027103744/darwin-x64/Antigravity.zip",
           "version": "2.39.0",
           "installType": "zip",
           "sha512": "68745e9f3481fc482b1a578f2664f8a1234570d834e487a77c2284009ecf0079342e3207aa6bf81d296461b5ef39d1143c6303ad5f25d1513091d3a348b60f78",
           "size": 227995393,
-          "appBundleName": "Antigravity.app",
-          "sha256": "27c52c2dd1caad6c4a1c5195b32810a5fbfdaa5fa078487d8b092509eb3b503f",
-          "fallbackUrl": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.39.0-6460267027103744/darwin-x64/Antigravity.zip"
+          "appBundleName": "Antigravity.app"
         },
         "windows-x64": {
-          "url": "https://dl.lven.asia/apps/antigravity/windows-x64/2.39.0/Antigravity-x64.exe",
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.39.0-6460267027103744/windows-x64/Antigravity-x64.exe",
           "version": "2.39.0",
           "installType": "exe",
           "sha512": "52605921297d76c68da425b52bd1c8de833801339ab70f6c2e61c6311fb477fdc1ad5f43b3ae879cf6c0c60ebff3cd9a950d683a827f40b7c36eb743df48cb68",
           "size": 174387528,
           "silentArgs": [
             "/S"
-          ],
-          "sha256": "1ec24fc86139629d4a678bc8c0ceb9948c2f8e5591694b3b02abfbac8ac9eb39",
-          "fallbackUrl": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.39.0-6460267027103744/windows-x64/Antigravity-x64.exe"
+          ]
         }
       }
     },

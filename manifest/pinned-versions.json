@@ -9,7 +9,7 @@
     ],
     "notes": "所有桌面客户端与受控 CLI 工具（如 agy）版本由此锁文件统一管控。上线新版前须先拉取官方 changelog 分析并通过对应门禁验收（Desktop 三门禁 + Win-Lab；agy 须先通过 agy-gateway Gate 5 并扩窗），再由人工 promote 更新此文件并渲染 manifest/manifest.json 与 manifest/agy-cli/manifests/*.json。"
   },
-  "updatedAt": "2026-12-10T19:18:07Z",
+  "updatedAt": "2026-12-11T01:17:33Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -60,33 +60,33 @@
     },
     "codex": {
       "displayName": "Codex Desktop",
-      "version": "26.1204.51411",
+      "version": "26.1209.21055",
       "status": "approved",
-      "approvedAt": "2026-12-09T07:23:08Z",
-      "changelogSummary": "26.1204.51411: Sparkle appcast 无正文更新日志，依据 openai/codex CLI rust-v0.174.0/0.175.0 发布说明与双平台包差分核验。macOS arm64 三门禁 pass（TestBench run-20261209-021，2026-12-09T07:06Z，缓存命中 8.6s）、macOS x64 pass（run-20261209-027，07:17Z）、Windows MSIX 三门禁 pass+anomalyAudit warn（run-20261209-028，07:17Z；warn 仅因首轮无 windows 基线，本轮已建档 codex.windows.json）。内嵌 CLI 0.173.0-alpha.4.1→0.176.0-alpha.10（rust-v0.175.0 弃用 -c/--config 限定 legacy keys、移除 codex cloud/apply 子命令，均不影响桌面端 config.toml 静态写入路径；v0.174.0 MCP 更新为 bugfix 与新增能力）。解包差分：Info.plist/entitlements/URL schemes 全零变更；resources 仅 7 增 3 删且全为 markdown 文档；masque-proxy-origins 不变；app.asar 锚点扫描 localeOverride(18)/model_catalog_url(2)/approval_mode(27)/config.toml(80) 等关键锚点计数维持或微增，auth_region/区域锁特征 0 命中；owlAppIni UserDataDirectoryName 不变；MSIX Identity OpenAI.Codex v26.1201.5006.0 Authenticode Valid。双平台官方签名（Developer ID Application: OpenAI OpCo / Microsoft Marketplace CA）完整。",
+      "approvedAt": "2026-12-11T01:17:33Z",
+      "changelogSummary": "26.1209.21055: Sparkle appcast 无正文更新日志，依据 openai/codex CLI rust-v0.177.0 发布说明与双平台包差分核验。macOS arm64 三门禁 pass（TestBench run-20261211-004）、macOS x64 pass（run-20261211-006）、Windows MSIX 三门禁全 pass（run-20261211-003，anomalyAudit 已有基线不再 warn）。内嵌 CLI 0.176.0-alpha.10→0.177.0-alpha.2.1（rust-v0.177.0 变更集中于插件搜索、会话切换状态保持、托管网关 OTel 导出与 MCP 测试基建，无 config.toml schema 破坏、无登录/计费行为变更）。解包差分（26.1204.51411 vs 26.1209.21055，darwin-arm64，run-20261211-005/007）：owlAppIni 仅 AppVersion 跟进；masque-proxy-origins 不变（https://codex-portals.api.openai.com）；privacy usage keys、entitlements、lproj 55 语言资源全零漂移；app.asar 锚点计数 model_catalog_url(2)/default_tools_approval_mode(6)/approval_mode(27)/config.toml(80)/model_provider(63) 完全维持，mcp_servers 40→46、localeOverride 18→17，auth_region/区域锁特征 0 命中；CFBundleURLTypes 移除 http/https 仅保留 codex（登录回调 codex:// 不受影响，注入链不依赖）；resources 仅 plugin-signatures/ 目录移除、skills 30→40；webview.asar/sqlite-writer 体积增长属正常功能演进。Windows MSIX 26.1201.5006.0 sha256 e0c287fb14ba… 与已验收锁定工件字节一致（727816422 bytes），Windows 侧无新增面。win11 Hyper-V 母盘缺位，Gate 4 冷启动冒烟按 2026-12-07 口径不阻塞。双平台官方签名（Developer ID Application: OpenAI OpCo, LLC (2DC432GLL2) / Microsoft Marketplace CA）完整。",
       "gates": {
         "localization": "pass",
         "injection": "pass",
         "anomalyAudit": "pass",
+        "runtimeSmoke": "skipped",
         "dualPlatform": true,
         "macosStatus": "pass",
-        "windowsStatus": "pass",
-        "windowsAnomalyAuditNote": "26.1201.5006.0 建档前 warn（无基线），本轮已建档 codex.windows.json 固化"
+        "windowsStatus": "pass"
       },
       "platforms": {
         "macos-arm64": {
-          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1204.51411.zip",
-          "version": "26.1204.51411",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1209.21055.zip",
+          "version": "26.1209.21055",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 665122421
+          "size": 677796849
         },
         "macos-x64": {
-          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1204.51411.zip",
-          "version": "26.1204.51411",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1209.21055.zip",
+          "version": "26.1209.21055",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 691481732
+          "size": 712822215
         },
         "windows-x64": {
           "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix",
@@ -96,44 +96,50 @@
           "size": 727816422
         }
       },
-      "releaseNotes": "Codex Desktop 26.1204.51411（macOS）/ 26.1201.5006.0（Windows），内嵌 CLI 升级至 0.176.0-alpha.10，双平台三门禁实测通过。",
+      "releaseNotes": "Codex Desktop 26.1209.21055（macOS）/ 26.1201.5006.0（Windows MSIX，与锁定版字节一致），内嵌 CLI 升级至 0.177.0-alpha.2.1，双平台三门禁实测通过。",
       "highlights": [
-        "内嵌 Codex CLI 升级至 0.176.0-alpha.10，模型网关引导接入与自定义网关模型目录发现能力增强",
+        "内嵌 Codex CLI 升级至 0.177.0-alpha.2.1，新增插件搜索、会话切换状态保持与托管网关遥测导出",
+        "macOS 解包差分核验注入锚点完整、masque 代理源与 entitlements 零漂移，无区域锁特征",
         "支持 Tako 融合模式与全托管模式无缝切换，config.toml 注入锚点双平台实测完整"
       ],
-      "publishedAt": "2026-12-09T07:23:08Z",
+      "publishedAt": "2026-12-10T23:46:39Z",
       "changelogUrl": "https://github.com/openai/codex/releases",
-      "compatibilityNote": "已通过 macOS 与 Windows 双端沙箱三门禁验收（TestBench run-20261209-019 / run-20261209-020）；上游未提供本版更新说明，经解包差分核验注入锚点与配置兼容无破坏性变更，实机冷启动冒烟待补验。"
+      "compatibilityNote": "已通过 macOS（arm64 + x64）与 Windows 双端沙箱三门禁验收（TestBench run-20261211-003/004/006）；上游未提供本版更新说明，经解包差分核验注入锚点与配置兼容无破坏性变更。win11 Hyper-V 母盘缺位，实机冷启动冒烟按既定口径待补验。"
     },
     "claude": {
       "displayName": "Claude Desktop",
-      "version": "18.57950.2",
+      "version": "19.9903.0",
       "status": "approved",
-      "approvedAt": "2026-12-10T01:16:08Z",
-      "changelogSummary": "Claude Desktop 18.57950.2（内嵌 Claude Code CLI 2.1.337→2.1.341，embedded manifest commit 8712e182、buildDate 2026-12-09T16:26Z、wrapper 0.3.341；上游 RELEASES 无正文更新日志，风险词 auth_region/config_mcp 经双平台 app.asar 解包差分核验）；macOS/Windows 双平台三门禁已过（testbench run-20261210-001 / run-20261210-002，双端真汉化 realPatch 通过），合入后需 mirror-pinned 镜像安装包与 claude-code 2.1.341 伴随二进制。",
+      "approvedAt": "2026-12-10T19:14:11Z",
+      "changelogSummary": "Claude Desktop 19.9903.0（内嵌 Claude Code CLI 仍为 2.1.341，commit 8712e182、buildDate 2026-12-09T16:26Z，无需重镜像伴随二进制）。上游 RELEASES 无正文；风险词 auth_region/config_mcp 来自 claude-code 2.1.340/2.1.341 发布说明关键词误报，双平台 app.asar 解包确认无新增地区限制，网关/MCP/禁自更新锚点仍在。macOS/Windows 三门禁已过（testbench run-20261210-076 / run-20261210-077，双端真汉化通过）。macOS 词典覆盖 2289/2344（97.7%），55 条新界面句子走既有补译，不挡放行。",
       "gates": {
         "localization": "pass",
         "injection": "pass",
-        "anomalyAudit": "pass"
+        "anomalyAudit": "warn",
+        "dualPlatform": true,
+        "macosStatus": "pass",
+        "windowsStatus": "pass",
+        "macosI18nCoveragePct": 97.65,
+        "windowsI18nCoveragePct": 99.9
       },
       "platforms": {
         "macos-universal": {
-          "url": "https://downloads.claude.ai/releases/darwin/universal/18.57950.2/Claude-a2c398029e0bbd446dd069781ec3fae5d4c37b59.zip",
-          "version": "18.57950.2",
+          "url": "https://downloads.claude.ai/releases/darwin/universal/19.9903.0/Claude-12b14dcbe79700be693fe7914cb6e58b278f80f9.zip",
+          "version": "19.9903.0",
           "installType": "zip",
           "appBundleName": "Claude.app",
-          "size": 434300318,
-          "sha256": "124a5925238f007e130eee7e96cf2ce2cc56eedf8b7cf9742ed2034365784d80"
+          "size": 437141559,
+          "sha256": "a490fc5cd37a2a84cb46bfa8a06290ab47b38ab3ff301417171560be910a370e"
         },
         "windows-x64": {
-          "url": "https://downloads.claude.ai/releases/win32/x64/18.57950.2/Claude-a2c398029e0bbd446dd069781ec3fae5d4c37b59.exe",
-          "version": "18.57950.2",
+          "url": "https://downloads.claude.ai/releases/win32/x64/19.9903.0/Claude-12b14dcbe79700be693fe7914cb6e58b278f80f9.exe",
+          "version": "19.9903.0",
           "installType": "exe",
           "silentArgs": [
             "--silent"
           ],
-          "size": 297326752,
-          "sha256": "0a8feae113bcbd4e4517fc070afbbe9c6fcb5345101024b003d7ea00842c1329"
+          "size": 298840736,
+          "sha256": "99669c09ac79d743834cd775d3790737f9489a29d365844e9d930c287e8f726f"
         }
       },
       "companionArtifacts": {
@@ -160,14 +166,15 @@
         }
       },
       "gateNotes": "macOS 三门禁全 pass：i18n 2304/2306=99.9%（未翻译 2 条，与 18.57950.1 持平），真汉化沙箱重签 codesign=True、patchVersion=2.ec5921fe；injection 五项 3P 契约字段完整，内嵌 claude-code 2.1.341。macOS anomalyAudit warn 仅为 claudeCodeVersion 2.1.335（基线）→2.1.341 预期变化。Windows localization/injection pass、真汉化 patchVersion=2.ec5921fe，anomalyAudit warn 仅因尚无 claude.windows.json 基线档案（与既往验收同况）。解包差分（18.57950.1→18.57950.2）：Info.plist 仅版本号与 asar integrity 哈希变化，entitlements 完全一致；app.asar 成员变化均为 Vite content-hash chunk 重命名（macOS +2022/-2013，Windows +1448/-1442），包内无资源/权限文件增删；.vite/build/managedConfigSchemas.js 两版 size/sha256 完全一致（471824 / 860df952…）；auth_region 相关键（auth_region/authRegion/regionLock/allowedRegions/blockedRegions）两版均 0 命中，unsupported_region 1→1、ineligible 3→3、country 11→11、oauth 951→951，无登录区域锁变更；MCP 配置键 managedConfigSchemas/inferenceGatewayBaseUrl/inferenceModels/disableAutoUpdates/disableNonessentialTelemetry/toolPolicy 计数不变；自动更新端点字符串无新增，仅压缩变量重命名；claude-code baseUrl 与内嵌 manifest 结构不变。伴随包 companionArtifacts 升级至 2.1.341，镜像分发待合入后 mirror-pinned 执行。",
-      "releaseNotes": "Claude Desktop 18.57950.2，内置 Claude Code CLI 2.1.341，已通过 macOS/Windows 双平台三门禁验收。",
+      "releaseNotes": "Claude Desktop 19.9903.0：界面新增听写、远程控制和从另一套 Claude 迁入插件/MCP 的提示；企业通道增加 AWS 与 Google Cloud 登录项。没有新增地区限制，网关、MCP 和禁止自动更新的注入点都还在。内嵌 Claude Code 仍是 2.1.341。",
       "highlights": [
-        "内嵌 Claude Code CLI 升级至 2.1.341，配套国内高速镜像分发",
-        "简体中文汉化词条 99.9% 覆盖（未翻译仅 2 条），保留 3P 网关接入与超级 MCP 配置"
+        "没有新增地区限制，登录和地区相关文案只是界面措辞变化",
+        "网关、MCP、模型目录和禁止自动更新五个注入点都还在",
+        "内嵌 Claude Code 仍是 2.1.341，不用额外镜像"
       ],
-      "publishedAt": "2026-12-09T20:06:23.018Z",
+      "publishedAt": "2026-12-10T07:16:09.364Z",
       "changelogUrl": "https://github.com/anthropics/claude-code/releases",
-      "compatibilityNote": "已通过 macOS 真汉化重签与 Windows 隔离沙箱三门禁验收；Gate 4 冷启动冒烟待合入镜像后按既有流程补验。"
+      "compatibilityNote": "2026-12-11 TestBench macos-sandbox run-20261210-076 与 win11-sandbox run-20261210-077 双平台三门禁通过，真汉化 codesign 通过。macOS 词典覆盖 2289/2344（97.7%），55 条新界面句子走既有补译，不挡放行。"
     },
     "antigravity": {
       "displayName": "Google Antigravity",
