@@ -1,60 +1,58 @@
 {
-  "appId": "codex",
-  "capturedAt": "2026-12-09T07:05:22Z",
-  "profile": {
-    "bundleName": "ChatGPT.app",
-    "bundleId": "com.openai.codex",
-    "shortVersion": "26.1204.51411",
-    "bundleVersion": "36969",
-    "minSystemVersion": "13.0",
-    "urlSchemes": [
-      "codex",
-      "http",
-      "https"
-    ],
-    "usageDescriptions": [
-      "NSAppleEventsUsageDescription",
-      "NSAudioCaptureUsageDescription",
-      "NSCalendarsFullAccessUsageDescription",
-      "NSCalendarsUsageDescription",
-      "NSCameraUsageDescription",
-      "NSDesktopFolderUsageDescription",
-      "NSLocationUsageDescription",
-      "NSMicrophoneUsageDescription",
-      "NSRemindersFullAccessUsageDescription",
-      "NSRemindersUsageDescription"
-    ],
-    "entitlements": [
-      "com.apple.application-identifier",
-      "com.apple.developer.aps-environment",
-      "com.apple.developer.associated-domains",
-      "com.apple.developer.team-identifier",
-      "com.apple.developer.usernotifications.communication",
-      "com.apple.security.app-sandbox",
-      "com.apple.security.application-groups",
-      "com.apple.security.automation.apple-events",
-      "com.apple.security.cs.allow-jit",
-      "com.apple.security.cs.allow-unsigned-executable-memory",
-      "com.apple.security.device.audio-input",
-      "com.apple.security.device.camera",
-      "com.apple.security.files.user-selected.read-write",
-      "com.apple.security.network.client",
-      "com.apple.security.personal-information.calendars",
-      "keychain-access-groups"
-    ],
-    "executables": [
-      "ChatGPT"
-    ],
-    "helpers": [],
-    "loginItems": [],
-    "electronAsarIntegrityKeys": [
-      "Resources/app.asar",
-      "Resources/webview.asar"
-    ]
-  },
-  "extraAudit": {
-    "owlAppIni": "[Owl]\nUserDataDirectoryName=Codex\nAppVersion=26.1204.51411",
-    "codexCliVersion": "0.176.0-alpha.10",
-    "masqueProxyOrigins": "https://codex-portals.api.openai.com"
-  }
+ "appId": "codex",
+ "capturedAt": "2026-12-11T01:20:00Z",
+ "profile": {
+  "bundleName": "ChatGPT.app",
+  "bundleId": "com.openai.codex",
+  "shortVersion": "26.1209.21055",
+  "bundleVersion": "38415",
+  "minSystemVersion": "13.0",
+  "urlSchemes": [
+   "codex"
+  ],
+  "usageDescriptions": [
+   "NSAppleEventsUsageDescription",
+   "NSAudioCaptureUsageDescription",
+   "NSCalendarsFullAccessUsageDescription",
+   "NSCalendarsUsageDescription",
+   "NSCameraUsageDescription",
+   "NSDesktopFolderUsageDescription",
+   "NSLocationUsageDescription",
+   "NSMicrophoneUsageDescription",
+   "NSRemindersFullAccessUsageDescription",
+   "NSRemindersUsageDescription"
+  ],
+  "entitlements": [
+   "com.apple.application-identifier",
+   "com.apple.developer.aps-environment",
+   "com.apple.developer.associated-domains",
+   "com.apple.developer.team-identifier",
+   "com.apple.developer.usernotifications.communication",
+   "com.apple.security.app-sandbox",
+   "com.apple.security.application-groups",
+   "com.apple.security.automation.apple-events",
+   "com.apple.security.cs.allow-jit",
+   "com.apple.security.cs.allow-unsigned-executable-memory",
+   "com.apple.security.device.audio-input",
+   "com.apple.security.device.camera",
+   "com.apple.security.files.user-selected.read-write",
+   "com.apple.security.network.client",
+   "com.apple.security.personal-information.calendars",
+   "keychain-access-groups"
+  ],
+  "executables": [
+   "ChatGPT"
+  ],
+  "helpers": [],
+  "loginItems": [],
+  "electronAsarIntegrityKeys": [
+   "Resources/app.asar",
+   "Resources/webview.asar"
+  ]
+ },
+ "extraAudit": {
+  "owlAppIni": "[Owl]\nUserDataDirectoryName=Codex\nAppVersion=26.1209.21055",
+  "codexCliVersion": "0.177.0-alpha.2.1",
+  "masqueProxyOrigins": "https://codex-portals.api.openai.com"
+ }
 }
