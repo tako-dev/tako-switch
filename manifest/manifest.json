@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-11T01:17:33Z",
+  "generatedAt": "2026-12-11T02:09:38Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -51,25 +51,31 @@
       "compatibilityNote": "已通过 macOS（arm64 + x64）与 Windows 双端沙箱三门禁验收（TestBench run-20261211-003/004/006）；上游未提供本版更新说明，经解包差分核验注入锚点与配置兼容无破坏性变更。win11 Hyper-V 母盘缺位，实机冷启动冒烟按既定口径待补验。",
       "platforms": {
         "macos-arm64": {
-          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1209.21055.zip",
+          "url": "https://dl.lven.asia/apps/codex/macos-arm64/26.1209.21055/ChatGPT-darwin-arm64-26.1209.21055.zip",
           "version": "26.1209.21055",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 677796849
+          "size": 677796849,
+          "sha256": "b00cd55b4c3d8819ec50a5f1e75bbed8a52e79176e96e7de3b2fdc092b9168ba",
+          "fallbackUrl": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1209.21055.zip"
         },
         "macos-x64": {
-          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1209.21055.zip",
+          "url": "https://dl.lven.asia/apps/codex/macos-x64/26.1209.21055/ChatGPT-darwin-x64-26.1209.21055.zip",
           "version": "26.1209.21055",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 712822215
+          "size": 712822215,
+          "sha256": "5e1101c3b6fcd2f2ebb62a9b64e9faee2724b567dbbe50e722b776950eb8a1d2",
+          "fallbackUrl": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1209.21055.zip"
         },
         "windows-x64": {
-          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix",
+          "url": "https://dl.lven.asia/apps/codex/windows-x64/26.1201.5006.0/ChatGPT-x64.msix",
           "version": "26.1201.5006.0",
           "installType": "msix",
           "packageFamilyName": "OpenAI.Codex_2p2nqsd0c76g0",
-          "size": 727816422
+          "size": 727816422,
+          "sha256": "e0c287fb14ba150802b63814d632e6cd5288b362dddbd5b85c9d4317ebe22bff",
+          "fallbackUrl": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix"
         }
       }
     },
@@ -87,22 +93,24 @@
       "compatibilityNote": "2026-12-11 TestBench macos-sandbox run-20261210-076 与 win11-sandbox run-20261210-077 双平台三门禁通过，真汉化 codesign 通过。macOS 词典覆盖 2289/2344（97.7%），55 条新界面句子走既有补译，不挡放行。",
       "platforms": {
         "macos-universal": {
-          "url": "https://downloads.claude.ai/releases/darwin/universal/19.9903.0/Claude-12b14dcbe79700be693fe7914cb6e58b278f80f9.zip",
+          "url": "https://dl.lven.asia/apps/claude/macos-universal/19.9903.0/Claude-12b14dcbe79700be693fe7914cb6e58b278f80f9.zip",
           "version": "19.9903.0",
           "installType": "zip",
           "appBundleName": "Claude.app",
           "size": 437141559,
-          "sha256": "a490fc5cd37a2a84cb46bfa8a06290ab47b38ab3ff301417171560be910a370e"
+          "sha256": "a490fc5cd37a2a84cb46bfa8a06290ab47b38ab3ff301417171560be910a370e",
+          "fallbackUrl": "https://downloads.claude.ai/releases/darwin/universal/19.9903.0/Claude-12b14dcbe79700be693fe7914cb6e58b278f80f9.zip"
         },
         "windows-x64": {
-          "url": "https://downloads.claude.ai/releases/win32/x64/19.9903.0/Claude-12b14dcbe79700be693fe7914cb6e58b278f80f9.exe",
+          "url": "https://dl.lven.asia/apps/claude/windows-x64/19.9903.0/Claude-12b14dcbe79700be693fe7914cb6e58b278f80f9.exe",
           "version": "19.9903.0",
           "installType": "exe",
           "silentArgs": [
             "--silent"
           ],
           "size": 298840736,
-          "sha256": "99669c09ac79d743834cd775d3790737f9489a29d365844e9d930c287e8f726f"
+          "sha256": "99669c09ac79d743834cd775d3790737f9489a29d365844e9d930c287e8f726f",
+          "fallbackUrl": "https://downloads.claude.ai/releases/win32/x64/19.9903.0/Claude-12b14dcbe79700be693fe7914cb6e58b278f80f9.exe"
         }
       }
     },
@@ -118,30 +126,36 @@
       "compatibilityNote": "已通过 macOS 与 Windows 双端沙箱三门禁验收（TestBench run-20261209-001 / run-20261209-002），真汉化实测 patchVersion=2.73bd0e27 通过（macOS codesign=True）；实机冷启动冒烟待补验。",
       "platforms": {
         "macos-arm64": {
-          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.39.0-6460267027103744/darwin-arm/Antigravity.zip",
+          "url": "https://dl.lven.asia/apps/antigravity/macos-arm64/2.39.0/Antigravity.zip",
           "version": "2.39.0",
           "installType": "zip",
           "sha512": "a72ab19a2b4ada8a0805dfa936c3dd96904e9763450d16100e26e37da966080ab56139df226c07b2ae3a2bbdab31c5481e424607a00b6cd3a8463353b936ccb9",
           "size": 219663416,
-          "appBundleName": "Antigravity.app"
+          "appBundleName": "Antigravity.app",
+          "sha256": "83a8cb609b69107e5a384c1aba22b4592b2b3781391aa1e3dbb39909fb34ad2c",
+          "fallbackUrl": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.39.0-6460267027103744/darwin-arm/Antigravity.zip"
         },
         "macos-x64": {
-          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.39.0-6460267027103744/darwin-x64/Antigravity.zip",
+          "url": "https://dl.lven.asia/apps/antigravity/macos-x64/2.39.0/Antigravity.zip",
           "version": "2.39.0",
           "installType": "zip",
           "sha512": "68745e9f3481fc482b1a578f2664f8a1234570d834e487a77c2284009ecf0079342e3207aa6bf81d296461b5ef39d1143c6303ad5f25d1513091d3a348b60f78",
           "size": 227995393,
-          "appBundleName": "Antigravity.app"
+          "appBundleName": "Antigravity.app",
+          "sha256": "27c52c2dd1caad6c4a1c5195b32810a5fbfdaa5fa078487d8b092509eb3b503f",
+          "fallbackUrl": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.39.0-6460267027103744/darwin-x64/Antigravity.zip"
         },
         "windows-x64": {
-          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.39.0-6460267027103744/windows-x64/Antigravity-x64.exe",
+          "url": "https://dl.lven.asia/apps/antigravity/windows-x64/2.39.0/Antigravity-x64.exe",
           "version": "2.39.0",
           "installType": "exe",
           "sha512": "52605921297d76c68da425b52bd1c8de833801339ab70f6c2e61c6311fb477fdc1ad5f43b3ae879cf6c0c60ebff3cd9a950d683a827f40b7c36eb743df48cb68",
           "size": 174387528,
           "silentArgs": [
             "/S"
-          ]
+          ],
+          "sha256": "1ec24fc86139629d4a678bc8c0ceb9948c2f8e5591694b3b02abfbac8ac9eb39",
+          "fallbackUrl": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.39.0-6460267027103744/windows-x64/Antigravity-x64.exe"
         }
       }
     },
