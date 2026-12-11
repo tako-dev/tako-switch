@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-11T02:09:38Z",
+  "generatedAt": "2026-12-11T01:58:00Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -81,36 +81,34 @@
     },
     "claude": {
       "displayName": "Claude Desktop",
-      "version": "19.9903.0",
-      "releaseNotes": "Claude Desktop 19.9903.0：界面新增听写、远程控制和从另一套 Claude 迁入插件/MCP 的提示；企业通道增加 AWS 与 Google Cloud 登录项。没有新增地区限制，网关、MCP 和禁止自动更新的注入点都还在。内嵌 Claude Code 仍是 2.1.341。",
+      "version": "19.9903.1",
+      "releaseNotes": "Claude Desktop 19.9903.1：界面词条无变化（en-US.json 逐字节一致），内嵌 Claude Code 升级到 2.1.345，带来工作流恢复、企业登录选项和托管设置增强。没有新增地区限制，网关、MCP 和禁止自动更新的注入点都还在。",
       "highlights": [
-        "没有新增地区限制，登录和地区相关文案只是界面措辞变化",
-        "网关、MCP、模型目录和禁止自动更新五个注入点都还在",
-        "内嵌 Claude Code 仍是 2.1.341，不用额外镜像"
+        "没有新增地区限制，登录和地区相关文案与上一版逐字节一致",
+        "网关、MCP、模型目录和禁止自动更新五个注入点都还在，配置默认值无行为变化",
+        "内嵌 Claude Code 升级到 2.1.345，配套国内高速镜像分发"
       ],
-      "publishedAt": "2026-12-10T07:16:09.364Z",
+      "publishedAt": "2026-12-10T23:37:47.614Z",
       "changelogUrl": "https://github.com/anthropics/claude-code/releases",
-      "compatibilityNote": "2026-12-11 TestBench macos-sandbox run-20261210-076 与 win11-sandbox run-20261210-077 双平台三门禁通过，真汉化 codesign 通过。macOS 词典覆盖 2289/2344（97.7%），55 条新界面句子走既有补译，不挡放行。",
+      "compatibilityNote": "2026-12-11 TestBench macos-sandbox run-20261211-001 与 win11-sandbox run-20261211-002 双平台三门禁通过，真汉化 realPatch.ok=true（patchVersion=2.ec5921fe），清理回执 cleaned=true。i18n 覆盖 2342/2344（99.9%）。对齐解包差分确认登录地区、打包入口与 MCP/配置默认值三项风险词均无行为差异。",
       "platforms": {
         "macos-universal": {
-          "url": "https://dl.lven.asia/apps/claude/macos-universal/19.9903.0/Claude-12b14dcbe79700be693fe7914cb6e58b278f80f9.zip",
-          "version": "19.9903.0",
+          "url": "https://downloads.claude.ai/releases/darwin/universal/19.9903.1/Claude-f254c3e77c997354f53c20415f7be138de1bcb8e.zip",
+          "version": "19.9903.1",
           "installType": "zip",
-          "appBundleName": "Claude.app",
-          "size": 437141559,
-          "sha256": "a490fc5cd37a2a84cb46bfa8a06290ab47b38ab3ff301417171560be910a370e",
-          "fallbackUrl": "https://downloads.claude.ai/releases/darwin/universal/19.9903.0/Claude-12b14dcbe79700be693fe7914cb6e58b278f80f9.zip"
+          "size": 437771589,
+          "sha256": "169aa653f368f3f78ca702d4d77f421a368f614d5b2c6caaeecfa2651c66f46e",
+          "appBundleName": "Claude.app"
         },
         "windows-x64": {
-          "url": "https://dl.lven.asia/apps/claude/windows-x64/19.9903.0/Claude-12b14dcbe79700be693fe7914cb6e58b278f80f9.exe",
-          "version": "19.9903.0",
+          "url": "https://downloads.claude.ai/releases/win32/x64/19.9903.1/Claude-f254c3e77c997354f53c20415f7be138de1bcb8e.exe",
+          "version": "19.9903.1",
           "installType": "exe",
+          "size": 298848416,
+          "sha256": "c52a69008ba59870ccfd2dd04f85b129ce88ed9e87fb9a8c95c50f4e71c4569f",
           "silentArgs": [
             "--silent"
-          ],
-          "size": 298840736,
-          "sha256": "99669c09ac79d743834cd775d3790737f9489a29d365844e9d930c287e8f726f",
-          "fallbackUrl": "https://downloads.claude.ai/releases/win32/x64/19.9903.0/Claude-12b14dcbe79700be693fe7914cb6e58b278f80f9.exe"
+          ]
         }
       }
     },
