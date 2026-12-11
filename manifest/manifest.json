@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-11T18:59:45Z",
+  "generatedAt": "2026-12-11T19:24:00Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -39,43 +39,37 @@
     },
     "codex": {
       "displayName": "Codex Desktop",
-      "version": "26.1209.21055",
-      "releaseNotes": "Codex Desktop 26.1209.21055（macOS）/ 26.1201.5006.0（Windows MSIX，与锁定版字节一致），内嵌 CLI 升级至 0.177.0-alpha.2.1，双平台三门禁实测通过。",
+      "version": "26.1209.22210",
+      "releaseNotes": "Codex Desktop 26.1209.22210（macOS）/ 26.1209.2433.0（Windows MSIX，AppVersion 26.1209.21633），内嵌 CLI 升级至 0.177.1，双平台三门禁实测通过。",
       "highlights": [
-        "内嵌 Codex CLI 升级至 0.177.0-alpha.2.1，新增插件搜索、会话切换状态保持与托管网关遥测导出",
-        "macOS 解包差分核验注入锚点完整、masque 代理源与 entitlements 零漂移，无区域锁特征",
-        "支持 Tako 融合模式与全托管模式无缝切换，config.toml 注入锚点双平台实测完整"
+        "内嵌 Codex CLI 升级至 0.177.1，包含音频上下文估算、安全缓冲 UI 与 Linux musl x86-64 兼容修复",
+        "macOS 解包差分核验登录回调 codex://、entitlements、masque 代理源与注入锚点零漂移，区域锁特征 0 命中",
+        "Windows MSIX 换新包 26.1209.2433.0，协议/能力/启动入口与 config.toml 注入锚点保持不变"
       ],
-      "publishedAt": "2026-12-10T23:46:39Z",
+      "publishedAt": "2026-12-11T16:59:42Z",
       "changelogUrl": "https://github.com/openai/codex/releases",
-      "compatibilityNote": "已通过 macOS（arm64 + x64）与 Windows 双端沙箱三门禁验收（TestBench run-20261211-003/004/006）；上游未提供本版更新说明，经解包差分核验注入锚点与配置兼容无破坏性变更。win11 Hyper-V 母盘缺位，实机冷启动冒烟按既定口径待补验。",
+      "compatibilityNote": "已通过 macOS（arm64 + x64）与 Windows 双端沙箱三门禁验收（TestBench run-20261211-036/037/038）；macOS 解包差分 run-20261211-042、Windows MSIX 差分 run-20261211-043。Windows anomalyAudit 仅因 owlAppIni AppVersion 版本跟进告警，不构成放行阻塞。win11 Hyper-V 母盘缺位，实机冷启动冒烟按既定口径待补验。",
       "platforms": {
         "macos-arm64": {
-          "url": "https://dl.lven.asia/apps/codex/macos-arm64/26.1209.21055/ChatGPT-darwin-arm64-26.1209.21055.zip",
-          "version": "26.1209.21055",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1209.22210.zip",
+          "version": "26.1209.22210",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 677796849,
-          "sha256": "b00cd55b4c3d8819ec50a5f1e75bbed8a52e79176e96e7de3b2fdc092b9168ba",
-          "fallbackUrl": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1209.21055.zip"
+          "size": 687629384
         },
         "macos-x64": {
-          "url": "https://dl.lven.asia/apps/codex/macos-x64/26.1209.21055/ChatGPT-darwin-x64-26.1209.21055.zip",
-          "version": "26.1209.21055",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1209.22210.zip",
+          "version": "26.1209.22210",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 712822215,
-          "sha256": "5e1101c3b6fcd2f2ebb62a9b64e9faee2724b567dbbe50e722b776950eb8a1d2",
-          "fallbackUrl": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1209.21055.zip"
+          "size": 712814887
         },
         "windows-x64": {
-          "url": "https://dl.lven.asia/apps/codex/windows-x64/26.1201.5006.0/ChatGPT-x64.msix",
-          "version": "26.1201.5006.0",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix",
+          "version": "26.1209.2433.0",
           "installType": "msix",
           "packageFamilyName": "OpenAI.Codex_2p2nqsd0c76g0",
-          "size": 727816422,
-          "sha256": "e0c287fb14ba150802b63814d632e6cd5288b362dddbd5b85c9d4317ebe22bff",
-          "fallbackUrl": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix"
+          "size": 773610133
         }
       }
     },
