@@ -88,29 +88,27 @@
         "网关、MCP、模型目录和禁止自动更新五个注入点全部保持，配置 schema 仅新增一条旧键弃用警告元数据",
         "内嵌 Claude Code 升级到 2.1.345，伴随二进制校验和已同步更新，合入后按既有流程镜像"
       ],
-      "publishedAt": "2026-12-10T07:16:09.364Z",
+      "publishedAt": "2026-12-10T23:37:47.614Z",
       "changelogUrl": "https://github.com/anthropics/claude-code/releases",
-      "compatibilityNote": "2026-12-11 TestBench macos-sandbox run-20261210-076 与 win11-sandbox run-20261210-077 双平台三门禁通过，真汉化 codesign 通过。macOS 词典覆盖 2289/2344（97.7%），55 条新界面句子走既有补译，不挡放行。",
+      "compatibilityNote": "2026-12-11 TestBench macos-sandbox run-20261211-001 与 win11-sandbox run-20261211-002 双平台三门禁通过，真汉化 realPatch.ok=true（patchVersion=2.ec5921fe），清理回执 cleaned=true。i18n 覆盖 2342/2344（99.9%）。对齐解包差分确认登录地区、打包入口与 MCP/配置默认值三项风险词均无行为差异。",
       "platforms": {
         "macos-universal": {
-          "url": "https://dl.lven.asia/apps/claude/macos-universal/19.9903.1/Claude-f254c3e77c997354f53c20415f7be138de1bcb8e.zip",
+          "url": "https://downloads.claude.ai/releases/darwin/universal/19.9903.1/Claude-f254c3e77c997354f53c20415f7be138de1bcb8e.zip",
           "version": "19.9903.1",
           "installType": "zip",
           "appBundleName": "Claude.app",
           "size": 437771589,
-          "sha256": "169aa653f368f3f78ca702d4d77f421a368f614d5b2c6caaeecfa2651c66f46e",
-          "fallbackUrl": "https://downloads.claude.ai/releases/darwin/universal/19.9903.1/Claude-f254c3e77c997354f53c20415f7be138de1bcb8e.zip"
+          "sha256": "169aa653f368f3f78ca702d4d77f421a368f614d5b2c6caaeecfa2651c66f46e"
         },
         "windows-x64": {
-          "url": "https://dl.lven.asia/apps/claude/windows-x64/19.9903.1/Claude-f254c3e77c997354f53c20415f7be138de1bcb8e.exe",
+          "url": "https://downloads.claude.ai/releases/win32/x64/19.9903.1/Claude-f254c3e77c997354f53c20415f7be138de1bcb8e.exe",
           "version": "19.9903.1",
           "installType": "exe",
           "silentArgs": [
             "--silent"
           ],
           "size": 298848416,
-          "sha256": "c52a69008ba59870ccfd2dd04f85b129ce88ed9e87fb9a8c95c50f4e71c4569f",
-          "fallbackUrl": "https://downloads.claude.ai/releases/win32/x64/19.9903.1/Claude-f254c3e77c997354f53c20415f7be138de1bcb8e.exe"
+          "sha256": "c52a69008ba59870ccfd2dd04f85b129ce88ed9e87fb9a8c95c50f4e71c4569f"
         }
       }
     },
