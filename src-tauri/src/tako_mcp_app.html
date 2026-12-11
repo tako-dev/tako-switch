@@ -1,0 +1,1903 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Tako 工作台</title>
+<style>
+  :root {
+    --bg-canvas: var(--color-background-primary, #ffffff);
+    --bg-surface: var(--color-background-secondary, #f7f8fa);
+    --bg-subtle: var(--color-background-tertiary, #eef0f4);
+    --bg-hover: rgba(15, 23, 42, 0.04);
+    --tx-1: var(--color-text-primary, #111318);
+    --tx-2: var(--color-text-secondary, #586174);
+    --tx-3: var(--color-text-tertiary, #8b95a7);
+    --bd-1: var(--color-border-primary, rgba(15, 23, 42, 0.10));
+    --bd-2: var(--color-border-secondary, rgba(15, 23, 42, 0.06));
+    --accent: var(--color-text-info, #2563eb);
+    --accent-bg: var(--color-background-info, rgba(37, 99, 235, 0.10));
+    --ok: var(--color-text-success, #059669);
+    --ok-bg: var(--color-background-success, rgba(16, 185, 129, 0.12));
+    --warn: var(--color-text-warning, #d97706);
+    --warn-bg: var(--color-background-warning, rgba(245, 158, 11, 0.14));
+    --err: var(--color-text-danger, #dc2626);
+    --err-bg: var(--color-background-danger, rgba(239, 68, 68, 0.12));
+    --track: rgba(15, 23, 42, 0.10);
+    --switch-off: rgba(15, 23, 42, 0.18);
+    --switch-thumb: #ffffff;
+    --font-ui: var(--font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Segoe UI", sans-serif);
+    --font-code: var(--font-mono, ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace);
+    --r-sm: 6px;
+    --r-md: 10px;
+    --r-lg: 12px;
+    --ease: cubic-bezier(0.2, 0, 0, 1);
+  }
+
+  html[data-theme="dark"] {
+    --bg-canvas: var(--color-background-primary, #0e1014);
+    --bg-surface: var(--color-background-secondary, #15181f);
+    --bg-subtle: var(--color-background-tertiary, #1d212b);
+    --bg-hover: rgba(255, 255, 255, 0.045);
+    --tx-1: var(--color-text-primary, #f1f3f5);
+    --tx-2: var(--color-text-secondary, #9aa3b2);
+    --tx-3: var(--color-text-tertiary, #667085);
+    --bd-1: var(--color-border-primary, rgba(255, 255, 255, 0.09));
+    --bd-2: var(--color-border-secondary, rgba(255, 255, 255, 0.055));
+    --accent: var(--color-text-info, #60a5fa);
+    --accent-bg: var(--color-background-info, rgba(96, 165, 250, 0.14));
+    --ok: var(--color-text-success, #34d399);
+    --ok-bg: var(--color-background-success, rgba(52, 211, 153, 0.14));
+    --warn: var(--color-text-warning, #fbbf24);
+    --warn-bg: var(--color-background-warning, rgba(251, 191, 36, 0.16));
+    --err: var(--color-text-danger, #f87171);
+    --err-bg: var(--color-background-danger, rgba(248, 113, 113, 0.15));
+    --track: rgba(255, 255, 255, 0.09);
+    --switch-off: rgba(255, 255, 255, 0.18);
+    --switch-thumb: #ffffff;
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg-canvas);
+    color: var(--tx-1);
+    font-family: var(--font-ui);
+    font-size: 13px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  .num {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .mono {
+    font-family: var(--font-code);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .app {
+    max-width: 960px;
+    margin: 0 auto;
+    padding: 18px 20px 26px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  /* ── Header ─────────────────────────────────────────────── */
+  .header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--bd-2);
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .brand-mark {
+    width: 26px;
+    height: 26px;
+    flex-shrink: 0;
+    display: block;
+  }
+
+  .brand-meta {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .brand-title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .brand-title {
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    color: var(--tx-1);
+    margin: 0;
+  }
+
+  .seat-indicator {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--tx-2);
+    padding: 1px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--bd-1);
+    background: var(--bg-surface);
+    white-space: nowrap;
+  }
+
+  .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--tx-3);
+    flex-shrink: 0;
+  }
+  .dot.ok { background: var(--ok); }
+  .dot.warn { background: var(--warn); }
+  .dot.err { background: var(--err); }
+  .dot.info { background: var(--accent); }
+
+  .brand-sub {
+    font-size: 11.5px;
+    color: var(--tx-3);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .header-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-left: auto;
+  }
+
+  /* ── Segmented Tabs ─────────────────────────────────────── */
+  .tabs {
+    display: inline-flex;
+    align-items: center;
+    background: var(--bg-surface);
+    border: 1px solid var(--bd-1);
+    border-radius: 8px;
+    padding: 2px;
+    gap: 2px;
+  }
+
+  .tab-btn {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--tx-2);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    padding: 4px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background 140ms var(--ease), color 140ms var(--ease);
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .tab-btn:hover {
+    color: var(--tx-1);
+  }
+
+  .tab-btn.active {
+    background: var(--bg-canvas);
+    color: var(--tx-1);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08), inset 0 0 0 1px var(--bd-1);
+  }
+
+  .tab-count {
+    font-size: 10.5px;
+    color: var(--tx-3);
+    font-variant-numeric: tabular-nums;
+  }
+  .tab-btn.active .tab-count {
+    color: var(--tx-2);
+  }
+
+  /* ── Icon & Text Buttons ────────────────────────────────── */
+  .icon-btn {
+    appearance: none;
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    border: 1px solid var(--bd-1);
+    background: var(--bg-surface);
+    color: var(--tx-2);
+    display: inline-grid;
+    place-items: center;
+    cursor: pointer;
+    transition: background 140ms var(--ease), color 140ms var(--ease), border-color 140ms var(--ease);
+    padding: 0;
+  }
+  .icon-btn:hover:not(:disabled) {
+    background: var(--bg-subtle);
+    color: var(--tx-1);
+  }
+  .icon-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+  .icon-btn.spinning svg {
+    animation: spin 0.7s linear infinite;
+  }
+  @keyframes spin {
+    to { transform: rotate(360deg); }
+  }
+
+  .btn {
+    appearance: none;
+    border: 1px solid var(--bd-1);
+    background: var(--bg-surface);
+    color: var(--tx-1);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    padding: 5px 10px;
+    border-radius: 7px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+    transition: background 140ms var(--ease), border-color 140ms var(--ease), color 140ms var(--ease);
+  }
+  .btn:hover:not(:disabled) {
+    background: var(--bg-subtle);
+  }
+  .btn:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+  .btn-ghost {
+    border-color: transparent;
+    background: transparent;
+    color: var(--tx-2);
+    padding: 4px 8px;
+  }
+  .btn-ghost:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--tx-1);
+  }
+  .btn-danger {
+    color: var(--err);
+    border-color: rgba(239, 68, 68, 0.28);
+    background: var(--err-bg);
+  }
+  .btn-danger:hover:not(:disabled) {
+    border-color: rgba(239, 68, 68, 0.45);
+  }
+  .btn-confirm {
+    color: #ffffff;
+    background: #dc2626;
+    border-color: #dc2626;
+  }
+  .btn-confirm:hover:not(:disabled) {
+    background: #b91c1c;
+  }
+
+  .link-btn {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--tx-2);
+    font-family: inherit;
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    padding: 2px 4px;
+    border-radius: 5px;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    transition: color 140ms var(--ease), background 140ms var(--ease);
+  }
+  .link-btn:hover {
+    color: var(--tx-1);
+    background: var(--bg-hover);
+  }
+
+  /* ── Toast / Notice ─────────────────────────────────────── */
+  .notice {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 12px;
+    border-radius: var(--r-md);
+    border: 1px solid var(--bd-1);
+    background: var(--bg-surface);
+    font-size: 12px;
+    color: var(--tx-1);
+  }
+  .notice.show { display: flex; }
+  .notice.ok { border-color: rgba(16, 185, 129, 0.30); background: var(--ok-bg); color: var(--ok); }
+  .notice.warn { border-color: rgba(245, 158, 11, 0.30); background: var(--warn-bg); color: var(--warn); }
+  .notice.err { border-color: rgba(239, 68, 68, 0.30); background: var(--err-bg); color: var(--err); }
+
+  /* ── KPI Bento Strip ────────────────────────────────────── */
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .kpi {
+    background: var(--bg-surface);
+    border: 1px solid var(--bd-1);
+    border-radius: var(--r-lg);
+    padding: 13px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .kpi-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .kpi-label {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--tx-2);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .kpi-tag {
+    font-size: 10.5px;
+    color: var(--tx-3);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .kpi-value {
+    font-size: 21px;
+    font-weight: 600;
+    letter-spacing: -0.025em;
+    line-height: 1.2;
+    color: var(--tx-1);
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .kpi-value-unit {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--tx-3);
+    letter-spacing: 0;
+  }
+
+  .kpi-sub {
+    font-size: 11.5px;
+    color: var(--tx-3);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .quota-bars {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    margin-top: 2px;
+  }
+
+  .quota-row {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .quota-meta {
+    display: flex;
+    justify-content: space-between;
+    font-size: 10.5px;
+    color: var(--tx-3);
+  }
+
+  .bar-track {
+    height: 4px;
+    border-radius: 999px;
+    background: var(--track);
+    overflow: hidden;
+  }
+
+  .bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--accent);
+    transition: width 260ms var(--ease);
+  }
+  .bar-fill.warn { background: var(--warn); }
+  .bar-fill.err { background: var(--err); }
+
+  /* ── Panels & Split Layout ──────────────────────────────── */
+  .split {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.18fr);
+    gap: 10px;
+  }
+
+  .panel {
+    background: var(--bg-surface);
+    border: 1px solid var(--bd-1);
+    border-radius: var(--r-lg);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 11px 14px;
+    border-bottom: 1px solid var(--bd-2);
+  }
+
+  .panel-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--tx-1);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .panel-sub {
+    font-size: 11px;
+    color: var(--tx-3);
+  }
+
+  .panel-body {
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  /* ── Model Distribution ─────────────────────────────────── */
+  .stacked-bar {
+    height: 7px;
+    border-radius: 999px;
+    background: var(--track);
+    overflow: hidden;
+    display: flex;
+    gap: 1.5px;
+  }
+
+  .stacked-seg {
+    height: 100%;
+    min-width: 3px;
+    transition: width 280ms var(--ease);
+  }
+
+  .model-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .model-row {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 6px;
+    border-radius: var(--r-sm);
+    transition: background 120ms var(--ease);
+  }
+  .model-row:hover {
+    background: var(--bg-hover);
+  }
+
+  .model-swatch {
+    width: 8px;
+    height: 8px;
+    border-radius: 2.5px;
+    flex-shrink: 0;
+  }
+
+  .model-name {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--tx-1);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .model-meta {
+    font-size: 11px;
+    color: var(--tx-3);
+    white-space: nowrap;
+  }
+
+  .model-cost {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--tx-1);
+    text-align: right;
+    min-width: 56px;
+  }
+
+  .model-share {
+    font-size: 11px;
+    color: var(--tx-3);
+    text-align: right;
+    min-width: 36px;
+  }
+
+  /* ── Compact Recent Events List ─────────────────────────── */
+  .event-list {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .event-row {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 14px;
+    border-bottom: 1px solid var(--bd-2);
+    transition: background 120ms var(--ease);
+  }
+  .event-row:last-child { border-bottom: none; }
+  .event-row:hover { background: var(--bg-hover); }
+
+  .event-model {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--tx-1);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .event-tokens {
+    font-size: 11px;
+    color: var(--tx-3);
+    white-space: nowrap;
+  }
+
+  .event-cost {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--tx-1);
+    text-align: right;
+    white-space: nowrap;
+  }
+
+  .event-time {
+    font-size: 11px;
+    color: var(--tx-3);
+    text-align: right;
+    white-space: nowrap;
+    min-width: 48px;
+  }
+
+  /* ── Environment Strip (Footer Bar on Overview) ─────────── */
+  .env-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 9px 14px;
+    border-radius: var(--r-md);
+    border: 1px solid var(--bd-1);
+    background: var(--bg-surface);
+    font-size: 11.5px;
+    color: var(--tx-2);
+  }
+
+  .env-items {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+
+  .env-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+
+  .env-item strong {
+    font-weight: 500;
+    color: var(--tx-1);
+  }
+
+  /* ── Tab 2: Full Audit Table ────────────────────────────── */
+  .summary-strip {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 1px;
+    background: var(--bd-2);
+    border: 1px solid var(--bd-1);
+    border-radius: var(--r-lg);
+    overflow: hidden;
+  }
+
+  .summary-cell {
+    background: var(--bg-surface);
+    padding: 11px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .summary-label {
+    font-size: 11px;
+    color: var(--tx-3);
+  }
+
+  .summary-val {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--tx-1);
+    letter-spacing: -0.015em;
+  }
+
+  .table-wrap {
+    width: 100%;
+    overflow-x: auto;
+  }
+
+  table.audit-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+
+  .audit-table th {
+    text-align: left;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--tx-3);
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--bd-2);
+    white-space: nowrap;
+  }
+  .audit-table th.r, .audit-table td.r {
+    text-align: right;
+  }
+
+  .audit-table td {
+    padding: 8.5px 12px;
+    border-bottom: 1px solid var(--bd-2);
+    color: var(--tx-2);
+    white-space: nowrap;
+  }
+  .audit-table tbody tr:last-child td {
+    border-bottom: none;
+  }
+  .audit-table tbody tr:hover {
+    background: var(--bg-hover);
+  }
+
+  .audit-model {
+    color: var(--tx-1);
+    font-weight: 500;
+  }
+
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: 5px;
+    font-size: 10.5px;
+    font-weight: 500;
+    font-family: var(--font-code);
+  }
+  .status-pill.ok { background: var(--ok-bg); color: var(--ok); }
+  .status-pill.err { background: var(--err-bg); color: var(--err); }
+
+  .table-foot {
+    padding: 9px 14px;
+    border-top: 1px solid var(--bd-2);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 11px;
+    color: var(--tx-3);
+  }
+
+  /* ── Tab 3: Settings & Capability Rows ──────────────────── */
+  .settings-group {
+    background: var(--bg-surface);
+    border: 1px solid var(--bd-1);
+    border-radius: var(--r-lg);
+    overflow: hidden;
+  }
+
+  .settings-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--bd-2);
+    transition: background 120ms var(--ease);
+  }
+  .settings-row:last-child { border-bottom: none; }
+  .settings-row:hover { background: var(--bg-hover); }
+
+  .row-left {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    min-width: 0;
+  }
+
+  .row-icon {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    border: 1px solid var(--bd-1);
+    background: var(--bg-canvas);
+    color: var(--tx-2);
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+  .row-icon.active {
+    color: var(--accent);
+    border-color: rgba(59, 130, 246, 0.28);
+    background: var(--accent-bg);
+  }
+
+  .row-text {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+  }
+
+  .row-title {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--tx-1);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .row-desc {
+    font-size: 11.5px;
+    color: var(--tx-3);
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .row-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .status-inline {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    color: var(--tx-2);
+    white-space: nowrap;
+  }
+
+  /* ── Native Toggle Switch ───────────────────────────────── */
+  .switch {
+    position: relative;
+    width: 34px;
+    height: 20px;
+    border-radius: 999px;
+    border: none;
+    background: var(--switch-off);
+    cursor: pointer;
+    padding: 0;
+    flex-shrink: 0;
+    transition: background 160ms var(--ease), opacity 140ms var(--ease);
+  }
+  .switch::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: var(--switch-thumb);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+    transition: transform 160ms var(--ease);
+  }
+  .switch[aria-checked="true"] {
+    background: #2563eb;
+  }
+  html[data-theme="dark"] .switch[aria-checked="true"] {
+    background: #3b82f6;
+  }
+  .switch[aria-checked="true"]::after {
+    transform: translateX(14px);
+  }
+  .switch:disabled {
+    opacity: 0.48;
+    cursor: wait;
+  }
+
+  /* ── Empty / Skeleton States ────────────────────────────── */
+  .empty {
+    padding: 24px 16px;
+    text-align: center;
+    color: var(--tx-3);
+    font-size: 12px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .empty svg {
+    opacity: 0.55;
+  }
+
+  .view { display: none; flex-direction: column; gap: 12px; }
+  .view.active { display: flex; }
+
+  /* ── Responsive Breakpoints (Global vs Aux Pane vs Inline) ─ */
+  @media (max-width: 720px) {
+    .app { padding: 14px 14px 20px; }
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .split { grid-template-columns: 1fr; }
+    .summary-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+
+  @media (max-width: 520px) {
+    .header-right {
+      width: 100%;
+      justify-content: space-between;
+    }
+    .tabs { flex: 1; }
+    .tab-btn { flex: 1; justify-content: center; padding: 5px 6px; }
+    .kpi-value { font-size: 18px; }
+    .settings-row { flex-wrap: wrap; gap: 10px; }
+    .row-right { margin-left: auto; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="header">
+    <div class="brand">
+      <svg class="brand-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <rect x="1.5" y="1.5" width="21" height="21" rx="6" fill="#15171C" stroke="#323744" stroke-width="1"/>
+        <path d="M7.5 10.9a4.5 4.5 0 0 1 9 0v1a2.1 2.1 0 0 1-2.1 2.1H9.6a2.1 2.1 0 0 1-2.1-2.1v-1Z" fill="#F4F5F7"/>
+        <circle cx="10.4" cy="11.1" r="0.95" fill="#15171C"/>
+        <circle cx="13.6" cy="11.1" r="0.95" fill="#15171C"/>
+        <path d="M8.8 14.8c-.7 1.3-.5 2.7.5 3.3M12 15.1v3.1M15.2 14.8c.7 1.3.5 2.7-.5 3.3" stroke="#60A5FA" stroke-width="1.55" stroke-linecap="round"/>
+      </svg>
+      <div class="brand-meta">
+        <div class="brand-title-row">
+          <h1 class="brand-title">Tako</h1>
+          <span class="seat-indicator" id="hdr-seat-badge">
+            <span class="dot" id="hdr-seat-dot"></span>
+            <span id="hdr-seat-text">连接中</span>
+          </span>
+        </div>
+        <div class="brand-sub" id="hdr-sub">正在同步企业工作台数据…</div>
+      </div>
+    </div>
+
+    <div class="header-right">
+      <nav class="tabs" role="tablist" aria-label="Tako 工作台视图">
+        <button class="tab-btn active" role="tab" aria-selected="true" data-tab="overview">概览</button>
+        <button class="tab-btn" role="tab" aria-selected="false" data-tab="activity">调用明细 <span class="tab-count" id="tab-events-count"></span></button>
+        <button class="tab-btn" role="tab" aria-selected="false" data-tab="controls">控制与能力</button>
+      </nav>
+      <button class="icon-btn" id="btn-refresh" title="刷新实时数据" aria-label="刷新实时数据">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+      </button>
+      <button class="icon-btn" id="btn-console" title="打开 Tako 控制台" aria-label="打开 Tako 控制台">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><path d="M15 3h6v6"/><path d="M10 14 21 3"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div class="notice" id="notice" role="status" aria-live="polite">
+    <span id="notice-text"></span>
+    <button class="link-btn" id="notice-close" aria-label="关闭提示">×</button>
+  </div>
+
+  <!-- ═══ TAB 1: OVERVIEW ═══ -->
+  <section class="view active" id="view-overview">
+    <div class="kpi-grid">
+      <div class="kpi">
+        <div class="kpi-head">
+          <span class="kpi-label">可用余额</span>
+          <span class="kpi-tag" id="kpi-plan">--</span>
+        </div>
+        <div class="kpi-value num" id="kpi-balance">--</div>
+        <div class="kpi-sub num" id="kpi-balance-sub">等待同步</div>
+        <div class="quota-bars" id="kpi-quota-bars" style="display:none"></div>
+      </div>
+
+      <div class="kpi">
+        <div class="kpi-head">
+          <span class="kpi-label">今日消费</span>
+          <span class="kpi-tag num" id="kpi-today-req">0 次</span>
+        </div>
+        <div class="kpi-value num" id="kpi-today-cost">$0.00</div>
+        <div class="kpi-sub num" id="kpi-today-sub">7 日累计 $0.00</div>
+      </div>
+
+      <div class="kpi">
+        <div class="kpi-head">
+          <span class="kpi-label">今日 Token</span>
+          <span class="kpi-tag num" id="kpi-cache-rate">命中 --</span>
+        </div>
+        <div class="kpi-value num" id="kpi-today-tokens">0</div>
+        <div class="kpi-sub num" id="kpi-tokens-sub">均耗时 --</div>
+      </div>
+
+      <div class="kpi">
+        <div class="kpi-head">
+          <span class="kpi-label">云端席位</span>
+          <span class="kpi-tag num" id="kpi-rtt">-- ms</span>
+        </div>
+        <div class="kpi-value num" id="kpi-seat-slot">--</div>
+        <div class="kpi-sub num" id="kpi-seat-sub">号池检测中</div>
+      </div>
+    </div>
+
+    <div class="split">
+      <div class="panel">
+        <div class="panel-head">
+          <span class="panel-title">模型消费分布</span>
+          <span class="panel-sub num" id="model-dist-sub">近 7 日</span>
+        </div>
+        <div class="panel-body" id="model-dist-body">
+          <div class="empty">正在拉取模型用量…</div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <span class="panel-title">最近调用</span>
+          <button class="link-btn" id="btn-see-all">查看全部 →</button>
+        </div>
+        <div class="event-list" id="recent-preview-list">
+          <div class="empty">正在拉取调用记录…</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="env-strip">
+      <div class="env-items" id="env-items">
+        <span class="env-item"><span class="dot"></span>检测运行环境…</span>
+      </div>
+      <button class="link-btn" id="btn-go-controls">管理防护与能力 →</button>
+    </div>
+  </section>
+
+  <!-- ═══ TAB 2: ACTIVITY ═══ -->
+  <section class="view" id="view-activity">
+    <div class="summary-strip">
+      <div class="summary-cell">
+        <span class="summary-label">近 7 日调用</span>
+        <span class="summary-val num" id="sum-7d-req">0</span>
+      </div>
+      <div class="summary-cell">
+        <span class="summary-label">近 7 日总 Token</span>
+        <span class="summary-val num" id="sum-7d-tokens">0</span>
+      </div>
+      <div class="summary-cell">
+        <span class="summary-label">平均缓存命中</span>
+        <span class="summary-val num" id="sum-7d-cache">--</span>
+      </div>
+      <div class="summary-cell">
+        <span class="summary-label">近 7 日费用</span>
+        <span class="summary-val num" id="sum-7d-cost">$0.00</span>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <span class="panel-title">Antigravity 实时代理调用明细</span>
+        <span class="panel-sub">最新 12 条</span>
+      </div>
+      <div class="table-wrap" id="audit-table-wrap">
+        <div class="empty">暂无代理调用记录</div>
+      </div>
+      <div class="table-foot">
+        <span>仅展示当前企业账号通过云端席位网关代理的请求；底层凭证已脱敏隔离。</span>
+        <button class="link-btn" id="btn-open-billing">在 Tako 控制台查看完整账单 ↗</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═══ TAB 3: CONTROLS & CAPABILITIES ═══ -->
+  <section class="view" id="view-controls">
+    <div class="panel">
+      <div class="panel-head">
+        <span class="panel-title">本机防护与席位控制</span>
+        <span class="panel-sub" id="ctrl-plugin-ver">Tako Switch</span>
+      </div>
+      <div class="settings-group" style="border:none; border-radius:0;">
+        <div class="settings-row">
+          <div class="row-left">
+            <div class="row-icon" id="icon-autoupdate">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            </div>
+            <div class="row-text">
+              <div class="row-title">禁用 Antigravity 自动更新</div>
+              <div class="row-desc">锁定 app_storage.json 与本地代理拦截，防止上游更新覆盖中文包与代理配置</div>
+            </div>
+          </div>
+          <div class="row-right">
+            <span class="status-inline" id="lbl-autoupdate">--</span>
+            <button class="switch" id="sw-autoupdate" role="switch" aria-checked="false" aria-label="禁用 Antigravity 自动更新"></button>
+          </div>
+        </div>
+
+        <div class="settings-row">
+          <div class="row-left">
+            <div class="row-icon" id="icon-i18n">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+            </div>
+            <div class="row-text">
+              <div class="row-title">Antigravity 简体中文界面</div>
+              <div class="row-desc" id="desc-i18n">检测汉化补丁状态…</div>
+            </div>
+          </div>
+          <div class="row-right">
+            <span class="status-inline" id="lbl-i18n">--</span>
+          </div>
+        </div>
+
+        <div class="settings-row">
+          <div class="row-left">
+            <div class="row-icon active">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+            </div>
+            <div class="row-text">
+              <div class="row-title">企业多租户隐私隔离</div>
+              <div class="row-desc" id="desc-isolation">云端记忆/轨迹/账号设置与遥测营销严格拦截，底层号池邮箱已脱敏</div>
+            </div>
+          </div>
+          <div class="row-right">
+            <span class="status-inline"><span class="dot ok"></span>严格白名单</span>
+          </div>
+        </div>
+
+        <div class="settings-row">
+          <div class="row-left">
+            <div class="row-icon" id="icon-seat-ctrl">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+            </div>
+            <div class="row-text">
+              <div class="row-title">席位租约与个人登录态</div>
+              <div class="row-desc" id="desc-seat-ctrl">检测当前租约与个人备份…</div>
+            </div>
+          </div>
+          <div class="row-right">
+            <button class="btn btn-danger" id="btn-release" disabled>归还席位</button>
+            <button class="btn" id="btn-restore" disabled>恢复个人态</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <span class="panel-title">Tako AI 能力中心（MCP）</span>
+        <span class="panel-sub" id="caps-enabled-count">已启用 -- / 6</span>
+      </div>
+      <div class="settings-group" id="caps-list" style="border:none; border-radius:0;"></div>
+    </div>
+  </section>
+</div>
+
+<script>
+(() => {
+  const PROTOCOL_VERSION = "2026-01-26";
+  const MODEL_COLORS = ["#3b82f6", "#14b8a6", "#8b5cf6", "#f59e0b", "#ec4899", "#64748b"];
+  const USD_TO_CNY = 7.3;
+
+  const CAPABILITIES = [
+    {
+      key: "image",
+      title: "AI 图像生成",
+      desc: "gpt-image-2.5 · nano-banana-2.1 多模型并行出图与修图",
+      prompt: "请调用 tako_generate_image 帮我生成一张配图（先确认主题与画面比例）。",
+      icon: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>'
+    },
+    {
+      key: "video",
+      title: "AI 视频生成",
+      desc: "grok-imagine-video-1.5 · omni-1.2-flash 音画同步短视频",
+      prompt: "请调用 tako_generate_video 帮我生成一段短视频（先确认画面描述与时长）。",
+      icon: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="14" height="14" rx="2"/><path d="m16 10 6-3v10l-6-3z"/></svg>'
+    },
+    {
+      key: "audio",
+      title: "语音合成与音乐",
+      desc: "mimo-v2.5-tts 拟人配音 / 音色克隆 · Lyria 3.5 完整歌曲",
+      prompt: "请调用 tako_generate_audio 或 tako_generate_music 帮我创作配音或音乐。",
+      icon: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>'
+    },
+    {
+      key: "search",
+      title: "实时联网搜索",
+      desc: "多源实时搜索并附带可核验来源链接",
+      prompt: "请调用 tako_web_search 帮我检索最新公开资料并附上来源链接。",
+      icon: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>'
+    },
+    {
+      key: "consult",
+      title: "多模型专家会诊",
+      desc: "一键向 GPT / Claude / DeepSeek 获取第二意见与交叉审查",
+      prompt: "请调用 tako_consult 邀请另一个前沿模型对当前方案给出独立审查意见。",
+      icon: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>'
+    },
+    {
+      key: "webPage",
+      title: "一键建站部署",
+      desc: "EdgeOne Pages 全球加速，自动发布 HTML / 前端项目到公网",
+      prompt: "请调用 tako_deploy_website 帮我把当前静态页面部署到线上并返回访问地址。",
+      icon: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0"/><path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/></svg>'
+    }
+  ];
+
+  let nextId = 1;
+  const pending = new Map();
+  let hostReady = false;
+  let hostCaps = {};
+  let currentTab = "overview";
+  let lastSnapshot = null;
+  let activeExpiresAtMs = null;
+  let confirmState = { action: null, timer: null };
+  let noticeTimer = null;
+
+  const $ = (id) => document.getElementById(id);
+
+  function postRpc(payload) {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage(payload, "*");
+    }
+  }
+
+  function rpcRequest(method, params) {
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error("请求超时: " + method));
+      }, 15000);
+      pending.set(id, {
+        resolve: (v) => { clearTimeout(timer); resolve(v); },
+        reject: (e) => { clearTimeout(timer); reject(e); }
+      });
+      postRpc({ jsonrpc: "2.0", id, method, params: params || {} });
+    });
+  }
+
+  function rpcNotify(method, params) {
+    postRpc({ jsonrpc: "2.0", method, params: params || {} });
+  }
+
+  function applyHostContext(ctx) {
+    if (!ctx || typeof ctx !== "object") return;
+    if (ctx.theme === "dark" || ctx.theme === "light") {
+      document.documentElement.setAttribute("data-theme", ctx.theme);
+    }
+    const vars = ctx.styles && ctx.styles.variables;
+    if (vars && typeof vars === "object") {
+      const root = document.documentElement.style;
+      for (const [k, v] of Object.entries(vars)) {
+        if (typeof v === "string" && k.startsWith("--")) {
+          root.setProperty(k, v);
+        }
+      }
+    }
+  }
+
+  if (!document.documentElement.hasAttribute("data-theme")) {
+    const dark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+    document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+  }
+
+  function esc(str) {
+    return String(str == null ? "" : str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function fmtUsd(v) {
+    if (typeof v !== "number" || !Number.isFinite(v)) return "--";
+    if (v === 0) return "$0.00";
+    if (Math.abs(v) < 0.01) return "$" + v.toFixed(4);
+    if (Math.abs(v) >= 1000) return "$" + v.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    return "$" + v.toFixed(2);
+  }
+
+  function fmtCny(v) {
+    if (typeof v !== "number" || !Number.isFinite(v)) return "--";
+    if (v === 0) return "¥0.00";
+    if (Math.abs(v) < 0.01) return "¥" + v.toFixed(4);
+    return "¥" + v.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+
+  function fmtTokens(n) {
+    if (typeof n !== "number" || !Number.isFinite(n)) return "0";
+    if (n >= 1_000_000_000) return (n / 1_000_000_000).toFixed(2) + "B";
+    if (n >= 1_000_000) return (n / 1_000_000).toFixed(2) + "M";
+    if (n >= 10_000) return (n / 1_000).toFixed(1) + "K";
+    if (n >= 1_000) return (n / 1_000).toFixed(2) + "K";
+    return String(Math.round(n));
+  }
+
+  function fmtLatency(ms) {
+    if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return "--";
+    if (ms >= 1000) return (ms / 1000).toFixed(1) + "s";
+    return Math.round(ms) + "ms";
+  }
+
+  function fmtPct(ratio) {
+    if (typeof ratio !== "number" || !Number.isFinite(ratio)) return "--";
+    const pct = ratio <= 1 ? ratio * 100 : ratio;
+    return Math.round(pct) + "%";
+  }
+
+  function fmtRelTime(iso) {
+    if (!iso) return "--";
+    const t = Date.parse(iso);
+    if (!Number.isFinite(t)) return "--";
+    const diff = Math.max(0, Math.floor((Date.now() - t) / 1000));
+    if (diff < 60) return "刚刚";
+    if (diff < 3600) return Math.floor(diff / 60) + " 分钟前";
+    if (diff < 86400) return Math.floor(diff / 3600) + " 小时前";
+    const d = new Date(t);
+    return String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+  }
+
+  function fmtClockTime(iso) {
+    if (!iso) return "--";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "--";
+    const now = new Date();
+    const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+    const hhmmss = String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0") + ":" + String(d.getSeconds()).padStart(2, "0");
+    if (sameDay) return hhmmss;
+    return String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0") + " " + hhmmss.slice(0, 5);
+  }
+
+  function fmtCountdown(expiresMs) {
+    if (!expiresMs || !Number.isFinite(expiresMs)) return "--";
+    const left = Math.max(0, Math.floor((expiresMs - Date.now()) / 1000));
+    if (left === 0) return "已到期";
+    const h = Math.floor(left / 3600);
+    const m = Math.floor((left % 3600) / 60);
+    const s = left % 60;
+    return String(h).padStart(2, "0") + ":" + String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
+  }
+
+  function shortModel(name) {
+    if (!name) return "unknown";
+    return String(name).replace(/^models\//, "");
+  }
+
+  function showNotice(text, tone, persist) {
+    const box = $("notice");
+    if (!text) {
+      box.className = "notice";
+      return;
+    }
+    $("notice-text").textContent = text;
+    box.className = "notice show " + (tone || "");
+    if (noticeTimer) clearTimeout(noticeTimer);
+    if (!persist) {
+      noticeTimer = setTimeout(() => { box.className = "notice"; }, 4200);
+    }
+  }
+
+  function switchTab(tab) {
+    currentTab = tab;
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      const on = btn.dataset.tab === tab;
+      btn.classList.toggle("active", on);
+      btn.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    document.querySelectorAll(".view").forEach((v) => {
+      v.classList.toggle("active", v.id === "view-" + tab);
+    });
+    notifySize();
+  }
+
+  function clearConfirm() {
+    if (confirmState.timer) clearTimeout(confirmState.timer);
+    confirmState = { action: null, timer: null };
+    const rel = $("btn-release");
+    const res = $("btn-restore");
+    rel.textContent = "归还席位";
+    rel.classList.remove("btn-confirm");
+    rel.classList.add("btn-danger");
+    res.textContent = "恢复个人态";
+    res.classList.remove("btn-confirm");
+  }
+
+  function renderQuotaBars(quota) {
+    const host = $("kpi-quota-bars");
+    if (!quota || typeof quota !== "object") {
+      host.style.display = "none";
+      host.innerHTML = "";
+      return;
+    }
+    const items = [];
+    if (quota.windowCostLimit > 0) {
+      const hrs = quota.windowMinutes ? Math.round(quota.windowMinutes / 60) + "h 窗口" : "窗口限额";
+      items.push({ label: hrs, used: quota.windowUsed || 0, limit: quota.windowCostLimit });
+    }
+    if (quota.dailyCostLimit > 0) {
+      items.push({ label: "日限额", used: quota.dailyUsed || 0, limit: quota.dailyCostLimit });
+    }
+    if (quota.weeklyCostLimit > 0 && items.length < 2) {
+      items.push({ label: "周限额", used: quota.weeklyUsed || 0, limit: quota.weeklyCostLimit });
+    }
+    if (!items.length) {
+      host.style.display = "none";
+      host.innerHTML = "";
+      return;
+    }
+    host.style.display = "flex";
+    host.innerHTML = items.map((it) => {
+      const ratio = Math.min(100, Math.max(0, (it.used / it.limit) * 100));
+      const cls = ratio >= 90 ? "err" : ratio >= 75 ? "warn" : "";
+      return '<div class="quota-row">' +
+        '<div class="quota-meta"><span>' + esc(it.label) + '</span><span class="num">' + esc(fmtUsd(it.used)) + ' / ' + esc(fmtUsd(it.limit)) + '</span></div>' +
+        '<div class="bar-track"><div class="bar-fill ' + cls + '" style="width:' + ratio.toFixed(1) + '%"></div></div>' +
+      '</div>';
+    }).join("");
+  }
+
+  function renderModelDistribution(byModel, total7dUsd) {
+    const body = $("model-dist-body");
+    const list = Array.isArray(byModel) ? byModel : [];
+    if (!list.length) {
+      $("model-dist-sub").textContent = "近 7 日 · 0 次";
+      body.innerHTML =
+        '<div class="empty">' +
+          '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>' +
+          '<div>近 7 日暂无代理调用记录</div>' +
+          '<div style="font-size:11px;opacity:.78">在对话中发送消息后，此处实时展示各模型用量占比</div>' +
+        '</div>';
+      return;
+    }
+    const totalCalls = list.reduce((a, m) => a + (m.requests || 0), 0);
+    $("model-dist-sub").textContent = "近 7 日 · " + totalCalls + " 次 · " + fmtUsd(total7dUsd);
+
+    const barHtml = '<div class="stacked-bar">' +
+      list.map((m, i) => {
+        const pct = Math.max(2, Number(m.share_pct) || 0);
+        const color = MODEL_COLORS[i % MODEL_COLORS.length];
+        return '<div class="stacked-seg" style="width:' + pct.toFixed(1) + '%;background:' + color + '" title="' + esc(shortModel(m.model_name)) + ' ' + pct.toFixed(1) + '%"></div>';
+      }).join("") +
+    '</div>';
+
+    const rowsHtml = '<div class="model-list">' +
+      list.map((m, i) => {
+        const color = MODEL_COLORS[i % MODEL_COLORS.length];
+        const share = Number(m.share_pct) || 0;
+        return '<div class="model-row">' +
+          '<span class="model-swatch" style="background:' + color + '"></span>' +
+          '<div style="min-width:0">' +
+            '<div class="model-name mono">' + esc(shortModel(m.model_name)) + '</div>' +
+            '<div class="model-meta num">' + (m.requests || 0) + ' 次 · ' + fmtTokens(m.total_tokens || 0) + ' tok</div>' +
+          '</div>' +
+          '<span class="model-cost num">' + esc(fmtUsd(m.cost_usd || 0)) + '</span>' +
+          '<span class="model-share num">' + share.toFixed(0) + '%</span>' +
+        '</div>';
+      }).join("") +
+    '</div>';
+
+    body.innerHTML = barHtml + rowsHtml;
+  }
+
+  function renderRecentPreview(events) {
+    const host = $("recent-preview-list");
+    const list = Array.isArray(events) ? events.slice(0, 5) : [];
+    if (!list.length) {
+      host.innerHTML =
+        '<div class="empty">' +
+          '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>' +
+          '<div>暂无最近调用</div>' +
+          '<div style="font-size:11px;opacity:.78">通过云端席位发出的请求会自动计费并落盘明细</div>' +
+        '</div>';
+      return;
+    }
+    host.innerHTML = list.map((ev) => {
+      const ok = !ev.http_status || (ev.http_status >= 200 && ev.http_status < 400);
+      const totalTok = (ev.prompt_tokens || 0) + (ev.output_tokens || 0) + (ev.thought_tokens || 0);
+      const cacheNote = ev.cached_tokens > 0 ? " · 缓存 " + fmtTokens(ev.cached_tokens) : "";
+      return '<div class="event-row">' +
+        '<span class="dot ' + (ok ? "ok" : "err") + '" title="HTTP ' + (ev.http_status || 200) + '"></span>' +
+        '<div style="min-width:0">' +
+          '<div class="event-model mono">' + esc(shortModel(ev.model_name)) + '</div>' +
+          '<div class="event-tokens num">' + fmtTokens(totalTok) + ' tok' + esc(cacheNote) + ' · ' + esc(fmtLatency(ev.latency_ms)) + '</div>' +
+        '</div>' +
+        '<span class="event-cost num">' + esc(fmtUsd(ev.cost_usd || 0)) + '</span>' +
+        '<span class="event-time num">' + esc(fmtRelTime(ev.created_at)) + '</span>' +
+      '</div>';
+    }).join("");
+  }
+
+  function renderAuditTable(events) {
+    const wrap = $("audit-table-wrap");
+    const list = Array.isArray(events) ? events : [];
+    $("tab-events-count").textContent = list.length ? String(list.length) : "";
+    if (!list.length) {
+      wrap.innerHTML =
+        '<div class="empty">' +
+          '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>' +
+          '<div>暂无 Antigravity 代理调用明细</div>' +
+        '</div>';
+      return;
+    }
+    const rows = list.map((ev) => {
+      const ok = !ev.http_status || (ev.http_status >= 200 && ev.http_status < 400);
+      const outTotal = (ev.output_tokens || 0) + (ev.thought_tokens || 0);
+      const outDetail = ev.thought_tokens > 0
+        ? fmtTokens(ev.output_tokens || 0) + " / " + fmtTokens(ev.thought_tokens)
+        : fmtTokens(outTotal);
+      return '<tr>' +
+        '<td class="mono">' + esc(fmtClockTime(ev.created_at)) + '</td>' +
+        '<td class="audit-model mono">' + esc(shortModel(ev.model_name)) + '</td>' +
+        '<td class="r mono">' + esc(fmtTokens(ev.prompt_tokens || 0)) + '</td>' +
+        '<td class="r mono">' + esc(ev.cached_tokens ? fmtTokens(ev.cached_tokens) : "—") + '</td>' +
+        '<td class="r mono">' + esc(outDetail) + '</td>' +
+        '<td class="r mono" style="color:var(--tx-1);font-weight:500">' + esc(fmtUsd(ev.cost_usd || 0)) + '</td>' +
+        '<td class="r mono">' + esc(fmtLatency(ev.latency_ms)) + '</td>' +
+        '<td class="r"><span class="status-pill ' + (ok ? "ok" : "err") + '">' + esc(ev.http_status || 200) + '</span></td>' +
+      '</tr>';
+    }).join("");
+
+    wrap.innerHTML =
+      '<table class="audit-table">' +
+        '<thead><tr>' +
+          '<th>时间</th><th>模型</th><th class="r">输入</th><th class="r">缓存</th><th class="r">输出 / 思考</th><th class="r">费用</th><th class="r">耗时</th><th class="r">状态</th>' +
+        '</tr></thead>' +
+        '<tbody>' + rows + '</tbody>' +
+      '</table>';
+  }
+
+  function renderCapabilities(caps) {
+    const canSendMessage = !!(hostCaps && hostCaps.message);
+    const list = $("caps-list");
+    let enabledCount = 0;
+
+    list.innerHTML = CAPABILITIES.map((c) => {
+      const on = !!(caps && caps[c.key]);
+      if (on) enabledCount++;
+      return '<div class="settings-row">' +
+        '<div class="row-left">' +
+          '<div class="row-icon ' + (on ? "active" : "") + '">' + c.icon + '</div>' +
+          '<div class="row-text">' +
+            '<div class="row-title">' + esc(c.title) + '</div>' +
+            '<div class="row-desc">' + esc(c.desc) + '</div>' +
+          '</div>' +
+        '</div>' +
+        '<div class="row-right">' +
+          (canSendMessage && on
+            ? '<button class="btn btn-ghost" data-invoke-prompt="' + esc(c.prompt) + '">唤起 ↗</button>'
+            : '') +
+          '<button class="switch" role="switch" aria-checked="' + (on ? "true" : "false") + '" aria-label="切换' + esc(c.title) + '" data-cap-key="' + esc(c.key) + '" data-cap-next="' + (on ? "false" : "true") + '"></button>' +
+        '</div>' +
+      '</div>';
+    }).join("");
+
+    $("caps-enabled-count").textContent = "已启用 " + enabledCount + " / " + CAPABILITIES.length;
+
+    list.querySelectorAll("[data-cap-key]").forEach((sw) => {
+      sw.addEventListener("click", async () => {
+        const key = sw.dataset.capKey;
+        const enabled = sw.dataset.capNext === "true";
+        sw.disabled = true;
+        try {
+          const res = await rpcRequest("tools/call", {
+            name: "tako_ui_toggle_capability",
+            arguments: { key, enabled }
+          });
+          if (res && res.structuredContent) renderSnapshot(res.structuredContent);
+          const msg = res && res.content && res.content[0] && res.content[0].text;
+          if (msg) showNotice(msg, res.isError ? "err" : "ok");
+        } catch (e) {
+          showNotice("切换能力失败：" + (e.message || e), "err");
+          sw.disabled = false;
+        }
+      });
+    });
+
+    list.querySelectorAll("[data-invoke-prompt]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        try {
+          await rpcRequest("ui/message", {
+            role: "user",
+            content: [{ type: "text", text: btn.dataset.invokePrompt }]
+          });
+          showNotice("已将任务发送到当前对话", "ok");
+        } catch (e) {
+          showNotice("当前视图无活跃对话，请在右侧面板或对话中直接调用", "warn");
+        }
+      });
+    });
+  }
+
+  function updateSeatCountdownText() {
+    if (!activeExpiresAtMs || !lastSnapshot) return;
+    const seat = lastSnapshot.seat || {};
+    const usage = seat.usage || {};
+    const ph = usage.pool_health;
+    const poolTxt = ph && ph.total_seats > 0
+      ? " · 号池 " + ph.occupied_seats + "/" + ph.total_seats + "（空 " + ph.available_seats + "）"
+      : "";
+    $("kpi-seat-sub").textContent = "剩余 " + fmtCountdown(activeExpiresAtMs) + poolTxt;
+  }
+
+  function renderSnapshot(snap) {
+    if (!snap || typeof snap !== "object") return;
+    lastSnapshot = snap;
+
+    const acc = snap.account || {};
+    const seat = snap.seat || {};
+    const lease = seat.lease || null;
+    const takoUser = seat.tako_user || seat.takoUser || null;
+    const usage = seat.usage || {};
+    const today = usage.today || {};
+    const last7d = usage.last_7d || {};
+    const poolHealth = usage.pool_health || null;
+    const i18n = snap.i18n || {};
+    const personal = snap.personalAuth || {};
+    const caps = snap.capabilities || {};
+
+    // Header
+    const seatActive = !!(seat.active && lease);
+    const hdrDot = $("hdr-seat-dot");
+    hdrDot.className = "dot " + (seatActive ? "ok" : seat.error ? "err" : "");
+    $("hdr-seat-text").textContent = seatActive
+      ? "云端席位 #" + (lease.slot_no || 1)
+      : (seat.error ? "网关异常" : "席位空闲");
+
+    const userLabel = acc.user || (takoUser && takoUser.username) || (acc.loggedIn ? "已登录" : "未登录 Tako");
+    const groupLabel = (takoUser && takoUser.group) || acc.plan || (acc.accountMode === "enterprise" ? "企业账号" : "标准账号");
+    const maskedSeat = (lease && lease.account_email) ? " · " + lease.account_email : "";
+    $("hdr-sub").textContent = userLabel + " · " + groupLabel + maskedSeat;
+
+    // KPI 1: Balance & Quota
+    const isUnlimited = acc.tokenQuota && acc.tokenQuota.unlimitedQuota && acc.accountMode === "enterprise";
+    $("kpi-plan").textContent = groupLabel;
+    if (!acc.loggedIn) {
+      $("kpi-balance").textContent = "未登录";
+      $("kpi-balance-sub").textContent = "请先在 Tako Switch 登录账号";
+      renderQuotaBars(null);
+    } else if (isUnlimited) {
+      $("kpi-balance").textContent = "企业配额";
+      $("kpi-balance-sub").textContent = "累计已用 " + fmtUsd(acc.walletUsedUsd || 0);
+      renderQuotaBars(acc.quota);
+    } else if (typeof acc.walletRemainUsd === "number") {
+      $("kpi-balance").textContent = fmtUsd(acc.walletRemainUsd);
+      const cnyEst = acc.walletRemainUsd * USD_TO_CNY;
+      $("kpi-balance-sub").textContent = "≈ " + fmtCny(cnyEst) + (typeof acc.walletUsedUsd === "number" ? " · 累计 " + fmtUsd(acc.walletUsedUsd) : "");
+      renderQuotaBars(acc.quota);
+    } else {
+      $("kpi-balance").textContent = "--";
+      $("kpi-balance-sub").textContent = acc.error || "暂未拉取到余额";
+      renderQuotaBars(acc.quota);
+    }
+
+    // KPI 2: Today Cost
+    const todayReq = today.requests || 0;
+    const todayUsd = today.cost_usd || 0;
+    const l7Usd = last7d.cost_usd || 0;
+    $("kpi-today-req").textContent = todayReq + " 次";
+    $("kpi-today-cost").textContent = fmtUsd(todayUsd);
+    $("kpi-today-sub").textContent = (todayUsd > 0 ? "≈ " + fmtCny(today.cost_cny || todayUsd * USD_TO_CNY) + " · " : "") + "7 日累计 " + fmtUsd(l7Usd);
+
+    // KPI 3: Today Tokens & Cache Hit
+    const todayTok = today.total_tokens || 0;
+    const l7Tok = last7d.total_tokens || 0;
+    const refWindow = todayReq > 0 ? today : last7d;
+    $("kpi-today-tokens").textContent = fmtTokens(todayTok);
+    $("kpi-cache-rate").textContent = refWindow.requests > 0 ? "缓存 " + fmtPct(refWindow.cache_hit_rate) : "缓存 --";
+    $("kpi-tokens-sub").textContent = todayReq > 0
+      ? "均耗时 " + fmtLatency(today.avg_latency_ms) + " · 7 日 " + fmtTokens(l7Tok)
+      : (l7Tok > 0 ? "7 日累计 " + fmtTokens(l7Tok) + " · 均耗时 " + fmtLatency(last7d.avg_latency_ms) : "等待首次代理调用");
+
+    // KPI 4: Cloud Seat & Pool
+    $("kpi-rtt").textContent = typeof snap.gatewayLatencyMs === "number" ? snap.gatewayLatencyMs + " ms" : "-- ms";
+    if (seatActive) {
+      $("kpi-seat-slot").innerHTML = '<span>槽位 #' + esc(lease.slot_no || 1) + '</span><span class="kpi-value-unit">已隔离</span>';
+      activeExpiresAtMs = lease.expires_at ? Date.parse(lease.expires_at) : null;
+      updateSeatCountdownText();
+    } else {
+      activeExpiresAtMs = null;
+      $("kpi-seat-slot").textContent = seat.error ? "连接失败" : "未占用";
+      const poolTxt = poolHealth && poolHealth.total_seats > 0
+        ? "号池可用 " + poolHealth.available_seats + " / " + poolHealth.total_seats
+        : (seat.error || "在 Tako Switch 一键启动席位");
+      $("kpi-seat-sub").textContent = poolTxt;
+    }
+
+    // Overview panels
+    renderModelDistribution(usage.by_model, l7Usd);
+    renderRecentPreview(usage.recent_events);
+
+    // Environment strip
+    const i18nOk = i18n.status === "patched";
+    const i18nTxt = i18nOk
+      ? (i18n.patchVersion ? "v" + i18n.patchVersion : "已生效")
+      : (i18n.status === "outdated_after_upgrade" ? "需同步" : "原版");
+    const autoOff = !!i18n.autoUpdateDisabled;
+    $("env-items").innerHTML =
+      '<span class="env-item"><span class="dot ' + (seatActive ? "ok" : "") + '"></span>隔离代理 <strong>' + (seatActive ? "运行中" : "待命") + '</strong></span>' +
+      '<span class="env-item"><span class="dot ' + (i18nOk ? "ok" : "warn") + '"></span>中文界面 <strong>' + esc(i18nTxt) + '</strong></span>' +
+      '<span class="env-item"><span class="dot ' + (autoOff ? "ok" : "warn") + '"></span>自动更新 <strong>' + (autoOff ? "已禁用" : "开启中") + '</strong></span>' +
+      '<span class="env-item"><span class="dot ok"></span>遥测 / 反馈 <strong>已拦截</strong></span>';
+
+    // Tab 2: Activity summary & table
+    $("sum-7d-req").textContent = String(last7d.requests || 0);
+    $("sum-7d-tokens").textContent = fmtTokens(l7Tok);
+    $("sum-7d-cache").textContent = last7d.requests > 0 ? fmtPct(last7d.cache_hit_rate) : "--";
+    $("sum-7d-cost").textContent = fmtUsd(l7Usd);
+    renderAuditTable(usage.recent_events);
+
+    // Tab 3: Controls
+    $("ctrl-plugin-ver").textContent = snap.pluginVersion ? "Tako Switch v" + snap.pluginVersion : "Tako Switch";
+    const swAuto = $("sw-autoupdate");
+    swAuto.setAttribute("aria-checked", autoOff ? "true" : "false");
+    swAuto.disabled = false;
+    $("icon-autoupdate").classList.toggle("active", autoOff);
+    $("lbl-autoupdate").innerHTML = '<span class="dot ' + (autoOff ? "ok" : "warn") + '"></span>' + (autoOff ? "已禁用" : "未禁用");
+
+    $("icon-i18n").classList.toggle("active", i18nOk);
+    $("desc-i18n").textContent = i18nOk
+      ? ("已应用简体中文补丁" + (i18n.patchVersion ? "（v" + i18n.patchVersion + "）" : "") + (i18n.updateAvailable ? "，有新版词典待同步" : ""))
+      : "可在 Tako Switch 内一键同步简体中文语言包";
+    $("lbl-i18n").innerHTML = '<span class="dot ' + (i18nOk ? "ok" : "warn") + '"></span>' + esc(i18nTxt);
+
+    $("icon-seat-ctrl").classList.toggle("active", seatActive);
+    const hasPersonal = !!(personal.hasCliBackup || personal.hasHubBackup || personal.cliHasPlaceholder || personal.hubHasPlaceholder);
+    const backupText = (personal.hasCliBackup || personal.hasHubBackup)
+      ? ("个人备份就绪（CLI " + (personal.hasCliBackup ? "✓" : "–") + " · Hub " + (personal.hasHubBackup ? "✓" : "–") + "）")
+      : "无个人登录态备份";
+    $("desc-seat-ctrl").textContent = seatActive
+      ? ("当前持有槽位 #" + (lease.slot_no || 1) + "（" + (lease.account_email || "已脱敏") + "） · " + backupText)
+      : ("当前未占用云端席位 · " + backupText);
+
+    clearConfirm();
+    $("btn-release").disabled = !seatActive;
+    $("btn-restore").disabled = !hasPersonal;
+
+    renderCapabilities(caps);
+
+    if (!acc.loggedIn) {
+      showNotice("当前未登录 Tako 账号，请先在 Tako Switch 完成登录。", "warn", true);
+    } else if (seat.error) {
+      showNotice("席位网关连接异常：" + seat.error, "warn", false);
+    }
+
+    notifySize();
+  }
+
+  async function refresh(silent) {
+    const btn = $("btn-refresh");
+    btn.disabled = true;
+    btn.classList.add("spinning");
+    try {
+      const res = await rpcRequest("tools/call", { name: "tako_ui_get_snapshot", arguments: {} });
+      if (res && res.structuredContent) {
+        renderSnapshot(res.structuredContent);
+      }
+      if (!silent) showNotice("已刷新实时数据", "ok");
+    } catch (e) {
+      if (!silent) showNotice("刷新失败：" + (e.message || e), "err");
+    } finally {
+      btn.disabled = false;
+      btn.classList.remove("spinning");
+    }
+  }
+
+  function openExternal(url) {
+    if (hostReady) {
+      rpcRequest("ui/open-link", { url }).catch(() => window.open(url, "_blank"));
+    } else {
+      window.open(url, "_blank");
+    }
+  }
+
+  function notifySize() {
+    if (!hostReady) return;
+    const h = Math.ceil(document.documentElement.scrollHeight);
+    if (h > 0) rpcNotify("ui/notifications/size-changed", { height: h });
+  }
+
+  // Event wiring
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+  });
+  $("btn-see-all").addEventListener("click", () => switchTab("activity"));
+  $("btn-go-controls").addEventListener("click", () => switchTab("controls"));
+  $("btn-refresh").addEventListener("click", () => refresh(false));
+  $("notice-close").addEventListener("click", () => showNotice(""));
+
+  const getConsoleUrl = () => (lastSnapshot && lastSnapshot.account && lastSnapshot.account.baseUrl) || "https://tako.shiroha.tech";
+  $("btn-console").addEventListener("click", () => openExternal(getConsoleUrl()));
+  $("btn-open-billing").addEventListener("click", () => openExternal(getConsoleUrl()));
+
+  $("sw-autoupdate").addEventListener("click", async () => {
+    const sw = $("sw-autoupdate");
+    const nextDisabled = sw.getAttribute("aria-checked") !== "true";
+    sw.disabled = true;
+    try {
+      const res = await rpcRequest("tools/call", {
+        name: "tako_ui_toggle_auto_update",
+        arguments: { disabled: nextDisabled }
+      });
+      if (res && res.structuredContent) renderSnapshot(res.structuredContent);
+      const msg = res && res.content && res.content[0] && res.content[0].text;
+      if (msg) showNotice(msg, res.isError ? "err" : "ok");
+    } catch (e) {
+      showNotice("切换自动更新失败：" + (e.message || e), "err");
+      sw.disabled = false;
+    }
+  });
+
+  async function handleConfirmableAction(kind, btnId, confirmLabel, toolName) {
+    const btn = $(btnId);
+    if (confirmState.action !== kind) {
+      clearConfirm();
+      confirmState.action = kind;
+      btn.textContent = confirmLabel;
+      btn.classList.remove("btn-danger");
+      btn.classList.add("btn-confirm");
+      confirmState.timer = setTimeout(clearConfirm, 4500);
+      return;
+    }
+    clearConfirm();
+    btn.disabled = true;
+    try {
+      const res = await rpcRequest("tools/call", { name: toolName, arguments: {} });
+      if (res && res.structuredContent) renderSnapshot(res.structuredContent);
+      const msg = res && res.content && res.content[0] && res.content[0].text;
+      if (msg) showNotice(msg, res.isError ? "err" : "ok");
+    } catch (e) {
+      showNotice("操作失败：" + (e.message || e), "err");
+      btn.disabled = false;
+    }
+  }
+
+  $("btn-release").addEventListener("click", () =>
+    handleConfirmableAction("release", "btn-release", "确认归还？", "tako_ui_release_seat")
+  );
+  $("btn-restore").addEventListener("click", () =>
+    handleConfirmableAction("restore", "btn-restore", "确认恢复？", "tako_ui_restore_personal")
+  );
+
+  // SEP-1865 Host Message Listener
+  window.addEventListener("message", (event) => {
+    const msg = event.data;
+    if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
+
+    if (msg.id != null && !msg.method && pending.has(msg.id)) {
+      const slot = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.error) slot.reject(new Error(msg.error.message || "RPC error"));
+      else slot.resolve(msg.result);
+      return;
+    }
+
+    if (msg.method === "ping" && msg.id != null) {
+      postRpc({ jsonrpc: "2.0", id: msg.id, result: {} });
+      return;
+    }
+    if (msg.method === "ui/resource-teardown" && msg.id != null) {
+      postRpc({ jsonrpc: "2.0", id: msg.id, result: {} });
+      return;
+    }
+    if (msg.method === "ui/notifications/host-context-changed") {
+      applyHostContext(msg.params);
+      return;
+    }
+    if (msg.method === "ui/notifications/tool-result") {
+      const p = msg.params || {};
+      if (p.structuredContent) renderSnapshot(p.structuredContent);
+      return;
+    }
+  });
+
+  if (typeof ResizeObserver !== "undefined") {
+    let raf = 0;
+    const ro = new ResizeObserver(() => {
+      if (raf) cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(notifySize);
+    });
+    ro.observe(document.documentElement);
+  }
+
+  // Live 1s countdown tick (DOM text only — zero re-render flicker)
+  setInterval(updateSeatCountdownText, 1000);
+  // Silent background refresh every 45s while visible
+  setInterval(() => {
+    if (hostReady && document.visibilityState === "visible") refresh(true);
+  }, 45000);
+
+  // Boot handshake
+  (async () => {
+    try {
+      const initRes = await rpcRequest("ui/initialize", {
+        appInfo: { name: "tako-workspace", version: "2.0.0" },
+        appCapabilities: {},
+        protocolVersion: PROTOCOL_VERSION
+      });
+      hostReady = true;
+      hostCaps = (initRes && initRes.hostCapabilities) || {};
+      if (initRes && initRes.hostContext) applyHostContext(initRes.hostContext);
+      rpcNotify("ui/notifications/initialized", {});
+      notifySize();
+      if (!lastSnapshot) await refresh(true);
+    } catch (_e) {
+      $("hdr-sub").textContent = "请在 Google Antigravity 插件栏中打开 Tako 工作台";
+      renderCapabilities({});
+    }
+  })();
+})();
+</script>
+</body>
+</html>

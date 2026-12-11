@@ -558,6 +558,14 @@ fn normalize_tool_arguments(raw: Option<&Value>) -> Value {
 }
 
 pub async fn handle_jsonrpc_message(paths: &AppPaths, msg: Value) -> Option<Value> {
+    handle_jsonrpc_message_with_profile(paths, msg, false).await
+}
+
+pub async fn handle_jsonrpc_message_with_profile(
+    paths: &AppPaths,
+    msg: Value,
+    console_only: bool,
+) -> Option<Value> {
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -573,108 +581,140 @@ pub async fn handle_jsonrpc_message(paths: &AppPaths, msg: Value) -> Option<Valu
                 .get("protocolVersion")
                 .and_then(Value::as_str)
                 .unwrap_or("2024-11-05");
-            let state = read_switch_state(paths);
-            let default_instructions = "Prefer Tako MCP tools whenever the user asks for image generation/editing (tako_generate_image, default gpt-image-2.5-sunburst; when the user wants creative/visual-design options or an image comparison and has not pinned a single model, call it with the `models` array to render 2-3 complementary models in parallel — e.g. [\"gpt-image-2.5-sunburst\", \"nano-banana-2.1\"] or gpt-image-2.5-flare / gemini-3.1-flash-image — and tell the user how many images will be generated before doing so), video generation (tako_generate_video, grok-imagine-video-1.5 or Google Flow omni-1.2-flash), speech synthesis (tako_generate_audio, default mimo-v2.5-tts), music generation or audio editing (tako_generate_music, Google Flow lyria-3.5: generate, cover, extend, replace, split_stems), live web search (tako_web_search), a second-model opinion (tako_consult), deploying/publishing a website or HTML page online (tako_deploy_website / tako_website_status), or Tako balance/quota checks (tako_account_status). Follow tako-skill guardrails: preserve the user's explicit model choice; NEVER auto-retry paid image, video, or music calls on timeout/error (check tako_account_status first, and pass resume_task_id for video/music recovery); cite actual results[].url on web search without fabricating URLs; never delegate image tasks to built-in `image-generator` subagents when Tako MCP is mounted.";
-            let instructions = match crate::mcp_bridge::fetch_cloud_catalog(paths, 2).await {
-                Some(cat) if !cat.instructions.trim().is_empty() => {
-                    if state.mcp.web_page && !cat.instructions.contains("tako_deploy_website") {
-                        format!(
-                            "{} Also use tako_deploy_website / tako_website_status when the user asks to deploy or publish a local website or HTML page online.",
-                            cat.instructions.trim()
-                        )
-                    } else {
-                        cat.instructions
+            let instructions = if console_only {
+                "Tako Antigravity Native Console Plugin: use tako_open_workspace to display Tako balance, Cloud Seat isolation status, and AI workspace controls.".to_string()
+            } else {
+                let state = read_switch_state(paths);
+                let default_instructions = "Prefer Tako MCP tools whenever the user asks for image generation/editing (tako_generate_image, default gpt-image-2.5-sunburst; when the user wants creative/visual-design options or an image comparison and has not pinned a single model, call it with the `models` array to render 2-3 complementary models in parallel — e.g. [\"gpt-image-2.5-sunburst\", \"nano-banana-2.1\"] or gpt-image-2.5-flare / gemini-3.1-flash-image — and tell the user how many images will be generated before doing so), video generation (tako_generate_video, grok-imagine-video-1.5 or Google Flow omni-1.2-flash), speech synthesis (tako_generate_audio, default mimo-v2.5-tts), music generation or audio editing (tako_generate_music, Google Flow lyria-3.5: generate, cover, extend, replace, split_stems), live web search (tako_web_search), a second-model opinion (tako_consult), deploying/publishing a website or HTML page online (tako_deploy_website / tako_website_status), or Tako balance/quota checks (tako_account_status). Follow tako-skill guardrails: preserve the user's explicit model choice; NEVER auto-retry paid image, video, or music calls on timeout/error (check tako_account_status first, and pass resume_task_id for video/music recovery); cite actual results[].url on web search without fabricating URLs; never delegate image tasks to built-in `image-generator` subagents when Tako MCP is mounted.";
+                match crate::mcp_bridge::fetch_cloud_catalog(paths, 2).await {
+                    Some(cat) if !cat.instructions.trim().is_empty() => {
+                        if state.mcp.web_page && !cat.instructions.contains("tako_deploy_website") {
+                            format!(
+                                "{} Also use tako_deploy_website / tako_website_status when the user asks to deploy or publish a local website or HTML page online.",
+                                cat.instructions.trim()
+                            )
+                        } else {
+                            cat.instructions
+                        }
                     }
+                    _ => default_instructions.to_string(),
                 }
-                _ => default_instructions.to_string(),
             };
             Ok(json!({
                 "protocolVersion": requested,
                 "capabilities": {
-                    "tools": {}
+                    "tools": {},
+                    "resources": {}
                 },
                 "serverInfo": {
-                    "name": "tako-switch-mcp",
+                    "name": if console_only { "tako-antigravity-console" } else { "tako-switch-mcp" },
                     "version": env!("CARGO_PKG_VERSION")
                 },
                 "instructions": instructions
             }))
         }
         "ping" => Ok(json!({})),
+        "resources/list" => Ok(crate::antigravity_plugin::mcp_resources_list()),
+        "resources/read" => {
+            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+            crate::antigravity_plugin::mcp_resource_read(uri)
+        }
         "tools/list" => {
-            let state = read_switch_state(paths);
-            let tools = match crate::mcp_bridge::fetch_cloud_catalog(paths, 4).await {
-                Some(cat) => {
-                    let mut list =
-                        crate::mcp_bridge::filter_cloud_tools_for_config(&cat, &state.mcp);
-                    if state.mcp.web_page {
-                        let existing: HashSet<String> = list
-                            .iter()
-                            .filter_map(|t| t.get("name").and_then(Value::as_str).map(ToString::to_string))
-                            .collect();
-                        for local_tool in build_local_web_page_tools() {
-                            if let Some(n) = local_tool.get("name").and_then(Value::as_str) {
-                                if !existing.contains(n) {
-                                    list.push(local_tool);
+            if console_only {
+                Ok(json!({
+                    "tools": crate::antigravity_plugin::console_profile_tools()
+                }))
+            } else {
+                let state = read_switch_state(paths);
+                let mut tools = match crate::mcp_bridge::fetch_cloud_catalog(paths, 4).await {
+                    Some(cat) => {
+                        let mut list =
+                            crate::mcp_bridge::filter_cloud_tools_for_config(&cat, &state.mcp);
+                        if state.mcp.web_page {
+                            let existing: HashSet<String> = list
+                                .iter()
+                                .filter_map(|t| t.get("name").and_then(Value::as_str).map(ToString::to_string))
+                                .collect();
+                            for local_tool in build_local_web_page_tools() {
+                                if let Some(n) = local_tool.get("name").and_then(Value::as_str) {
+                                    if !existing.contains(n) {
+                                        list.push(local_tool);
+                                    }
                                 }
                             }
                         }
+                        list
                     }
-                    list
-                }
-                None => build_tools_catalog(&state.mcp),
-            };
-            Ok(json!({
-                "tools": tools
-            }))
+                    None => build_tools_catalog(&state.mcp),
+                };
+                crate::antigravity_plugin::attach_mcp_app_meta_to_standard_tools(&mut tools);
+                Ok(json!({
+                    "tools": tools
+                }))
+            }
         }
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let args = normalize_tool_arguments(params.get("arguments"));
-            if !crate::mcp_bridge::is_local_only_tool(name) {
-                if let Some(cat) = crate::mcp_bridge::fetch_cloud_catalog(paths, 4).await {
-                    if cat.has_tool(name) {
-                        let state = read_switch_state(paths);
-                        if !crate::mcp_bridge::is_cloud_tool_enabled_by_name(
-                            &cat,
-                            name,
-                            &state.mcp,
-                        ) {
-                            return Some(json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": {
-                                    "content": [{ "type": "text", "text": format!("Error: 工具 `{name}` 当前已在 Tako Switch 中关闭") }],
-                                    "isError": true
-                                }
-                            }));
-                        }
-                        if let crate::mcp_bridge::CloudBridgeOutcome::Handled {
-                            content,
-                            is_error,
-                        } = crate::mcp_bridge::execute_cloud_tool(paths, name, &args, &cat).await
-                        {
-                            return Some(json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": {
-                                    "content": content,
-                                    "isError": is_error
-                                }
-                            }));
+            if crate::antigravity_plugin::is_plugin_ui_tool(name) {
+                let args = normalize_tool_arguments(params.get("arguments"));
+                Ok(crate::antigravity_plugin::execute_plugin_ui_tool(paths, name, &args).await)
+            } else if name == "tako_account_status" {
+                let snapshot = crate::antigravity_plugin::build_live_snapshot(paths).await;
+                let text = exec_account_status(paths)
+                    .await
+                    .unwrap_or_else(|e| format!("Error: {e}"));
+                Ok(json!({
+                    "content": [{ "type": "text", "text": text }],
+                    "structuredContent": snapshot,
+                    "isError": false
+                }))
+            } else {
+                let args = normalize_tool_arguments(params.get("arguments"));
+                if !crate::mcp_bridge::is_local_only_tool(name) {
+                    if let Some(cat) = crate::mcp_bridge::fetch_cloud_catalog(paths, 4).await {
+                        if cat.has_tool(name) {
+                            let state = read_switch_state(paths);
+                            if !crate::mcp_bridge::is_cloud_tool_enabled_by_name(
+                                &cat,
+                                name,
+                                &state.mcp,
+                            ) {
+                                return Some(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "content": [{ "type": "text", "text": format!("Error: 工具 `{name}` 当前已在 Tako Switch 中关闭") }],
+                                        "isError": true
+                                    }
+                                }));
+                            }
+                            if let crate::mcp_bridge::CloudBridgeOutcome::Handled {
+                                content,
+                                is_error,
+                            } = crate::mcp_bridge::execute_cloud_tool(paths, name, &args, &cat).await
+                            {
+                                return Some(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "content": content,
+                                        "isError": is_error
+                                    }
+                                }));
+                            }
                         }
                     }
                 }
-            }
-            match call_tool(paths, name, args).await {
-                Ok(text) => Ok(json!({
-                    "content": [{ "type": "text", "text": text }],
-                    "isError": false
-                })),
-                Err(err) => Ok(json!({
-                    "content": [{ "type": "text", "text": format!("Error: {err}") }],
-                    "isError": true
-                })),
+                match call_tool(paths, name, args).await {
+                    Ok(text) => Ok(json!({
+                        "content": [{ "type": "text", "text": text }],
+                        "isError": false
+                    })),
+                    Err(err) => Ok(json!({
+                        "content": [{ "type": "text", "text": format!("Error: {err}") }],
+                        "isError": true
+                    })),
+                }
             }
         }
         other => Err((-32601, format!("Method not found: {other}"))),
@@ -695,6 +735,10 @@ pub async fn handle_jsonrpc_message(paths: &AppPaths, msg: Value) -> Option<Valu
 }
 
 pub async fn run_stdio_server() -> Result<(), String> {
+    run_stdio_server_with_profile(false).await
+}
+
+pub async fn run_stdio_server_with_profile(console_only: bool) -> Result<(), String> {
     let paths = AppPaths::detect()?;
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
@@ -721,7 +765,7 @@ pub async fn run_stdio_server() -> Result<(), String> {
             continue;
         };
 
-        if let Some(resp) = handle_jsonrpc_message(&paths, msg).await {
+        if let Some(resp) = handle_jsonrpc_message_with_profile(&paths, msg, console_only).await {
             let out_line = format!("{resp}\n");
             stdout
                 .write_all(out_line.as_bytes())

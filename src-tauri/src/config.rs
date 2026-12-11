@@ -776,6 +776,8 @@ pub struct SwitchState {
     pub base_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agy_api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_seat_gateway_url: Option<String>,
     pub manifest_url: String,
     pub fallback_manifest_url: String,
     #[serde(default)]
@@ -869,6 +871,7 @@ impl SwitchState {
         Self {
             base_url: DEFAULT_TAKO_BASE_URL.to_string(),
             agy_api_key: None,
+            agy_seat_gateway_url: None,
             manifest_url: DEFAULT_MANIFEST_URL.to_string(),
             fallback_manifest_url: DEFAULT_FALLBACK_MANIFEST_URL.to_string(),
             release_channel: ReleaseChannel::Stable,

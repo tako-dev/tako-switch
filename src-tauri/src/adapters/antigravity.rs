@@ -80,7 +80,7 @@ impl AntigravityAdapter {
     /// `"true"` / `"false"` in `<userData>/app_storage.json` (defaulting to `true` when absent).
     /// In Tako mode we pin it to `"false"` so upstream auto-updates cannot silently jump past
     /// the gateway-verified version; updates flow through Tako Switch's controlled manifest instead.
-    fn set_upstream_auto_update_disabled(paths: &AppPaths, disable: bool) -> Result<(), String> {
+    pub fn set_upstream_auto_update_disabled(paths: &AppPaths, disable: bool) -> Result<(), String> {
         let path = Self::app_storage_path(paths);
         if !disable && !path.exists() {
             return Ok(());
