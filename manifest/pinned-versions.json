@@ -9,7 +9,7 @@
     ],
     "notes": "所有桌面客户端与受控 CLI 工具（如 agy）版本由此锁文件统一管控。上线新版前须先拉取官方 changelog 分析并通过对应门禁验收（Desktop 三门禁 + Win-Lab；agy 须先通过 agy-gateway Gate 5 并扩窗），再由人工 promote 更新此文件并渲染 manifest/manifest.json 与 manifest/agy-cli/manifests/*.json。"
   },
-  "updatedAt": "2026-12-11T19:23:54Z",
+  "updatedAt": "2026-12-12T07:19:59Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -179,10 +179,10 @@
     },
     "antigravity": {
       "displayName": "Google Antigravity",
-      "version": "2.39.0",
+      "version": "2.40.0",
       "status": "approved",
-      "approvedAt": "2026-12-09T01:10:49Z",
-      "changelogSummary": "2.39.0: updater yml 未附 releaseNotes，app.asar 解包差分核验（2.38.0→2.39.0）：1192→1194 文件（新增 dist/computer/fgStage.js 与 icon.ico，零删除），34 文件内容变更集中在 computer/Computer-Use 子模块（fgStage 前台并排模式、bg-input/permissive 私有 SkyLight 后台输入等子开关，Stable 渠道默认全关、Mendel kill-switch 可远程关闭、且 TCC 与 per-app consent 仍为权威边界）、统一 Google 登录新增 flexible-api 备选 scope（scopeSets 任选其一，登录地区判定文件零变更）、托盘图标改由 RUN_IN_BACKGROUND 设置动态控制。自动更新端点（antigravity-hub/ide-auto-updater run.app）、Info.plist 隐私权限键、Entitlements、Electron 44.9.1、MCP 注入面全部字节级不变。",
+      "approvedAt": "2026-12-12T07:19:59Z",
+      "changelogSummary": "2.40.0: 跟进上游正式版本例行晋级；updater yml 未附 releaseNotes，app.asar 解包差分核验（2.39.0→2.40.0，darwin-arm64，run-20261212-006）：1194→1197 文件，新增 3（dist/certTrust.js、dist/actuator/rendererProxy.js、dist/desktopHost/finalScreenshots.js）、删除 0、变更 53、未变 763。语言服务器本地回环协议迁移至 HTTP(h2c)，webview 收紧为内置浏览器（WCV）；汉化锚点文件 menu/tray/updater 逐字节未变，MCP 注入面兼容；无权限/登录地区/自动更新端点变化。双平台三门禁与真汉化实测通过（TestBench run-20261212-004 win11-sandbox / run-20261212-005 macos-sandbox，2026-12-12T07:11Z，realPatch.ok=true，cleaned=true；macOS codesign=true、异常审计 pass；Windows 异常审计 warn 仅因尚无 windows 基线档案，按 2026-12-07 统一放行口径不构成阻塞）。",
       "gates": {
         "localization": "pass",
         "injection": "pass",
@@ -190,43 +190,45 @@
         "runtimeSmoke": "skipped",
         "dualPlatform": true,
         "macosStatus": "pass",
-        "windowsStatus": "pass"
+        "windowsStatus": "warn",
+        "windowsAnomalyAuditNote": "尚无 antigravity.windows.json 基线档案，属首次建档空缺非异常项，按 2026-12-07 统一放行口径算 PASS（与 2.38/2.39 晋级一致）"
       },
       "platforms": {
         "macos-arm64": {
-          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.39.0-6460267027103744/darwin-arm/Antigravity.zip",
-          "version": "2.39.0",
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.40.0-5902526466359296/darwin-arm/Antigravity.zip",
+          "version": "2.40.0",
           "installType": "zip",
-          "sha512": "a72ab19a2b4ada8a0805dfa936c3dd96904e9763450d16100e26e37da966080ab56139df226c07b2ae3a2bbdab31c5481e424607a00b6cd3a8463353b936ccb9",
-          "size": 219663416,
+          "sha512": "a41a70a5ac64832c73eeceb178e543f43dfbf7d4786b932f111b33f19bc7caa80de70a301c9507e4c055a075c6ad40c42289c591fb2298b1007d19d012f35b96",
+          "size": 226514156,
           "appBundleName": "Antigravity.app"
         },
         "macos-x64": {
-          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.39.0-6460267027103744/darwin-x64/Antigravity.zip",
-          "version": "2.39.0",
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.40.0-5902526466359296/darwin-x64/Antigravity.zip",
+          "version": "2.40.0",
           "installType": "zip",
-          "sha512": "68745e9f3481fc482b1a578f2664f8a1234570d834e487a77c2284009ecf0079342e3207aa6bf81d296461b5ef39d1143c6303ad5f25d1513091d3a348b60f78",
-          "size": 227995393,
+          "sha512": "139332b3e4c40666a85f3ac1d80d95b5d60dff9d409a61e17e5f1778c7d183fea5d46066970770786ae1e686da5cae5f3f84f264475a1f0ff9cdc277538aa572",
+          "size": 231316480,
           "appBundleName": "Antigravity.app"
         },
         "windows-x64": {
-          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.39.0-6460267027103744/windows-x64/Antigravity-x64.exe",
-          "version": "2.39.0",
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.40.0-5902526466359296/windows-x64/Antigravity-x64.exe",
+          "version": "2.40.0",
           "installType": "exe",
-          "sha512": "52605921297d76c68da425b52bd1c8de833801339ab70f6c2e61c6311fb477fdc1ad5f43b3ae879cf6c0c60ebff3cd9a950d683a827f40b7c36eb743df48cb68",
-          "size": 174387528,
+          "sha512": "0e7151e41a0af4512de87b68f95946a243edcbaa367eae962e5b0e72c42ddeec16357fc7e5974f41adc4e059ce1137724308ed47a679fcc9602b1e7918d88787",
+          "size": 176793720,
           "silentArgs": [
             "/S"
           ]
         }
       },
-      "releaseNotes": "Google Antigravity 2.39.0 跟进上游正式版本例行晋级；上游未附更新说明，经解包差分核验无权限/登录地区/自动更新端点变化，新增 Computer-Use 前台并排模式等子功能（Stable 默认关闭）。",
+      "releaseNotes": "Google Antigravity 2.40.0 跟进上游正式版本例行晋级；上游未附更新说明，经解包差分核验无权限/登录地区/自动更新端点变化，语言服务器本地回环改走 HTTP(h2c)，webview 收紧为内置浏览器。",
       "highlights": [
-        "跟进上游 Antigravity 2.39.0 正式版，Computer-Use 新增前台并排与后台输入子开关（默认关闭）",
+        "跟进上游 Antigravity 2.40.0 正式版，语言服务器本地回环协议迁移至 HTTP(h2c)",
+        "webview 收紧为内置浏览器（WCV），外部页面不再走系统 webview",
         "国内镜像高速分发，保留 Tako 网关接入与简体中文汉化配置"
       ],
-      "publishedAt": "2026-12-09T01:10:49Z",
-      "compatibilityNote": "已通过 macOS 与 Windows 双端沙箱三门禁验收（TestBench run-20261209-001 / run-20261209-002），真汉化实测 patchVersion=2.73bd0e27 通过（macOS codesign=True）；实机冷启动冒烟待补验。"
+      "publishedAt": "2026-12-12T07:19:59Z",
+      "compatibilityNote": "已通过 macOS 与 Windows 双端沙箱三门禁验收（TestBench run-20261212-005 / run-20261212-004，2026-12-12T07:11Z），真汉化实测 realPatch.ok=true（macOS codesign=true，patchVersion=2.73bd0e27），清理回执 cleaned=true；解包差分 run-20261212-006 无高危变更。Windows anomalyAudit 仅因尚无 antigravity.windows.json 基线档案提示 warn，属首次建档空缺，按 2026-12-07 统一放行口径不构成阻塞；win11 Hyper-V 母盘缺位，实机冷启动冒烟待补验。国内加速镜像待合入后由 mirror-pinned 流水线补齐。"
     },
     "workbuddy": {
       "displayName": "WorkBuddy",
