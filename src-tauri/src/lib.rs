@@ -3286,6 +3286,9 @@ async fn save_client_model_filter(
         return Err("至少保留 1 个展示模型".to_string());
     }
     let mut state = read_switch_state(&paths);
+    let cached_presets =
+        config::read_persisted_client_presets(&paths, &state.normalized_base_url());
+    state.record_pinned_dismissals_on_custom_save(app_id, &normalized, cached_presets.as_ref());
     *state.model_filters.for_app_mut(app_id) = normalized;
     save_switch_state(&paths, &state)?;
     if app_id == AppId::Claude {

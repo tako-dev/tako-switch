@@ -131,6 +131,31 @@ impl CliToolId {
         }
     }
 
+    pub fn preset_slot(self) -> &'static str {
+        match self {
+            Self::ClaudeCli => "claude_cli",
+            Self::CodexCli => "codex_cli",
+            Self::AgyCli => "agy_cli",
+            Self::Traex => "traex",
+            Self::PiCli => "pi_cli",
+            Self::GrokCli => "grok_cli",
+        }
+    }
+
+    pub fn default_model_for_paths(self, paths: &AppPaths) -> String {
+        let base_url = read_switch_state(paths).normalized_base_url();
+        if let Some(body) = crate::config::read_any_persisted_catalog_body(paths, &base_url, None) {
+            if let Some(presets) = body.get("client_presets") {
+                if let Some(m) =
+                    crate::config::extract_preset_default_model(presets, "cli", self.preset_slot())
+                {
+                    return m;
+                }
+            }
+        }
+        self.default_model().to_string()
+    }
+
     pub fn skip_permissions_flag(self) -> Option<(&'static str, &'static str)> {
         match self {
             Self::ClaudeCli => Some((
@@ -1383,7 +1408,7 @@ pub fn set_cli_tool_mode_for_paths(
                 .clone()
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| read_claude_cli_model(paths))
-                .unwrap_or_else(|| DEFAULT_CLAUDE_CLI_MODEL.to_string());
+                .unwrap_or_else(|| tool_id.default_model_for_paths(paths));
             save_switch_state(paths, &state)?;
 
             match mode {
@@ -1551,7 +1576,7 @@ pub fn update_cli_tool_config_for_paths(
             let next_model = clean_model
                 .or_else(|| pref.model.clone())
                 .or_else(|| read_claude_cli_model(paths))
-                .unwrap_or_else(|| DEFAULT_CLAUDE_CLI_MODEL.to_string());
+                .unwrap_or_else(|| tool_id.default_model_for_paths(paths));
             pref.model = Some(next_model.clone());
             if let Some(skip) = skip_permissions {
                 pref.skip_permissions = skip;

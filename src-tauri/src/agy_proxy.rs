@@ -1,7 +1,10 @@
 use crate::adapters::{get_adapter, AppId, AppMode};
 use crate::config::{
-    apply_proxy_policy, effective_agy_api_key, read_main_api_key, read_switch_state, write_atomic,
-    AppPaths, ClientModelFilter, ModelFilterMode,
+    apply_proxy_policy, effective_agy_api_key, extract_preset_string_list,
+    read_any_persisted_catalog_body, read_main_api_key, read_persisted_catalog_bucket,
+    read_persisted_client_presets, read_switch_state, write_atomic,
+    write_persisted_catalog_bucket, AppPaths, CatalogCapabilityDef, CatalogCapabilityTagDef,
+    ClientModelFilter, ModelFilterMode, UiMode,
 };
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -135,9 +138,19 @@ pub struct ModelPricingInfo {
     pub official_multiplier: Option<f64>,
     pub promo_ends_on: Option<String>,
     pub capabilities: Vec<String>,
+    pub primary_capability: Option<String>,
+    pub capability_tags: Vec<String>,
+    pub input_modalities: Vec<String>,
+    pub output_modalities: Vec<String>,
     pub tags: Vec<String>,
     pub vendor_name: Option<String>,
     pub context_window: Option<u64>,
+    pub effective_context_window: Option<u64>,
+    pub max_output_tokens: Option<u64>,
+    pub default_reasoning_level: Option<String>,
+    pub media_spec: Option<Value>,
+    pub client_overrides: Option<Value>,
+    pub endpoints: Vec<String>,
     pub context_window_from_server: bool,
     pub channels: Vec<ModelChannelPrice>,
 }
@@ -151,6 +164,12 @@ pub struct ModelPerfInfo {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PricingCache {
+    pub schema_version: u32,
+    pub etag: Option<String>,
+    pub capability_defs: Vec<CatalogCapabilityDef>,
+    pub capability_tag_defs: Vec<CatalogCapabilityTagDef>,
+    pub client_presets: Option<Value>,
+    pub extra_antigravity_models: Vec<String>,
     pub reasoning_levels: HashMap<String, Vec<String>>,
     pub descriptions: HashMap<String, String>,
     pub has_flash_image: bool,
@@ -201,6 +220,18 @@ pub struct ClientModelOption {
     pub aihot_score: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aihot_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_capability: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capability_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_modalities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_modalities: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_spec: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -212,6 +243,12 @@ pub struct ClientModelsResponse {
     pub visible_count: usize,
     pub total_count: usize,
     pub models: Vec<ClientModelOption>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capability_registry: Vec<CatalogCapabilityDef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capability_tag_registry: Vec<CatalogCapabilityTagDef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_presets: Option<Value>,
 }
 
 fn catalog_filter_key(_app_id: AppId, id: &str) -> String {
@@ -238,11 +275,34 @@ fn normalized_filter_set(app_id: AppId, filter: &ClientModelFilter) -> Option<Ha
     }
 }
 
-fn is_recommended_model(app_id: AppId, id: &str) -> bool {
+fn is_recommended_model_with_presets(
+    app_id: AppId,
+    id: &str,
+    client_presets: Option<&Value>,
+) -> bool {
     let key = catalog_filter_key(app_id, id);
-    ClientModelFilter::recommended_ids_for(app_id)
+    ClientModelFilter::recommended_ids_with_presets(app_id, client_presets)
         .iter()
         .any(|rec| rec.eq_ignore_ascii_case(&key))
+}
+
+fn is_explicitly_curated_for_desktop_slot(
+    slot: &str,
+    id: &str,
+    client_presets: Option<&Value>,
+) -> bool {
+    let Some(presets) = client_presets else {
+        return false;
+    };
+    for field in ["pinned_models", "featured_models", "recommended_models", "extra_allowed_models"] {
+        if extract_preset_string_list(presets, "desktop", slot, field)
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(id))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn model_family_label(_app_id: AppId, id: &str) -> &'static str {
@@ -316,7 +376,17 @@ struct CachedModelsSnapshot {
     body: Value,
 }
 
+#[derive(Clone)]
+struct CachedUnifiedCatalogSnapshot {
+    etag: Option<String>,
+    fetched_at: Instant,
+    raw_body: Value,
+    parsed: PricingCache,
+}
+
 struct SharedCatalogCache {
+    unified: RwLock<HashMap<String, CachedUnifiedCatalogSnapshot>>,
+    unified_fetch_lock: Mutex<()>,
     pricing: RwLock<Option<CachedPricingSnapshot>>,
     pricing_fetch_lock: Mutex<()>,
     perf: RwLock<Option<CachedPerfSnapshot>>,
@@ -375,6 +445,8 @@ fn shared_metadata_client(bypass_system_proxy: bool) -> Result<Client, String> {
 impl SharedCatalogCache {
     fn new() -> Self {
         Self {
+            unified: RwLock::new(HashMap::new()),
+            unified_fetch_lock: Mutex::new(()),
             pricing: RwLock::new(None),
             pricing_fetch_lock: Mutex::new(()),
             perf: RwLock::new(None),
@@ -386,6 +458,151 @@ impl SharedCatalogCache {
             v1beta_models: RwLock::new(None),
             v1beta_models_fetch_lock: Mutex::new(()),
         }
+    }
+
+    async fn get_or_fetch_unified_catalog(
+        &self,
+        paths: Option<&AppPaths>,
+        base_url: &str,
+        bypass_system_proxy: bool,
+        credential: Option<&str>,
+        force_refresh: bool,
+    ) -> Option<CachedUnifiedCatalogSnapshot> {
+        let trimmed_cred = credential.map(str::trim).filter(|s| !s.is_empty());
+        let cred_tag = trimmed_cred
+            .map(credential_fingerprint)
+            .unwrap_or_else(|| "anon".to_string());
+        let slot_key = format!("{}|{}", base_url.trim().trim_end_matches('/'), cred_tag);
+
+        if !force_refresh {
+            let guard = self.unified.read().await;
+            if let Some(snap) = guard.get(&slot_key) {
+                if snap.fetched_at.elapsed() < PRICING_CACHE_TTL && !snap.parsed.prices.is_empty() {
+                    return Some(snap.clone());
+                }
+            }
+        }
+
+        let _fetch_guard = self.unified_fetch_lock.lock().await;
+        if !force_refresh {
+            let guard = self.unified.read().await;
+            if let Some(snap) = guard.get(&slot_key) {
+                if snap.fetched_at.elapsed() < PRICING_CACHE_TTL && !snap.parsed.prices.is_empty() {
+                    return Some(snap.clone());
+                }
+            }
+        }
+
+        let mut known_etag: Option<String> = {
+            let guard = self.unified.read().await;
+            guard.get(&slot_key).and_then(|s| s.etag.clone())
+        };
+        let disk_fallback = paths.and_then(|p| read_persisted_catalog_bucket(p, base_url, &cred_tag));
+        if known_etag.is_none() {
+            known_etag = disk_fallback.as_ref().and_then(|b| b.etag.clone());
+        }
+
+        if let Ok(client) = shared_metadata_client(bypass_system_proxy) {
+            let url = if trimmed_cred.is_some() {
+                format!("{base_url}/api/catalog/me")
+            } else {
+                format!("{base_url}/api/catalog")
+            };
+            let mut req = client.get(&url).timeout(PRICING_FETCH_TIMEOUT);
+            if let Some(key) = trimmed_cred {
+                req = req.header("Authorization", format!("Bearer {key}"));
+            }
+            if let Some(ref etag) = known_etag {
+                req = req.header("If-None-Match", etag.as_str());
+            }
+
+            if let Ok(resp) = req.send().await {
+                let status = resp.status();
+                if status == reqwest::StatusCode::NOT_MODIFIED {
+                    let mut guard = self.unified.write().await;
+                    if let Some(existing) = guard.get_mut(&slot_key) {
+                        existing.fetched_at = Instant::now();
+                        return Some(existing.clone());
+                    }
+                    if let Some(ref disk) = disk_fallback {
+                        let parsed = parse_pricing_metadata(&disk.body);
+                        if !parsed.prices.is_empty() {
+                            let snap = CachedUnifiedCatalogSnapshot {
+                                etag: disk.etag.clone().or_else(|| parsed.etag.clone()),
+                                fetched_at: Instant::now(),
+                                raw_body: disk.body.clone(),
+                                parsed,
+                            };
+                            guard.insert(slot_key, snap.clone());
+                            return Some(snap);
+                        }
+                    }
+                } else if status.is_success() {
+                    let header_etag = resp
+                        .headers()
+                        .get("etag")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    if let Ok(raw_body) = resp.json::<Value>().await {
+                        let is_unified = raw_body.get("models").and_then(Value::as_array).is_some();
+                        if is_unified {
+                            let parsed = parse_pricing_metadata(&raw_body);
+                            if !parsed.prices.is_empty() {
+                                let resolved_etag = header_etag.or_else(|| parsed.etag.clone());
+                                if let Some(p) = paths {
+                                    let _ = write_persisted_catalog_bucket(
+                                        p,
+                                        base_url,
+                                        &cred_tag,
+                                        resolved_etag.clone(),
+                                        raw_body.clone(),
+                                    );
+                                }
+                                let snap = CachedUnifiedCatalogSnapshot {
+                                    etag: resolved_etag,
+                                    fetched_at: Instant::now(),
+                                    raw_body,
+                                    parsed,
+                                };
+                                let mut guard = self.unified.write().await;
+                                guard.insert(slot_key, snap.clone());
+                                return Some(snap);
+                            }
+                        }
+                    }
+                } else if status == reqwest::StatusCode::NOT_FOUND {
+                    // Older gateway without /api/catalog(/me): return None so callers use legacy /api/pricing + /v1/models
+                    return None;
+                }
+            }
+        }
+
+        // Network unreachable / transient error: serve L1 stale or L2 persisted disk snapshot if available
+        {
+            let guard = self.unified.read().await;
+            if let Some(stale) = guard.get(&slot_key) {
+                if !stale.parsed.prices.is_empty() {
+                    return Some(stale.clone());
+                }
+            }
+        }
+        if let Some(disk) = disk_fallback {
+            let parsed = parse_pricing_metadata(&disk.body);
+            if !parsed.prices.is_empty() {
+                let snap = CachedUnifiedCatalogSnapshot {
+                    etag: disk.etag.or_else(|| parsed.etag.clone()),
+                    fetched_at: Instant::now(),
+                    raw_body: disk.body,
+                    parsed,
+                };
+                let mut guard = self.unified.write().await;
+                guard.insert(slot_key, snap.clone());
+                return Some(snap);
+            }
+        }
+        None
     }
 
     async fn read_fresh_pricing(&self, base_url: &str) -> Option<CachedPricingSnapshot> {
@@ -1595,7 +1812,145 @@ pub fn extract_pricing_context_window(
 }
 
 pub fn parse_pricing_metadata(body: &Value) -> PricingCache {
-    let mut cache = PricingCache::default();
+    let mut cache = PricingCache {
+        schema_version: body
+            .get("schema_version")
+            .and_then(Value::as_u64)
+            .unwrap_or(1) as u32,
+        etag: body
+            .get("etag")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        ..Default::default()
+    };
+    if let Some(cap_arr) = body.get("capabilities").and_then(Value::as_array) {
+        for raw_cap in cap_arr {
+            let Some(id) = raw_cap
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let label_zh = raw_cap
+                .get("label_zh")
+                .or_else(|| raw_cap.get("labelZh"))
+                .or_else(|| raw_cap.get("label"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id)
+                .to_string();
+            cache.capability_defs.push(CatalogCapabilityDef {
+                id: id.to_string(),
+                label_zh,
+                label_en: raw_cap
+                    .get("label_en")
+                    .or_else(|| raw_cap.get("labelEn"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                primary_endpoint: raw_cap
+                    .get("primary_endpoint")
+                    .or_else(|| raw_cap.get("primaryEndpoint"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                playground_tab: raw_cap
+                    .get("playground_tab")
+                    .or_else(|| raw_cap.get("playgroundTab"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                mcp_tool: raw_cap
+                    .get("mcp_tool")
+                    .or_else(|| raw_cap.get("mcpTool"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                order: raw_cap
+                    .get("order")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(100) as i32,
+            });
+        }
+        cache
+            .capability_defs
+            .sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
+    }
+    if let Some(tag_arr) = body.get("capability_tags").and_then(Value::as_array) {
+        for raw_tag in tag_arr {
+            let Some(id) = raw_tag
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let label_zh = raw_tag
+                .get("label_zh")
+                .or_else(|| raw_tag.get("labelZh"))
+                .or_else(|| raw_tag.get("label"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id)
+                .to_string();
+            cache.capability_tag_defs.push(CatalogCapabilityTagDef {
+                id: id.to_string(),
+                capability: raw_tag
+                    .get("capability")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                label_zh,
+                label_en: raw_tag
+                    .get("label_en")
+                    .or_else(|| raw_tag.get("labelEn"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                group: raw_tag
+                    .get("group")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            });
+        }
+    }
+    if let Some(presets) = body.get("client_presets").filter(|v| v.is_object()) {
+        let mut extra_agy = extract_preset_string_list(
+            presets,
+            "desktop",
+            "antigravity",
+            "extra_allowed_models",
+        );
+        let available_lower: HashSet<String> = body
+            .get("models")
+            .and_then(Value::as_array)
+            .or_else(|| body.get("data").and_then(Value::as_array))
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|it| {
+                        it.get("id")
+                            .or_else(|| it.get("model_name"))
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_ascii_lowercase())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for field in ["pinned_models", "featured_models", "recommended_models"] {
+            for candidate in extract_preset_string_list(presets, "desktop", "antigravity", field) {
+                let lower = candidate.to_ascii_lowercase();
+                if (available_lower.is_empty() || available_lower.contains(&lower))
+                    && !extra_agy.iter().any(|e| e.eq_ignore_ascii_case(&candidate))
+                {
+                    extra_agy.push(candidate);
+                }
+            }
+        }
+        cache.extra_antigravity_models = extra_agy;
+        cache.client_presets = Some(presets.clone());
+    }
+
     let top_group_ratio: HashMap<String, f64> = body
         .get("group_ratio")
         .and_then(Value::as_object)
@@ -1606,12 +1961,17 @@ pub fn parse_pricing_metadata(body: &Value) -> PricingCache {
         })
         .unwrap_or_default();
 
-    let Some(items) = body.get("data").and_then(Value::as_array) else {
+    let Some(items) = body
+        .get("models")
+        .and_then(Value::as_array)
+        .or_else(|| body.get("data").and_then(Value::as_array))
+    else {
         return cache;
     };
     for item in items {
         let Some(model_name) = item
-            .get("model_name")
+            .get("id")
+            .or_else(|| item.get("model_name"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1892,15 +2252,93 @@ pub fn parse_pricing_metadata(body: &Value) -> PricingCache {
             .and_then(Value::as_str)
             .unwrap_or("");
         let tags = extract_item_tags(item);
+        let primary_capability = item
+            .get("capability")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let capability_tags: Vec<String> = item
+            .get("capability_tags")
+            .or_else(|| item.get("features"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let input_modalities: Vec<String> = item
+            .get("input_modalities")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let output_modalities: Vec<String> = item
+            .get("output_modalities")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let endpoints = extract_endpoint_types(item);
         let has_levels = cache.reasoning_levels.contains_key(model_name);
-        let capabilities =
+        let mut capabilities =
             derive_model_capabilities(model_name, Some(item), &tags, raw_desc, has_levels);
-        let server_context_window = extract_server_pricing_context_window(
-            Some(item),
-            &tags,
-            raw_desc,
-            &capabilities,
-        );
+        if let Some(ref pcap) = primary_capability {
+            let mapped = match pcap.as_str() {
+                "tts" | "asr" => "audio",
+                "router" => "chat",
+                other => other,
+            };
+            if !capabilities.iter().any(|c| c == mapped) {
+                capabilities.insert(0, mapped.to_string());
+            }
+            if !capabilities.iter().any(|c| c == pcap) {
+                capabilities.push(pcap.clone());
+            }
+            // If server explicitly classified model as non-chat/non-router, strip guessed "chat"
+            if !matches!(pcap.as_str(), "chat" | "router") {
+                capabilities.retain(|c| c != "chat");
+            }
+        }
+        if input_modalities.iter().any(|m| m == "image" || m == "video")
+            && !capabilities.iter().any(|c| c == "vision")
+            && matches!(primary_capability.as_deref(), None | Some("chat") | Some("router"))
+        {
+            capabilities.push("vision".to_string());
+        }
+        if capability_tags.iter().any(|t| t == "code") && !capabilities.iter().any(|c| c == "code") {
+            capabilities.push("code".to_string());
+        }
+        if capability_tags.iter().any(|t| t == "reasoning")
+            && !capabilities.iter().any(|c| c == "reason")
+        {
+            capabilities.push("reason".to_string());
+        }
+
+        let explicit_eff_ctx = item
+            .get("effective_context_window")
+            .and_then(Value::as_u64)
+            .filter(|&n| n >= 1_000);
+        let explicit_raw_ctx = item
+            .get("context_window")
+            .and_then(Value::as_u64)
+            .filter(|&n| n >= 1_000);
+        let server_context_window = explicit_eff_ctx.or(explicit_raw_ctx).or_else(|| {
+            extract_server_pricing_context_window(Some(item), &tags, raw_desc, &capabilities)
+        });
         let context_window_from_server = server_context_window.is_some();
         let context_window = server_context_window.or_else(|| {
             extract_pricing_context_window(
@@ -1911,8 +2349,28 @@ pub fn parse_pricing_metadata(body: &Value) -> PricingCache {
                 &capabilities,
             )
         });
+        let max_output_tokens = item
+            .get("max_output_tokens")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0);
+        let default_reasoning_level = item
+            .get("default_reasoning_level")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let media_spec = item.get("media_spec").filter(|v| v.is_object()).cloned();
+        let client_overrides = item
+            .get("client_overrides")
+            .filter(|v| v.is_object())
+            .cloned();
         let promo_ends_on = resolve_promo_ends_on(model_name, Some(item));
-        let vendor_name = infer_vendor_name(model_name, Some(item));
+        let vendor_name = item
+            .get("vendor")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| infer_vendor_name(model_name, Some(item)));
 
         cache.prices.insert(
             model_name.to_ascii_lowercase(),
@@ -1932,9 +2390,19 @@ pub fn parse_pricing_metadata(body: &Value) -> PricingCache {
                 official_multiplier,
                 promo_ends_on,
                 capabilities,
+                primary_capability,
+                capability_tags,
+                input_modalities,
+                output_modalities,
                 tags,
                 vendor_name,
                 context_window,
+                effective_context_window: explicit_eff_ctx.or(server_context_window),
+                max_output_tokens,
+                default_reasoning_level,
+                media_spec,
+                client_overrides,
+                endpoints,
                 context_window_from_server,
                 channels,
             },
@@ -2245,23 +2713,34 @@ fn collect_antigravity_base_candidates(body: &Value, pricing: &PricingCache) -> 
         });
     }
 
-    if pricing.has_flash_image
-        && !has_flash_image_entry
-        && seen_base.insert("gemini-3.1-flash-image".to_string())
-    {
-        let raw_val = json!({
-            "name": "models/gemini-3.1-flash-image",
-            "displayName": "Gemini 3.1 Flash Image",
-            "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]
-        });
-        if let Some(raw_obj) = raw_val.as_object() {
-            candidates.push(AgyBaseCandidate {
-                base_id: "gemini-3.1-flash-image".to_string(),
-                variant_prefix: "gemini-3.1-flash-image".to_string(),
-                display_name: "Gemini 3.1 Flash Image".to_string(),
-                effort_levels: Vec::new(),
-                raw_obj: raw_obj.clone(),
+    let extra_agy_models: Vec<String> = if !pricing.extra_antigravity_models.is_empty() {
+        pricing.extra_antigravity_models.clone()
+    } else if pricing.has_flash_image {
+        vec!["gemini-3.1-flash-image".to_string()]
+    } else {
+        Vec::new()
+    };
+    for extra_id in extra_agy_models {
+        let lower_extra = extra_id.trim().to_ascii_lowercase();
+        if lower_extra.is_empty() || (lower_extra == "gemini-3.1-flash-image" && has_flash_image_entry) {
+            continue;
+        }
+        if seen_base.insert(lower_extra) {
+            let disp = display_base_name(&extra_id, None);
+            let raw_val = json!({
+                "name": format!("models/{extra_id}"),
+                "displayName": disp,
+                "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]
             });
+            if let Some(raw_obj) = raw_val.as_object() {
+                candidates.push(AgyBaseCandidate {
+                    base_id: extra_id.clone(),
+                    variant_prefix: extra_id,
+                    display_name: disp,
+                    effort_levels: Vec::new(),
+                    raw_obj: raw_obj.clone(),
+                });
+            }
         }
     }
 
@@ -3191,7 +3670,31 @@ pub fn build_codex_models_catalog(
             continue;
         };
         let eps = extract_endpoint_types(item);
-        if is_client_excluded_model(id) {
+        let p_info = pricing.prices.get(&id.to_ascii_lowercase());
+        if let Some(pcap) = p_info.and_then(|p| p.primary_capability.as_deref()) {
+            if !matches!(pcap, "chat" | "router") {
+                continue;
+            }
+        }
+        let explicitly_curated =
+            is_explicitly_curated_for_desktop_slot("codex", id, pricing.client_presets.as_ref());
+        let excluded = if explicitly_curated {
+            false
+        } else if let Some(ref presets) = pricing.client_presets {
+            let ex_fams = extract_preset_string_list(presets, "desktop", "codex", "excluded_families");
+            if !ex_fams.is_empty() {
+                let lower_id = id.to_ascii_lowercase();
+                ex_fams.iter().any(|fam| {
+                    let f = fam.to_ascii_lowercase();
+                    lower_id == f || lower_id.starts_with(&format!("{f}-")) || lower_id.starts_with(&f)
+                })
+            } else {
+                is_client_excluded_model(id)
+            }
+        } else {
+            is_client_excluded_model(id)
+        };
+        if excluded {
             continue;
         }
         let supports_chat_or_responses = eps.iter().any(|ep| {
@@ -3231,7 +3734,15 @@ pub fn build_codex_models_catalog(
             } else {
                 "list"
             };
-            let (default_lvl, levels) = codex_efforts_for_model(&id, pricing);
+            let p_info = pricing.prices.get(&id.to_ascii_lowercase());
+            let (mut default_lvl, levels) = codex_efforts_for_model(&id, pricing);
+            if let Some(srv_def) = p_info.and_then(|p| p.default_reasoning_level.as_deref()) {
+                if let Some(&matched) = ALLOWED_EFFORTS.iter().find(|&&e| e == srv_def) {
+                    if levels.contains(&matched) {
+                        default_lvl = matched;
+                    }
+                }
+            }
             let supported_reasoning_levels: Vec<Value> = levels
                 .into_iter()
                 .map(|eff| {
@@ -3241,15 +3752,40 @@ pub fn build_codex_models_catalog(
                     })
                 })
                 .collect();
-            let (ctx_window, ctx_from_server) = resolve_catalog_context_window_with_upstream(
+            let codex_override_ctx = p_info
+                .and_then(|p| p.client_overrides.as_ref())
+                .and_then(|co| co.get("codex"))
+                .and_then(|c| c.get("effective_context_window"))
+                .and_then(Value::as_u64)
+                .filter(|&n| n >= 1_000);
+            let codex_eff_pct = p_info
+                .and_then(|p| p.client_overrides.as_ref())
+                .and_then(|co| co.get("codex"))
+                .and_then(|c| c.get("effective_window_percent"))
+                .and_then(Value::as_u64)
+                .filter(|&n| (1..=100).contains(&n))
+                .unwrap_or(95);
+            let (base_ctx, ctx_from_server) = resolve_catalog_context_window_with_upstream(
                 &id,
                 pricing,
                 upstream_ctx_by_id.get(&id.to_ascii_lowercase()).copied(),
             );
+            let ctx_window = codex_override_ctx.unwrap_or(base_ctx);
+            let ctx_from_server = ctx_from_server || codex_override_ctx.is_some();
+            let codex_input_modalities: Value = match p_info.map(|p| p.input_modalities.as_slice()) {
+                Some(mods) if !mods.is_empty() => {
+                    let mut out = vec!["text"];
+                    if mods.iter().any(|m| m == "image") {
+                        out.push("image");
+                    }
+                    json!(out)
+                }
+                _ => json!(["text", "image"]),
+            };
             let description = format_model_picker_description_with_context(
                 &id,
                 pricing.descriptions.get(&id).map(String::as_str),
-                pricing.prices.get(&id.to_ascii_lowercase()),
+                p_info,
                 Some(ctx_window),
                 ctx_from_server,
             );
@@ -3286,7 +3822,7 @@ pub fn build_codex_models_catalog(
             );
             obj.insert(
                 "input_modalities".to_string(),
-                json!(["text", "image"]),
+                codex_input_modalities,
             );
             obj.insert(
                 "truncation_policy".to_string(),
@@ -3301,7 +3837,10 @@ pub fn build_codex_models_catalog(
                 Value::String("text_and_image".to_string()),
             );
             obj.insert("context_window".to_string(), json!(ctx_window));
-            obj.insert("effective_context_window_percent".to_string(), json!(95));
+            obj.insert(
+                "effective_context_window_percent".to_string(),
+                json!(codex_eff_pct),
+            );
             obj.insert("support_verbosity".to_string(), Value::Bool(true));
             obj.insert("default_verbosity".to_string(), Value::String("low".to_string()));
             obj.insert(
@@ -3656,7 +4195,18 @@ pub fn build_claude_models_catalog(upstream_models: &Value, pricing: &PricingCac
         if lower == "codex-auto-review" || lower == "tako-auto" {
             continue;
         }
-        if is_client_excluded_model(id) {
+        if let Some(pcap) = pricing
+            .prices
+            .get(&lower)
+            .and_then(|p| p.primary_capability.as_deref())
+        {
+            if !matches!(pcap, "chat" | "router") {
+                continue;
+            }
+        }
+        if !is_explicitly_curated_for_desktop_slot("claude", id, pricing.client_presets.as_ref())
+            && is_client_excluded_model(id)
+        {
             continue;
         }
         let eps = extract_endpoint_types(item);
@@ -3726,7 +4276,7 @@ pub fn build_claude_models_catalog(upstream_models: &Value, pricing: &PricingCac
             } else {
                 false
             };
-            let (max_input_tokens, context_window_from_server) =
+            let (base_max_in, base_from_server) =
                 resolve_catalog_context_window_with_upstream(
                     &item.id,
                     pricing,
@@ -3734,8 +4284,16 @@ pub fn build_claude_models_catalog(upstream_models: &Value, pricing: &PricingCac
                         .get(&item.id.to_ascii_lowercase())
                         .copied(),
                 );
-            let display_name = pretty_model_display_name(&item.id);
             let price_info = pricing.prices.get(&item.id.to_ascii_lowercase());
+            let claude_override_ctx = price_info
+                .and_then(|p| p.client_overrides.as_ref())
+                .and_then(|co| co.get("claude"))
+                .and_then(|c| c.get("effective_context_window"))
+                .and_then(Value::as_u64)
+                .filter(|&n| n >= 1_000);
+            let max_input_tokens = claude_override_ctx.unwrap_or(base_max_in);
+            let context_window_from_server = base_from_server || claude_override_ctx.is_some();
+            let display_name = pretty_model_display_name(&item.id);
             let description = format_model_picker_description_with_context(
                 &item.id,
                 pricing.descriptions.get(&item.id).map(String::as_str),
@@ -3765,6 +4323,9 @@ pub fn build_claude_models_catalog(upstream_models: &Value, pricing: &PricingCac
             // Always set supports_1m = false so Claude Desktop does not duplicate every 1M model row.
             obj.insert("supports_1m".to_string(), Value::Bool(false));
             obj.insert("max_input_tokens".to_string(), json!(max_input_tokens));
+            if let Some(max_out) = price_info.and_then(|p| p.max_output_tokens) {
+                obj.insert("max_tokens".to_string(), json!(max_out));
+            }
             if context_window_from_server {
                 obj.insert(
                     "context_window_source".to_string(),
@@ -3868,6 +4429,30 @@ fn claude_catalog_cache_path(paths: &AppPaths) -> std::path::PathBuf {
     paths.switch_dir().join("claude-catalog.json")
 }
 
+async fn fetch_v1_catalog_and_pricing_for_refresh(
+    paths: &AppPaths,
+    base_url: &str,
+    bypass_proxy: bool,
+    api_key: &str,
+) -> Result<(Value, PricingCache), String> {
+    let cache = shared_catalog_cache();
+    if let Some(snap) = cache
+        .get_or_fetch_unified_catalog(Some(paths), base_url, bypass_proxy, Some(api_key), false)
+        .await
+    {
+        let synth = synthesize_v1_models_from_unified_catalog(&snap.raw_body);
+        return Ok((synth, snap.parsed));
+    }
+    let (models_res, pricing_res) = tokio::join!(
+        cache.get_or_fetch_models_list(false, base_url, bypass_proxy, api_key, false),
+        cache.get_or_fetch_pricing(base_url, bypass_proxy, false, true)
+    );
+    Ok((
+        models_res?,
+        pricing_res.map(|s| s.parsed).unwrap_or_default(),
+    ))
+}
+
 /// Refreshes the cached Claude catalog so the adapter can write `inferenceModels`
 /// without doing network I/O itself.
 pub async fn refresh_claude_catalog_cache(paths: &AppPaths) -> Result<(), String> {
@@ -3875,24 +4460,17 @@ pub async fn refresh_claude_catalog_cache(paths: &AppPaths) -> Result<(), String
     let base_url = state.normalized_base_url();
     let api_key = read_main_api_key(paths)
         .ok_or_else(|| "未登录 Tako 账号或缺少 API Key".to_string())?;
-    let cache = shared_catalog_cache();
-
-    let (models_res, pricing_res) = tokio::join!(
-        cache.get_or_fetch_models_list(
-            false,
-            &base_url,
-            state.bypass_system_proxy,
-            &api_key,
-            false
-        ),
-        cache.get_or_fetch_pricing(&base_url, state.bypass_system_proxy, false, true)
-    );
-
-    let json_body = models_res?;
-    let pricing = pricing_res.map(|s| s.parsed).unwrap_or_default();
+    let (json_body, pricing) = fetch_v1_catalog_and_pricing_for_refresh(
+        paths,
+        &base_url,
+        state.bypass_system_proxy,
+        &api_key,
+    )
+    .await?;
 
     let full = build_claude_models_catalog(&json_body, &pricing);
-    let claude_filter = state.effective_model_filter_for(AppId::Claude);
+    let claude_filter =
+        state.effective_model_filter_with_presets(AppId::Claude, pricing.client_presets.as_ref());
     let filtered = filter_claude_models_catalog(&full, &claude_filter);
     let bytes = serde_json::to_vec(&filtered).map_err(|e| e.to_string())?;
     fs::write(claude_catalog_cache_path(paths), bytes)
@@ -4004,6 +4582,41 @@ pub fn load_claude_model_context_windows(
         }
     }
 
+    if let Some(persisted_body) = read_any_persisted_catalog_body(
+        paths,
+        &read_switch_state(paths).normalized_base_url(),
+        read_main_api_key(paths)
+            .as_deref()
+            .map(credential_fingerprint)
+            .as_deref(),
+    ) {
+        let parsed = parse_pricing_metadata(&persisted_body);
+        for (lower_id, info) in &parsed.prices {
+            if let Some(pcap) = info.primary_capability.as_deref() {
+                if !matches!(pcap, "chat" | "router") {
+                    continue;
+                }
+            }
+            if !info.context_window_from_server {
+                continue;
+            }
+            let override_ctx = info
+                .client_overrides
+                .as_ref()
+                .and_then(|co| co.get("claude"))
+                .and_then(|c| c.get("effective_context_window"))
+                .and_then(Value::as_u64)
+                .filter(|&n| n >= 1_000);
+            if let Some(srv_ctx) = override_ctx.or(info.effective_context_window).or(info.context_window) {
+                let wire_id = encode_claude_wire_model_id(lower_id);
+                if wire_id != *lower_id {
+                    server_authoritative.insert(wire_id);
+                    push_model(lower_id, Some(srv_ctx));
+                }
+            }
+        }
+    }
+
     for &raw_id in KNOWN_NON_1M_TAKO_CLAUDE_MODELS {
         let wire_id = encode_claude_wire_model_id(raw_id);
         if server_authoritative.contains(&wire_id) {
@@ -4012,6 +4625,7 @@ pub fn load_claude_model_context_windows(
         push_model(raw_id, Some(model_context_window(raw_id)));
     }
 
+    out.truncate(60);
     out
 }
 
@@ -4031,6 +4645,9 @@ struct CachedWorkBuddyModel {
 }
 
 fn is_workbuddy_chat_capable(opt: &ClientModelOption) -> bool {
+    if let Some(ref pcap) = opt.primary_capability {
+        return matches!(pcap.as_str(), "chat" | "router");
+    }
     let lower = opt.id.to_ascii_lowercase();
     if lower.contains("embedding")
         || lower.starts_with("text-embedding")
@@ -4240,7 +4857,11 @@ pub fn build_workbuddy_model_options(
             };
             let opt = ClientModelOption {
                 family: model_family_label(AppId::WorkBuddy, &id).to_string(),
-                recommended: is_recommended_model(AppId::WorkBuddy, &id),
+                recommended: is_recommended_model_with_presets(
+                    AppId::WorkBuddy,
+                    &id,
+                    pricing.client_presets.as_ref(),
+                ),
                 id,
                 display_name,
                 description,
@@ -4271,6 +4892,12 @@ pub fn build_workbuddy_model_options(
                 aihot_rank: None,
                 aihot_score: None,
                 aihot_url: None,
+                primary_capability: price_info.primary_capability,
+                capability_tags: price_info.capability_tags,
+                input_modalities: price_info.input_modalities,
+                output_modalities: price_info.output_modalities,
+                max_output_tokens: price_info.max_output_tokens,
+                media_spec: price_info.media_spec,
             };
             is_workbuddy_chat_capable(&opt).then_some(opt)
         })
@@ -4287,13 +4914,16 @@ pub fn build_workbuddy_model_options(
     ClientModelsResponse {
         app_id: AppId::WorkBuddy,
         filter: filter.clone(),
-        recommended_ids: ClientModelFilter::recommended_ids_for(AppId::WorkBuddy)
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect(),
+        recommended_ids: ClientModelFilter::recommended_ids_with_presets(
+            AppId::WorkBuddy,
+            pricing.client_presets.as_ref(),
+        ),
         visible_count,
         total_count,
         models,
+        capability_registry: pricing.capability_defs.clone(),
+        capability_tag_registry: pricing.capability_tag_defs.clone(),
+        client_presets: pricing.client_presets.clone(),
     }
 }
 
@@ -4305,14 +4935,17 @@ fn write_workbuddy_catalog_cache(paths: &AppPaths, resp: &ClientModelsResponse) 
             id: m.id.clone(),
             display_name: m.display_name.clone(),
             context_window: m.context_window,
-            supports_images: m.capabilities.iter().any(|c| c == "vision"),
+            supports_images: if !m.input_modalities.is_empty() {
+                m.input_modalities.iter().any(|im| im == "image")
+            } else {
+                m.capabilities.iter().any(|c| c == "vision")
+            },
             supports_reasoning: !m.effort_levels.is_empty(),
             effort_levels: m.effort_levels.clone(),
         })
         .collect();
     if let Ok(bytes) = serde_json::to_vec(&entries) {
-        let _ = fs::create_dir_all(paths.switch_dir());
-        let _ = fs::write(workbuddy_catalog_cache_path(paths), bytes);
+        let _ = write_atomic(&workbuddy_catalog_cache_path(paths), &bytes, false);
     }
 }
 
@@ -4323,23 +4956,16 @@ pub async fn refresh_workbuddy_catalog_cache(paths: &AppPaths) -> Result<(), Str
     let base_url = state.normalized_base_url();
     let api_key = read_main_api_key(paths)
         .ok_or_else(|| "未登录 Tako 账号或缺少 API Key".to_string())?;
-    let cache = shared_catalog_cache();
-
-    let (models_res, pricing_res) = tokio::join!(
-        cache.get_or_fetch_models_list(
-            false,
-            &base_url,
-            state.bypass_system_proxy,
-            &api_key,
-            false
-        ),
-        cache.get_or_fetch_pricing(&base_url, state.bypass_system_proxy, false, true)
-    );
-
-    let json_body = models_res?;
-    let pricing = pricing_res.map(|s| s.parsed).unwrap_or_default();
+    let (json_body, pricing) = fetch_v1_catalog_and_pricing_for_refresh(
+        paths,
+        &base_url,
+        state.bypass_system_proxy,
+        &api_key,
+    )
+    .await?;
     let empty_perf = HashMap::new();
-    let wb_filter = state.effective_model_filter_for(AppId::WorkBuddy);
+    let wb_filter = state
+        .effective_model_filter_with_presets(AppId::WorkBuddy, pricing.client_presets.as_ref());
     let resp = build_workbuddy_model_options(
         &json_body,
         &pricing,
@@ -4359,6 +4985,8 @@ pub fn load_workbuddy_model_catalog(
     if cached.is_empty() {
         return None;
     }
+    let state = read_switch_state(paths);
+    let persisted_presets = read_persisted_client_presets(paths, &state.normalized_base_url());
     let allowed = normalized_filter_set(AppId::WorkBuddy, filter);
     let mut selected: Vec<crate::adapters::workbuddy::WorkBuddyModelEntrySpec> = cached
         .into_iter()
@@ -4379,10 +5007,13 @@ pub fn load_workbuddy_model_catalog(
         return None;
     }
     // Order recommended/custom models deterministically so WorkBuddy's default selected model
-    // always matches the curated order (e.g. `gemini-4-neon` first in Simple Mode).
+    // always matches the curated order (e.g. `gemini-4-neon` or newly pinned model first).
     match filter.mode {
         ModelFilterMode::Recommended => {
-            let rec = ClientModelFilter::recommended_ids_for(AppId::WorkBuddy);
+            let rec = ClientModelFilter::recommended_ids_with_presets(
+                AppId::WorkBuddy,
+                persisted_presets.as_ref(),
+            );
             selected.sort_by_key(|item| {
                 rec.iter()
                     .position(|r| r.eq_ignore_ascii_case(&item.id))
@@ -5053,10 +5684,23 @@ fn rewrite_sse_segment(frame: &[u8]) -> Vec<u8> {
 }
 
 async fn get_pricing_cache(
-    _state: &ProxyState,
+    state: &ProxyState,
     base_url: &str,
     bypass_system_proxy: bool,
 ) -> PricingCache {
+    let main_key = read_main_api_key(&state.paths);
+    if let Some(snap) = shared_catalog_cache()
+        .get_or_fetch_unified_catalog(
+            Some(&state.paths),
+            base_url,
+            bypass_system_proxy,
+            main_key.as_deref(),
+            false,
+        )
+        .await
+    {
+        return snap.parsed;
+    }
     shared_catalog_cache()
         .get_or_fetch_pricing(base_url, bypass_system_proxy, false, true)
         .await
@@ -5297,7 +5941,11 @@ pub fn build_claude_model_options(
                         .or_else(|| infer_vendor_name(&id, None));
                     Some(ClientModelOption {
                         family,
-                        recommended: is_recommended_model(AppId::Claude, &id),
+                        recommended: is_recommended_model_with_presets(
+                            AppId::Claude,
+                            &id,
+                            pricing.client_presets.as_ref(),
+                        ),
                         id,
                         display_name,
                         description,
@@ -5328,6 +5976,12 @@ pub fn build_claude_model_options(
                 aihot_rank: None,
                 aihot_score: None,
                 aihot_url: None,
+                primary_capability: price_info.primary_capability,
+                capability_tags: price_info.capability_tags,
+                input_modalities: price_info.input_modalities,
+                output_modalities: price_info.output_modalities,
+                max_output_tokens: price_info.max_output_tokens,
+                media_spec: price_info.media_spec,
                     })
                 })
                 .collect()
@@ -5339,13 +5993,16 @@ pub fn build_claude_model_options(
     ClientModelsResponse {
         app_id: AppId::Claude,
         filter: filter.clone(),
-        recommended_ids: ClientModelFilter::recommended_ids_for(AppId::Claude)
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect(),
+        recommended_ids: ClientModelFilter::recommended_ids_with_presets(
+            AppId::Claude,
+            pricing.client_presets.as_ref(),
+        ),
         visible_count,
         total_count,
         models,
+        capability_registry: pricing.capability_defs.clone(),
+        capability_tag_registry: pricing.capability_tag_defs.clone(),
+        client_presets: pricing.client_presets.clone(),
     }
 }
 
@@ -5435,7 +6092,11 @@ pub fn build_codex_model_options(
                         .or_else(|| infer_vendor_name(&id, None));
                     Some(ClientModelOption {
                         family: model_family_label(AppId::Codex, &id).to_string(),
-                        recommended: is_recommended_model(AppId::Codex, &id),
+                        recommended: is_recommended_model_with_presets(
+                            AppId::Codex,
+                            &id,
+                            pricing.client_presets.as_ref(),
+                        ),
                         id,
                         display_name,
                         description,
@@ -5466,6 +6127,12 @@ pub fn build_codex_model_options(
                 aihot_rank: None,
                 aihot_score: None,
                 aihot_url: None,
+                primary_capability: price_info.primary_capability,
+                capability_tags: price_info.capability_tags,
+                input_modalities: price_info.input_modalities,
+                output_modalities: price_info.output_modalities,
+                max_output_tokens: price_info.max_output_tokens,
+                media_spec: price_info.media_spec,
                     })
                 })
                 .collect()
@@ -5477,13 +6144,16 @@ pub fn build_codex_model_options(
     ClientModelsResponse {
         app_id: AppId::Codex,
         filter: filter.clone(),
-        recommended_ids: ClientModelFilter::recommended_ids_for(AppId::Codex)
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect(),
+        recommended_ids: ClientModelFilter::recommended_ids_with_presets(
+            AppId::Codex,
+            pricing.client_presets.as_ref(),
+        ),
         visible_count,
         total_count,
         models,
+        capability_registry: pricing.capability_defs.clone(),
+        capability_tag_registry: pricing.capability_tag_defs.clone(),
+        client_presets: pricing.client_presets.clone(),
     }
 }
 
@@ -5500,8 +6170,15 @@ pub fn build_antigravity_model_options(
         .into_iter()
         .map(|cand| {
             let visible = selected.contains(&cand.base_id.to_ascii_lowercase());
-            let recommended = is_recommended_model(AppId::Antigravity, &cand.base_id)
-                || is_recommended_model(AppId::Antigravity, &cand.variant_prefix);
+            let recommended = is_recommended_model_with_presets(
+                AppId::Antigravity,
+                &cand.base_id,
+                pricing.client_presets.as_ref(),
+            ) || is_recommended_model_with_presets(
+                AppId::Antigravity,
+                &cand.variant_prefix,
+                pricing.client_presets.as_ref(),
+            );
             let (price_info, perf_info) = resolve_model_metrics(&cand.base_id, pricing, perf);
             let upstream_ctx = extract_explicit_context_window_from_map(&cand.raw_obj);
             let (resolved_ctx, ctx_from_server) = if upstream_ctx.is_some() {
@@ -5574,6 +6251,12 @@ pub fn build_antigravity_model_options(
                 aihot_rank: None,
                 aihot_score: None,
                 aihot_url: None,
+                primary_capability: price_info.primary_capability,
+                capability_tags: price_info.capability_tags,
+                input_modalities: price_info.input_modalities,
+                output_modalities: price_info.output_modalities,
+                max_output_tokens: price_info.max_output_tokens,
+                media_spec: price_info.media_spec,
             }
         })
         .collect();
@@ -5583,13 +6266,16 @@ pub fn build_antigravity_model_options(
     ClientModelsResponse {
         app_id: AppId::Antigravity,
         filter: filter.clone(),
-        recommended_ids: ClientModelFilter::recommended_ids_for(AppId::Antigravity)
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect(),
+        recommended_ids: ClientModelFilter::recommended_ids_with_presets(
+            AppId::Antigravity,
+            pricing.client_presets.as_ref(),
+        ),
         visible_count,
         total_count,
         models,
+        capability_registry: pricing.capability_defs.clone(),
+        capability_tag_registry: pricing.capability_tag_defs.clone(),
+        client_presets: pricing.client_presets.clone(),
     }
 }
 
@@ -5616,10 +6302,11 @@ fn plaza_family_label(id: &str, capabilities: &[String], vendor: Option<&str>) -
     "其他".to_string()
 }
 
-fn is_plaza_recommended(id: &str) -> bool {
-    is_recommended_model(AppId::Codex, id)
-        || is_recommended_model(AppId::Claude, id)
-        || is_recommended_model(AppId::Antigravity, id)
+fn is_plaza_recommended(id: &str, client_presets: Option<&Value>) -> bool {
+    is_recommended_model_with_presets(AppId::Codex, id, client_presets)
+        || is_recommended_model_with_presets(AppId::Claude, id, client_presets)
+        || is_recommended_model_with_presets(AppId::Antigravity, id, client_presets)
+        || is_recommended_model_with_presets(AppId::WorkBuddy, id, client_presets)
         || matches!(
             id.trim().to_ascii_lowercase().as_str(),
             "gemini-4-carbon"
@@ -5646,8 +6333,9 @@ pub fn build_plaza_model_options(
 ) -> ClientModelsResponse {
     let pricing = parse_pricing_metadata(pricing_body);
     let raw_items = pricing_body
-        .get("data")
+        .get("models")
         .and_then(Value::as_array)
+        .or_else(|| pricing_body.get("data").and_then(Value::as_array))
         .cloned()
         .unwrap_or_default();
 
@@ -5657,7 +6345,8 @@ pub fn build_plaza_model_options(
 
     for item in &raw_items {
         let Some(id_raw) = item
-            .get("model_name")
+            .get("id")
+            .or_else(|| item.get("model_name"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -5696,7 +6385,7 @@ pub fn build_plaza_model_options(
             .get(id_raw)
             .cloned()
             .unwrap_or_default();
-        let recommended = is_plaza_recommended(id_raw);
+        let recommended = is_plaza_recommended(id_raw, pricing.client_presets.as_ref());
         if recommended {
             recommended_ids.push(id_raw.to_string());
         }
@@ -5739,6 +6428,12 @@ pub fn build_plaza_model_options(
                 aihot_rank: None,
                 aihot_score: None,
                 aihot_url: None,
+                primary_capability: price_info.primary_capability,
+                capability_tags: price_info.capability_tags,
+                input_modalities: price_info.input_modalities,
+                output_modalities: price_info.output_modalities,
+                max_output_tokens: price_info.max_output_tokens,
+                media_spec: price_info.media_spec,
         });
     }
 
@@ -5754,6 +6449,9 @@ pub fn build_plaza_model_options(
         visible_count: total_count,
         total_count,
         models,
+        capability_registry: pricing.capability_defs,
+        capability_tag_registry: pricing.capability_tag_defs,
+        client_presets: pricing.client_presets,
     }
 }
 
@@ -5956,27 +6654,171 @@ pub fn attach_aihot_ranks(
     }
 }
 
+fn synthesize_v1_models_from_unified_catalog(catalog_body: &Value) -> Value {
+    let mut data = Vec::new();
+    if let Some(arr) = catalog_body.get("models").and_then(Value::as_array) {
+        for m in arr {
+            let Some(id) = m.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let mut obj = Map::new();
+            obj.insert("id".to_string(), Value::String(id.to_string()));
+            obj.insert("object".to_string(), Value::String("model".to_string()));
+            if let Some(eps) = m.get("endpoints").or_else(|| m.get("supported_endpoint_types")) {
+                obj.insert("supported_endpoint_types".to_string(), eps.clone());
+            }
+            if let Some(win) = m
+                .get("effective_context_window")
+                .and_then(Value::as_u64)
+                .filter(|&n| n >= 1_000)
+                .or_else(|| m.get("context_window").and_then(Value::as_u64).filter(|&n| n >= 1_000))
+            {
+                obj.insert("context_window".to_string(), json!(win));
+            }
+            data.push(Value::Object(obj));
+        }
+    }
+    json!({ "object": "list", "data": data })
+}
+
+fn synthesize_v1beta_models_from_unified_catalog(catalog_body: &Value) -> Value {
+    let mut models = Vec::new();
+    if let Some(arr) = catalog_body.get("models").and_then(Value::as_array) {
+        for m in arr {
+            let Some(id) = m.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let cap = m.get("capability").and_then(Value::as_str).unwrap_or("chat");
+            if !matches!(cap, "chat" | "router") && id != "gemini-3.1-flash-image" && id != "gemini-3-pro-image" {
+                continue;
+            }
+            let eps = extract_endpoint_types(m);
+            if !eps.is_empty() && !eps.iter().any(|e| matches!(e.as_str(), "gemini" | "openai" | "anthropic")) {
+                continue;
+            }
+            let mut obj = Map::new();
+            obj.insert("name".to_string(), Value::String(format!("models/{id}")));
+            if let Some(disp) = m.get("display_name").and_then(Value::as_str) {
+                obj.insert("displayName".to_string(), Value::String(disp.to_string()));
+            }
+            if let Some(win) = m
+                .get("effective_context_window")
+                .and_then(Value::as_u64)
+                .filter(|&n| n >= 1_000)
+                .or_else(|| m.get("context_window").and_then(Value::as_u64).filter(|&n| n >= 1_000))
+            {
+                obj.insert("inputTokenLimit".to_string(), json!(win));
+            }
+            if let Some(max_out) = m.get("max_output_tokens").and_then(Value::as_u64).filter(|&n| n > 0) {
+                obj.insert("outputTokenLimit".to_string(), json!(max_out));
+            }
+            if let Some(lvls) = m.get("reasoning_levels").filter(|v| v.is_array()) {
+                obj.insert("supportedEffortLevels".to_string(), lvls.clone());
+            }
+            obj.insert(
+                "supportedGenerationMethods".to_string(),
+                json!(["generateContent", "streamGenerateContent"]),
+            );
+            models.push(Value::Object(obj));
+        }
+    }
+    json!({ "models": models })
+}
+
+/// Called when `/api/desktop/me` heartbeat returns `catalog_etag`.
+/// Only triggers a background `GET /api/catalog/me` refresh if `server_etag` differs from the
+/// currently cached ETag for `(base_url, api_key)` — adding 0 steady-state polling QPS and
+/// never mutating running Codex `config.toml`.
+pub async fn notify_heartbeat_catalog_etag(
+    paths: &AppPaths,
+    base_url: &str,
+    api_key: &str,
+    server_etag: &str,
+) {
+    let trimmed_etag = server_etag.trim();
+    let trimmed_key = api_key.trim();
+    if trimmed_etag.is_empty() || trimmed_key.is_empty() {
+        return;
+    }
+    let cred_tag = credential_fingerprint(trimmed_key);
+    let slot_key = format!("{}|{}", base_url.trim().trim_end_matches('/'), cred_tag);
+    let cache = shared_catalog_cache();
+    {
+        let guard = cache.unified.read().await;
+        if let Some(snap) = guard.get(&slot_key) {
+            if snap.etag.as_deref() == Some(trimmed_etag) {
+                return;
+            }
+        }
+    }
+    if let Some(disk) = read_persisted_catalog_bucket(paths, base_url, &cred_tag) {
+        if disk.etag.as_deref() == Some(trimmed_etag) {
+            return;
+        }
+    }
+    let bypass_proxy = read_switch_state(paths).bypass_system_proxy;
+    if cache
+        .get_or_fetch_unified_catalog(Some(paths), base_url, bypass_proxy, Some(trimmed_key), true)
+        .await
+        .is_some()
+    {
+        // Propagate newly pushed/recommended models immediately to file-backed desktop adapters.
+        let claude_tako = get_adapter(AppId::Claude).read_mode(paths) == AppMode::Tako;
+        if claude_tako && refresh_claude_catalog_cache(paths).await.is_ok() {
+            let _ = get_adapter(AppId::Claude).apply_mode(paths, AppMode::Tako);
+        }
+        let wb_tako = get_adapter(AppId::WorkBuddy).read_mode(paths) == AppMode::Tako;
+        if wb_tako && refresh_workbuddy_catalog_cache(paths).await.is_ok() {
+            let _ = get_adapter(AppId::WorkBuddy).apply_mode(paths, AppMode::Tako);
+        }
+        let codex_mode = get_adapter(AppId::Codex).read_mode(paths);
+        match codex_mode {
+            AppMode::Fusion => {
+                let _ = refresh_codex_fusion_catalog(paths).await;
+            }
+            AppMode::Tako => {
+                let _ = refresh_codex_managed_catalog(paths).await;
+            }
+            AppMode::Official => {}
+        }
+    }
+}
+
 pub async fn fetch_plaza_models_for_ui_with_refresh(
     paths: &AppPaths,
     force_refresh: bool,
 ) -> Result<ClientModelsResponse, String> {
     let switch_state = read_switch_state(paths);
     let base_url = switch_state.normalized_base_url();
+    let main_key = read_main_api_key(paths);
     let cache = shared_catalog_cache();
 
-    let (pricing_res, perf, aihot) = tokio::join!(
-        cache.get_or_fetch_pricing(
+    let (unified_opt, perf, aihot) = tokio::join!(
+        cache.get_or_fetch_unified_catalog(
+            Some(paths),
             &base_url,
             switch_state.bypass_system_proxy,
+            main_key.as_deref(),
             force_refresh,
-            !force_refresh,
         ),
         cache.get_or_fetch_perf(&base_url, switch_state.bypass_system_proxy, force_refresh),
         cache.get_or_fetch_aihot(&base_url, switch_state.bypass_system_proxy, force_refresh)
     );
 
-    let pricing_snap = pricing_res?;
-    let mut resp = build_plaza_model_options(&pricing_snap.raw_body, &perf);
+    let raw_body = if let Some(snap) = unified_opt {
+        snap.raw_body
+    } else {
+        cache
+            .get_or_fetch_pricing(
+                &base_url,
+                switch_state.bypass_system_proxy,
+                force_refresh,
+                !force_refresh,
+            )
+            .await?
+            .raw_body
+    };
+    let mut resp = build_plaza_model_options(&raw_body, &perf);
     attach_aihot_ranks(&mut resp.models, &aihot);
     Ok(resp)
 }
@@ -6017,31 +6859,53 @@ pub async fn fetch_client_models_for_ui_with_refresh(
         }
     };
 
-    let (models_res, pricing_res, perf, aihot) = tokio::join!(
-        cache.get_or_fetch_models_list(
-            is_v1beta,
+    let (unified_opt, perf, aihot) = tokio::join!(
+        cache.get_or_fetch_unified_catalog(
+            Some(paths),
             &base_url,
             switch_state.bypass_system_proxy,
-            &credential,
+            Some(credential.as_str()),
             force_refresh,
-        ),
-        cache.get_or_fetch_pricing(
-            &base_url,
-            switch_state.bypass_system_proxy,
-            force_refresh,
-            true,
         ),
         cache.get_or_fetch_perf(&base_url, switch_state.bypass_system_proxy, force_refresh),
         cache.get_or_fetch_aihot(&base_url, switch_state.bypass_system_proxy, force_refresh)
     );
 
-    let pricing = pricing_res.map(|s| s.parsed).unwrap_or_default();
-    let json_body = models_res?;
+    let (json_body, pricing) = if let Some(snap) = unified_opt {
+        let synth = if is_v1beta {
+            synthesize_v1beta_models_from_unified_catalog(&snap.raw_body)
+        } else {
+            synthesize_v1_models_from_unified_catalog(&snap.raw_body)
+        };
+        (synth, snap.parsed)
+    } else {
+        let (models_res, pricing_res) = tokio::join!(
+            cache.get_or_fetch_models_list(
+                is_v1beta,
+                &base_url,
+                switch_state.bypass_system_proxy,
+                &credential,
+                force_refresh,
+            ),
+            cache.get_or_fetch_pricing(
+                &base_url,
+                switch_state.bypass_system_proxy,
+                force_refresh,
+                true,
+            )
+        );
+        (
+            models_res?,
+            pricing_res.map(|s| s.parsed).unwrap_or_default(),
+        )
+    };
+
+    let effective_filter =
+        switch_state.effective_model_filter_with_presets(app_id, pricing.client_presets.as_ref());
 
     if app_id == AppId::Claude {
         let full = build_claude_models_catalog(&json_body, &pricing);
-        let claude_filter = switch_state.effective_model_filter_for(AppId::Claude);
-        let filtered = filter_claude_models_catalog(&full, &claude_filter);
+        let filtered = filter_claude_models_catalog(&full, &effective_filter);
         if let Ok(bytes) = serde_json::to_vec(&filtered) {
             let _ = fs::write(claude_catalog_cache_path(paths), bytes);
         }
@@ -6049,25 +6913,23 @@ pub async fn fetch_client_models_for_ui_with_refresh(
 
     let mut resp = match app_id {
         AppId::DshTako => unreachable!(),
-        AppId::Claude => {
-            let filter = switch_state.effective_model_filter_for(AppId::Claude);
-            build_claude_model_options(&json_body, &pricing, &perf, &filter)
-        }
-        AppId::Codex => {
-            let filter = switch_state.effective_model_filter_for(AppId::Codex);
-            build_codex_model_options(&json_body, &pricing, &perf, &filter)
-        }
+        AppId::Claude => build_claude_model_options(&json_body, &pricing, &perf, &effective_filter),
+        AppId::Codex => build_codex_model_options(&json_body, &pricing, &perf, &effective_filter),
         AppId::Antigravity => {
-            let filter = switch_state.effective_model_filter_for(AppId::Antigravity);
-            build_antigravity_model_options(&json_body, &pricing, &perf, &filter)
+            build_antigravity_model_options(&json_body, &pricing, &perf, &effective_filter)
         }
         AppId::WorkBuddy => {
-            let filter = switch_state.effective_model_filter_for(AppId::WorkBuddy);
-            let resp = build_workbuddy_model_options(&json_body, &pricing, &perf, &filter);
+            let resp =
+                build_workbuddy_model_options(&json_body, &pricing, &perf, &effective_filter);
             write_workbuddy_catalog_cache(paths, &resp);
             resp
         }
     };
+    if switch_state.ui_mode == UiMode::Developer
+        && switch_state.model_filters.for_app(app_id).mode == ModelFilterMode::Recommended
+    {
+        resp.filter.mode = ModelFilterMode::Recommended;
+    }
     attach_aihot_ranks(&mut resp.models, &aihot);
     Ok(resp)
 }
@@ -6115,7 +6977,10 @@ async fn handle_models_list(
     if status == StatusCode::OK {
         if let Ok(json_body) = serde_json::from_slice::<Value>(&bytes) {
             if json_body.get("models").and_then(Value::as_array).is_some() {
-                let agy_filter = switch_state.effective_model_filter_for(AppId::Antigravity);
+                let agy_filter = switch_state.effective_model_filter_with_presets(
+                    AppId::Antigravity,
+                    pricing.client_presets.as_ref(),
+                );
                 let (expanded_body, routes) = expand_models_catalog_with_filter(
                     json_body,
                     &pricing,
@@ -6189,7 +7054,10 @@ async fn handle_codex_models(
             if json_body.get("data").and_then(Value::as_array).is_some() {
                 let full_catalog =
                     build_codex_models_catalog(&json_body, &pricing, cached_mm.as_ref());
-                let codex_filter = switch_state.effective_model_filter_for(AppId::Codex);
+                let codex_filter = switch_state.effective_model_filter_with_presets(
+                    AppId::Codex,
+                    pricing.client_presets.as_ref(),
+                );
                 let catalog = filter_codex_models_catalog(&full_catalog, &codex_filter);
                 if let Ok(out_bytes) = serde_json::to_vec(&catalog) {
                     return Response::builder()
@@ -6253,7 +7121,10 @@ async fn handle_claude_models(
         if let Ok(json_body) = serde_json::from_slice::<Value>(&bytes) {
             if json_body.get("data").and_then(Value::as_array).is_some() {
                 let full_catalog = build_claude_models_catalog(&json_body, &pricing);
-                let claude_filter = switch_state.effective_model_filter_for(AppId::Claude);
+                let claude_filter = switch_state.effective_model_filter_with_presets(
+                    AppId::Claude,
+                    pricing.client_presets.as_ref(),
+                );
                 let filtered = filter_claude_models_catalog(&full_catalog, &claude_filter);
                 let catalog = encode_claude_models_response_wire_ids(filtered);
                 if let Ok(out_bytes) = serde_json::to_vec(&catalog) {
@@ -6829,23 +7700,16 @@ pub async fn refresh_codex_managed_catalog(paths: &AppPaths) -> Result<usize, St
     let base_url = state.normalized_base_url();
     let api_key = read_main_api_key(paths)
         .ok_or_else(|| "未登录 Tako 账号或缺少 API Key".to_string())?;
-    let cache = shared_catalog_cache();
-
-    let (models_res, pricing_res) = tokio::join!(
-        cache.get_or_fetch_models_list(
-            false,
-            &base_url,
-            state.bypass_system_proxy,
-            &api_key,
-            false
-        ),
-        cache.get_or_fetch_pricing(&base_url, state.bypass_system_proxy, false, true)
-    );
-
-    let json_body = models_res?;
-    let pricing = pricing_res.map(|s| s.parsed).unwrap_or_default();
+    let (json_body, pricing) = fetch_v1_catalog_and_pricing_for_refresh(
+        paths,
+        &base_url,
+        state.bypass_system_proxy,
+        &api_key,
+    )
+    .await?;
     let full = build_codex_models_catalog(&json_body, &pricing, None);
-    let codex_filter = state.effective_model_filter_for(AppId::Codex);
+    let codex_filter =
+        state.effective_model_filter_with_presets(AppId::Codex, pricing.client_presets.as_ref());
     let filtered = filter_codex_models_catalog(&full, &codex_filter);
 
     let merged = build_codex_managed_catalog(paths, Some(&filtered));
@@ -6872,24 +7736,20 @@ pub async fn refresh_codex_fusion_catalog(paths: &AppPaths) -> Result<usize, Str
     let base_url = state.normalized_base_url();
     let api_key = read_main_api_key(paths)
         .ok_or_else(|| "未登录 Tako 账号或缺少 API Key".to_string())?;
-    let cache = shared_catalog_cache();
-
-    let (models_res, pricing_res, official_catalog) = tokio::join!(
-        cache.get_or_fetch_models_list(
-            false,
+    let (catalog_res, official_catalog) = tokio::join!(
+        fetch_v1_catalog_and_pricing_for_refresh(
+            paths,
             &base_url,
             state.bypass_system_proxy,
             &api_key,
-            false
         ),
-        cache.get_or_fetch_pricing(&base_url, state.bypass_system_proxy, false, true),
         fetch_codex_official_models(paths, state.bypass_system_proxy)
     );
 
-    let json_body = models_res?;
-    let pricing = pricing_res.map(|s| s.parsed).unwrap_or_default();
+    let (json_body, pricing) = catalog_res?;
     let full = build_codex_models_catalog(&json_body, &pricing, None);
-    let codex_filter = state.effective_model_filter_for(AppId::Codex);
+    let codex_filter =
+        state.effective_model_filter_with_presets(AppId::Codex, pricing.client_presets.as_ref());
     let filtered = filter_codex_models_catalog(&full, &codex_filter);
 
     let merged = build_fusion_merged_catalog_with_official(
@@ -11086,6 +11946,132 @@ mod tests {
         let codex_sol2 = codex_ui2.models.iter().find(|m| m.id == "gpt-6.2-sol").unwrap();
         assert_eq!(codex_sol2.context_window, Some(400_000));
         assert!(codex_sol2.description.starts_with("400K · "), "codex upstream desc: {}", codex_sol2.description);
+    }
+
+    #[test]
+    fn unified_catalog_v2_parses_open_capabilities_media_spec_exact_modalities_and_presets() {
+        let unified_body = json!({
+            "success": true,
+            "schema_version": 2,
+            "etag": "W/\"cat-v2-test\"",
+            "capabilities": [
+                { "id": "chat", "label_zh": "对话", "order": 10 },
+                { "id": "video", "label_zh": "视频", "order": 30 },
+                { "id": "3d", "label_zh": "3D 资产", "order": 80 }
+            ],
+            "capability_tags": [
+                { "id": "video.first_last_frame", "capability": "video", "label_zh": "首尾帧" },
+                { "id": "video.audio_sync", "capability": "video", "label_zh": "音画同步" }
+            ],
+            "client_presets": {
+                "desktop": {
+                    "codex": {
+                        "recommended_models": ["gpt-6.3-astra", "swe-2-1"],
+                        "featured_models": ["gpt-6.3-astra"],
+                        "excluded_families": ["gemini"]
+                    },
+                    "antigravity": {
+                        "extra_allowed_models": ["gemini-3.1-flash-image"]
+                    }
+                },
+                "cli": {
+                    "claude_cli": { "default_model": "claude-opus-5-5" }
+                }
+            },
+            "models": [
+                {
+                    "id": "gpt-6.3-astra",
+                    "capability": "chat",
+                    "capability_tags": ["reasoning", "code"],
+                    "input_modalities": ["text", "image"],
+                    "output_modalities": ["text"],
+                    "context_window": 1_000_000,
+                    "effective_context_window": 450_000,
+                    "max_output_tokens": 128_000,
+                    "reasoning_levels": ["low", "medium", "high", "xhigh"],
+                    "default_reasoning_level": "xhigh",
+                    "client_overrides": {
+                        "codex": { "effective_window_percent": 90 }
+                    },
+                    "endpoints": ["openai", "openai-response", "anthropic"],
+                    "quota_type": 0,
+                    "model_ratio": 1.2,
+                    "completion_ratio": 4.0
+                },
+                {
+                    "id": "swe-2-1",
+                    "capability": "chat",
+                    "capability_tags": ["code"],
+                    "input_modalities": ["text"],
+                    "output_modalities": ["text"],
+                    "context_window": 262_000,
+                    "effective_context_window": 262_000,
+                    "endpoints": ["openai", "openai-response", "anthropic"],
+                    "quota_type": 0,
+                    "model_ratio": 0.5,
+                    "completion_ratio": 2.0
+                },
+                {
+                    "id": "happywan-pro",
+                    "capability": "video",
+                    "capability_tags": ["video.first_last_frame", "video.audio_sync"],
+                    "media_spec": {
+                        "video": {
+                            "modes": ["text_to_video", "image_to_video", "first_last_frame"],
+                            "resolutions": ["720p", "1080p"],
+                            "durations": { "values": [5, 10, 15, 30, 45], "supports_auto_duration": true }
+                        }
+                    },
+                    "endpoints": ["openai-video", "openai-response"],
+                    "quota_type": 1,
+                    "model_price": 0.5
+                },
+                {
+                    "id": "mesh-forge-1",
+                    "capability": "3d",
+                    "capability_tags": ["3d.pbr"],
+                    "endpoints": ["3d-generation"],
+                    "quota_type": 1,
+                    "model_price": 1.0
+                }
+            ]
+        });
+
+        let pricing = parse_pricing_metadata(&unified_body);
+        assert_eq!(pricing.schema_version, 2);
+        assert_eq!(pricing.capability_defs.len(), 3);
+        assert_eq!(pricing.capability_tag_defs.len(), 2);
+
+        let v1_synth = synthesize_v1_models_from_unified_catalog(&unified_body);
+        let codex_cat = build_codex_models_catalog(&v1_synth, &pricing, None);
+        let codex_models = codex_cat["models"].as_array().unwrap();
+        let codex_slugs: Vec<&str> = codex_models
+            .iter()
+            .map(|m| m["slug"].as_str().unwrap())
+            .collect();
+        // Video (even with openai-response endpoint!) and future 3d capabilities are strictly isolated out of Codex!
+        assert!(codex_slugs.contains(&"gpt-6.3-astra"));
+        assert!(codex_slugs.contains(&"swe-2-1"));
+        assert!(!codex_slugs.contains(&"happywan-pro"));
+        assert!(!codex_slugs.contains(&"mesh-forge-1"));
+
+        let astra = codex_models.iter().find(|m| m["slug"] == "gpt-6.3-astra").unwrap();
+        assert_eq!(astra["context_window"], json!(450_000));
+        assert_eq!(astra["effective_context_window_percent"], json!(90));
+        assert_eq!(astra["default_reasoning_level"], json!("xhigh"));
+        assert_eq!(astra["input_modalities"], json!(["text", "image"]));
+
+        let swe = codex_models.iter().find(|m| m["slug"] == "swe-2-1").unwrap();
+        // Pure-text model gets exact ["text"] modalities rather than hardcoded ["text", "image"]!
+        assert_eq!(swe["input_modalities"], json!(["text"]));
+        assert_eq!(swe["effective_context_window_percent"], json!(95));
+
+        let perf = HashMap::new();
+        let plaza = build_plaza_model_options(&unified_body, &perf);
+        assert_eq!(plaza.capability_registry.len(), 3);
+        let hw = plaza.models.iter().find(|m| m.id == "happywan-pro").unwrap();
+        assert_eq!(hw.primary_capability.as_deref(), Some("video"));
+        assert!(hw.media_spec.is_some());
     }
 
 }

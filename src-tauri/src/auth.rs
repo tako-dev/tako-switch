@@ -1355,6 +1355,27 @@ pub async fn fetch_account_status(paths: &AppPaths) -> AccountStatus {
                     if let Some(tid) = json_value_to_id_string(val.pointer("/data/token/id")) {
                         token_id = Some(tid);
                     }
+                    if let Some(cat_etag) = val
+                        .pointer("/data/catalog_etag")
+                        .or_else(|| val.get("catalog_etag"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let paths_clone = paths.clone();
+                        let base_clone = base_url.clone();
+                        let key_clone = key.clone();
+                        let etag_clone = cat_etag.to_string();
+                        tokio::spawn(async move {
+                            crate::agy_proxy::notify_heartbeat_catalog_etag(
+                                &paths_clone,
+                                &base_clone,
+                                &key_clone,
+                                &etag_clone,
+                            )
+                            .await;
+                        });
+                    }
                     account_mode = val
                         .pointer("/data/account_mode")
                         .or_else(|| val.pointer("/data/features/account_mode"))
