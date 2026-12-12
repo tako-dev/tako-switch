@@ -482,7 +482,7 @@ pub fn build_tools_catalog(cfg: &McpToolsConfig) -> Vec<Value> {
     if cfg.consult {
         tools.push(json!({
             "name": "tako_consult",
-            "description": "Consult another frontier model via Tako POST /v1/chat/completions for a second opinion, architecture critique, or verification (e.g. gpt-6.2-sol, gpt-6.2-astra, deepseek-v4.1-flash, swe-2-1, claude-opus-5-5, deepseek-v4-pro, gemini-4-neon).",
+            "description": "Consult another frontier model via Tako POST /v1/chat/completions for a second opinion, architecture critique, visual review, or verification (e.g. gpt-6.2-sol, gpt-6.2-astra, deepseek-v4.1-flash, swe-2-1, claude-opus-5-5, deepseek-v4-pro, gemini-4-neon). To review a screenshot or UI, pass images: an array of local file paths (this server reads png/jpeg/webp/gif and encodes them — never paste base64 yourself), https:// URLs, or data:image/...;base64,... URLs. Omit images for the original text-only call. If the chosen model cannot see images, a vision-capable model is used instead and named in the reply.",
             "annotations": {
                 "readOnlyHint": true,
                 "destructiveHint": false,
@@ -494,8 +494,27 @@ pub fn build_tools_catalog(cfg: &McpToolsConfig) -> Vec<Value> {
                 "properties": {
                     "question": { "type": "string", "description": "Question or decision prompt to consult on." },
                     "context": { "type": "string", "description": "Optional relevant code/logs/constraints context." },
-                    "model": { "type": "string", "description": "Model ID (default from Tako Switch settings, e.g. gpt-6.2-sol / gpt-6.2-astra / deepseek-v4.1-flash / swe-2-1 / claude-opus-5-5 / deepseek-v4-pro / gemini-4-neon)." },
-                    "system_prompt": { "type": "string", "description": "Optional advisor system instruction." }
+                    "model": { "type": "string", "description": "Model ID (default from Tako Switch settings, e.g. gpt-6.2-sol / gpt-6.2-astra / deepseek-v4.1-flash / swe-2-1 / claude-opus-5-5 / deepseek-v4-pro / gemini-4-neon). When images are present, a text-only model is replaced by a vision model." },
+                    "system_prompt": { "type": "string", "description": "Optional advisor system instruction." },
+                    "images": {
+                        "type": "array",
+                        "maxItems": 8,
+                        "description": "Optional images for visual review (max 8, each <= 10MB). Each item is a local file path (png/jpeg/jpg/webp/gif; read and base64-encoded here), an https:// image URL, a data:image/<mime>;base64,... URL, or an object {path|url|data_url, detail?}. detail is auto, low, or high.",
+                        "items": {
+                            "oneOf": [
+                                { "type": "string" },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "path": { "type": "string", "description": "Local image file path." },
+                                        "url": { "type": "string", "description": "https:// image URL, or a local path when path is omitted." },
+                                        "data_url": { "type": "string", "description": "data:image/<mime>;base64,... URL." },
+                                        "detail": { "type": "string", "enum": ["auto", "low", "high"], "description": "Optional vision detail hint." }
+                                    }
+                                }
+                            ]
+                        }
+                    }
                 },
                 "required": ["question"]
             }
@@ -520,6 +539,19 @@ pub fn build_tools_catalog(cfg: &McpToolsConfig) -> Vec<Value> {
         }
     }));
     tools
+}
+
+/// The deployed remote MCP catalog does not declare `images` yet. Sending an
+/// image call there would drop the pictures, so those calls stay local until
+/// the catalog schema grows the field. Text-only consult keeps using the cloud.
+fn consult_images_need_local_execution(name: &str, args: &Value) -> bool {
+    if name != "tako_consult" {
+        return false;
+    }
+    match args.get("images") {
+        Some(Value::Array(items)) => !items.is_empty(),
+        _ => false,
+    }
 }
 
 fn normalize_tool_arguments(raw: Option<&Value>) -> Value {
@@ -631,7 +663,9 @@ pub async fn handle_jsonrpc_message(paths: &AppPaths, msg: Value) -> Option<Valu
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = normalize_tool_arguments(params.get("arguments"));
-            if !crate::mcp_bridge::is_local_only_tool(name) {
+            if !crate::mcp_bridge::is_local_only_tool(name)
+                && !consult_images_need_local_execution(name, &args)
+            {
                 if let Some(cat) = crate::mcp_bridge::fetch_cloud_catalog(paths, 4).await {
                     if cat.has_tool(name) {
                         let state = read_switch_state(paths);
@@ -782,7 +816,7 @@ async fn call_tool(paths: &AppPaths, name: &str, args: Value) -> Result<String, 
             exec_web_search(&base_url, &api_key, state.bypass_system_proxy, args).await
         }
         "tako_consult" => {
-            exec_consult(&state.mcp, &base_url, &api_key, state.bypass_system_proxy, args).await
+            exec_consult(paths, &state.mcp, &base_url, &api_key, state.bypass_system_proxy, args).await
         }
         _ => unreachable!(),
     }
@@ -2902,7 +2936,230 @@ async fn exec_web_search(
     serde_json::to_string_pretty(&body).map_err(|e| e.to_string())
 }
 
+const MAX_CONSULT_IMAGES: usize = 8;
+const MAX_CONSULT_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+/// Used when `images` is present and the requested model cannot take vision input.
+const CONSULT_VISION_FALLBACK_MODEL: &str = "gemini-4-neon";
+
+/// Frontier chat models that reject image parts. Everything else on the consult
+/// list (gpt / claude / gemini / grok) accepts OpenAI-style `image_url` content.
+fn consult_model_rejects_vision(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.starts_with("deepseek-")
+        || lower.starts_with("mimo-")
+        || lower.starts_with("swe-")
+        || lower.starts_with("glm-")
+        || lower.starts_with("hy3")
+        || lower.starts_with("hy4")
+        || lower.starts_with("kimi-")
+        || lower.starts_with("minimax-")
+        || lower.starts_with("amazon-")
+}
+
+fn sniff_consult_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    detect_image_format_from_bytes(bytes).map(|(_, mime)| mime).or_else(|| {
+        if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+            Some("image/gif")
+        } else {
+            None
+        }
+    })
+}
+
+fn consult_image_extension_ok(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("png" | "jpg" | "jpeg" | "webp" | "gif")
+    )
+}
+
+/// Resolve one `images[]` entry into an OpenAI `image_url.url` value.
+/// Local paths are read and encoded here so the caller never pastes base64.
+fn resolve_consult_image(paths: &AppPaths, raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("images 项为空：请传本地图片路径、https:// 图片 URL，或 data:image/...;base64,...".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        return Ok(trimmed.to_string());
+    }
+    if lower.starts_with("http://") {
+        return Err("images 只接受 https:// 图片 URL，不接受明文 http://".to_string());
+    }
+    if lower.starts_with("data:") {
+        let Some((meta, payload)) = trimmed.split_once(',') else {
+            return Err("images 里的 data URL 缺少逗号分隔：需要 data:image/<mime>;base64,<数据>".to_string());
+        };
+        let meta_body = meta.trim_start_matches("data:").trim_start_matches("DATA:");
+        let meta_lower = meta_body.to_ascii_lowercase();
+        if !meta_lower.starts_with("image/") || !meta_lower.contains(";base64") {
+            return Err(
+                "images 里的 data URL 必须是 data:image/<png|jpeg|webp|gif>;base64,...".to_string(),
+            );
+        }
+        let mime = meta_body.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        if !matches!(
+            mime.as_str(),
+            "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif"
+        ) {
+            return Err(format!(
+                "images 不支持 data URL 类型 {mime}，仅允许 png/jpeg/webp/gif"
+            ));
+        }
+        let decoded = STANDARD
+            .decode(payload.trim())
+            .map_err(|_| "images 里的 data URL base64 无法解码".to_string())?;
+        if decoded.is_empty() {
+            return Err("images 里的 data URL 解码后为空".to_string());
+        }
+        if decoded.len() as u64 > MAX_CONSULT_IMAGE_BYTES {
+            return Err(format!(
+                "images 里的 data URL 解码后 {} 字节，超过单张 10MB 上限",
+                decoded.len()
+            ));
+        }
+        let sniffed = sniff_consult_image_mime(&decoded).ok_or_else(|| {
+            "images 里的 data URL 解码后不是 png/jpeg/webp/gif 图片".to_string()
+        })?;
+        return Ok(format!("data:{sniffed};base64,{}", STANDARD.encode(&decoded)));
+    }
+    if lower.starts_with("data") {
+        return Err("images 里的 data URL 格式不对：需要 data:image/<mime>;base64,...".to_string());
+    }
+
+    let path = expand_user_path(paths, trimmed);
+    if !path.is_file() {
+        return Err(format!(
+            "images 本地文件不存在或不是普通文件: {}",
+            path.display()
+        ));
+    }
+    if !consult_image_extension_ok(&path) {
+        return Err(format!(
+            "images 只允许 png/jpeg/jpg/webp/gif，当前文件扩展名不符: {}",
+            path.display()
+        ));
+    }
+    let meta = std::fs::metadata(&path).map_err(|e| format!("读取 images 文件失败: {e}"))?;
+    if meta.len() == 0 {
+        return Err(format!("images 文件为空: {}", path.display()));
+    }
+    if meta.len() > MAX_CONSULT_IMAGE_BYTES {
+        return Err(format!(
+            "images 文件 {} 字节，超过单张 10MB 上限: {}",
+            meta.len(),
+            path.display()
+        ));
+    }
+    let bytes = std::fs::read(&path).map_err(|e| format!("读取 images 文件失败: {e}"))?;
+    let mime = sniff_consult_image_mime(&bytes).ok_or_else(|| {
+        format!(
+            "images 文件内容不是 png/jpeg/webp/gif（魔数不匹配）: {}",
+            path.display()
+        )
+    })?;
+    Ok(format!("data:{mime};base64,{}", STANDARD.encode(&bytes)))
+}
+
+fn parse_consult_image_entry(paths: &AppPaths, item: &Value) -> Result<(String, Option<String>), String> {
+    match item {
+        Value::String(s) => Ok((resolve_consult_image(paths, s)?, None)),
+        Value::Object(map) => {
+            let detail = map
+                .get("detail")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase());
+            if let Some(ref d) = detail {
+                if !matches!(d.as_str(), "auto" | "low" | "high") {
+                    return Err(format!(
+                        "images.detail 只支持 auto/low/high，收到 `{d}`"
+                    ));
+                }
+            }
+            let source = ["path", "data_url", "url"]
+                .into_iter()
+                .find_map(|key| {
+                    map.get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .ok_or_else(|| {
+                    "images 对象必须包含非空的 path、url 或 data_url".to_string()
+                })?;
+            Ok((resolve_consult_image(paths, &source)?, detail))
+        }
+        _ => Err("images 数组的每一项必须是字符串，或 {path|url|data_url, detail?}".to_string()),
+    }
+}
+
+fn collect_consult_images(
+    paths: &AppPaths,
+    args: &Value,
+) -> Result<Vec<(String, Option<String>)>, String> {
+    let Some(raw) = args.get("images") else {
+        return Ok(Vec::new());
+    };
+    if raw.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| "images 必须是字符串数组，或 {path|url|data_url} 对象数组".to_string())?;
+    if arr.len() > MAX_CONSULT_IMAGES {
+        return Err(format!(
+            "images 最多 {MAX_CONSULT_IMAGES} 张，收到 {}",
+            arr.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        out.push(parse_consult_image_entry(paths, item)?);
+    }
+    Ok(out)
+}
+
+/// Rewrite `images` so a remote MCP that cannot see this disk still receives
+/// the pictures: local paths become `data:image/...;base64,...`, URLs pass through.
+pub fn prepare_consult_images_for_cloud(paths: &AppPaths, images: &Value) -> Result<Value, String> {
+    if images.is_null() {
+        return Ok(Value::Null);
+    }
+    let resolved = collect_consult_images(paths, &json!({"images": images}))?;
+    let mut out = Vec::with_capacity(resolved.len());
+    for (url, detail) in resolved {
+        match detail {
+            Some(d) => out.push(json!({"url": url, "detail": d})),
+            None => out.push(Value::String(url)),
+        }
+    }
+    Ok(Value::Array(out))
+}
+
+fn build_consult_user_content(text: &str, images: &[(String, Option<String>)]) -> Value {
+    if images.is_empty() {
+        return Value::String(text.to_string());
+    }
+    let mut parts = vec![json!({"type": "text", "text": text})];
+    for (url, detail) in images {
+        let mut image_url = json!({"url": url});
+        if let Some(d) = detail {
+            image_url["detail"] = Value::String(d.clone());
+        }
+        parts.push(json!({"type": "image_url", "image_url": image_url}));
+    }
+    Value::Array(parts)
+}
+
 async fn exec_consult(
+    paths: &AppPaths,
     cfg: &McpToolsConfig,
     base_url: &str,
     api_key: &str,
@@ -2915,23 +3172,37 @@ async fn exec_consult(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "缺少必需参数 question".to_string())?;
-    let model = args
+    let requested_model = args
         .get("model")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(&cfg.consult_model);
+        .unwrap_or(&cfg.consult_model)
+        .to_string();
     let sys_prompt = args
         .get("system_prompt")
         .and_then(Value::as_str)
-        .unwrap_or("You are a rigorous technical & strategic second-opinion advisor. Give concise, candid analysis pointing out blind spots, edge cases, and better alternatives.");
+        .unwrap_or("You are a rigorous technical & strategic second-opinion advisor. Give concise, candid analysis pointing out blind spots, edge cases, and better alternatives. When images are attached, describe only what is actually visible and quote on-screen text verbatim.");
 
-    let user_msg = match args.get("context").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+    let images = collect_consult_images(paths, &args)?;
+    let (model, vision_note) = if images.is_empty() || !consult_model_rejects_vision(&requested_model) {
+        (requested_model, None)
+    } else {
+        (
+            CONSULT_VISION_FALLBACK_MODEL.to_string(),
+            Some(format!(
+                "注意：`{requested_model}` 不支持读图，已改用视觉模型 `{CONSULT_VISION_FALLBACK_MODEL}`。若要指定其他视觉模型，请显式传入 model。"
+            )),
+        )
+    };
+
+    let user_text = match args.get("context").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
         Some(ctx) => format!("{question}\n\n<context>\n{ctx}\n</context>"),
         None => question.to_string(),
     };
+    let user_content = build_consult_user_content(&user_text, &images);
 
-    let client = build_api_client(120, bypass_system_proxy)?;
+    let client = build_api_client(180, bypass_system_proxy)?;
     let resp = client
         .post(format!("{base_url}/v1/chat/completions"))
         .header("Authorization", format!("Bearer {api_key}"))
@@ -2939,7 +3210,7 @@ async fn exec_consult(
             "model": model,
             "messages": [
                 { "role": "system", "content": sys_prompt },
-                { "role": "user", "content": user_msg }
+                { "role": "user", "content": user_content }
             ]
         }))
         .send()
@@ -2959,7 +3230,10 @@ async fn exec_consult(
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
         .ok_or_else(|| format!("参谋响应缺少 choices[0].message.content: {body}"))?;
-    Ok(format!("[{model}]\n{reply}"))
+    match vision_note {
+        Some(note) => Ok(format!("[{model}]\n{reply}\n\n{note}")),
+        None => Ok(format!("[{model}]\n{reply}")),
+    }
 }
 
 async fn exec_account_status(paths: &AppPaths) -> Result<String, String> {
@@ -3386,6 +3660,7 @@ pub async fn execute_live_demo_for_paths(
                 .unwrap_or(&state.mcp.consult_model)
                 .to_string();
             let raw = exec_consult(
+                paths,
                 &state.mcp,
                 &base_url,
                 &api_key,
@@ -3586,6 +3861,233 @@ mod tests {
     use super::*;
     use crate::config::save_switch_state;
     use tempfile::TempDir;
+
+    fn tiny_png() -> Vec<u8> {
+        vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x54, 0x41, 0x4B, 0x4F,
+        ]
+    }
+
+    fn tiny_jpeg() -> Vec<u8> {
+        vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F']
+    }
+
+    #[test]
+    fn consult_images_encode_local_files_urls_and_reject_bad_input() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let png_path = tmp.path().join("shot.png");
+        let jpg_path = tmp.path().join("shot.jpeg");
+        let fake_path = tmp.path().join("notes.png");
+        let txt_path = tmp.path().join("notes.txt");
+        std::fs::write(&png_path, tiny_png()).unwrap();
+        std::fs::write(&jpg_path, tiny_jpeg()).unwrap();
+        std::fs::write(&fake_path, b"this is not a picture").unwrap();
+        std::fs::write(&txt_path, b"plain text").unwrap();
+
+        let png_url = resolve_consult_image(&paths, png_path.to_str().unwrap()).unwrap();
+        assert!(png_url.starts_with("data:image/png;base64,"));
+        let jpg_url = resolve_consult_image(&paths, jpg_path.to_str().unwrap()).unwrap();
+        assert!(jpg_url.starts_with("data:image/jpeg;base64,"));
+
+        let https = "https://cdn.example.com/ui.png";
+        assert_eq!(resolve_consult_image(&paths, https).unwrap(), https);
+        assert!(resolve_consult_image(&paths, "http://cdn.example.com/ui.png")
+            .unwrap_err()
+            .contains("https://"));
+
+        let data_url = format!("data:image/png;base64,{}", STANDARD.encode(tiny_png()));
+        assert_eq!(resolve_consult_image(&paths, &data_url).unwrap(), data_url);
+        assert!(resolve_consult_image(&paths, "data:text/plain;base64,YQ==")
+            .unwrap_err()
+            .contains("data:image"));
+        assert!(resolve_consult_image(&paths, "data:image/png;base64,@@@@")
+            .unwrap_err()
+            .contains("base64"));
+
+        assert!(resolve_consult_image(&paths, fake_path.to_str().unwrap())
+            .unwrap_err()
+            .contains("魔数"));
+        assert!(resolve_consult_image(&paths, txt_path.to_str().unwrap())
+            .unwrap_err()
+            .contains("扩展名"));
+        assert!(resolve_consult_image(&paths, tmp.path().join("missing.png").to_str().unwrap())
+            .unwrap_err()
+            .contains("不存在"));
+
+        let huge = tmp.path().join("huge.png");
+        let mut big = tiny_png();
+        big.resize(10 * 1024 * 1024 + 8, 0);
+        std::fs::write(&huge, &big).unwrap();
+        assert!(resolve_consult_image(&paths, huge.to_str().unwrap())
+            .unwrap_err()
+            .contains("10MB"));
+
+        let too_many = json!({"images": ["a", "b", "c", "d", "e", "f", "g", "h", "i"]});
+        assert!(collect_consult_images(&paths, &too_many)
+            .unwrap_err()
+            .contains("最多"));
+        assert!(collect_consult_images(&paths, &json!({"images": "shot.png"}))
+            .unwrap_err()
+            .contains("数组"));
+
+        let mixed = json!({
+            "images": [
+                png_path.to_str().unwrap(),
+                {"path": jpg_path.to_str().unwrap(), "detail": "high"},
+                https
+            ]
+        });
+        let resolved = collect_consult_images(&paths, &mixed).unwrap();
+        assert_eq!(resolved.len(), 3);
+        assert_eq!(resolved[1].1.as_deref(), Some("high"));
+        assert_eq!(resolved[2].0, https);
+
+        let content = build_consult_user_content("看这张图", &resolved);
+        let parts = content.as_array().unwrap();
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[1]["type"], "image_url");
+        assert!(parts[1]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+        assert_eq!(parts[2]["image_url"]["detail"], "high");
+        assert_eq!(parts[3]["image_url"]["url"], https);
+        assert!(build_consult_user_content("纯文本", &[]).is_string());
+
+        let cloud = prepare_consult_images_for_cloud(&paths, mixed.get("images").unwrap()).unwrap();
+        assert!(cloud[0].as_str().unwrap().starts_with("data:image/png;base64,"));
+        assert_eq!(cloud[1]["detail"], "high");
+        assert_eq!(cloud[2], https);
+
+        assert!(consult_model_rejects_vision("deepseek-v4-pro"));
+        assert!(consult_model_rejects_vision("swe-2-1"));
+        assert!(!consult_model_rejects_vision("gpt-6.2-sol"));
+        assert!(!consult_model_rejects_vision("gemini-4-neon"));
+
+        assert!(consult_images_need_local_execution(
+            "tako_consult",
+            &json!({"images": ["/tmp/shot.png"]})
+        ));
+        assert!(!consult_images_need_local_execution(
+            "tako_consult",
+            &json!({"question": "text only"})
+        ));
+        assert!(!consult_images_need_local_execution(
+            "tako_consult",
+            &json!({"images": []})
+        ));
+        assert!(!consult_images_need_local_execution(
+            "tako_web_search",
+            &json!({"images": ["/tmp/shot.png"]})
+        ));
+    }
+
+    #[tokio::test]
+    async fn consult_posts_text_and_multimodal_payloads() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 8192];
+                loop {
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..pos]);
+                        let len = head
+                            .lines()
+                            .find_map(|line| {
+                                line.split_once(':').and_then(|(k, v)| {
+                                    k.trim()
+                                        .eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= pos + 4 + len {
+                            seen.push(raw[pos + 4..pos + 4 + len].to_vec());
+                            break;
+                        }
+                    }
+                }
+                let body = br#"{"choices":[{"message":{"content":"seen the pixels"}}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.write_all(body).await.unwrap();
+            }
+            seen
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let png_path = tmp.path().join("board.png");
+        std::fs::write(&png_path, tiny_png()).unwrap();
+        let cfg = McpToolsConfig::default();
+        let base = format!("http://{addr}");
+
+        let text_reply = exec_consult(
+            &paths,
+            &cfg,
+            &base,
+            "cr_test",
+            true,
+            json!({"question": "只看文字", "context": "日志片段"}),
+        )
+        .await
+        .unwrap();
+        assert!(text_reply.starts_with("[gpt-6.2-sol]\n"));
+        assert!(text_reply.contains("seen the pixels"));
+
+        let vision_reply = exec_consult(
+            &paths,
+            &cfg,
+            &base,
+            "cr_test",
+            true,
+            json!({
+                "question": "图里写了什么？",
+                "model": "deepseek-v4-pro",
+                "images": [png_path.to_str().unwrap(), "https://cdn.example.com/a.png"]
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(vision_reply.starts_with("[gemini-4-neon]\n"));
+        assert!(vision_reply.contains("deepseek-v4-pro"));
+        assert!(vision_reply.contains("不支持读图"));
+
+        let bodies = server.await.unwrap();
+        let first: Value = serde_json::from_slice(&bodies[0]).unwrap();
+        assert_eq!(first["model"], "gpt-6.2-sol");
+        assert!(first["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("<context>"));
+        let second: Value = serde_json::from_slice(&bodies[1]).unwrap();
+        assert_eq!(second["model"], "gemini-4-neon");
+        let parts = second["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0]["type"], "text");
+        assert!(parts[1]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+        assert_eq!(parts[2]["image_url"]["url"], "https://cdn.example.com/a.png");
+    }
 
     #[tokio::test]
     async fn mcp_tools_list_reflects_toggles_and_tako_skill_schemas() {
