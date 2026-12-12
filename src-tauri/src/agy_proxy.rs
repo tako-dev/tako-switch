@@ -1,10 +1,11 @@
 use crate::adapters::{get_adapter, AppId, AppMode};
 use crate::config::{
-    apply_proxy_policy, effective_agy_api_key, extract_preset_string_list,
+    apply_proxy_policy, catalog_cred_tag_for_main_key, catalog_credential_tag,
+    effective_agy_api_key, extract_preset_string_list, prune_orphan_catalog_buckets,
     read_any_persisted_catalog_body, read_main_api_key, read_persisted_catalog_bucket,
-    read_persisted_client_presets, read_switch_state, write_atomic,
-    write_persisted_catalog_bucket, AppPaths, CatalogCapabilityDef, CatalogCapabilityTagDef,
-    ClientModelFilter, ModelFilterMode, UiMode,
+    read_persisted_client_presets, read_switch_auth, read_switch_state,
+    remove_persisted_catalog_bucket, write_atomic, write_persisted_catalog_bucket, AppPaths,
+    CatalogCapabilityDef, CatalogCapabilityTagDef, ClientModelFilter, ModelFilterMode, UiMode,
 };
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -409,12 +410,18 @@ fn shared_catalog_cache() -> &'static SharedCatalogCache {
 }
 
 fn credential_fingerprint(secret: &str) -> String {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
+    catalog_credential_tag(secret)
+}
 
-    let mut hasher = DefaultHasher::new();
-    secret.hash(&mut hasher);
-    format!("{}:{:016x}", secret.len(), hasher.finish())
+enum UnifiedCatalogOutcome {
+    Hit(Box<CachedUnifiedCatalogSnapshot>),
+    Unavailable,
+    Unauthorized(String),
+}
+
+fn is_active_main_catalog_context(paths: &AppPaths, norm_base_url: &str, api_key: &str) -> bool {
+    read_switch_state(paths).normalized_base_url() == norm_base_url
+        && read_main_api_key(paths).as_deref() == Some(api_key)
 }
 
 fn build_metadata_client(bypass_system_proxy: bool) -> Result<Client, String> {
@@ -461,6 +468,113 @@ impl SharedCatalogCache {
         }
     }
 
+    async fn evict_credential_slot(
+        &self,
+        paths: Option<&AppPaths>,
+        norm_base_url: &str,
+        cred_tag: &str,
+    ) {
+        let slot_key = format!("{norm_base_url}|{cred_tag}");
+        {
+            let mut guard = self.unified.write().await;
+            guard.remove(&slot_key);
+        }
+        {
+            let mut guard = self.v1_models.write().await;
+            if guard.as_ref().is_some_and(|s| {
+                s.base_url.trim().trim_end_matches('/') == norm_base_url
+                    && s.credential_tag == cred_tag
+            }) {
+                *guard = None;
+            }
+        }
+        {
+            let mut guard = self.v1beta_models.write().await;
+            if guard.as_ref().is_some_and(|s| {
+                s.base_url.trim().trim_end_matches('/') == norm_base_url
+                    && s.credential_tag == cred_tag
+            }) {
+                *guard = None;
+            }
+        }
+        if let Some(p) = paths {
+            let _ = remove_persisted_catalog_bucket(p, norm_base_url, cred_tag);
+        }
+    }
+
+    async fn prune_for_paths(&self, paths: &AppPaths, extra_evict_keys: &[&str]) {
+        let removed_disk = prune_orphan_catalog_buckets(paths, extra_evict_keys);
+        let auth = read_switch_auth(paths);
+        let state = read_switch_state(paths);
+        let norm_base = state.normalized_base_url();
+
+        let mut valid_tags: HashSet<String> = HashSet::new();
+        valid_tags.insert("anon".to_string());
+        if let Some(key) = auth.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            valid_tags.insert(credential_fingerprint(key));
+        }
+        for saved in &auth.saved_keys {
+            let trimmed = saved.api_key.trim();
+            if !trimmed.is_empty() {
+                valid_tags.insert(credential_fingerprint(trimmed));
+            }
+        }
+        let agy_tag = state
+            .agy_api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(credential_fingerprint);
+        if let Some(ref tag) = agy_tag {
+            valid_tags.insert(tag.clone());
+        }
+
+        let mut evict_tags: HashSet<String> = HashSet::new();
+        for raw in extra_evict_keys {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let tag = credential_fingerprint(trimmed);
+                if agy_tag.as_deref() != Some(tag.as_str()) {
+                    evict_tags.insert(tag);
+                }
+            }
+        }
+
+        let removed_slots: HashSet<String> = removed_disk
+            .into_iter()
+            .map(|(b, t)| format!("{}|{t}", b.trim().trim_end_matches('/')))
+            .collect();
+
+        {
+            let mut guard = self.unified.write().await;
+            guard.retain(|slot_key, _| {
+                if removed_slots.contains(slot_key) {
+                    return false;
+                }
+                if let Some((slot_base, slot_tag)) = slot_key.rsplit_once('|') {
+                    if slot_base == norm_base {
+                        return valid_tags.contains(slot_tag) && !evict_tags.contains(slot_tag);
+                    }
+                }
+                true
+            });
+        }
+        for slot in [&self.v1_models, &self.v1beta_models] {
+            let mut guard = slot.write().await;
+            if let Some(ref snap) = *guard {
+                let snap_base = snap.base_url.trim().trim_end_matches('/');
+                let snap_slot = format!("{snap_base}|{}", snap.credential_tag);
+                let should_drop = removed_slots.contains(&snap_slot)
+                    || (snap_base == norm_base
+                        && (!valid_tags.contains(&snap.credential_tag)
+                            || evict_tags.contains(&snap.credential_tag)));
+                if should_drop {
+                    *guard = None;
+                }
+            }
+        }
+    }
+
     async fn get_or_fetch_unified_catalog(
         &self,
         paths: Option<&AppPaths>,
@@ -468,46 +582,86 @@ impl SharedCatalogCache {
         bypass_system_proxy: bool,
         credential: Option<&str>,
         force_refresh: bool,
-    ) -> Option<CachedUnifiedCatalogSnapshot> {
+    ) -> UnifiedCatalogOutcome {
+        self.get_or_fetch_unified_catalog_inner(
+            paths,
+            base_url,
+            bypass_system_proxy,
+            credential,
+            force_refresh,
+            false,
+        )
+        .await
+    }
+
+    async fn get_or_fetch_unified_catalog_inner(
+        &self,
+        paths: Option<&AppPaths>,
+        base_url: &str,
+        bypass_system_proxy: bool,
+        credential: Option<&str>,
+        force_refresh: bool,
+        require_active_main_match: bool,
+    ) -> UnifiedCatalogOutcome {
+        let norm_base = base_url.trim().trim_end_matches('/');
         let trimmed_cred = credential.map(str::trim).filter(|s| !s.is_empty());
         let cred_tag = trimmed_cred
             .map(credential_fingerprint)
             .unwrap_or_else(|| "anon".to_string());
-        let slot_key = format!("{}|{}", base_url.trim().trim_end_matches('/'), cred_tag);
+        let slot_key = format!("{norm_base}|{cred_tag}");
+
+        if require_active_main_match {
+            let (Some(p), Some(key)) = (paths, trimmed_cred) else {
+                return UnifiedCatalogOutcome::Unavailable;
+            };
+            if !is_active_main_catalog_context(p, norm_base, key) {
+                return UnifiedCatalogOutcome::Unavailable;
+            }
+        }
 
         if !force_refresh {
             let guard = self.unified.read().await;
             if let Some(snap) = guard.get(&slot_key) {
                 if snap.fetched_at.elapsed() < PRICING_CACHE_TTL && !snap.parsed.prices.is_empty() {
-                    return Some(snap.clone());
+                    return UnifiedCatalogOutcome::Hit(Box::new(snap.clone()));
                 }
             }
         }
 
         let _fetch_guard = self.unified_fetch_lock.lock().await;
+        if require_active_main_match {
+            let (Some(p), Some(key)) = (paths, trimmed_cred) else {
+                return UnifiedCatalogOutcome::Unavailable;
+            };
+            if !is_active_main_catalog_context(p, norm_base, key) {
+                return UnifiedCatalogOutcome::Unavailable;
+            }
+        }
         if !force_refresh {
             let guard = self.unified.read().await;
             if let Some(snap) = guard.get(&slot_key) {
                 if snap.fetched_at.elapsed() < PRICING_CACHE_TTL && !snap.parsed.prices.is_empty() {
-                    return Some(snap.clone());
+                    return UnifiedCatalogOutcome::Hit(Box::new(snap.clone()));
                 }
             }
         }
 
-        let mut known_etag: Option<String> = {
-            let guard = self.unified.read().await;
-            guard.get(&slot_key).and_then(|s| s.etag.clone())
+        let disk_fallback = paths.and_then(|p| read_persisted_catalog_bucket(p, norm_base, &cred_tag));
+        let known_etag: Option<String> = if force_refresh {
+            None
+        } else {
+            let mem_etag = {
+                let guard = self.unified.read().await;
+                guard.get(&slot_key).and_then(|s| s.etag.clone())
+            };
+            mem_etag.or_else(|| disk_fallback.as_ref().and_then(|b| b.etag.clone()))
         };
-        let disk_fallback = paths.and_then(|p| read_persisted_catalog_bucket(p, base_url, &cred_tag));
-        if known_etag.is_none() {
-            known_etag = disk_fallback.as_ref().and_then(|b| b.etag.clone());
-        }
 
         if let Ok(client) = shared_metadata_client(bypass_system_proxy) {
             let url = if trimmed_cred.is_some() {
-                format!("{base_url}/api/catalog/me")
+                format!("{norm_base}/api/catalog/me")
             } else {
-                format!("{base_url}/api/catalog")
+                format!("{norm_base}/api/catalog")
             };
             let mut req = client.get(&url).timeout(PRICING_FETCH_TIMEOUT);
             if let Some(key) = trimmed_cred {
@@ -519,11 +673,31 @@ impl SharedCatalogCache {
 
             if let Ok(resp) = req.send().await {
                 let status = resp.status();
-                if status == reqwest::StatusCode::NOT_MODIFIED {
+                if status == reqwest::StatusCode::UNAUTHORIZED
+                    || status == reqwest::StatusCode::FORBIDDEN
+                {
+                    self.evict_credential_slot(paths, norm_base, &cred_tag).await;
+                    let body_text = resp.text().await.unwrap_or_default();
+                    let snippet: String = body_text.chars().take(160).collect();
+                    let msg = if snippet.trim().is_empty() {
+                        format!("统一能力目录鉴权失败 (HTTP {})", status.as_u16())
+                    } else {
+                        format!("统一能力目录鉴权失败 (HTTP {}): {}", status.as_u16(), snippet.trim())
+                    };
+                    return UnifiedCatalogOutcome::Unauthorized(msg);
+                } else if status == reqwest::StatusCode::NOT_MODIFIED {
+                    if require_active_main_match {
+                        let (Some(p), Some(key)) = (paths, trimmed_cred) else {
+                            return UnifiedCatalogOutcome::Unavailable;
+                        };
+                        if !is_active_main_catalog_context(p, norm_base, key) {
+                            return UnifiedCatalogOutcome::Unavailable;
+                        }
+                    }
                     let mut guard = self.unified.write().await;
                     if let Some(existing) = guard.get_mut(&slot_key) {
                         existing.fetched_at = Instant::now();
-                        return Some(existing.clone());
+                        return UnifiedCatalogOutcome::Hit(Box::new(existing.clone()));
                     }
                     if let Some(ref disk) = disk_fallback {
                         let parsed = parse_pricing_metadata(&disk.body);
@@ -535,7 +709,7 @@ impl SharedCatalogCache {
                                 parsed,
                             };
                             guard.insert(slot_key, snap.clone());
-                            return Some(snap);
+                            return UnifiedCatalogOutcome::Hit(Box::new(snap));
                         }
                     }
                 } else if status.is_success() {
@@ -551,11 +725,19 @@ impl SharedCatalogCache {
                         if is_unified {
                             let parsed = parse_pricing_metadata(&raw_body);
                             if !parsed.prices.is_empty() {
+                                if require_active_main_match {
+                                    let (Some(p), Some(key)) = (paths, trimmed_cred) else {
+                                        return UnifiedCatalogOutcome::Unavailable;
+                                    };
+                                    if !is_active_main_catalog_context(p, norm_base, key) {
+                                        return UnifiedCatalogOutcome::Unavailable;
+                                    }
+                                }
                                 let resolved_etag = header_etag.or_else(|| parsed.etag.clone());
                                 if let Some(p) = paths {
                                     let _ = write_persisted_catalog_bucket(
                                         p,
-                                        base_url,
+                                        norm_base,
                                         &cred_tag,
                                         resolved_etag.clone(),
                                         raw_body.clone(),
@@ -569,41 +751,47 @@ impl SharedCatalogCache {
                                 };
                                 let mut guard = self.unified.write().await;
                                 guard.insert(slot_key, snap.clone());
-                                return Some(snap);
+                                return UnifiedCatalogOutcome::Hit(Box::new(snap));
                             }
                         }
                     }
                 } else if status == reqwest::StatusCode::NOT_FOUND {
-                    // Older gateway without /api/catalog(/me): return None so callers use legacy /api/pricing + /v1/models
-                    return None;
+                    // Older gateway without /api/catalog(/me): return Unavailable so callers use legacy /api/pricing + /v1/models
+                    return UnifiedCatalogOutcome::Unavailable;
                 }
             }
         }
 
-        // Network unreachable / transient error: serve L1 stale or L2 persisted disk snapshot if available
+        if force_refresh {
+            return UnifiedCatalogOutcome::Unavailable;
+        }
+
+        // Network unreachable / transient error on non-forced read: serve L1 stale or L2 persisted
+        // disk snapshot without extending its TTL.
         {
             let guard = self.unified.read().await;
             if let Some(stale) = guard.get(&slot_key) {
                 if !stale.parsed.prices.is_empty() {
-                    return Some(stale.clone());
+                    return UnifiedCatalogOutcome::Hit(Box::new(stale.clone()));
                 }
             }
         }
         if let Some(disk) = disk_fallback {
             let parsed = parse_pricing_metadata(&disk.body);
             if !parsed.prices.is_empty() {
+                let expired_at = Instant::now()
+                    .checked_sub(PRICING_CACHE_TTL + Duration::from_secs(1))
+                    .unwrap_or_else(Instant::now);
                 let snap = CachedUnifiedCatalogSnapshot {
                     etag: disk.etag.or_else(|| parsed.etag.clone()),
-                    fetched_at: Instant::now(),
+                    fetched_at: expired_at,
                     raw_body: disk.body,
                     parsed,
                 };
-                let mut guard = self.unified.write().await;
-                guard.insert(slot_key, snap.clone());
-                return Some(snap);
+                return UnifiedCatalogOutcome::Hit(Box::new(snap));
             }
         }
-        None
+        UnifiedCatalogOutcome::Unavailable
     }
 
     async fn read_fresh_pricing(&self, base_url: &str) -> Option<CachedPricingSnapshot> {
@@ -4584,12 +4772,16 @@ async fn fetch_v1_catalog_and_pricing_for_refresh(
     api_key: &str,
 ) -> Result<(Value, PricingCache), String> {
     let cache = shared_catalog_cache();
-    if let Some(snap) = cache
+    match cache
         .get_or_fetch_unified_catalog(Some(paths), base_url, bypass_proxy, Some(api_key), false)
         .await
     {
-        let synth = synthesize_v1_models_from_unified_catalog(&snap.raw_body);
-        return Ok((synth, snap.parsed));
+        UnifiedCatalogOutcome::Hit(snap) => {
+            let synth = synthesize_v1_models_from_unified_catalog(&snap.raw_body);
+            return Ok((synth, snap.parsed));
+        }
+        UnifiedCatalogOutcome::Unauthorized(err) => return Err(err),
+        UnifiedCatalogOutcome::Unavailable => {}
     }
     let (models_res, pricing_res) = tokio::join!(
         cache.get_or_fetch_models_list(false, base_url, bypass_proxy, api_key, false),
@@ -5129,7 +5321,12 @@ pub fn load_workbuddy_model_catalog(
         return None;
     }
     let state = read_switch_state(paths);
-    let persisted_presets = read_persisted_client_presets(paths, &state.normalized_base_url());
+    let cred_tag = catalog_cred_tag_for_main_key(paths);
+    let persisted_presets = read_persisted_client_presets(
+        paths,
+        &state.normalized_base_url(),
+        cred_tag.as_deref(),
+    );
     let allowed = normalized_filter_set(AppId::WorkBuddy, filter);
     let mut selected: Vec<crate::adapters::workbuddy::WorkBuddyModelEntrySpec> = cached
         .into_iter()
@@ -5830,21 +6027,34 @@ async fn get_pricing_cache(
     state: &ProxyState,
     base_url: &str,
     bypass_system_proxy: bool,
+    credential: Option<&str>,
 ) -> PricingCache {
-    let main_key = read_main_api_key(&state.paths);
-    if let Some(snap) = shared_catalog_cache()
-        .get_or_fetch_unified_catalog(
-            Some(&state.paths),
-            base_url,
-            bypass_system_proxy,
-            main_key.as_deref(),
-            false,
-        )
+    get_pricing_cache_with_cache(
+        shared_catalog_cache(),
+        &state.paths,
+        base_url,
+        bypass_system_proxy,
+        credential,
+    )
+    .await
+}
+
+async fn get_pricing_cache_with_cache(
+    cache: &SharedCatalogCache,
+    paths: &AppPaths,
+    base_url: &str,
+    bypass_system_proxy: bool,
+    credential: Option<&str>,
+) -> PricingCache {
+    match cache
+        .get_or_fetch_unified_catalog(Some(paths), base_url, bypass_system_proxy, credential, false)
         .await
     {
-        return snap.parsed;
+        UnifiedCatalogOutcome::Hit(snap) => return snap.parsed,
+        UnifiedCatalogOutcome::Unauthorized(_) => return PricingCache::default(),
+        UnifiedCatalogOutcome::Unavailable => {}
     }
-    shared_catalog_cache()
+    cache
         .get_or_fetch_pricing(base_url, bypass_system_proxy, false, true)
         .await
         .map(|snap| snap.parsed)
@@ -6867,6 +7077,15 @@ fn synthesize_v1beta_models_from_unified_catalog(
     json!({ "models": models })
 }
 
+/// Prunes orphan catalog buckets from both `catalog-cache.json` and the in-memory
+/// `SharedCatalogCache`, and explicitly evicts any keys passed in `extra_evict_keys`
+/// (e.g. the key just logged out or deleted).
+pub async fn prune_orphan_catalog_cache_buckets(paths: &AppPaths, extra_evict_keys: &[&str]) {
+    shared_catalog_cache()
+        .prune_for_paths(paths, extra_evict_keys)
+        .await;
+}
+
 /// Called when `/api/desktop/me` heartbeat returns `catalog_etag`.
 /// Only triggers a background `GET /api/catalog/me` refresh if `server_etag` differs from the
 /// currently cached ETag for `(base_url, api_key)` — adding 0 steady-state polling QPS and
@@ -6877,41 +7096,84 @@ pub async fn notify_heartbeat_catalog_etag(
     api_key: &str,
     server_etag: &str,
 ) {
+    notify_heartbeat_catalog_etag_with_cache(
+        shared_catalog_cache(),
+        paths,
+        base_url,
+        api_key,
+        server_etag,
+    )
+    .await;
+}
+
+async fn notify_heartbeat_catalog_etag_with_cache(
+    cache: &SharedCatalogCache,
+    paths: &AppPaths,
+    base_url: &str,
+    api_key: &str,
+    server_etag: &str,
+) -> bool {
     let trimmed_etag = server_etag.trim();
     let trimmed_key = api_key.trim();
-    if trimmed_etag.is_empty() || trimmed_key.is_empty() {
-        return;
+    let norm_base = base_url.trim().trim_end_matches('/');
+    if trimmed_etag.is_empty() || trimmed_key.is_empty() || norm_base.is_empty() {
+        return false;
+    }
+    if !is_active_main_catalog_context(paths, norm_base, trimmed_key) {
+        return false;
     }
     let cred_tag = credential_fingerprint(trimmed_key);
-    let slot_key = format!("{}|{}", base_url.trim().trim_end_matches('/'), cred_tag);
-    let cache = shared_catalog_cache();
+    let slot_key = format!("{norm_base}|{cred_tag}");
     {
         let guard = cache.unified.read().await;
         if let Some(snap) = guard.get(&slot_key) {
             if snap.etag.as_deref() == Some(trimmed_etag) {
-                return;
+                return false;
             }
         }
     }
-    if let Some(disk) = read_persisted_catalog_bucket(paths, base_url, &cred_tag) {
+    if let Some(disk) = read_persisted_catalog_bucket(paths, norm_base, &cred_tag) {
         if disk.etag.as_deref() == Some(trimmed_etag) {
-            return;
+            return false;
         }
     }
     let bypass_proxy = read_switch_state(paths).bypass_system_proxy;
-    if cache
-        .get_or_fetch_unified_catalog(Some(paths), base_url, bypass_proxy, Some(trimmed_key), true)
-        .await
-        .is_some()
-    {
+    if matches!(
+        cache
+            .get_or_fetch_unified_catalog_inner(
+                Some(paths),
+                norm_base,
+                bypass_proxy,
+                Some(trimmed_key),
+                true,
+                true,
+            )
+            .await,
+        UnifiedCatalogOutcome::Hit(_)
+    ) {
+        if !is_active_main_catalog_context(paths, norm_base, trimmed_key) {
+            return false;
+        }
         // Propagate newly pushed/recommended models immediately to file-backed desktop adapters.
         let claude_tako = get_adapter(AppId::Claude).read_mode(paths) == AppMode::Tako;
         if claude_tako && refresh_claude_catalog_cache(paths).await.is_ok() {
+            if !is_active_main_catalog_context(paths, norm_base, trimmed_key) {
+                return false;
+            }
             let _ = get_adapter(AppId::Claude).apply_mode(paths, AppMode::Tako);
+        }
+        if !is_active_main_catalog_context(paths, norm_base, trimmed_key) {
+            return false;
         }
         let wb_tako = get_adapter(AppId::WorkBuddy).read_mode(paths) == AppMode::Tako;
         if wb_tako && refresh_workbuddy_catalog_cache(paths).await.is_ok() {
+            if !is_active_main_catalog_context(paths, norm_base, trimmed_key) {
+                return false;
+            }
             let _ = get_adapter(AppId::WorkBuddy).apply_mode(paths, AppMode::Tako);
+        }
+        if !is_active_main_catalog_context(paths, norm_base, trimmed_key) {
+            return false;
         }
         let codex_mode = get_adapter(AppId::Codex).read_mode(paths);
         match codex_mode {
@@ -6923,7 +7185,9 @@ pub async fn notify_heartbeat_catalog_etag(
             }
             AppMode::Official => {}
         }
+        return true;
     }
+    false
 }
 
 pub async fn fetch_plaza_models_for_ui_with_refresh(
@@ -6935,7 +7199,7 @@ pub async fn fetch_plaza_models_for_ui_with_refresh(
     let main_key = read_main_api_key(paths);
     let cache = shared_catalog_cache();
 
-    let (unified_opt, perf, aihot) = tokio::join!(
+    let (unified_outcome, perf, aihot) = tokio::join!(
         cache.get_or_fetch_unified_catalog(
             Some(paths),
             &base_url,
@@ -6947,18 +7211,20 @@ pub async fn fetch_plaza_models_for_ui_with_refresh(
         cache.get_or_fetch_aihot(&base_url, switch_state.bypass_system_proxy, force_refresh)
     );
 
-    let raw_body = if let Some(snap) = unified_opt {
-        snap.raw_body
-    } else {
-        cache
-            .get_or_fetch_pricing(
-                &base_url,
-                switch_state.bypass_system_proxy,
-                force_refresh,
-                !force_refresh,
-            )
-            .await?
-            .raw_body
+    let raw_body = match unified_outcome {
+        UnifiedCatalogOutcome::Hit(snap) => snap.raw_body,
+        UnifiedCatalogOutcome::Unauthorized(err) => return Err(err),
+        UnifiedCatalogOutcome::Unavailable => {
+            cache
+                .get_or_fetch_pricing(
+                    &base_url,
+                    switch_state.bypass_system_proxy,
+                    force_refresh,
+                    !force_refresh,
+                )
+                .await?
+                .raw_body
+        }
     };
     let mut resp = build_plaza_model_options(&raw_body, &perf);
     attach_aihot_ranks(&mut resp.models, &aihot);
@@ -7001,7 +7267,7 @@ pub async fn fetch_client_models_for_ui_with_refresh(
         }
     };
 
-    let (unified_opt, perf, aihot) = tokio::join!(
+    let (unified_outcome, perf, aihot) = tokio::join!(
         cache.get_or_fetch_unified_catalog(
             Some(paths),
             &base_url,
@@ -7013,33 +7279,37 @@ pub async fn fetch_client_models_for_ui_with_refresh(
         cache.get_or_fetch_aihot(&base_url, switch_state.bypass_system_proxy, force_refresh)
     );
 
-    let (json_body, pricing) = if let Some(snap) = unified_opt {
-        let synth = if is_v1beta {
-            synthesize_v1beta_models_from_unified_catalog(&snap.raw_body, &snap.parsed)
-        } else {
-            synthesize_v1_models_from_unified_catalog(&snap.raw_body)
-        };
-        (synth, snap.parsed)
-    } else {
-        let (models_res, pricing_res) = tokio::join!(
-            cache.get_or_fetch_models_list(
-                is_v1beta,
-                &base_url,
-                switch_state.bypass_system_proxy,
-                &credential,
-                force_refresh,
-            ),
-            cache.get_or_fetch_pricing(
-                &base_url,
-                switch_state.bypass_system_proxy,
-                force_refresh,
-                true,
+    let (json_body, pricing) = match unified_outcome {
+        UnifiedCatalogOutcome::Hit(snap) => {
+            let synth = if is_v1beta {
+                synthesize_v1beta_models_from_unified_catalog(&snap.raw_body, &snap.parsed)
+            } else {
+                synthesize_v1_models_from_unified_catalog(&snap.raw_body)
+            };
+            (synth, snap.parsed)
+        }
+        UnifiedCatalogOutcome::Unauthorized(err) => return Err(err),
+        UnifiedCatalogOutcome::Unavailable => {
+            let (models_res, pricing_res) = tokio::join!(
+                cache.get_or_fetch_models_list(
+                    is_v1beta,
+                    &base_url,
+                    switch_state.bypass_system_proxy,
+                    &credential,
+                    force_refresh,
+                ),
+                cache.get_or_fetch_pricing(
+                    &base_url,
+                    switch_state.bypass_system_proxy,
+                    force_refresh,
+                    true,
+                )
+            );
+            (
+                models_res?,
+                pricing_res.map(|s| s.parsed).unwrap_or_default(),
             )
-        );
-        (
-            models_res?,
-            pricing_res.map(|s| s.parsed).unwrap_or_default(),
-        )
+        }
     };
 
     let effective_filter =
@@ -7087,10 +7357,11 @@ async fn handle_models_list(
     let target_url = format!("{base_url}{path_and_query}");
     let headers = build_upstream_headers(&state.paths, incoming_headers, ClientKind::Antigravity);
     let client = state.upstream_client(bypass_proxy);
+    let agy_key = effective_agy_api_key(&state.paths);
 
     let (upstream_res, pricing) = tokio::join!(
         client.get(&target_url).headers(headers).send(),
-        get_pricing_cache(&state, &base_url, bypass_proxy)
+        get_pricing_cache(&state, &base_url, bypass_proxy, agy_key.as_deref())
     );
 
     let resp = match upstream_res {
@@ -7162,9 +7433,11 @@ async fn handle_codex_models(
     let headers = build_upstream_headers(&state.paths, incoming_headers, ClientKind::Codex);
     let client = state.upstream_client(bypass_proxy);
 
+    let main_key = read_main_api_key(&state.paths);
+
     let (upstream_res, pricing, cached_mm) = tokio::join!(
         client.get(&target_url).headers(headers).send(),
-        get_pricing_cache(&state, &base_url, bypass_proxy),
+        get_pricing_cache(&state, &base_url, bypass_proxy, main_key.as_deref()),
         get_codex_model_messages(&state)
     );
 
@@ -7230,10 +7503,11 @@ async fn handle_claude_models(
     let target_url = format!("{base_url}/v1/models");
     let headers = build_upstream_headers(&state.paths, incoming_headers, ClientKind::Claude);
     let client = state.upstream_client(bypass_proxy);
+    let main_key = read_main_api_key(&state.paths);
 
     let (upstream_res, pricing) = tokio::join!(
         client.get(&target_url).headers(headers).send(),
-        get_pricing_cache(&state, &base_url, bypass_proxy)
+        get_pricing_cache(&state, &base_url, bypass_proxy, main_key.as_deref())
     );
 
     let resp = match upstream_res {
@@ -8247,7 +8521,10 @@ async fn handle_request(
                     Some(hit) => Some(hit),
                     // Native models must not wait for an unrelated pricing fetch.
                     None if split_synthetic_model_id(&model).is_some() => {
-                        let pricing = get_pricing_cache(&state, &base_url, bypass_proxy).await;
+                        let agy_key = effective_agy_api_key(&state.paths);
+                        let pricing =
+                            get_pricing_cache(&state, &base_url, bypass_proxy, agy_key.as_deref())
+                                .await;
                         let routes = state.synthetic_routes.read().await;
                         resolve_synthetic_route(&model, &routes, &pricing)
                     }
@@ -12345,6 +12622,480 @@ mod tests {
             .unwrap()
             .iter()
             .any(|m| m["slug"] == "future-agy-only-1"));
+    }
+
+    #[tokio::test]
+    async fn unified_catalog_401_403_evicts_l1_l2_and_force_refresh_skips_etag_and_ttl_renewal() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex as StdMutex;
+
+        let mode = Arc::new(StdMutex::new("ok".to_string()));
+        let seen_if_none_match = Arc::new(StdMutex::new(Vec::<Option<String>>::new()));
+        let hits = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let mode_srv = Arc::clone(&mode);
+        let inm_srv = Arc::clone(&seen_if_none_match);
+        let hits_srv = Arc::clone(&hits);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mode_c = Arc::clone(&mode_srv);
+                let inm_c = Arc::clone(&inm_srv);
+                let hits_c = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let mode_c = Arc::clone(&mode_c);
+                        let inm_c = Arc::clone(&inm_c);
+                        let hits_c = Arc::clone(&hits_c);
+                        async move {
+                            hits_c.fetch_add(1, Ordering::SeqCst);
+                            let inm = req
+                                .headers()
+                                .get("if-none-match")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_string);
+                            inm_c.lock().unwrap().push(inm);
+                            let cur = mode_c.lock().unwrap().clone();
+                            let resp = match cur.as_str() {
+                                "ok" => {
+                                    let body = json!({
+                                        "schema_version": 2,
+                                        "etag": "etag-v1",
+                                        "models": [{
+                                            "id": "gpt-6.2-sol",
+                                            "capability": "chat",
+                                            "quota_type": 0,
+                                            "model_ratio": 1.0,
+                                            "completion_ratio": 3.0
+                                        }]
+                                    });
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .header("etag", "etag-v1")
+                                        .body(full_body(serde_json::to_vec(&body).unwrap()))
+                                        .unwrap()
+                                }
+                                "500" => Response::builder()
+                                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                    .body(full_body("boom"))
+                                    .unwrap(),
+                                "401" => Response::builder()
+                                    .status(StatusCode::UNAUTHORIZED)
+                                    .body(full_body("invalid api key"))
+                                    .unwrap(),
+                                "403" => Response::builder()
+                                    .status(StatusCode::FORBIDDEN)
+                                    .body(full_body("forbidden"))
+                                    .unwrap(),
+                                _ => Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(full_body("not found"))
+                                    .unwrap(),
+                            };
+                            Ok::<_, Infallible>(resp)
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let base = format!("http://{addr}");
+        let key_a = "cr_auth_evict_a_1111";
+        let key_b = "cr_auth_evict_b_2222";
+        let tag_a = credential_fingerprint(key_a);
+        let tag_b = credential_fingerprint(key_b);
+
+        // Deterministic SHA-256 fingerprint matches config::catalog_credential_tag & key_profile_id.
+        assert_eq!(tag_a, crate::config::key_profile_id(key_a));
+        assert_eq!(tag_a, catalog_credential_tag(key_a));
+        assert_eq!(tag_a.len(), 12);
+
+        let cache = SharedCatalogCache::new();
+
+        // 1. Prime L1 + L2 for key_a and key_b.
+        assert!(matches!(
+            cache
+                .get_or_fetch_unified_catalog(Some(&paths), &base, true, Some(key_a), false)
+                .await,
+            UnifiedCatalogOutcome::Hit(_)
+        ));
+        assert!(matches!(
+            cache
+                .get_or_fetch_unified_catalog(Some(&paths), &base, true, Some(key_b), false)
+                .await,
+            UnifiedCatalogOutcome::Hit(_)
+        ));
+        assert!(read_persisted_catalog_bucket(&paths, &base, &tag_a).is_some());
+        assert!(read_persisted_catalog_bucket(&paths, &base, &tag_b).is_some());
+
+        // 2. force_refresh on 500 must NOT send If-None-Match and must NOT return stale or renew TTL.
+        *mode.lock().unwrap() = "500".to_string();
+        let cold_cache = SharedCatalogCache::new();
+        let forced = cold_cache
+            .get_or_fetch_unified_catalog(Some(&paths), &base, true, Some(key_a), true)
+            .await;
+        assert!(matches!(forced, UnifiedCatalogOutcome::Unavailable));
+        assert_eq!(seen_if_none_match.lock().unwrap().last().cloned(), Some(None));
+        assert!(
+            cold_cache.unified.read().await.is_empty(),
+            "failed force_refresh must not populate or renew L1 cache"
+        );
+
+        // 3. Non-forced cold read on 500 serves disk fallback WITHOUT inserting a 5-min fresh L1 entry.
+        let before_hits = hits.load(Ordering::SeqCst);
+        let fallback1 = cold_cache
+            .get_or_fetch_unified_catalog(Some(&paths), &base, true, Some(key_a), false)
+            .await;
+        assert!(matches!(fallback1, UnifiedCatalogOutcome::Hit(_)));
+        assert!(cold_cache.unified.read().await.is_empty());
+        let fallback2 = cold_cache
+            .get_or_fetch_unified_catalog(Some(&paths), &base, true, Some(key_a), false)
+            .await;
+        assert!(matches!(fallback2, UnifiedCatalogOutcome::Hit(_)));
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            before_hits + 2,
+            "disk fallback after error must not suppress subsequent upstream retries"
+        );
+
+        // 4. 401 evicts BOTH L1 and L2 for key_a, returns Unauthorized, and leaves key_b untouched.
+        *mode.lock().unwrap() = "401".to_string();
+        let unauth_a = cache
+            .get_or_fetch_unified_catalog(Some(&paths), &base, true, Some(key_a), true)
+            .await;
+        assert!(matches!(unauth_a, UnifiedCatalogOutcome::Unauthorized(_)));
+        let slot_a = format!("{base}|{tag_a}");
+        let slot_b = format!("{base}|{tag_b}");
+        assert!(!cache.unified.read().await.contains_key(&slot_a));
+        assert!(read_persisted_catalog_bucket(&paths, &base, &tag_a).is_none());
+        assert!(cache.unified.read().await.contains_key(&slot_b));
+        assert!(read_persisted_catalog_bucket(&paths, &base, &tag_b).is_some());
+
+        // 5. 403 evicts BOTH L1 and L2 for key_b and returns Unauthorized.
+        *mode.lock().unwrap() = "403".to_string();
+        let unauth_b = cache
+            .get_or_fetch_unified_catalog(Some(&paths), &base, true, Some(key_b), true)
+            .await;
+        assert!(matches!(unauth_b, UnifiedCatalogOutcome::Unauthorized(_)));
+        assert!(!cache.unified.read().await.contains_key(&slot_b));
+        assert!(read_persisted_catalog_bucket(&paths, &base, &tag_b).is_none());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn heartbeat_catalog_refresh_aborts_on_account_switch_or_logout_without_writing_back() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let hits = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let started_srv = Arc::clone(&started);
+        let release_srv = Arc::clone(&release);
+        let hits_srv = Arc::clone(&hits);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let started_c = Arc::clone(&started_srv);
+                let release_c = Arc::clone(&release_srv);
+                let hits_c = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |_req: Request<Incoming>| {
+                        let started_c = Arc::clone(&started_c);
+                        let release_c = Arc::clone(&release_c);
+                        let hits_c = Arc::clone(&hits_c);
+                        async move {
+                            hits_c.fetch_add(1, Ordering::SeqCst);
+                            started_c.notify_one();
+                            release_c.notified().await;
+                            let body = json!({
+                                "schema_version": 2,
+                                "etag": "etag-v2",
+                                "models": [{
+                                    "id": "gpt-6.2-sol",
+                                    "capability": "chat",
+                                    "quota_type": 0,
+                                    "model_ratio": 1.0,
+                                    "completion_ratio": 3.0
+                                }]
+                            });
+                            let resp = Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .header("etag", "etag-v2")
+                                .body(full_body(serde_json::to_vec(&body).unwrap()))
+                                .unwrap();
+                            Ok::<_, Infallible>(resp)
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let base = format!("http://{addr}");
+        let mut st = read_switch_state(&paths);
+        st.base_url = base.clone();
+        crate::config::save_switch_state(&paths, &st).unwrap();
+
+        let key_a = "cr_hb_race_a_1111";
+        let key_b = "cr_hb_race_b_2222";
+        let tag_a = credential_fingerprint(key_a);
+        let slot_a = format!("{base}|{tag_a}");
+
+        crate::config::save_switch_auth(&paths, Some(key_a), None, Some("manual_key")).unwrap();
+
+        // Pre-flight mismatch: calling with inactive key_b aborts immediately without hitting server.
+        let cache = Arc::new(SharedCatalogCache::new());
+        assert!(
+            !notify_heartbeat_catalog_etag_with_cache(&cache, &paths, &base, key_b, "etag-v2")
+                .await
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // Mid-flight race: key_a starts fetching, then user switches to key_b before response arrives.
+        let cache_bg = Arc::clone(&cache);
+        let paths_bg = paths.clone();
+        let base_bg = base.clone();
+        let bg = tokio::spawn(async move {
+            notify_heartbeat_catalog_etag_with_cache(&cache_bg, &paths_bg, &base_bg, key_a, "etag-v2")
+                .await
+        });
+
+        started.notified().await;
+        crate::config::save_switch_auth(&paths, Some(key_b), None, Some("manual_key")).unwrap();
+        release.notify_one();
+
+        let updated = bg.await.unwrap();
+        assert!(!updated, "stale heartbeat must abort when active key switched mid-flight");
+        assert!(
+            !cache.unified.read().await.contains_key(&slot_a),
+            "aborted heartbeat must not write stale key_a into memory cache"
+        );
+        assert!(
+            read_persisted_catalog_bucket(&paths, &base, &tag_a).is_none(),
+            "aborted heartbeat must not persist stale key_a to disk"
+        );
+
+        // Happy path: when active key stays key_b throughout, heartbeat writes key_b bucket.
+        let cache_bg2 = Arc::clone(&cache);
+        let paths_bg2 = paths.clone();
+        let base_bg2 = base.clone();
+        let bg2 = tokio::spawn(async move {
+            notify_heartbeat_catalog_etag_with_cache(&cache_bg2, &paths_bg2, &base_bg2, key_b, "etag-v2")
+                .await
+        });
+        started.notified().await;
+        release.notify_one();
+        assert!(bg2.await.unwrap());
+        let tag_b = credential_fingerprint(key_b);
+        assert!(read_persisted_catalog_bucket(&paths, &base, &tag_b).is_some());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn antigravity_models_list_uses_dedicated_agy_api_key_for_catalog_pricing_and_presets() {
+        use std::sync::Mutex as StdMutex;
+
+        let seen_catalog_auths = Arc::new(StdMutex::new(Vec::<Option<String>>::new()));
+        let seen_srv = Arc::clone(&seen_catalog_auths);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_c = Arc::clone(&seen_srv);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let seen_c = Arc::clone(&seen_c);
+                        async move {
+                            let path = req.uri().path().to_string();
+                            let auth = req
+                                .headers()
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_string);
+                            let resp = match path.as_str() {
+                                "/v1beta/models" => {
+                                    let body = json!({
+                                        "models": [
+                                            {"name": "models/gemini-main-only", "displayName": "gemini-main-only"},
+                                            {"name": "models/gemini-agy-special", "displayName": "gemini-agy-special"}
+                                        ]
+                                    });
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(full_body(serde_json::to_vec(&body).unwrap()))
+                                        .unwrap()
+                                }
+                                "/api/catalog/me" => {
+                                    seen_c.lock().unwrap().push(auth.clone());
+                                    let body = if auth.as_deref() == Some("Bearer cr_dedicated_agy_key_9999") {
+                                        json!({
+                                            "schema_version": 2,
+                                            "etag": "etag-agy",
+                                            "models": [
+                                                {
+                                                    "id": "gemini-agy-special",
+                                                    "capability": "chat",
+                                                    "supported_clients": ["antigravity"],
+                                                    "reasoning_levels": ["low", "high"],
+                                                    "quota_type": 0,
+                                                    "model_ratio": 1.0,
+                                                    "completion_ratio": 2.0
+                                                }
+                                            ],
+                                            "client_presets": {
+                                                "desktop": {
+                                                    "antigravity": {
+                                                        "featured_models": ["gemini-agy-special"]
+                                                    }
+                                                }
+                                            }
+                                        })
+                                    } else {
+                                        json!({
+                                            "schema_version": 2,
+                                            "etag": "etag-main",
+                                            "models": [
+                                                {
+                                                    "id": "gemini-main-only",
+                                                    "capability": "chat",
+                                                    "supported_clients": ["antigravity"],
+                                                    "quota_type": 0,
+                                                    "model_ratio": 1.0,
+                                                    "completion_ratio": 2.0
+                                                }
+                                            ],
+                                            "client_presets": {
+                                                "desktop": {
+                                                    "antigravity": {
+                                                        "featured_models": ["gemini-main-only"]
+                                                    }
+                                                }
+                                            }
+                                        })
+                                    };
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(full_body(serde_json::to_vec(&body).unwrap()))
+                                        .unwrap()
+                                }
+                                _ => Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(full_body("not found"))
+                                    .unwrap(),
+                            };
+                            Ok::<_, Infallible>(resp)
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let base = format!("http://{addr}");
+        let main_key = "cr_main_key_for_agy_test_1111";
+        let agy_key = "cr_dedicated_agy_key_9999";
+        crate::config::save_switch_auth(&paths, Some(main_key), None, Some("manual_key")).unwrap();
+        let mut st = read_switch_state(&paths);
+        st.base_url = base.clone();
+        st.ui_mode = UiMode::Simple;
+        st.agy_api_key = Some(agy_key.to_string());
+        crate::config::save_switch_state(&paths, &st).unwrap();
+
+        let state = Arc::new(ProxyState {
+            paths: paths.clone(),
+            direct_client: build_metadata_client(true).unwrap(),
+            system_proxy_client: build_metadata_client(false).unwrap(),
+            synthetic_routes: RwLock::new(HashMap::new()),
+            codex_model_messages: RwLock::new(None),
+        });
+
+        let resp = handle_models_list(state, "/v1beta/models", &hyper::HeaderMap::new()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&body_bytes).unwrap();
+        let names: Vec<&str> = body["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["name"].as_str())
+            .collect();
+
+        assert!(
+            names.iter().any(|n| n.contains("gemini-agy-special")),
+            "expected dedicated agy preset model in response: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n.contains("gemini-main-only")),
+            "main account preset must not leak into dedicated agy_api_key listing: {names:?}"
+        );
+        let auths = seen_catalog_auths.lock().unwrap().clone();
+        assert_eq!(auths, vec![Some(format!("Bearer {agy_key}"))]);
+
+        // Verify prune_for_paths evicts both in-memory L1 and on-disk L2 buckets for removed/logged-out keys,
+        // while keeping anon and active/agy keys.
+        let cache = SharedCatalogCache::new();
+        assert!(matches!(
+            cache
+                .get_or_fetch_unified_catalog(Some(&paths), &base, true, Some(main_key), false)
+                .await,
+            UnifiedCatalogOutcome::Hit(_)
+        ));
+        assert!(matches!(
+            cache
+                .get_or_fetch_unified_catalog(Some(&paths), &base, true, Some(agy_key), false)
+                .await,
+            UnifiedCatalogOutcome::Hit(_)
+        ));
+        let main_tag = credential_fingerprint(main_key);
+        let agy_tag = credential_fingerprint(agy_key);
+        let main_slot = format!("{base}|{main_tag}");
+        let agy_slot = format!("{base}|{agy_tag}");
+        assert!(cache.unified.read().await.contains_key(&main_slot));
+        assert!(cache.unified.read().await.contains_key(&agy_slot));
+        assert!(read_persisted_catalog_bucket(&paths, &base, &main_tag).is_some());
+
+        crate::config::deactivate_current_auth(&paths, true).unwrap();
+        cache.prune_for_paths(&paths, &[main_key]).await;
+        assert!(!cache.unified.read().await.contains_key(&main_slot));
+        assert!(read_persisted_catalog_bucket(&paths, &base, &main_tag).is_none());
+        assert!(cache.unified.read().await.contains_key(&agy_slot));
+        assert!(read_persisted_catalog_bucket(&paths, &base, &agy_tag).is_some());
+
+        server.abort();
     }
 
 }

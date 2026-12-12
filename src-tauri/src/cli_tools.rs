@@ -144,7 +144,12 @@ impl CliToolId {
 
     pub fn default_model_for_paths(self, paths: &AppPaths) -> String {
         let base_url = read_switch_state(paths).normalized_base_url();
-        if let Some(body) = crate::config::read_any_persisted_catalog_body(paths, &base_url, None) {
+        let cred_tag = crate::config::catalog_cred_tag_for_main_key(paths);
+        if let Some(body) = crate::config::read_any_persisted_catalog_body(
+            paths,
+            &base_url,
+            cred_tag.as_deref(),
+        ) {
             if let Some(presets) = body.get("client_presets") {
                 if let Some(m) =
                     crate::config::extract_preset_default_model(presets, "cli", self.preset_slot())
@@ -2181,6 +2186,56 @@ trust_level = "trusted"
         assert_eq!(
             codex.launch_command,
             "tako --codex --model gpt-6.2-astra --dangerously-bypass-approvals-and-sandbox"
+        );
+    }
+
+    #[test]
+    fn default_model_for_paths_uses_active_account_bucket_without_cross_account_leak() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let base_url = "https://cli-catalog.tako.example";
+        let mut st = read_switch_state(&paths);
+        st.base_url = base_url.to_string();
+        save_switch_state(&paths, &st).unwrap();
+
+        let key_a = "cr_cli_acct_a_1111";
+        let key_b = "cr_cli_acct_b_2222";
+        let tag_a = crate::config::catalog_credential_tag(key_a);
+
+        crate::config::write_persisted_catalog_bucket(
+            &paths,
+            base_url,
+            "anon",
+            None,
+            serde_json::json!({
+                "client_presets": {"cli": {"claude_cli": {"default_model": "claude-anon-cli"}}}
+            }),
+        )
+        .unwrap();
+        crate::config::write_persisted_catalog_bucket(
+            &paths,
+            base_url,
+            &tag_a,
+            None,
+            serde_json::json!({
+                "client_presets": {"cli": {"claude_cli": {"default_model": "claude-acct-a-cli"}}}
+            }),
+        )
+        .unwrap();
+
+        // Logged in as account A: prefers account A's bucket over anon.
+        save_switch_auth(&paths, Some(key_a), None, Some("manual_key")).unwrap();
+        assert_eq!(
+            CliToolId::ClaudeCli.default_model_for_paths(&paths),
+            "claude-acct-a-cli"
+        );
+
+        // Remove anon and switch to account B (no bucket): must fall back to built-in default, never account A.
+        crate::config::remove_persisted_catalog_bucket(&paths, base_url, "anon").unwrap();
+        save_switch_auth(&paths, Some(key_b), None, Some("manual_key")).unwrap();
+        assert_eq!(
+            CliToolId::ClaudeCli.default_model_for_paths(&paths),
+            DEFAULT_CLAUDE_CLI_MODEL
         );
     }
 }

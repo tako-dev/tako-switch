@@ -3286,8 +3286,12 @@ async fn save_client_model_filter(
         return Err("至少保留 1 个展示模型".to_string());
     }
     let mut state = read_switch_state(&paths);
-    let cached_presets =
-        config::read_persisted_client_presets(&paths, &state.normalized_base_url());
+    let cred_tag = config::catalog_cred_tag_for_app(&paths, app_id);
+    let cached_presets = config::read_persisted_client_presets(
+        &paths,
+        &state.normalized_base_url(),
+        cred_tag.as_deref(),
+    );
     state.record_pinned_dismissals_on_custom_save(app_id, &normalized, cached_presets.as_ref());
     *state.model_filters.for_app_mut(app_id) = normalized;
     save_switch_state(&paths, &state)?;
