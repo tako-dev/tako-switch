@@ -149,6 +149,7 @@ pub struct ModelPricingInfo {
     pub max_output_tokens: Option<u64>,
     pub default_reasoning_level: Option<String>,
     pub media_spec: Option<Value>,
+    pub supported_clients: Option<Vec<String>>,
     pub client_overrides: Option<Value>,
     pub endpoints: Vec<String>,
     pub context_window_from_server: bool,
@@ -2363,6 +2364,36 @@ pub fn parse_pricing_metadata(body: &Value) -> PricingCache {
             .get("client_overrides")
             .filter(|v| v.is_object())
             .cloned();
+        let mut supported_clients: Option<Vec<String>> = item
+            .get("supported_clients")
+            .and_then(Value::as_array)
+            .or_else(|| {
+                client_overrides
+                    .as_ref()
+                    .and_then(|co| co.get("supported_clients"))
+                    .and_then(Value::as_array)
+            })
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            });
+        if let (Some(ref mut sup_list), Some(unsupported)) = (
+            &mut supported_clients,
+            client_overrides
+                .as_ref()
+                .and_then(|co| co.get("unsupported_clients"))
+                .and_then(Value::as_array),
+        ) {
+            let blocked: HashSet<String> = unsupported
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .collect();
+            sup_list.retain(|c| !blocked.contains(c));
+        }
         let promo_ends_on = resolve_promo_ends_on(model_name, Some(item));
         let vendor_name = item
             .get("vendor")
@@ -2401,6 +2432,7 @@ pub fn parse_pricing_metadata(body: &Value) -> PricingCache {
                 max_output_tokens,
                 default_reasoning_level,
                 media_spec,
+                supported_clients,
                 client_overrides,
                 endpoints,
                 context_window_from_server,
@@ -2683,6 +2715,15 @@ fn collect_antigravity_base_candidates(body: &Value, pricing: &PricingCache) -> 
             || is_duplicate_alias(base_id, &all_base_ids)
         {
             continue;
+        }
+        if let Some(sup) = pricing
+            .prices
+            .get(&lower_base)
+            .and_then(|p| p.supported_clients.as_ref())
+        {
+            if !sup.iter().any(|c| client_id_matches_app(c, AppId::Antigravity)) {
+                continue;
+            }
         }
         if lower_base == "gemini-3.1-flash-image" {
             has_flash_image_entry = true;
@@ -3045,26 +3086,178 @@ fn extract_endpoint_types(item: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Gemini-family models are only exposed through Antigravity; Claude and Codex catalogs skip them.
-/// Family is decided by the model id (optional `models/` prefix stripped), never by `owned_by`.
-/// Live `/v1/models` labels `claude-opus-5-5` and `claude-sonnet-5-5` as `owned_by: "google gemini"`
-/// because they also advertise a gemini endpoint; that owner string must not hide them.
-fn is_gemini_family(id: &str) -> bool {
+fn client_id_matches_app(raw: &str, app_id: AppId) -> bool {
+    let norm = raw.trim().to_ascii_lowercase();
+    match app_id {
+        AppId::DshTako => true,
+        AppId::Claude => matches!(norm.as_str(), "claude" | "claude-desktop" | "claude_desktop"),
+        AppId::Codex => matches!(norm.as_str(), "codex" | "codex-desktop" | "codex_desktop"),
+        AppId::Antigravity => matches!(
+            norm.as_str(),
+            "antigravity" | "agy" | "antigravity-cli" | "antigravity_cli" | "gemini_cli" | "gemini-cli"
+        ),
+        AppId::WorkBuddy => norm == "workbuddy",
+    }
+}
+
+fn is_legacy_excluded_non_gemini_model(id: &str) -> bool {
     let trimmed = id.trim().trim_start_matches('/');
     let bare = trimmed
         .strip_prefix("models/")
         .unwrap_or(trimmed)
         .trim();
     let lower = bare.to_ascii_lowercase();
-    lower.starts_with("gemini-")
-        || lower.starts_with("gemma-")
+    lower.starts_with("gemma-")
         || lower.starts_with("imagen-")
         || lower.starts_with("veo-")
+        || lower == "deepseek-v4-pro"
 }
 
-/// Models kept out of the Claude and Codex catalogs; Antigravity keeps them.
-fn is_client_excluded_model(id: &str) -> bool {
-    is_gemini_family(id) || id.trim().eq_ignore_ascii_case("deepseek-v4-pro")
+fn is_antigravity_default_compatible_id(lower_bare: &str) -> bool {
+    if lower_bare.starts_with("gemini-4-hydrogen-sonar") {
+        return false;
+    }
+    lower_bare == "gemini-3.1-flash-image"
+        || lower_bare == "gemini-3-pro-image"
+        || lower_bare.starts_with("gemini-")
+        || lower_bare.starts_with("claude-opus-")
+        || lower_bare.starts_with("claude-sonnet-")
+        || lower_bare.starts_with("claude-haiku-")
+        || lower_bare.starts_with("claude-fable-")
+        || lower_bare.starts_with("gpt-oss-")
+}
+
+/// Authoritatively determines whether `id` is compatible with desktop client `app_id`.
+/// - When the remote server catalog provides `supported_clients`, that list is strictly authoritative
+///   (allowing models that initially only support one client to later unlock all clients dynamically,
+///   while preventing incompatible models from leaking into unsupported clients).
+/// - When falling back to legacy `/v1/models` without `supported_clients`, Gemini chat models (`gemini-*`)
+///   are now unlocked across Claude Desktop, Codex Desktop, WorkBuddy, and Antigravity.
+pub fn is_model_compatible_with_app(
+    app_id: AppId,
+    id: &str,
+    eps: &[String],
+    pricing: &PricingCache,
+) -> bool {
+    let trimmed = id.trim().trim_start_matches('/');
+    let bare = trimmed.strip_prefix("models/").unwrap_or(trimmed).trim();
+    if bare.is_empty() {
+        return false;
+    }
+    let lower = bare.to_ascii_lowercase();
+    let p_info = pricing.prices.get(&lower);
+
+    if let Some(sup) = p_info.and_then(|p| p.supported_clients.as_ref()) {
+        return sup.iter().any(|c| client_id_matches_app(c, app_id));
+    }
+
+    if let Some(unsupported) = p_info
+        .and_then(|p| p.client_overrides.as_ref())
+        .and_then(|co| co.get("unsupported_clients"))
+        .and_then(Value::as_array)
+    {
+        if unsupported
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|c| client_id_matches_app(c, app_id))
+        {
+            return false;
+        }
+    }
+
+    if let Some(pcap) = p_info.and_then(|p| p.primary_capability.as_deref()) {
+        if !matches!(pcap, "chat" | "router")
+            && !(app_id == AppId::Antigravity
+                && (lower == "gemini-3.1-flash-image" || lower == "gemini-3-pro-image"))
+        {
+            return false;
+        }
+    }
+
+    let slot_name = match app_id {
+        AppId::Claude => "claude",
+        AppId::Codex => "codex",
+        AppId::Antigravity => "antigravity",
+        AppId::WorkBuddy => "workbuddy",
+        AppId::DshTako => return true,
+    };
+
+    if let Some(ref presets) = pricing.client_presets {
+        let ex_fams = extract_preset_string_list(presets, "desktop", slot_name, "excluded_families");
+        if !ex_fams.is_empty()
+            && !is_explicitly_curated_for_desktop_slot(slot_name, bare, Some(presets))
+            && ex_fams.iter().any(|fam| {
+                let f = fam.to_ascii_lowercase();
+                lower == f || lower.starts_with(&format!("{f}-")) || lower.starts_with(&f)
+            })
+        {
+            return false;
+        }
+    }
+
+    if !is_explicitly_curated_for_desktop_slot(slot_name, bare, pricing.client_presets.as_ref())
+        && is_legacy_excluded_non_gemini_model(bare)
+    {
+        return false;
+    }
+
+    match app_id {
+        AppId::Claude => {
+            if lower == "codex-auto-review" || lower == "tako-auto" {
+                return false;
+            }
+            if is_non_chat_or_noise_model(bare, eps) {
+                return false;
+            }
+            eps.is_empty() || eps.iter().any(|ep| ep == "anthropic")
+        }
+        AppId::Codex => {
+            if is_non_chat_or_noise_model(bare, eps) {
+                return false;
+            }
+            eps.is_empty()
+                || eps.iter().any(|ep| {
+                    matches!(
+                        ep.as_str(),
+                        "openai-response" | "openai" | "anthropic" | "gemini"
+                    )
+                })
+        }
+        AppId::WorkBuddy => {
+            if lower == "codex-auto-review" || is_non_chat_or_noise_model(bare, eps) {
+                return false;
+            }
+            eps.is_empty()
+                || eps.iter().any(|ep| {
+                    matches!(
+                        ep.as_str(),
+                        "openai" | "openai-response" | "anthropic" | "gemini"
+                    )
+                })
+        }
+        AppId::Antigravity => {
+            if lower == "codex-auto-review" {
+                return false;
+            }
+            if lower == "gemini-3.1-flash-image" || lower == "gemini-3-pro-image" {
+                return true;
+            }
+            if is_non_chat_or_noise_model(bare, eps) {
+                return false;
+            }
+            is_antigravity_default_compatible_id(&lower)
+                || pricing
+                    .extra_antigravity_models
+                    .iter()
+                    .any(|e| e.eq_ignore_ascii_case(bare))
+                || is_explicitly_curated_for_desktop_slot(
+                    "antigravity",
+                    bare,
+                    pricing.client_presets.as_ref(),
+                )
+        }
+        AppId::DshTako => true,
+    }
 }
 
 fn is_non_chat_or_noise_model(id: &str, eps: &[String]) -> bool {
@@ -3661,7 +3854,7 @@ pub fn build_codex_models_catalog(
     let mut all_ids = HashSet::new();
     let mut candidate_ids = Vec::new();
     for item in &raw_items {
-        let Some(id) = item
+        let Some(raw_id) = item
             .get("id")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -3669,41 +3862,12 @@ pub fn build_codex_models_catalog(
         else {
             continue;
         };
-        let eps = extract_endpoint_types(item);
-        let p_info = pricing.prices.get(&id.to_ascii_lowercase());
-        if let Some(pcap) = p_info.and_then(|p| p.primary_capability.as_deref()) {
-            if !matches!(pcap, "chat" | "router") {
-                continue;
-            }
-        }
-        let explicitly_curated =
-            is_explicitly_curated_for_desktop_slot("codex", id, pricing.client_presets.as_ref());
-        let excluded = if explicitly_curated {
-            false
-        } else if let Some(ref presets) = pricing.client_presets {
-            let ex_fams = extract_preset_string_list(presets, "desktop", "codex", "excluded_families");
-            if !ex_fams.is_empty() {
-                let lower_id = id.to_ascii_lowercase();
-                ex_fams.iter().any(|fam| {
-                    let f = fam.to_ascii_lowercase();
-                    lower_id == f || lower_id.starts_with(&format!("{f}-")) || lower_id.starts_with(&f)
-                })
-            } else {
-                is_client_excluded_model(id)
-            }
-        } else {
-            is_client_excluded_model(id)
-        };
-        if excluded {
+        let id = raw_id.strip_prefix("models/").unwrap_or(raw_id).trim();
+        if id.is_empty() {
             continue;
         }
-        let supports_chat_or_responses = eps.iter().any(|ep| {
-            matches!(
-                ep.as_str(),
-                "openai-response" | "openai" | "anthropic" | "gemini"
-            )
-        });
-        if !supports_chat_or_responses || is_non_chat_or_noise_model(id, &eps) {
+        let eps = extract_endpoint_types(item);
+        if !is_model_compatible_with_app(AppId::Codex, id, &eps, pricing) {
             continue;
         }
         if all_ids.insert(id.to_string()) {
@@ -4183,7 +4347,7 @@ pub fn build_claude_models_catalog(upstream_models: &Value, pricing: &PricingCac
     let mut all_ids = HashSet::new();
     let mut candidate_ids: Vec<String> = Vec::new();
     for item in &raw_items {
-        let Some(id) = item
+        let Some(raw_id) = item
             .get("id")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -4191,30 +4355,14 @@ pub fn build_claude_models_catalog(upstream_models: &Value, pricing: &PricingCac
         else {
             continue;
         };
-        let lower = id.to_ascii_lowercase();
-        if lower == "codex-auto-review" || lower == "tako-auto" {
-            continue;
-        }
-        if let Some(pcap) = pricing
-            .prices
-            .get(&lower)
-            .and_then(|p| p.primary_capability.as_deref())
-        {
-            if !matches!(pcap, "chat" | "router") {
-                continue;
-            }
-        }
-        if !is_explicitly_curated_for_desktop_slot("claude", id, pricing.client_presets.as_ref())
-            && is_client_excluded_model(id)
-        {
+        let id = raw_id.strip_prefix("models/").unwrap_or(raw_id).trim();
+        if id.is_empty() {
             continue;
         }
         let eps = extract_endpoint_types(item);
-        if is_non_chat_or_noise_model(id, &eps) {
-            continue;
-        }
-        let supports_anthropic = eps.is_empty() || eps.iter().any(|ep| ep == "anthropic");
-        if supports_anthropic && all_ids.insert(id.to_string()) {
+        if is_model_compatible_with_app(AppId::Claude, id, &eps, pricing)
+            && all_ids.insert(id.to_string())
+        {
             candidate_ids.push(id.to_string());
         }
     }
@@ -4784,7 +4932,7 @@ pub fn build_workbuddy_model_options(
     let mut all_ids = HashSet::new();
     let mut candidate_ids = Vec::new();
     for item in &raw_items {
-        let Some(id) = item
+        let Some(raw_id) = item
             .get("id")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -4792,17 +4940,12 @@ pub fn build_workbuddy_model_options(
         else {
             continue;
         };
-        if id.eq_ignore_ascii_case("codex-auto-review") {
+        let id = raw_id.strip_prefix("models/").unwrap_or(raw_id).trim();
+        if id.is_empty() {
             continue;
         }
         let eps = extract_endpoint_types(item);
-        let supports_chat = eps.iter().any(|ep| {
-            matches!(
-                ep.as_str(),
-                "openai" | "openai-response" | "anthropic" | "gemini"
-            )
-        });
-        if !supports_chat || is_non_chat_or_noise_model(id, &eps) {
+        if !is_model_compatible_with_app(AppId::WorkBuddy, id, &eps, pricing) {
             continue;
         }
         if all_ids.insert(id.to_string()) {
@@ -6681,19 +6824,18 @@ fn synthesize_v1_models_from_unified_catalog(catalog_body: &Value) -> Value {
     json!({ "object": "list", "data": data })
 }
 
-fn synthesize_v1beta_models_from_unified_catalog(catalog_body: &Value) -> Value {
+fn synthesize_v1beta_models_from_unified_catalog(
+    catalog_body: &Value,
+    pricing: &PricingCache,
+) -> Value {
     let mut models = Vec::new();
     if let Some(arr) = catalog_body.get("models").and_then(Value::as_array) {
         for m in arr {
             let Some(id) = m.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
                 continue;
             };
-            let cap = m.get("capability").and_then(Value::as_str).unwrap_or("chat");
-            if !matches!(cap, "chat" | "router") && id != "gemini-3.1-flash-image" && id != "gemini-3-pro-image" {
-                continue;
-            }
             let eps = extract_endpoint_types(m);
-            if !eps.is_empty() && !eps.iter().any(|e| matches!(e.as_str(), "gemini" | "openai" | "anthropic")) {
+            if !is_model_compatible_with_app(AppId::Antigravity, id, &eps, pricing) {
                 continue;
             }
             let mut obj = Map::new();
@@ -6873,7 +7015,7 @@ pub async fn fetch_client_models_for_ui_with_refresh(
 
     let (json_body, pricing) = if let Some(snap) = unified_opt {
         let synth = if is_v1beta {
-            synthesize_v1beta_models_from_unified_catalog(&snap.raw_body)
+            synthesize_v1beta_models_from_unified_catalog(&snap.raw_body, &snap.parsed)
         } else {
             synthesize_v1_models_from_unified_catalog(&snap.raw_body)
         };
@@ -9043,6 +9185,7 @@ mod tests {
                 "swe-2",
                 "claude-opus-4-8",
                 "deepseek-v4.1-flash",
+                "gemini-3.8-flash",
                 "kimi-k3",
                 "codex-auto-review"
             ]
@@ -9094,6 +9237,7 @@ mod tests {
                 {"id": "deepseek-v4.1-flash", "owned_by": "openai", "supported_endpoint_types": ["openai", "anthropic"]},
                 {"id": "deepseek-v4.1-flash-1017", "owned_by": "openai", "supported_endpoint_types": ["openai", "anthropic"]},
                 {"id": "gemini-3.8-flash", "owned_by": "google gemini", "supported_endpoint_types": ["gemini", "anthropic"]},
+                {"id": "gemma-3-27b", "owned_by": "google gemini", "supported_endpoint_types": ["gemini", "anthropic"]},
                 {"id": "kimi-k3", "owned_by": "openai", "supported_endpoint_types": ["openai", "anthropic"]},
                 {"id": "k3", "owned_by": "openai", "supported_endpoint_types": ["openai", "anthropic"]},
                 {"id": "gpt-image-2", "owned_by": "openai", "supported_endpoint_types": ["image-generation", "anthropic"]},
@@ -9124,13 +9268,15 @@ mod tests {
                 "claude-haiku-4-5",
                 "gpt-6.2-sol",
                 "deepseek-v4.1-flash",
+                "gemini-3.8-flash",
                 "kimi-k3"
             ]
         );
         assert!(!ids.contains(&"claude-haiku-4-5-20251001"));
         assert!(!ids.contains(&"deepseek-v4-pro"));
         assert!(!ids.contains(&"deepseek-v4.1-flash-1017"));
-        assert!(!ids.contains(&"gemini-3.8-flash"));
+        assert!(ids.contains(&"gemini-3.8-flash"));
+        assert!(!ids.contains(&"gemma-3-27b"));
         assert!(!ids.contains(&"k3"));
         assert!(!ids.contains(&"gpt-image-2"));
         assert!(!ids.contains(&"jev-latest"));
@@ -9390,7 +9536,7 @@ mod tests {
         let empty_perf = HashMap::new();
         let ui_opts = build_codex_model_options(&upstream, &pricing, &empty_perf, &rec_filter);
         assert_eq!(ui_opts.visible_count, 3);
-        assert_eq!(ui_opts.total_count, 5);
+        assert_eq!(ui_opts.total_count, 6);
         assert!(!ui_opts.models.iter().any(|m| m.id == "codex-auto-review"));
     }
 
@@ -11174,6 +11320,11 @@ mod tests {
                     "supported_endpoint_types": ["gemini", "openai"]
                 },
                 {
+                    "id": "gemma-3-27b",
+                    "owned_by": "google",
+                    "supported_endpoint_types": ["gemini", "openai", "anthropic"]
+                },
+                {
                     "id": "deepseek-v4-pro",
                     "owned_by": "deepseek",
                     "supported_endpoint_types": ["openai", "openai-response", "anthropic"]
@@ -11243,9 +11394,14 @@ mod tests {
                 "claude catalog dropped sonnet-5-5: {claude_ids:?}"
             );
             assert!(
-                !claude_ids.iter().any(|id| id.contains("gemini") || id.contains("gemma")),
-                "claude catalog kept a gemini-family model: {claude_ids:?}"
+                claude_ids.iter().any(|id| id == "gemini-3.8-flash"),
+                "claude catalog should unlock normalized gemini-3.8-flash: {claude_ids:?}"
             );
+            assert!(
+                !claude_ids.iter().any(|id| id.starts_with("models/") || id.contains("gemma")),
+                "claude catalog kept unnormalized models/ prefix or gemma model: {claude_ids:?}"
+            );
+            assert!(!claude_ids.iter().any(|id| id == "gemini-4-neon"));
             assert!(!claude_ids.iter().any(|id| id == "deepseek-v4-pro"));
             assert!(!claude_ids.iter().any(|id| id == "web_search"));
             assert!(!claude_ids.iter().any(|id| id == "secret-unlisted-model"));
@@ -11282,10 +11438,12 @@ mod tests {
                 assert!(model.visible, "{id} not visible under default claude filter");
                 assert_eq!(model.vendor_name.as_deref(), Some("Anthropic"));
             }
+            assert!(claude_options.models.iter().any(|m| m.id == "gemini-3.8-flash"));
             assert!(claude_options.models.iter().all(|m| {
                 m.id != "web_search"
                     && m.id != "secret-unlisted-model"
-                    && !m.id.contains("gemini")
+                    && !m.id.starts_with("models/")
+                    && !m.id.contains("gemma")
                     && m.id != "deepseek-v4-pro"
             }));
 
@@ -11293,7 +11451,9 @@ mod tests {
             let codex_ids = catalog_ids(&codex, "models", "slug");
             assert!(codex_ids.iter().any(|id| id == "claude-opus-5-5"), "{codex_ids:?}");
             assert!(codex_ids.iter().any(|id| id == "claude-sonnet-5-5"), "{codex_ids:?}");
-            assert!(!codex_ids.iter().any(|id| id.contains("gemini")));
+            assert!(codex_ids.iter().any(|id| id == "gemini-3.8-flash"), "{codex_ids:?}");
+            assert!(codex_ids.iter().any(|id| id == "gemini-4-neon"), "{codex_ids:?}");
+            assert!(!codex_ids.iter().any(|id| id.starts_with("models/") || id.contains("gemma")));
             assert!(!codex_ids.iter().any(|id| id == "deepseek-v4-pro"));
             assert!(!codex_ids.iter().any(|id| id == "web_search"));
             assert!(!codex_ids.iter().any(|id| id == "secret-unlisted-model"));
@@ -11307,7 +11467,7 @@ mod tests {
                     enabled_ids: Vec::new(),
                 },
             );
-            for id in ["claude-opus-5-5", "claude-sonnet-5-5"] {
+            for id in ["claude-opus-5-5", "claude-sonnet-5-5", "gemini-3.8-flash", "gemini-4-neon"] {
                 assert!(
                     codex_options.models.iter().any(|m| m.id == id && m.visible),
                     "{id} missing from codex options: {:?}",
@@ -11315,7 +11475,10 @@ mod tests {
                 );
             }
             assert!(codex_options.models.iter().all(|m| {
-                m.id != "web_search" && m.id != "secret-unlisted-model" && !m.id.contains("gemini")
+                m.id != "web_search"
+                    && m.id != "secret-unlisted-model"
+                    && !m.id.starts_with("models/")
+                    && !m.id.contains("gemma")
             }));
 
             let workbuddy = build_workbuddy_model_options(
@@ -12072,6 +12235,116 @@ mod tests {
         let hw = plaza.models.iter().find(|m| m.id == "happywan-pro").unwrap();
         assert_eq!(hw.primary_capability.as_deref(), Some("video"));
         assert!(hw.media_spec.is_some());
+    }
+
+    #[test]
+    fn per_model_client_compatibility_unlocks_gemini_all_clients_and_blocks_unsupported_clients() {
+        let mut unified_body = json!({
+            "schema_version": 2,
+            "etag": "sha256:compat-v1",
+            "models": [
+                {
+                    "id": "gemini-4-hydrogen",
+                    "capability": "chat",
+                    "endpoints": ["openai", "openai-response", "anthropic", "gemini"],
+                    "supported_clients": ["claude", "codex", "antigravity", "workbuddy", "claude_code", "codex_cli", "pi"],
+                    "context_window": 1000000,
+                    "quota_type": 0,
+                    "model_ratio": 1.0,
+                    "completion_ratio": 3.0
+                },
+                {
+                    "id": "deepseek-v4.1-flash",
+                    "capability": "chat",
+                    "endpoints": ["openai", "openai-response", "anthropic", "gemini"],
+                    "supported_clients": ["claude", "codex", "workbuddy", "claude_code", "codex_cli", "pi"],
+                    "context_window": 1000000,
+                    "quota_type": 0,
+                    "model_ratio": 0.15,
+                    "completion_ratio": 4.0
+                },
+                {
+                    "id": "future-agy-only-1",
+                    "capability": "chat",
+                    "endpoints": ["openai", "openai-response", "anthropic", "gemini"],
+                    "supported_clients": ["antigravity"],
+                    "context_window": 200000,
+                    "quota_type": 0,
+                    "model_ratio": 1.5,
+                    "completion_ratio": 4.0
+                }
+            ]
+        });
+
+        let pricing = parse_pricing_metadata(&unified_body);
+        let perf = HashMap::new();
+        let v1_synth = synthesize_v1_models_from_unified_catalog(&unified_body);
+        let v1beta_synth = synthesize_v1beta_models_from_unified_catalog(&unified_body, &pricing);
+
+        // 1. Gemini ("吉米") now appears in ALL 4 desktop clients (Claude, Codex, WorkBuddy, Antigravity).
+        let claude_cat = build_claude_models_catalog(&v1_synth, &pricing);
+        let claude_ids: Vec<&str> = claude_cat["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert!(claude_ids.contains(&"gemini-4-hydrogen"));
+        assert!(claude_ids.contains(&"deepseek-v4.1-flash"));
+        assert!(!claude_ids.contains(&"future-agy-only-1"));
+
+        let codex_cat = build_codex_models_catalog(&v1_synth, &pricing, None);
+        let codex_ids: Vec<&str> = codex_cat["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["slug"].as_str().unwrap())
+            .collect();
+        assert!(codex_ids.contains(&"gemini-4-hydrogen"));
+        assert!(codex_ids.contains(&"deepseek-v4.1-flash"));
+        assert!(!codex_ids.contains(&"future-agy-only-1"));
+
+        let wb_opts = build_workbuddy_model_options(
+            &v1_synth,
+            &pricing,
+            &perf,
+            &ClientModelFilter {
+                mode: ModelFilterMode::All,
+                enabled_ids: Vec::new(),
+            },
+        );
+        assert!(wb_opts.models.iter().any(|m| m.id == "gemini-4-hydrogen"));
+        assert!(wb_opts.models.iter().any(|m| m.id == "deepseek-v4.1-flash"));
+        assert!(!wb_opts.models.iter().any(|m| m.id == "future-agy-only-1"));
+
+        // 2. Antigravity includes gemini-4-hydrogen and future-agy-only-1, and excludes deepseek-v4.1-flash.
+        let agy_opts = build_antigravity_model_options(
+            &v1beta_synth,
+            &pricing,
+            &perf,
+            &ClientModelFilter::default_antigravity(),
+        );
+        assert!(agy_opts.models.iter().any(|m| m.id == "gemini-4-hydrogen"));
+        assert!(agy_opts.models.iter().any(|m| m.id == "future-agy-only-1"));
+        assert!(!agy_opts.models.iter().any(|m| m.id == "deepseek-v4.1-flash"));
+
+        // 3. When server expands future-agy-only-1's supported_clients to all clients, it immediately unlocks everywhere!
+        unified_body["models"][2]["supported_clients"] =
+            json!(["claude", "codex", "antigravity", "workbuddy"]);
+        let pricing2 = parse_pricing_metadata(&unified_body);
+        let v1_synth2 = synthesize_v1_models_from_unified_catalog(&unified_body);
+        let claude_cat2 = build_claude_models_catalog(&v1_synth2, &pricing2);
+        assert!(claude_cat2["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "future-agy-only-1"));
+        let codex_cat2 = build_codex_models_catalog(&v1_synth2, &pricing2, None);
+        assert!(codex_cat2["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["slug"] == "future-agy-only-1"));
     }
 
 }

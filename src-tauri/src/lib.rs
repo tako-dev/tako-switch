@@ -3995,6 +3995,8 @@ pub fn run() {
             // and newly supported multi-vendor Tako models without manual re-saving.
             tauri::async_runtime::spawn(async move {
                 if let Ok(sync_paths) = AppPaths::detect() {
+                    // Hydrate remote server client upgrade manifest on startup without requiring login.
+                    let _ = fetch_manifest(&sync_paths).await;
                     if config::read_main_api_key(&sync_paths).is_some() {
                         let claude_tako =
                             adapters::claude::ClaudeAdapter.read_mode(&sync_paths) == AppMode::Tako;

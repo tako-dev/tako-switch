@@ -3,7 +3,7 @@ use crate::adapters::antigravity_i18n::{
 };
 use crate::adapters::claude_i18n::{CLAUDE_UI_PATCH_ENGINE_REV, CLAUDE_ZH_DICT_RAW};
 use crate::adapters::AppId;
-use crate::config::{write_atomic, AppPaths};
+use crate::config::{apply_proxy_policy, read_switch_state, write_atomic, AppPaths};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -327,25 +327,38 @@ pub async fn refresh_remote_i18n_packs(paths: &AppPaths) -> Vec<AppId> {
     if paths.is_test {
         return Vec::new();
     }
-    let Ok(client) = Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(12))
-        .user_agent(format!("TakoSwitch/{APP_VERSION}"))
-        .build()
+    let switch_state = read_switch_state(paths);
+    let remote_server_i18n_url = format!(
+        "{}/api/desktop/i18n-manifest",
+        switch_state.normalized_base_url()
+    );
+    let Ok(client) = apply_proxy_policy(
+        Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(12))
+            .user_agent(format!("TakoSwitch/{APP_VERSION}")),
+        switch_state.bypass_system_proxy,
+    )
+    .build()
     else {
         return Vec::new();
     };
 
     let manifest_bytes = match fetch_bytes_with_fallback(
         &client,
-        DEFAULT_I18N_MANIFEST_URL,
-        Some(DEFAULT_OSS_I18N_MANIFEST_URL),
+        &remote_server_i18n_url,
+        Some(DEFAULT_I18N_MANIFEST_URL),
     )
     .await
     {
         Some(bytes) => Some(bytes),
         None => {
-            fetch_bytes_with_fallback(&client, DEFAULT_FALLBACK_I18N_MANIFEST_URL, None).await
+            fetch_bytes_with_fallback(
+                &client,
+                DEFAULT_OSS_I18N_MANIFEST_URL,
+                Some(DEFAULT_FALLBACK_I18N_MANIFEST_URL),
+            )
+            .await
         }
     };
     let Some(manifest_bytes) = manifest_bytes

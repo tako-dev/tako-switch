@@ -1376,6 +1376,23 @@ pub async fn fetch_account_status(paths: &AppPaths) -> AccountStatus {
                             .await;
                         });
                     }
+                    if let Some(manifest_etag) = val
+                        .pointer("/data/client_manifest_etag")
+                        .or_else(|| val.get("client_manifest_etag"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let paths_clone = paths.clone();
+                        let etag_clone = manifest_etag.to_string();
+                        tokio::spawn(async move {
+                            crate::manifest::notify_heartbeat_client_manifest_etag(
+                                &paths_clone,
+                                &etag_clone,
+                            )
+                            .await;
+                        });
+                    }
                     account_mode = val
                         .pointer("/data/account_mode")
                         .or_else(|| val.pointer("/data/features/account_mode"))
