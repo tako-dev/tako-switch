@@ -359,10 +359,10 @@ pub fn build_tools_catalog(cfg: &McpToolsConfig) -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "prompt": { "type": "string", "description": "Video prompt (required unless resume_task_id is provided, or both input_reference_path and last_frame_path are provided)." },
-                    "model": { "type": "string", "enum": ["grok-imagine-video-1.5", "grok-imagine-video", "omni-1.2-flash"], "description": "Default: grok-imagine-video-1.5 (legacy grok-imagine-video maps to it); also supports omni-1.2-flash (Google Flow audio-video sync)." },
-                    "duration": { "type": "integer", "minimum": 1, "maximum": 15, "description": "Duration in seconds (grok-imagine-video-1.5: 1-15 default 5; omni-1.2-flash: 3-15 default 8)." },
-                    "resolution": { "type": "string", "enum": ["360p", "480p", "720p", "1080p", "4k"], "description": "Default: 480p for grok-imagine-video-1.5 (480p/720p/1080p); 720p for omni-1.2-flash (360p/720p/1080p/4k)." },
-                    "aspect_ratio": { "type": "string", "enum": ["16:9", "3:2", "4:3", "1:1", "3:4", "2:3", "9:16"], "description": "Optional target video aspect ratio (omni-1.2-flash supports 16:9 or 9:16)." },
+                    "model": { "type": "string", "enum": ["grok-imagine-video-1.5", "grok-imagine-video", "omni-1.2-flash", "doubao-seedance-2.0", "doubao-seedance-2.5", "happywan"], "description": "Default: grok-imagine-video-1.5 (legacy grok-imagine-video maps to it); also supports omni-1.2-flash (Google Flow audio-video sync), doubao-seedance-2.0/2.5, happywan, and any catalog video model." },
+                    "duration": { "type": "integer", "minimum": -1, "maximum": 45, "description": "Duration in seconds (grok-imagine-video-1.5: 1-15 default 5; omni-1.2-flash: 3-15 default 8; seedance-2.5: 4-30; happywan: -1 auto or 2-45)." },
+                    "resolution": { "type": "string", "enum": ["360p", "480p", "720p", "1080p", "2k", "4k"], "description": "Default: 480p for grok-imagine-video-1.5 (480p/720p/1080p); 720p for omni-1.2-flash / seedance / happywan." },
+                    "aspect_ratio": { "type": "string", "enum": ["16:9", "3:2", "4:3", "1:1", "3:4", "2:3", "9:16", "21:9"], "description": "Optional target video aspect ratio (omni-1.2-flash supports 16:9 or 9:16; seedance/happywan also support 21:9)." },
                     "input_reference_path": { "type": "string", "description": "Optional first-frame local image path, public URL, or data URI for image-to-video." },
                     "last_frame_path": { "type": "string", "description": "Optional end-frame local image path, public URL, or data URI for first/last-frame interpolation (omni-1.2-flash requires input_reference_path)." },
                     "reference_image_paths": {
@@ -622,7 +622,7 @@ pub async fn handle_jsonrpc_message(paths: &AppPaths, msg: Value) -> Option<Valu
                     }
                     list
                 }
-                None => build_tools_catalog(&state.mcp),
+                None => build_tools_catalog_for_paths(paths, &state.mcp),
             };
             Ok(json!({
                 "tools": tools
@@ -1352,20 +1352,102 @@ fn extract_gemini_image(body: &Value) -> Result<(Vec<u8>, String, Option<String>
     Ok((bytes, mime, note))
 }
 
-fn normalize_video_model(raw: Option<&str>) -> Result<&'static str, String> {
+pub fn build_tools_catalog_for_paths(paths: &AppPaths, cfg: &McpToolsConfig) -> Vec<Value> {
+    let mut tools = build_tools_catalog(cfg);
+    let base_url = read_switch_state(paths).normalized_base_url();
+    let Some(cat_body) = crate::config::read_any_persisted_catalog_body(paths, &base_url, None) else {
+        return tools;
+    };
+    let Some(models) = cat_body.get("models").and_then(Value::as_array) else {
+        return tools;
+    };
+    let mut live_video_ids: Vec<String> = Vec::new();
+    for item in models {
+        let Some(id) = item.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if item.get("capability").and_then(Value::as_str) == Some("video") {
+            live_video_ids.push(id.to_string());
+        }
+    }
+    if !live_video_ids.is_empty() {
+        for tool in &mut tools {
+            if tool.get("name").and_then(Value::as_str) == Some("tako_generate_video") {
+                if let Some(enum_arr) = tool
+                    .pointer_mut("/inputSchema/properties/model/enum")
+                    .and_then(Value::as_array_mut)
+                {
+                    for vid in &live_video_ids {
+                        if !enum_arr.iter().any(|v| v.as_str() == Some(vid.as_str())) {
+                            enum_arr.push(Value::String(vid.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    tools
+}
+
+fn lookup_cached_model_entry(paths: &AppPaths, model_id: &str) -> Option<Value> {
+    let base_url = read_switch_state(paths).normalized_base_url();
+    let body = crate::config::read_any_persisted_catalog_body(paths, &base_url, None)?;
+    let arr = body.get("models")?.as_array()?;
+    let target = model_id.trim();
+    arr.iter()
+        .find(|m| {
+            m.get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.eq_ignore_ascii_case(target))
+        })
+        .cloned()
+}
+
+fn lookup_cached_mcp_preset_default(paths: &AppPaths, slot: &str) -> Option<String> {
+    let base_url = read_switch_state(paths).normalized_base_url();
+    let body = crate::config::read_any_persisted_catalog_body(paths, &base_url, None)?;
+    let presets = body.get("client_presets")?;
+    crate::config::extract_preset_default_model(presets, "mcp", slot)
+}
+
+fn normalize_video_model(raw: Option<&str>) -> Result<String, String> {
     let trimmed = raw.map(str::trim).unwrap_or("");
+    let lower = trimmed.to_ascii_lowercase();
     if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("grok-imagine-video-1.5")
-        || trimmed.eq_ignore_ascii_case("grok-imagine-video")
+        || lower == "grok-imagine-video-1.5"
+        || lower == "grok-imagine-video"
     {
-        Ok("grok-imagine-video-1.5")
-    } else if trimmed.eq_ignore_ascii_case("omni-1.2-flash") {
-        Ok("omni-1.2-flash")
+        Ok("grok-imagine-video-1.5".to_string())
+    } else if lower == "omni-1.2-flash" {
+        Ok("omni-1.2-flash".to_string())
+    } else if lower.starts_with("doubao-seedance-")
+        || lower.starts_with("happywan")
+        || lower.starts_with("kling-")
+        || lower.starts_with("vidu-")
+        || lower.starts_with("wan2.")
+    {
+        Ok(trimmed.to_string())
     } else {
         Err(format!(
-            "不支持的视频模型 `{trimmed}`，目前支持 grok-imagine-video-1.5、omni-1.2-flash"
+            "不支持的视频模型 `{trimmed}`，请从统一目录可用视频模型中选择"
         ))
     }
+}
+
+fn normalize_video_model_for_paths(paths: &AppPaths, raw: Option<&str>) -> Result<String, String> {
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        return Ok(lookup_cached_mcp_preset_default(paths, "video")
+            .unwrap_or_else(|| "grok-imagine-video-1.5".to_string()));
+    }
+    if let Some(entry) = lookup_cached_model_entry(paths, trimmed) {
+        if entry.get("capability").and_then(Value::as_str) == Some("video") {
+            if let Some(canonical_id) = entry.get("id").and_then(Value::as_str) {
+                return Ok(canonical_id.to_string());
+            }
+        }
+    }
+    normalize_video_model(Some(trimmed))
 }
 
 fn resolve_video_image_value(paths: &AppPaths, val: &str) -> Result<String, String> {
@@ -1433,7 +1515,7 @@ fn resolve_video_reference_images(paths: &AppPaths, args: &Value) -> Result<Vec<
 fn build_video_submit_payload(
     prompt: Option<&str>,
     model: &str,
-    duration: u64,
+    duration: i64,
     resolution: &str,
     aspect_ratio: Option<&str>,
     image: Option<&str>,
@@ -1568,9 +1650,25 @@ async fn exec_generate_video(
     api_key: &str,
     args: Value,
 ) -> Result<String, String> {
-    let model = normalize_video_model(args.get("model").and_then(Value::as_str))?;
-    let is_flow_video = model == "omni-1.2-flash";
-    let default_wait_secs = if is_flow_video { 180 } else { 120 };
+    let model = normalize_video_model_for_paths(paths, args.get("model").and_then(Value::as_str))?;
+    let video_spec = lookup_cached_model_entry(paths, &model)
+        .and_then(|e| e.pointer("/media_spec/video").cloned())
+        .filter(Value::is_object);
+    let lower_model = model.to_ascii_lowercase();
+    let is_flow_video = lower_model == "omni-1.2-flash" || lower_model.starts_with("omni-1.2");
+    let is_seedance = lower_model.contains("seedance");
+    let is_happywan = lower_model.starts_with("happywan");
+    let is_grok_video = lower_model.starts_with("grok-imagine-video");
+    let spec_wait_secs = video_spec
+        .as_ref()
+        .and_then(|s| s.pointer("/limits/default_poll_timeout_secs"))
+        .and_then(Value::as_u64)
+        .filter(|&n| n >= 5);
+    let default_wait_secs = spec_wait_secs.unwrap_or(if is_flow_video || is_seedance || is_happywan {
+        180
+    } else {
+        120
+    });
     let wait_secs = args
         .get("wait_timeout_secs")
         .and_then(Value::as_u64)
@@ -1594,19 +1692,67 @@ async fn exec_generate_video(
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let duration = match args.get("duration").and_then(Value::as_u64) {
-            Some(d) if is_flow_video => {
-                if !(3..=15).contains(&d) {
-                    return Err("omni-1.2-flash 的 duration 必须为 3-15 之间的整数秒".to_string());
+        let raw_dur = args.get("duration").and_then(Value::as_i64);
+        let duration: i64 = if let Some(ref spec) = video_spec {
+            let def_d = spec
+                .get("default_duration")
+                .and_then(Value::as_i64)
+                .filter(|&d| d > 0)
+                .unwrap_or(if is_flow_video { 8 } else { 5 });
+            let d = raw_dur.unwrap_or(def_d);
+            if let Some(durs) = spec.get("durations").and_then(Value::as_object) {
+                let supports_auto = durs
+                    .get("supports_auto_duration")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !(d == -1 && supports_auto) {
+                    if let Some(vals) = durs.get("values").and_then(Value::as_array) {
+                        let allowed: Vec<i64> = vals.iter().filter_map(Value::as_i64).collect();
+                        if !allowed.is_empty() && !allowed.contains(&d) {
+                            return Err(format!("{model} 的 duration 仅支持 {allowed:?} 秒"));
+                        }
+                    } else if let (Some(min_d), Some(max_d)) = (
+                        durs.get("min").and_then(Value::as_i64),
+                        durs.get("max").and_then(Value::as_i64),
+                    ) {
+                        if !(min_d..=max_d).contains(&d) {
+                            return Err(format!(
+                                "{model} 的 duration 必须为 {min_d}-{max_d} 之间的整数秒"
+                            ));
+                        }
+                    }
                 }
-                d
             }
-            Some(d) => d.clamp(1, 15),
-            None => {
-                if is_flow_video {
-                    8
-                } else {
-                    5
+            d
+        } else {
+            match raw_dur {
+                Some(d) if is_flow_video => {
+                    if !(3..=15).contains(&d) {
+                        return Err("omni-1.2-flash 的 duration 必须为 3-15 之间的整数秒".to_string());
+                    }
+                    d
+                }
+                Some(d) if is_seedance => {
+                    let max_sd = if lower_model.contains("2.5") { 30 } else { 15 };
+                    if !(4..=max_sd).contains(&d) {
+                        return Err(format!("{model} 的 duration 必须为 4-{max_sd} 之间的整数秒"));
+                    }
+                    d
+                }
+                Some(d) if is_happywan => {
+                    if d != -1 && !(2..=45).contains(&d) {
+                        return Err(format!("{model} 的 duration 必须为 -1 或 2-45 之间的整数秒"));
+                    }
+                    d
+                }
+                Some(d) if is_grok_video => d.clamp(1, 15),
+                Some(d) => d.clamp(-1, 45),
+                None => {
+                    if is_flow_video {
+                        8
+                    } else {
+                        5
+                    }
                 }
             }
         };
@@ -1616,15 +1762,32 @@ async fn exec_generate_video(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_ascii_lowercase());
-        let resolution = raw_resolution
-            .as_deref()
-            .unwrap_or(if is_flow_video { "720p" } else { "480p" });
-        if is_flow_video && !matches!(resolution, "360p" | "720p" | "1080p" | "4k") {
+        let default_res = video_spec
+            .as_ref()
+            .and_then(|s| s.get("default_resolution"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if is_flow_video || is_seedance || is_happywan {
+                "720p"
+            } else {
+                "480p"
+            });
+        let resolution = raw_resolution.as_deref().unwrap_or(default_res);
+        if let Some(allowed_res) = video_spec
+            .as_ref()
+            .and_then(|s| s.get("resolutions"))
+            .and_then(Value::as_array)
+        {
+            let allowed: Vec<&str> = allowed_res.iter().filter_map(Value::as_str).collect();
+            if !allowed.is_empty() && !allowed.iter().any(|r| r.eq_ignore_ascii_case(resolution)) {
+                return Err(format!("{model} 不支持分辨率 `{resolution}`，仅支持 {allowed:?}"));
+            }
+        } else if is_flow_video && !matches!(resolution, "360p" | "720p" | "1080p" | "4k") {
             return Err(format!(
                 "omni-1.2-flash 不支持分辨率 `{resolution}`，仅支持 360p、720p、1080p、4k"
             ));
-        }
-        if !is_flow_video && !matches!(resolution, "480p" | "720p" | "1080p") {
+        } else if is_grok_video && !matches!(resolution, "480p" | "720p" | "1080p") {
             return Err(format!(
                 "grok-imagine-video-1.5 不支持分辨率 `{resolution}`，仅支持 480p、720p、1080p"
             ));
@@ -1634,7 +1797,18 @@ async fn exec_generate_video(
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        if is_flow_video {
+        if let (Some(ar), Some(allowed_ar)) = (
+            aspect_ratio,
+            video_spec
+                .as_ref()
+                .and_then(|s| s.get("aspect_ratios"))
+                .and_then(Value::as_array),
+        ) {
+            let allowed: Vec<&str> = allowed_ar.iter().filter_map(Value::as_str).collect();
+            if !allowed.is_empty() && !allowed.contains(&ar) {
+                return Err(format!("{model} 不支持画幅 `{ar}`，仅支持 {allowed:?}"));
+            }
+        } else if is_flow_video {
             if let Some(ar) = aspect_ratio {
                 if !matches!(ar, "16:9" | "9:16") {
                     return Err(format!(
@@ -1645,19 +1819,34 @@ async fn exec_generate_video(
         }
         let image_ref = resolve_video_image_input(paths, &args)?;
         let last_frame_ref = resolve_video_last_frame_input(paths, &args)?;
-        if is_flow_video && last_frame_ref.is_some() && image_ref.is_none() {
-            return Err("omni-1.2-flash 传入 last_frame_path 时必须同时提供 input_reference_path 首帧".to_string());
+        let requires_first_for_last = video_spec
+            .as_ref()
+            .and_then(|s| s.get("requires_first_frame_for_last"))
+            .and_then(Value::as_bool)
+            .unwrap_or(is_flow_video);
+        if requires_first_for_last && last_frame_ref.is_some() && image_ref.is_none() {
+            return Err(format!(
+                "{model} 传入 last_frame_path 时必须同时提供 input_reference_path 首帧"
+            ));
         }
         let ref_images = resolve_video_reference_images(paths, &args)?;
-        if is_flow_video && ref_images.len() > 5 {
-            return Err("omni-1.2-flash 最多支持 5 张 reference_image_paths 参考图".to_string());
+        let max_refs = video_spec
+            .as_ref()
+            .and_then(|s| s.get("max_reference_images"))
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(if is_flow_video { 5 } else { 0 });
+        if max_refs > 0 && ref_images.len() > max_refs {
+            return Err(format!(
+                "{model} 最多支持 {max_refs} 张 reference_image_paths 参考图"
+            ));
         }
         if prompt.is_none() && !(image_ref.is_some() && last_frame_ref.is_some()) {
             return Err("缺少 prompt 或 resume_task_id（仅同时提供首尾帧时可省略 prompt）".to_string());
         }
         let payload = build_video_submit_payload(
             prompt,
-            model,
+            &model,
             duration,
             resolution,
             aspect_ratio,
@@ -1922,7 +2111,13 @@ fn build_audio_request_payload(
                 return Err("预设语音模型不支持 data: URI 作为 voice；请改用 mimo-v2.5-tts-voiceclone".to_string());
             }
         }
-        let chosen = explicit_voice.unwrap_or("冰糖").to_string();
+        let spec_default_voice = lookup_cached_model_entry(paths, &model)
+            .and_then(|e| e.pointer("/media_spec/tts/default_voice").cloned())
+            .and_then(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
+        let chosen = explicit_voice
+            .map(str::to_string)
+            .or(spec_default_voice)
+            .unwrap_or_else(|| "冰糖".to_string());
         payload["voice"] = Value::String(chosen.clone());
         Some(chosen)
     };
