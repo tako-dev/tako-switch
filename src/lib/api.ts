@@ -400,6 +400,69 @@ export interface ModelChannelPrice {
   standardLoadUsdPerM: number | null;
 }
 
+export interface CatalogCapabilityDef {
+  id: string;
+  labelZh: string;
+  labelEn?: string | null;
+  primaryEndpoint?: string | null;
+  playgroundTab?: string | null;
+  mcpTool?: string | null;
+  order?: number;
+}
+
+export interface CatalogCapabilityTagDef {
+  id: string;
+  capability?: string | null;
+  labelZh: string;
+  labelEn?: string | null;
+  group?: string | null;
+}
+
+export interface VideoMediaSpec {
+  modes?: string[];
+  requires_first_frame_for_last?: boolean;
+  max_reference_images?: number;
+  supports_prompt_mention?: boolean;
+  audio?: {
+    native_audio_sync?: boolean;
+    toggleable_audio?: boolean;
+    voice_reference?: boolean;
+  };
+  camera_control?: string[];
+  resolutions?: string[];
+  default_resolution?: string;
+  aspect_ratios?: string[];
+  default_aspect_ratio?: string;
+  durations?: {
+    values?: number[];
+    min?: number;
+    max?: number;
+    step?: number;
+    supports_auto_duration?: boolean;
+  };
+  default_duration?: number;
+}
+
+export interface CatalogMediaSpec {
+  video?: VideoMediaSpec;
+  image?: {
+    modes?: string[];
+    max_reference_images?: number;
+    max_outputs?: number;
+    resolutions?: string[];
+    aspect_ratios?: string[];
+  };
+  music?: {
+    modes?: string[];
+    formats?: string[];
+  };
+  tts?: {
+    modes?: string[];
+    default_voice?: string;
+    formats?: string[];
+  };
+}
+
 export interface ClientModelOption {
   id: string;
   displayName: string;
@@ -433,6 +496,12 @@ export interface ClientModelOption {
   aihotRank?: number | null;
   aihotScore?: number | null;
   aihotUrl?: string | null;
+  primaryCapability?: string | null;
+  capabilityTags?: string[];
+  inputModalities?: string[];
+  outputModalities?: string[];
+  maxOutputTokens?: number | null;
+  mediaSpec?: CatalogMediaSpec | null;
 }
 
 export interface ClientModelsResponse {
@@ -442,6 +511,9 @@ export interface ClientModelsResponse {
   visibleCount: number;
   totalCount: number;
   models: ClientModelOption[];
+  capabilityRegistry?: CatalogCapabilityDef[];
+  capabilityTagRegistry?: CatalogCapabilityTagDef[];
+  clientPresets?: Record<string, Record<string, Record<string, unknown>>> | null;
 }
 
 export type ClaudeWorkspaceMode = "agent_only" | "full";

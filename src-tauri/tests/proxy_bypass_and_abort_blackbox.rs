@@ -456,7 +456,10 @@ async fn check_streaming_abort(paths: AppPaths) {
                     return;
                 }
 
-                if req_line.starts_with("GET /api/pricing ") {
+                if req_line.starts_with("GET /api/pricing ")
+                    || req_line.starts_with("GET /api/catalog/me ")
+                    || req_line.starts_with("GET /api/catalog ")
+                {
                     pricing_started.notify_one();
                     if pricing_released
                         .wait_for(|released| *released)
@@ -466,6 +469,11 @@ async fn check_streaming_abort(paths: AppPaths) {
                         return;
                     }
                     let body = json!({
+                        "models": [{
+                            "id": "gemini-4-carbon",
+                            "model_name": "gemini-4-carbon",
+                            "reasoning_levels": ["low", "medium", "high"]
+                        }],
                         "data": [{
                             "model_name": "gemini-4-carbon",
                             "reasoning_levels": ["low", "medium", "high"]

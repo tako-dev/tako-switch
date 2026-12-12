@@ -324,7 +324,7 @@ impl ClaudeAdapter {
             }
 
             let state = read_switch_state(paths);
-            let claude_filter = state.effective_model_filter_for(AppId::Claude);
+            let claude_filter = state.effective_model_filter_for_paths(paths, AppId::Claude);
             let windows = crate::agy_proxy::load_claude_model_context_windows(
                 paths,
                 &claude_filter,
@@ -438,7 +438,7 @@ impl ClaudeAdapter {
     fn are_claude_code_model_settings_synced(paths: &AppPaths) -> bool {
         const CLAUDE_MODEL_SETTINGS_KEY_CAP: usize = 60;
         let state = read_switch_state(paths);
-        let claude_filter = state.effective_model_filter_for(AppId::Claude);
+        let claude_filter = state.effective_model_filter_for_paths(paths, AppId::Claude);
         let expected = crate::agy_proxy::load_claude_model_context_windows(
             paths,
             &claude_filter,
@@ -1056,7 +1056,7 @@ impl DesktopAppAdapter for ClaudeAdapter {
                     Value::String(instructions.to_string()),
                 );
                 // Desktop only offers effort levels for gateway models declared here.
-                let claude_filter = state.effective_model_filter_for(AppId::Claude);
+                let claude_filter = state.effective_model_filter_for_paths(paths, AppId::Claude);
                 if let Some(inference_models) =
                     crate::agy_proxy::load_claude_inference_models(paths, &claude_filter)
                 {

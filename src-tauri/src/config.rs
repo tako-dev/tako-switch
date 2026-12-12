@@ -221,6 +221,10 @@ impl AppPaths {
         self.switch_dir().join("growth-cache.json")
     }
 
+    pub fn catalog_cache_path(&self) -> PathBuf {
+        self.switch_dir().join("catalog-cache.json")
+    }
+
     pub fn device_id_path(&self) -> PathBuf {
         self.switch_dir().join("device-id")
     }
@@ -501,6 +505,88 @@ impl ClientModelFilter {
             AppId::Antigravity => SIMPLE_MODE_ANTIGRAVITY_MODELS,
             AppId::WorkBuddy => SIMPLE_MODE_WORKBUDDY_MODELS,
         }
+    }
+
+    pub fn desktop_preset_slot(app_id: AppId) -> Option<&'static str> {
+        match app_id {
+            AppId::DshTako => None,
+            AppId::Claude => Some("claude"),
+            AppId::Codex => Some("codex"),
+            AppId::Antigravity => Some("antigravity"),
+            AppId::WorkBuddy => Some("workbuddy"),
+        }
+    }
+
+    pub fn pinned_ids_with_presets(
+        app_id: AppId,
+        client_presets: Option<&serde_json::Value>,
+    ) -> Vec<String> {
+        if let (Some(slot), Some(presets)) = (Self::desktop_preset_slot(app_id), client_presets) {
+            return extract_preset_string_list(presets, "desktop", slot, "pinned_models");
+        }
+        Vec::new()
+    }
+
+    pub fn recommended_ids_with_presets(
+        app_id: AppId,
+        client_presets: Option<&serde_json::Value>,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push_unique = |items: Vec<String>| {
+            for id in items {
+                if seen.insert(id.to_ascii_lowercase()) {
+                    out.push(id);
+                }
+            }
+        };
+
+        push_unique(Self::pinned_ids_with_presets(app_id, client_presets));
+        if let (Some(slot), Some(presets)) = (Self::desktop_preset_slot(app_id), client_presets) {
+            let list = extract_preset_string_list(presets, "desktop", slot, "recommended_models");
+            if !list.is_empty() {
+                push_unique(list);
+                return out;
+            }
+        }
+        push_unique(
+            Self::recommended_ids_for(app_id)
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        );
+        out
+    }
+
+    pub fn simple_mode_ids_with_presets(
+        app_id: AppId,
+        client_presets: Option<&serde_json::Value>,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push_unique = |items: Vec<String>| {
+            for id in items {
+                if seen.insert(id.to_ascii_lowercase()) {
+                    out.push(id);
+                }
+            }
+        };
+
+        push_unique(Self::pinned_ids_with_presets(app_id, client_presets));
+        if let (Some(slot), Some(presets)) = (Self::desktop_preset_slot(app_id), client_presets) {
+            let list = extract_preset_string_list(presets, "desktop", slot, "featured_models");
+            if !list.is_empty() {
+                push_unique(list);
+                return out;
+            }
+        }
+        push_unique(
+            Self::simple_mode_ids_for(app_id)
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        );
+        out
     }
 
     pub fn normalized(self) -> Self {
@@ -862,6 +948,10 @@ pub struct SwitchState {
     /// Per-CLI persisted preferences keyed by CliToolId kebab-case string.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cli_tool_prefs: BTreeMap<String, CliToolPref>,
+    /// Server-pinned desktop models that the user explicitly unchecked, keyed by desktop slot
+    /// (`claude` | `codex` | `antigravity` | `workbuddy`), so user removals are respected.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dismissed_pinned_models: BTreeMap<String, Vec<String>>,
 }
 
 impl SwitchState {
@@ -901,6 +991,7 @@ impl SwitchState {
             preferred_terminal: None,
             cli_work_dir: None,
             cli_tool_prefs: BTreeMap::new(),
+            dismissed_pinned_models: BTreeMap::new(),
         }
     }
 
@@ -958,16 +1049,137 @@ impl SwitchState {
     /// its curated default models; switching back to Developer Mode restores the
     /// user's saved `model_filters` automatically.
     pub fn effective_model_filter_for(&self, app_id: AppId) -> ClientModelFilter {
+        self.effective_model_filter_with_presets(app_id, None)
+    }
+
+    pub fn effective_model_filter_for_paths(
+        &self,
+        paths: &AppPaths,
+        app_id: AppId,
+    ) -> ClientModelFilter {
+        let presets = read_persisted_client_presets(paths, &self.normalized_base_url());
+        self.effective_model_filter_with_presets(app_id, presets.as_ref())
+    }
+
+    /// Resolves the runtime model selection filter for a desktop client, merging
+    /// server-delivered `ClientModelPresets` (`featured_models`, `recommended_models`,
+    /// and `pinned_models`) while honoring any pinned models the user explicitly dismissed.
+    pub fn effective_model_filter_with_presets(
+        &self,
+        app_id: AppId,
+        client_presets: Option<&serde_json::Value>,
+    ) -> ClientModelFilter {
+        let dismissed_set: HashSet<String> = ClientModelFilter::desktop_preset_slot(app_id)
+            .and_then(|slot| self.dismissed_pinned_models.get(slot))
+            .map(|list| list.iter().map(|s| s.trim().to_ascii_lowercase()).collect())
+            .unwrap_or_default();
+
         if self.ui_mode == UiMode::Simple {
-            let ids = ClientModelFilter::simple_mode_ids_for(app_id);
+            let ids: Vec<String> =
+                ClientModelFilter::simple_mode_ids_with_presets(app_id, client_presets)
+                    .into_iter()
+                    .filter(|id| !dismissed_set.contains(&id.to_ascii_lowercase()))
+                    .collect();
             if !ids.is_empty() {
                 return ClientModelFilter {
                     mode: ModelFilterMode::Custom,
-                    enabled_ids: ids.iter().map(|s| (*s).to_string()).collect(),
+                    enabled_ids: ids,
                 };
             }
         }
-        self.model_filters.for_app(app_id).clone()
+
+        let saved = self.model_filters.for_app(app_id);
+        match saved.mode {
+            ModelFilterMode::All => saved.clone(),
+            ModelFilterMode::Recommended => {
+                if client_presets.is_some() {
+                    let ids: Vec<String> =
+                        ClientModelFilter::recommended_ids_with_presets(app_id, client_presets)
+                            .into_iter()
+                            .filter(|id| !dismissed_set.contains(&id.to_ascii_lowercase()))
+                            .collect();
+                    if !ids.is_empty() {
+                        return ClientModelFilter {
+                            mode: ModelFilterMode::Custom,
+                            enabled_ids: ids,
+                        };
+                    }
+                }
+                saved.clone()
+            }
+            ModelFilterMode::Custom => {
+                let pinned = ClientModelFilter::pinned_ids_with_presets(app_id, client_presets);
+                if pinned.is_empty() {
+                    return saved.clone();
+                }
+                let mut seen: HashSet<String> = saved
+                    .enabled_ids
+                    .iter()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .collect();
+                let mut merged = Vec::with_capacity(pinned.len() + saved.enabled_ids.len());
+                for pin in pinned {
+                    let lower = pin.to_ascii_lowercase();
+                    if !dismissed_set.contains(&lower) && seen.insert(lower) {
+                        merged.push(pin);
+                    }
+                }
+                merged.extend(saved.enabled_ids.iter().cloned());
+                ClientModelFilter {
+                    mode: ModelFilterMode::Custom,
+                    enabled_ids: merged,
+                }
+            }
+        }
+    }
+
+    pub fn record_pinned_dismissals_on_custom_save(
+        &mut self,
+        app_id: AppId,
+        submitted: &ClientModelFilter,
+        client_presets: Option<&serde_json::Value>,
+    ) {
+        let Some(slot) = ClientModelFilter::desktop_preset_slot(app_id) else {
+            return;
+        };
+        if submitted.mode == ModelFilterMode::All {
+            self.dismissed_pinned_models.remove(slot);
+            return;
+        }
+        let pinned = ClientModelFilter::pinned_ids_with_presets(app_id, client_presets);
+        if pinned.is_empty() {
+            return;
+        }
+        let active_ids: HashSet<String> = if submitted.mode == ModelFilterMode::Recommended {
+            ClientModelFilter::recommended_ids_with_presets(app_id, client_presets)
+                .into_iter()
+                .map(|s| s.to_ascii_lowercase())
+                .collect()
+        } else {
+            submitted
+                .enabled_ids
+                .iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .collect()
+        };
+        let mut dismissed: Vec<String> = self
+            .dismissed_pinned_models
+            .get(slot)
+            .cloned()
+            .unwrap_or_default();
+        for pin in pinned {
+            let lower = pin.to_ascii_lowercase();
+            if active_ids.contains(&lower) {
+                dismissed.retain(|d| !d.eq_ignore_ascii_case(&pin));
+            } else if !dismissed.iter().any(|d| d.eq_ignore_ascii_case(&pin)) {
+                dismissed.push(pin);
+            }
+        }
+        if dismissed.is_empty() {
+            self.dismissed_pinned_models.remove(slot);
+        } else {
+            self.dismissed_pinned_models.insert(slot.to_string(), dismissed);
+        }
     }
 
     pub fn normalize_hidden_apps(&mut self) {
@@ -1885,6 +2097,224 @@ pub fn build_desktop_device_name(paths: &AppPaths) -> String {
     build_desktop_device_name_with_host(paths, raw_host.as_deref())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogCapabilityDef {
+    pub id: String,
+    pub label_zh: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_en: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playground_tab: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_tool: Option<String>,
+    #[serde(default)]
+    pub order: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogCapabilityTagDef {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability: Option<String>,
+    pub label_zh: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_en: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedCatalogBucket {
+    pub base_url: String,
+    pub cred_tag: String,
+    #[serde(default)]
+    pub etag: Option<String>,
+    pub saved_at_unix: u64,
+    pub body: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedCatalogFile {
+    #[serde(default = "default_catalog_cache_version")]
+    version: u32,
+    #[serde(default)]
+    buckets: BTreeMap<String, PersistedCatalogBucket>,
+}
+
+fn default_catalog_cache_version() -> u32 {
+    2
+}
+
+pub fn catalog_bucket_key(base_url: &str, cred_tag: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(base_url.trim().trim_end_matches('/').as_bytes());
+    hasher.update(b"|");
+    hasher.update(cred_tag.as_bytes());
+    format!("{:x}", hasher.finalize())[..24].to_string()
+}
+
+pub fn read_persisted_catalog_bucket(
+    paths: &AppPaths,
+    base_url: &str,
+    cred_tag: &str,
+) -> Option<PersistedCatalogBucket> {
+    let path = paths.catalog_cache_path();
+    let raw = fs::read_to_string(&path).ok()?;
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let parsed: PersistedCatalogFile = serde_json::from_str(raw).ok()?;
+    let key = catalog_bucket_key(base_url, cred_tag);
+    parsed.buckets.get(&key).cloned()
+}
+
+pub fn read_any_persisted_catalog_body(
+    paths: &AppPaths,
+    base_url: &str,
+    preferred_cred_tag: Option<&str>,
+) -> Option<serde_json::Value> {
+    if let Some(tag) = preferred_cred_tag {
+        if let Some(hit) = read_persisted_catalog_bucket(paths, base_url, tag) {
+            return Some(hit.body);
+        }
+    }
+    if let Some(anon) = read_persisted_catalog_bucket(paths, base_url, "anon") {
+        return Some(anon.body);
+    }
+    let path = paths.catalog_cache_path();
+    let raw = fs::read_to_string(&path).ok()?;
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let parsed: PersistedCatalogFile = serde_json::from_str(raw).ok()?;
+    let norm_base = base_url.trim().trim_end_matches('/');
+    parsed
+        .buckets
+        .values()
+        .filter(|b| b.base_url.trim().trim_end_matches('/') == norm_base)
+        .max_by_key(|b| b.saved_at_unix)
+        .map(|b| b.body.clone())
+}
+
+pub fn write_persisted_catalog_bucket(
+    paths: &AppPaths,
+    base_url: &str,
+    cred_tag: &str,
+    etag: Option<String>,
+    body: serde_json::Value,
+) -> Result<(), String> {
+    let path = paths.catalog_cache_path();
+    let mut file_data: PersistedCatalogFile = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| {
+            let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+            serde_json::from_str(trimmed).ok()
+        })
+        .unwrap_or_default();
+    file_data.version = 2;
+
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let key = catalog_bucket_key(base_url, cred_tag);
+    file_data.buckets.insert(
+        key,
+        PersistedCatalogBucket {
+            base_url: base_url.trim().trim_end_matches('/').to_string(),
+            cred_tag: cred_tag.to_string(),
+            etag,
+            saved_at_unix: now_unix,
+            body,
+        },
+    );
+
+    // Keep at most 8 recent buckets so disk footprint stays bounded.
+    while file_data.buckets.len() > 8 {
+        if let Some(oldest_key) = file_data
+            .buckets
+            .iter()
+            .min_by_key(|(_, b)| b.saved_at_unix)
+            .map(|(k, _)| k.clone())
+        {
+            file_data.buckets.remove(&oldest_key);
+        } else {
+            break;
+        }
+    }
+
+    let bytes = serde_json::to_vec(&file_data)
+        .map_err(|e| format!("序列化 catalog-cache.json 失败: {e}"))?;
+    write_atomic(&path, &bytes, false)
+}
+
+pub fn read_persisted_client_presets(
+    paths: &AppPaths,
+    base_url: &str,
+) -> Option<serde_json::Value> {
+    let body = read_any_persisted_catalog_body(paths, base_url, None)?;
+    body.get("client_presets")
+        .or_else(|| body.pointer("/data/client_presets"))
+        .filter(|v| v.is_object())
+        .cloned()
+}
+
+pub fn extract_preset_default_model(
+    client_presets: &serde_json::Value,
+    group: &str,
+    slot: &str,
+) -> Option<String> {
+    let slot_val = client_presets.get(group)?.get(slot)?;
+    if let Some(s) = slot_val.as_str() {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    slot_val
+        .get("default_model")
+        .or_else(|| slot_val.get("defaultModel"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub fn extract_preset_string_list(
+    client_presets: &serde_json::Value,
+    group: &str,
+    slot: &str,
+    field: &str,
+) -> Vec<String> {
+    let camel_field = match field {
+        "featured_models" => "featuredModels",
+        "recommended_models" => "recommendedModels",
+        "pinned_models" => "pinnedModels",
+        "allowed_capabilities" => "allowedCapabilities",
+        "excluded_families" => "excludedFamilies",
+        "extra_allowed_models" => "extraAllowedModels",
+        _ => field,
+    };
+    let Some(arr) = client_presets
+        .get(group)
+        .and_then(|g| g.get(slot))
+        .and_then(|s| s.get(field).or_else(|| s.get(camel_field)))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(arr.len());
+    for v in arr {
+        if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            if seen.insert(s.to_ascii_lowercase()) {
+                out.push(s.to_string());
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2374,6 +2804,83 @@ mod tests {
         assert_eq!(
             state.effective_model_filter_for(AppId::Antigravity).mode,
             ModelFilterMode::All
+        );
+    }
+
+    #[test]
+    fn server_pinned_and_recommended_presets_inject_into_simple_recommended_and_custom_pickers_with_dismissal() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let mut state = SwitchState::default_for(&paths);
+
+        let presets = serde_json::json!({
+            "desktop": {
+                "claude": {
+                    "featured_models": ["claude-opus-6-0", "claude-opus-5-5", "claude-sonnet-5-5"],
+                    "recommended_models": ["claude-opus-6-0", "claude-opus-5-5", "gpt-6.5-sol"],
+                    "pinned_models": ["claude-opus-6-0"]
+                }
+            }
+        });
+
+        // 1. Simple Mode immediately puts the server-curated new model at index 0.
+        state.ui_mode = UiMode::Simple;
+        let simple = state.effective_model_filter_with_presets(AppId::Claude, Some(&presets));
+        assert_eq!(
+            simple.enabled_ids,
+            vec!["claude-opus-6-0", "claude-opus-5-5", "claude-sonnet-5-5"]
+        );
+
+        // 2. Developer Recommended Mode uses server recommended_models instead of hardcoded static array.
+        state.ui_mode = UiMode::Developer;
+        state.model_filters.claude = ClientModelFilter::default_claude();
+        let rec = state.effective_model_filter_with_presets(AppId::Claude, Some(&presets));
+        assert_eq!(
+            rec.enabled_ids,
+            vec!["claude-opus-6-0", "claude-opus-5-5", "gpt-6.5-sol"]
+        );
+
+        // 3. Developer Custom Mode ALSO receives newly server-pinned `claude-opus-6-0` prepended!
+        state.model_filters.claude = ClientModelFilter {
+            mode: ModelFilterMode::Custom,
+            enabled_ids: vec!["claude-opus-5-5".to_string()],
+        };
+        let custom_injected =
+            state.effective_model_filter_with_presets(AppId::Claude, Some(&presets));
+        assert_eq!(
+            custom_injected.enabled_ids,
+            vec!["claude-opus-6-0".to_string(), "claude-opus-5-5".to_string()]
+        );
+
+        // 4. If the user explicitly unchecks `claude-opus-6-0` and saves Custom filter,
+        // dismissal is recorded and respected on subsequent evaluations, while a future
+        // brand-new pinned model (`claude-opus-6-1`) still injects cleanly!
+        let user_unchecked = ClientModelFilter {
+            mode: ModelFilterMode::Custom,
+            enabled_ids: vec!["claude-opus-5-5".to_string()],
+        };
+        state.record_pinned_dismissals_on_custom_save(
+            AppId::Claude,
+            &user_unchecked,
+            Some(&presets),
+        );
+        state.model_filters.claude = user_unchecked;
+        let after_dismiss =
+            state.effective_model_filter_with_presets(AppId::Claude, Some(&presets));
+        assert_eq!(after_dismiss.enabled_ids, vec!["claude-opus-5-5".to_string()]);
+
+        let next_wave_presets = serde_json::json!({
+            "desktop": {
+                "claude": {
+                    "pinned_models": ["claude-opus-6-1", "claude-opus-6-0"]
+                }
+            }
+        });
+        let next_wave =
+            state.effective_model_filter_with_presets(AppId::Claude, Some(&next_wave_presets));
+        assert_eq!(
+            next_wave.enabled_ids,
+            vec!["claude-opus-6-1".to_string(), "claude-opus-5-5".to_string()]
         );
     }
 }

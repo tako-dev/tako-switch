@@ -135,14 +135,95 @@ const CAPABILITY_FILTERS: {
 
 const CAPABILITY_LABELS: Record<string, string> = {
   chat: "对话",
+  router: "智能路由",
   reason: "推理",
   vision: "视觉",
   code: "编程",
   image: "生图",
   video: "视频",
+  music: "音乐",
   audio: "语音",
+  tts: "语音合成",
+  asr: "语音识别",
+  search: "联网搜索",
+  systemone: "决策",
   embed: "向量",
 };
+
+const SUB_CAPABILITY_TAG_LABELS: Record<string, string> = {
+  "video.first_last_frame": "首尾帧",
+  "video.audio_sync": "音画同步",
+  "video.multi_reference": "多参考图",
+  "video.edit": "视频编辑",
+  "video.extend": "视频续写",
+  "video.camera_control": "运镜控制",
+  "video.4k": "4K 超清",
+  "image.multi_reference": "多参考图",
+  "image.inpaint_mask": "局部重绘",
+  "image.4k": "4K 超清",
+  "music.vocal": "人声演唱",
+  "music.split_stems": "音轨分离",
+  "tts.voice_clone": "声音克隆",
+  "tts.voice_design": "音色设计",
+  reasoning: "深度推理",
+  code: "编程专长",
+  tool_use: "工具调用",
+};
+
+function resolvePrimaryCapabilityOf(m: ClientModelOption): string {
+  if (m.primaryCapability && m.primaryCapability.trim()) {
+    const p = m.primaryCapability.trim().toLowerCase();
+    return p === "router" ? "chat" : p;
+  }
+  const caps = m.capabilities ?? [];
+  if (caps.includes("video")) return "video";
+  if (caps.includes("music")) return "music";
+  if (caps.includes("image") && !caps.includes("chat")) return "image";
+  if (caps.includes("tts")) return "tts";
+  if (caps.includes("asr")) return "asr";
+  if (caps.includes("audio") && !caps.includes("chat")) return "tts";
+  if (caps.includes("search")) return "search";
+  if (caps.includes("systemone")) return "systemone";
+  if (caps.includes("embed")) return "embed";
+  return "chat";
+}
+
+function isChatOrRouterModel(m: ClientModelOption): boolean {
+  if (m.primaryCapability && m.primaryCapability.trim()) {
+    const p = m.primaryCapability.trim().toLowerCase();
+    return p === "chat" || p === "router";
+  }
+  return resolvePrimaryCapabilityOf(m) === "chat";
+}
+
+function deriveModelSubCapabilityTags(m: ClientModelOption): string[] {
+  const out = new Set<string>(m.capabilityTags ?? []);
+  const v = m.mediaSpec?.video;
+  if (v) {
+    const modes = v.modes ?? [];
+    if (modes.includes("first_last_frame")) out.add("video.first_last_frame");
+    if (modes.includes("multi_reference") || (v.max_reference_images ?? 0) > 1) {
+      out.add("video.multi_reference");
+    }
+    if (modes.includes("video_edit")) out.add("video.edit");
+    if (modes.includes("video_extend")) out.add("video.extend");
+    if (v.audio?.native_audio_sync || v.audio?.toggleable_audio) {
+      out.add("video.audio_sync");
+    }
+    if ((v.camera_control ?? []).length > 0) out.add("video.camera_control");
+    if ((v.resolutions ?? []).some((r) => r.toLowerCase() === "4k")) out.add("video.4k");
+  }
+  const img = m.mediaSpec?.image;
+  if (img) {
+    const modes = img.modes ?? [];
+    if (modes.includes("multi_reference") || (img.max_reference_images ?? 0) > 1) {
+      out.add("image.multi_reference");
+    }
+    if (modes.includes("inpaint_mask")) out.add("image.inpaint_mask");
+    if ((img.resolutions ?? []).some((r) => r.toLowerCase() === "4k")) out.add("image.4k");
+  }
+  return Array.from(out);
+}
 
 function isCliTarget(t: ModelSquareTarget): t is CliDetailRoute {
   return t.startsWith("cli:");
@@ -928,6 +1009,9 @@ export function ModelPickerModal({
   const [activeCategory, setActiveCategory] = useState<CategoryFilter>("__all__");
   const [quickFilter, setQuickFilter] = useState<PlazaQuickFilterId>("all");
   const [capabilityFilter, setCapabilityFilter] = useState<ModelCapability | null>(null);
+  const [primaryCapTab, setPrimaryCapTab] = useState<string>("chat");
+  const [subCapTagFilter, setSubCapTagFilter] = useState<string | null>(null);
+  const [simpleShowAll, setSimpleShowAll] = useState<boolean>(false);
   const [sortBy, setSortBy] = useState<ModelSortBy>("default");
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -1078,6 +1162,9 @@ export function ModelPickerModal({
       setActiveCategory("__all__");
       setQuickFilter("all");
       setCapabilityFilter(null);
+      setPrimaryCapTab("chat");
+      setSubCapTagFilter(null);
+      setSimpleShowAll(false);
       setSortBy("default");
       setExpandedId(null);
       setPendingCliModel(null);
@@ -1154,18 +1241,40 @@ export function ModelPickerModal({
     return false;
   }, [customIds, data, isDesktopTarget, mode]);
 
-  const scopedModels = useMemo(() => {
-    if (!data) return [];
-    if (!isSimpleMode) return data.models;
+  const serverSimpleIdsByApp = useMemo(() => {
+    const desktopPresets = data?.clientPresets?.desktop;
+    if (!desktopPresets || typeof desktopPresets !== "object") return null;
+    const map: Partial<Record<AppId, string[]>> = {};
+    for (const appKey of ["antigravity", "claude", "codex", "workbuddy"] as AppId[]) {
+      const slot = desktopPresets[appKey] as Record<string, unknown> | undefined;
+      const raw = (slot?.featured_models ?? slot?.featuredModels) as unknown;
+      if (Array.isArray(raw)) {
+        const list = raw
+          .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          .map((x) => x.trim());
+        if (list.length > 0) map[appKey] = list;
+      }
+    }
+    return Object.keys(map).length > 0 ? map : null;
+  }, [data?.clientPresets]);
 
+  const baseScopedModels = useMemo(() => {
+    if (!data) return [];
+    // CLI model pickers strictly keep only chat / router models (never video/music/image/TTS)
+    const pool = isCliMode ? data.models.filter(isChatOrRouterModel) : data.models;
+    if (!isSimpleMode || simpleShowAll || deferredSearch.trim().length > 0) {
+      return pool;
+    }
+
+    const activePresetMap = serverSimpleIdsByApp ?? SIMPLE_MODE_MODELS_BY_APP;
     if (isDesktopTarget) {
-      const targetIds = SIMPLE_MODE_MODELS_BY_APP[activeFetchAppId] ?? [];
+      const targetIds = activePresetMap[activeFetchAppId] ?? SIMPLE_MODE_MODELS_BY_APP[activeFetchAppId] ?? [];
       if (targetIds.length > 0) {
         const allow = new Set(targetIds.map((id) => id.toLowerCase()));
-        const exact = data.models.filter((m) => allow.has(m.id.toLowerCase()));
+        const exact = pool.filter((m) => allow.has(m.id.toLowerCase()));
         if (exact.length > 0) return exact;
       }
-      const byFamily = data.models.filter((m) => {
+      const byFamily = pool.filter((m) => {
         if (activeFetchAppId === "antigravity") {
           return isGeminiModel(m) || isClaudeModel(m);
         }
@@ -1176,18 +1285,108 @@ export function ModelPickerModal({
         }
         return true;
       });
-      return byFamily.length > 0 ? byFamily : data.models;
+      return byFamily.length > 0 ? byFamily : pool;
     }
 
-    const exactUnion = data.models.filter((m) =>
-      SIMPLE_MODE_ALL_DEFAULT_IDS.has(m.id.toLowerCase()),
-    );
+    const unionSet = serverSimpleIdsByApp
+      ? new Set(
+          Object.values(serverSimpleIdsByApp)
+            .flat()
+            .filter((x): x is string => Boolean(x))
+            .map((id) => id.toLowerCase()),
+        )
+      : SIMPLE_MODE_ALL_DEFAULT_IDS;
+    const exactUnion = pool.filter((m) => unionSet.has(m.id.toLowerCase()));
     if (exactUnion.length > 0) return exactUnion;
-    const familyUnion = data.models.filter(
+    const familyUnion = pool.filter(
       (m) => isGeminiModel(m) || isClaudeModel(m) || isGptModel(m),
     );
-    return familyUnion.length > 0 ? familyUnion : data.models;
-  }, [activeFetchAppId, data, isDesktopTarget, isSimpleMode]);
+    return familyUnion.length > 0 ? familyUnion : pool;
+  }, [
+    activeFetchAppId,
+    data,
+    deferredSearch,
+    isCliMode,
+    isDesktopTarget,
+    isSimpleMode,
+    serverSimpleIdsByApp,
+    simpleShowAll,
+  ]);
+
+  const plazaCapabilityTabs = useMemo(() => {
+    if (!isPlazaOverview || !data) return [];
+    const counts = new Map<string, number>();
+    for (const m of baseScopedModels) {
+      const p = resolvePrimaryCapabilityOf(m);
+      counts.set(p, (counts.get(p) ?? 0) + 1);
+    }
+    const registry = data.capabilityRegistry ?? [];
+    const seen = new Set<string>();
+    const tabs: { id: string; label: string; count: number }[] = [];
+
+    // Always lead with Chat (default clean entry) + server-registered open capabilities + any discovered open capabilities
+    const defaultOrder = ["chat", "image", "video", "music", "tts", "asr", "search", "systemone"];
+    for (const def of registry) {
+      const id = def.id === "router" ? "chat" : def.id;
+      if (seen.has(id)) continue;
+      const count = counts.get(id) ?? 0;
+      if (count > 0 || id === "chat") {
+        seen.add(id);
+        tabs.push({ id, label: def.labelZh || CAPABILITY_LABELS[id] || id, count });
+      }
+    }
+    for (const id of defaultOrder) {
+      if (seen.has(id)) continue;
+      const count = counts.get(id) ?? 0;
+      if (count > 0 || id === "chat") {
+        seen.add(id);
+        tabs.push({ id, label: CAPABILITY_LABELS[id] || id, count });
+      }
+    }
+    for (const [id, count] of counts.entries()) {
+      if (!seen.has(id) && count > 0) {
+        seen.add(id);
+        tabs.push({ id, label: CAPABILITY_LABELS[id] || id, count });
+      }
+    }
+    tabs.push({ id: "__all__", label: "全部能力", count: baseScopedModels.length });
+    return tabs;
+  }, [baseScopedModels, data, isPlazaOverview]);
+
+  const scopedModels = useMemo(() => {
+    if (!isPlazaOverview) return baseScopedModels;
+    if (primaryCapTab === "__all__") return baseScopedModels;
+    return baseScopedModels.filter((m) => {
+      const p = resolvePrimaryCapabilityOf(m);
+      if (primaryCapTab === "audio") return p === "tts" || p === "asr" || p === "audio";
+      return p === primaryCapTab;
+    });
+  }, [baseScopedModels, isPlazaOverview, primaryCapTab]);
+
+  const activeSubCapabilityChips = useMemo(() => {
+    if (!isPlazaOverview || primaryCapTab === "__all__") return [];
+    const tagLabelMap = new Map<string, string>();
+    for (const td of data?.capabilityTagRegistry ?? []) {
+      tagLabelMap.set(td.id, td.labelZh);
+    }
+    const counts = new Map<string, number>();
+    for (const m of scopedModels) {
+      for (const tag of deriveModelSubCapabilityTags(m)) {
+        if (primaryCapTab === "chat" && tag.includes(".")) continue;
+        if (primaryCapTab !== "chat" && !tag.startsWith(`${primaryCapTab}.`) && !(primaryCapTab === "audio" && tag.startsWith("tts."))) {
+          continue;
+        }
+        counts.set(tag, (counts.get(tag) ?? 0) + 1);
+      }
+    }
+    return Array.from(counts.entries())
+      .map(([id, count]) => ({
+        id,
+        label: tagLabelMap.get(id) ?? SUB_CAPABILITY_TAG_LABELS[id] ?? id.split(".").pop() ?? id,
+        count,
+      }))
+      .sort((a, b) => b.count - a.count || a.id.localeCompare(b.id));
+  }, [data?.capabilityTagRegistry, isPlazaOverview, primaryCapTab, scopedModels]);
 
   const paretoData = useMemo(
     () => buildModelPareto(data?.models ?? []),
@@ -1243,6 +1442,9 @@ export function ModelPickerModal({
       if (capabilityFilter && !(m.capabilities ?? []).includes(capabilityFilter)) {
         return false;
       }
+      if (subCapTagFilter && !deriveModelSubCapabilityTags(m).includes(subCapTagFilter)) {
+        return false;
+      }
       if (activeCategory === "__selected__") {
         if (!checkedIds.has(m.id.toLowerCase())) return false;
       } else if (activeCategory !== "__all__" && m.family !== activeCategory) {
@@ -1255,7 +1457,8 @@ export function ModelPickerModal({
         m.family.toLowerCase().includes(q) ||
         (m.vendorName ?? "").toLowerCase().includes(q) ||
         m.description.toLowerCase().includes(q) ||
-        (m.tags ?? []).some((t) => t.toLowerCase().includes(q))
+        (m.tags ?? []).some((t) => t.toLowerCase().includes(q)) ||
+        deriveModelSubCapabilityTags(m).some((t) => t.toLowerCase().includes(q))
       );
     });
 
@@ -1308,6 +1511,7 @@ export function ModelPickerModal({
     quickFilter,
     scopedModels,
     sortBy,
+    subCapTagFilter,
   ]);
 
   // Semantic grouping in default browsing view (Opus spec: 日常首选 / 难题进阶 / 更多模型 + CLI active default pinned)
@@ -1515,6 +1719,8 @@ export function ModelPickerModal({
     if (id === "all") {
       setQuickFilter("all");
       setCapabilityFilter(null);
+      setSubCapTagFilter(null);
+      if (isPlazaOverview) setPrimaryCapTab("__all__");
       if (activeCategory === "__selected__") setActiveCategory("__all__");
       return;
     }
@@ -1522,9 +1728,16 @@ export function ModelPickerModal({
   };
 
   const handleSelectCapability = (cap: (typeof CAPABILITY_FILTERS)[number]) => {
+    setSubCapTagFilter(null);
+    if (isPlazaOverview && ["chat", "image", "video", "audio"].includes(cap.id)) {
+      setPrimaryCapTab(cap.id);
+    }
     if (cap.quickTestId) {
       const targetQuick: PlazaQuickFilterId = cap.quickTestId;
       setCapabilityFilter(null);
+      if (isPlazaOverview && targetQuick === "image") {
+        setPrimaryCapTab("image");
+      }
       setQuickFilter((prev) => (prev === targetQuick ? "all" : targetQuick));
       return;
     }
@@ -2072,12 +2285,80 @@ export function ModelPickerModal({
 
         {/* Right List Column: Sticky List Header (~34px) + Single-Column Grouped Rows */}
         <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden bg-[var(--bg-canvas)]/35">
+          {/* Open Capability Registry Tabs + Dynamic Sub-Capability Tag Chips (Plaza Overview) */}
+          {isPlazaOverview && plazaCapabilityTabs.length > 1 && (
+            <div className="px-3.5 py-1.5 border-b border-[var(--border)] bg-[var(--bg-card)]/90 flex flex-col gap-1.5 shrink-0">
+              <div className="flex items-center gap-1 overflow-x-auto subtle-scroll">
+                {plazaCapabilityTabs.map((tab) => {
+                  const active = primaryCapTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      data-testid={`plaza-cap-tab-${tab.id}`}
+                      onClick={() => {
+                        setPrimaryCapTab(tab.id);
+                        setSubCapTagFilter(null);
+                        setCapabilityFilter(null);
+                        if (quickFilter === "image" && tab.id !== "image") {
+                          setQuickFilter("all");
+                        }
+                      }}
+                      className={`h-6 px-2.5 rounded-[7px] text-[11.5px] whitespace-nowrap inline-flex items-center gap-1 transition cursor-pointer border ${
+                        active
+                          ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent)] font-semibold"
+                          : "bg-transparent border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]/70"
+                      }`}
+                    >
+                      <span>{tab.label}</span>
+                      <span className="text-[10px] opacity-75 tabular-nums">{tab.count}</span>
+                    </button>
+                  );
+                })}
+              </div>
+              {activeSubCapabilityChips.length > 0 && (
+                <div className="flex items-center gap-1 overflow-x-auto subtle-scroll">
+                  <span className="text-[10.5px] text-[var(--text-muted)] mr-0.5 shrink-0">
+                    细分能力:
+                  </span>
+                  {activeSubCapabilityChips.map((chip) => {
+                    const active = subCapTagFilter === chip.id;
+                    return (
+                      <button
+                        key={chip.id}
+                        type="button"
+                        onClick={() => setSubCapTagFilter(active ? null : chip.id)}
+                        className={`h-5 px-2 rounded-full text-[10.5px] whitespace-nowrap inline-flex items-center gap-1 transition cursor-pointer border ${
+                          active
+                            ? "bg-[var(--accent)] border-[var(--accent)] text-white font-medium"
+                            : "bg-[var(--bg-canvas)]/80 border-[var(--border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        <span>{chip.label}</span>
+                        <span className="opacity-75 tabular-nums">{chip.count}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Sticky List Control Header (Sort on left, Price Column Controls on right) */}
           <div className="min-h-[36px] px-3.5 py-1.5 border-b border-[var(--border)] bg-[var(--bg-card)] flex flex-wrap items-center justify-between gap-2 shrink-0">
             <div className="flex items-center gap-2 shrink-0">
               <span className="text-[11.5px] font-medium text-[var(--text-muted)] tabular-nums whitespace-nowrap">
                 {data ? `${filteredModels.length} 个模型` : "加载中..."}
               </span>
+              {isSimpleMode && !deferredSearch.trim() && (
+                <button
+                  type="button"
+                  onClick={() => setSimpleShowAll((prev) => !prev)}
+                  className="h-6 px-2 rounded-[6px] border border-[var(--border)] bg-[var(--bg-canvas)]/70 hover:bg-[var(--bg-subtle)] text-[10.5px] text-[var(--accent)] font-medium transition cursor-pointer whitespace-nowrap"
+                >
+                  {simpleShowAll ? "返回精选推荐" : "展开全部模型"}
+                </button>
+              )}
 
               <div className="tako-tab-seg tako-tab-seg-sm">
                 {(

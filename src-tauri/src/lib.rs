@@ -3286,6 +3286,9 @@ async fn save_client_model_filter(
         return Err("至少保留 1 个展示模型".to_string());
     }
     let mut state = read_switch_state(&paths);
+    let cached_presets =
+        config::read_persisted_client_presets(&paths, &state.normalized_base_url());
+    state.record_pinned_dismissals_on_custom_save(app_id, &normalized, cached_presets.as_ref());
     *state.model_filters.for_app_mut(app_id) = normalized;
     save_switch_state(&paths, &state)?;
     if app_id == AppId::Claude {
@@ -3992,6 +3995,8 @@ pub fn run() {
             // and newly supported multi-vendor Tako models without manual re-saving.
             tauri::async_runtime::spawn(async move {
                 if let Ok(sync_paths) = AppPaths::detect() {
+                    // Hydrate remote server client upgrade manifest on startup without requiring login.
+                    let _ = fetch_manifest(&sync_paths).await;
                     if config::read_main_api_key(&sync_paths).is_some() {
                         let claude_tako =
                             adapters::claude::ClaudeAdapter.read_mode(&sync_paths) == AppMode::Tako;

@@ -165,6 +165,18 @@ function comparePareto(
   return a.modelId.localeCompare(b.modelId);
 }
 
+function isParetoChatEligible(model: ClientModelOption): boolean {
+  if (model.primaryCapability) {
+    return model.primaryCapability === "chat";
+  }
+  const caps = model.capabilities ?? [];
+  if (caps.length === 0) return true;
+  if (caps.includes("chat")) return true;
+  return !caps.some((c) =>
+    ["image", "video", "music", "audio", "tts", "asr", "embed", "search", "systemone"].includes(c),
+  );
+}
+
 /**
  * Computes the Pareto frontier over (AIHOT rank, Tako realized price).
  * Lower rank (closer to #1) and lower price are both strictly better.
@@ -174,8 +186,9 @@ function comparePareto(
 export function buildModelPareto(
   models: readonly ClientModelOption[],
 ): ParetoBuildResult {
+  const chatModels = models.filter(isParetoChatEligible);
   const summary: ParetoSummary = {
-    total: models.length,
+    total: chatModels.length,
     eligible: 0,
     frontier: 0,
     missingRankOnly: 0,
@@ -186,7 +199,7 @@ export function buildModelPareto(
   type RawEligible = Omit<ParetoModelPoint, "onFrontier" | "tierRole">;
   const eligible: RawEligible[] = [];
 
-  for (const model of models) {
+  for (const model of chatModels) {
     const rank = model.aihotRank;
     const price = getModelParetoPrice(model);
     const hasRank = isPositiveFinite(rank);

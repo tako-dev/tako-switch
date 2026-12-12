@@ -1,6 +1,6 @@
 use crate::adapters::{get_adapter, AppId};
 use crate::config::{
-    read_switch_state, write_atomic, AppPaths, ReleaseChannel, SwitchState,
+    apply_proxy_policy, read_switch_state, write_atomic, AppPaths, ReleaseChannel, SwitchState,
     DEFAULT_CANARY_MANIFEST_URL, DEFAULT_FALLBACK_CANARY_MANIFEST_URL,
     DEFAULT_FALLBACK_MANIFEST_URL, DEFAULT_MANIFEST_URL,
 };
@@ -143,6 +143,14 @@ pub fn merge_with_bundled_fallback(mut manifest: Manifest) -> Manifest {
 
 pub fn manifest_cache_path(paths: &AppPaths) -> PathBuf {
     paths.switch_dir().join("manifest-cache.json")
+}
+
+pub fn manifest_etag_path(paths: &AppPaths) -> PathBuf {
+    paths.switch_dir().join("manifest-etag.txt")
+}
+
+pub fn manifest_bundle_etag_path(paths: &AppPaths) -> PathBuf {
+    paths.switch_dir().join("manifest-bundle-etag.txt")
 }
 
 pub fn load_cached_manifest(paths: &AppPaths) -> Option<Manifest> {
@@ -301,9 +309,10 @@ const LEGACY_DEFAULT_MANIFEST_URL: &str =
     "https://dsh-tako-dl.oss-cn-shanghai.aliyuncs.com/tako-switch/manifest.json";
 
 /// Compute ordered manifest feed URLs for `state`.
-/// - On `Stable`: `[manifest_url, fallback_manifest_url]`.
-/// - On `Canary`: if using default feeds, tries `manifest-canary.json` (CDN + GitHub) first,
-///   then falls back seamlessly to stable feeds when no Canary candidate is active (e.g. HTTP 404).
+/// - When using default feeds, always queries the remote Tako server (`{base_url}/api/desktop/client-manifest`)
+///   FIRST so new managed client versions take effect dynamically without releasing a new Tako Switch binary,
+///   then falls back seamlessly to China CDN (`dl.lven.asia`) and GitHub raw.
+/// - When a custom `manifest_url` is explicitly configured, honors that custom primary URL first.
 pub fn effective_manifest_urls(state: &SwitchState) -> Vec<String> {
     let mut urls: Vec<String> = Vec::new();
     let mut push_unique = |raw: &str| {
@@ -315,13 +324,18 @@ pub fn effective_manifest_urls(state: &SwitchState) -> Vec<String> {
 
     let primary = state.manifest_url.trim();
     let fallback = state.fallback_manifest_url.trim();
+    let base_url = state.normalized_base_url();
+    let remote_stable = format!("{base_url}/api/desktop/client-manifest");
+    let remote_canary = format!("{base_url}/api/desktop/client-manifest?channel=canary");
+
+    let is_default_primary = primary.is_empty()
+        || primary == DEFAULT_MANIFEST_URL
+        || primary == LEGACY_DEFAULT_MANIFEST_URL;
+    let is_default_fallback = fallback.is_empty() || fallback == DEFAULT_FALLBACK_MANIFEST_URL;
 
     if state.release_channel == ReleaseChannel::Canary {
-        let is_default_primary = primary.is_empty()
-            || primary == DEFAULT_MANIFEST_URL
-            || primary == LEGACY_DEFAULT_MANIFEST_URL;
-        let is_default_fallback = fallback.is_empty() || fallback == DEFAULT_FALLBACK_MANIFEST_URL;
         if is_default_primary {
+            push_unique(&remote_canary);
             push_unique(DEFAULT_CANARY_MANIFEST_URL);
         } else {
             push_unique(primary);
@@ -332,51 +346,127 @@ pub fn effective_manifest_urls(state: &SwitchState) -> Vec<String> {
             push_unique(fallback);
         }
         // Always fall back to stable manifest when no active canary feed exists.
-        push_unique(primary);
-        push_unique(fallback);
+        if is_default_primary {
+            push_unique(&remote_stable);
+            push_unique(DEFAULT_MANIFEST_URL);
+        } else {
+            push_unique(primary);
+        }
+        if is_default_fallback {
+            push_unique(DEFAULT_FALLBACK_MANIFEST_URL);
+        } else {
+            push_unique(fallback);
+        }
         return urls;
     }
 
-    push_unique(primary);
-    push_unique(fallback);
+    if is_default_primary {
+        push_unique(&remote_stable);
+        push_unique(DEFAULT_MANIFEST_URL);
+    } else {
+        push_unique(primary);
+    }
+    if is_default_fallback {
+        push_unique(DEFAULT_FALLBACK_MANIFEST_URL);
+    } else {
+        push_unique(fallback);
+    }
     urls
 }
 
 pub async fn fetch_manifest(paths: &AppPaths) -> Result<(String, Manifest), String> {
+    if paths.is_test {
+        if let Some(cached) = load_cached_manifest(paths) {
+            return Ok(("test-cached".to_string(), cached));
+        }
+    }
     let state = read_switch_state(paths);
-    let client = Client::builder()
-        .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
+    let client = apply_proxy_policy(
+        Client::builder().timeout(Duration::from_secs(12)),
+        state.bypass_system_proxy,
+    )
+    .build()
+    .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
 
     let urls = effective_manifest_urls(&state);
+    let cached_etag = fs::read_to_string(manifest_etag_path(paths))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let has_local_cache = manifest_cache_path(paths).exists();
 
     let mut errors = Vec::new();
     for url in urls {
         if url.is_empty() {
             continue;
         }
-        match client.get(&url).send().await {
-            Ok(resp) if resp.status().is_success() => match resp.json::<Manifest>().await {
-                Ok(manifest) => {
-                    let merged = merge_with_bundled_fallback(manifest);
-                    if let Ok(bytes) = serde_json::to_vec_pretty(&merged) {
-                        let _ = write_atomic(&manifest_cache_path(paths), &bytes, false);
-                    }
-                    return Ok((url, merged));
+        let mut req = client.get(&url);
+        if url.contains("/api/desktop/client-manifest") && has_local_cache {
+            if let Some(ref etag) = cached_etag {
+                req = req.header("If-None-Match", etag);
+            }
+        }
+        match req.send().await {
+            Ok(resp) if resp.status().as_u16() == 304 => {
+                if let Some(cached) = load_cached_manifest(paths) {
+                    return Ok((url, cached));
                 }
-                Err(err) => errors.push(format!("{url}: JSON 解析失败 ({err})")),
-            },
+            }
+            Ok(resp) if resp.status().is_success() => {
+                let resp_etag = resp
+                    .headers()
+                    .get("etag")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                match resp.json::<Manifest>().await {
+                    Ok(manifest) => {
+                        let merged = merge_with_bundled_fallback(manifest);
+                        if let Ok(bytes) = serde_json::to_vec_pretty(&merged) {
+                            let _ = write_atomic(&manifest_cache_path(paths), &bytes, false);
+                        }
+                        if let Some(etag) = resp_etag {
+                            let _ = write_atomic(&manifest_etag_path(paths), etag.as_bytes(), false);
+                        }
+                        return Ok((url, merged));
+                    }
+                    Err(err) => errors.push(format!("{url}: JSON 解析失败 ({err})")),
+                }
+            }
             Ok(resp) => errors.push(format!("{url}: HTTP {}", resp.status().as_u16())),
             Err(err) => errors.push(format!("{url}: {err}")),
         }
     }
 
-    if let Some(bundled) = bundled_manifest() {
-        return Ok(("bundled".to_string(), bundled));
+    if let Some(cached) = load_cached_manifest(paths) {
+        return Ok(("cached".to_string(), cached));
     }
 
     Err(format!("拉取软件清单失败: {}", errors.join("; ")))
+}
+
+/// Triggered by `/api/desktop/me` 60-second heartbeat whenever `client_manifest_etag` rotates
+/// on the remote server so new managed client versions and hot-update i18n packs sync automatically.
+pub async fn notify_heartbeat_client_manifest_etag(paths: &AppPaths, server_bundle_etag: &str) {
+    if paths.is_test {
+        return;
+    }
+    let trimmed = server_bundle_etag.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let current = fs::read_to_string(manifest_bundle_etag_path(paths))
+        .ok()
+        .map(|s| s.trim().to_string());
+    if current.as_deref() == Some(trimmed) && manifest_cache_path(paths).exists() {
+        return;
+    }
+    // Clear per-endpoint ETag before refreshing so the new version is fetched immediately.
+    let _ = fs::remove_file(manifest_etag_path(paths));
+    if fetch_manifest(paths).await.is_ok() {
+        let _ = write_atomic(&manifest_bundle_etag_path(paths), trimmed.as_bytes(), false);
+    }
+    let _ = crate::adapters::refresh_remote_i18n_packs(paths).await;
 }
 
 #[cfg(test)]
@@ -486,9 +576,11 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let paths = AppPaths::for_test(tmp.path());
         let mut state = SwitchState::default_for(&paths);
+        let base = state.normalized_base_url();
         assert_eq!(
             effective_manifest_urls(&state),
             vec![
+                format!("{base}/api/desktop/client-manifest"),
                 DEFAULT_MANIFEST_URL.to_string(),
                 DEFAULT_FALLBACK_MANIFEST_URL.to_string(),
             ]
@@ -498,8 +590,10 @@ mod tests {
         assert_eq!(
             effective_manifest_urls(&state),
             vec![
+                format!("{base}/api/desktop/client-manifest?channel=canary"),
                 DEFAULT_CANARY_MANIFEST_URL.to_string(),
                 DEFAULT_FALLBACK_CANARY_MANIFEST_URL.to_string(),
+                format!("{base}/api/desktop/client-manifest"),
                 DEFAULT_MANIFEST_URL.to_string(),
                 DEFAULT_FALLBACK_MANIFEST_URL.to_string(),
             ]
