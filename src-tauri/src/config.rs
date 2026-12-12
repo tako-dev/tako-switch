@@ -1057,7 +1057,23 @@ impl SwitchState {
         paths: &AppPaths,
         app_id: AppId,
     ) -> ClientModelFilter {
-        let presets = read_persisted_client_presets(paths, &self.normalized_base_url());
+        let cred_tag = if app_id == AppId::Antigravity {
+            self.agy_api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| read_main_api_key(paths))
+        } else {
+            read_main_api_key(paths)
+        }
+        .as_deref()
+        .map(catalog_credential_tag);
+        let presets = read_persisted_client_presets(
+            paths,
+            &self.normalized_base_url(),
+            cred_tag.as_deref(),
+        );
         self.effective_model_filter_with_presets(app_id, presets.as_ref())
     }
 
@@ -2149,6 +2165,29 @@ fn default_catalog_cache_version() -> u32 {
     2
 }
 
+/// Deterministic SHA-256 credential tag aligned with `key_profile_id`, safe to persist across
+/// Rust toolchain upgrades. Empty/blank credentials map to the public `"anon"` bucket.
+pub fn catalog_credential_tag(raw_key: &str) -> String {
+    let trimmed = raw_key.trim();
+    if trimmed.is_empty() {
+        return "anon".to_string();
+    }
+    key_profile_id(trimmed)
+}
+
+pub fn catalog_cred_tag_for_main_key(paths: &AppPaths) -> Option<String> {
+    read_main_api_key(paths).map(|k| catalog_credential_tag(&k))
+}
+
+pub fn catalog_cred_tag_for_app(paths: &AppPaths, app_id: AppId) -> Option<String> {
+    let key = if app_id == AppId::Antigravity {
+        effective_agy_api_key(paths)
+    } else {
+        read_main_api_key(paths)
+    };
+    key.map(|k| catalog_credential_tag(&k))
+}
+
 pub fn catalog_bucket_key(base_url: &str, cred_tag: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(base_url.trim().trim_end_matches('/').as_bytes());
@@ -2170,30 +2209,116 @@ pub fn read_persisted_catalog_bucket(
     parsed.buckets.get(&key).cloned()
 }
 
+/// Reads a persisted unified catalog body strictly scoped to the caller's credential:
+/// - Logged-in (`Some(tag)`): reads that credential's bucket first, falling back only to the
+///   public `"anon"` bucket (or `None`). Never reads another account's bucket.
+/// - Logged-out (`None` or `"anon"`): reads only the public `"anon"` bucket.
 pub fn read_any_persisted_catalog_body(
     paths: &AppPaths,
     base_url: &str,
     preferred_cred_tag: Option<&str>,
 ) -> Option<serde_json::Value> {
-    if let Some(tag) = preferred_cred_tag {
+    let normalized_tag = preferred_cred_tag
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "anon");
+    if let Some(tag) = normalized_tag {
         if let Some(hit) = read_persisted_catalog_bucket(paths, base_url, tag) {
             return Some(hit.body);
         }
     }
-    if let Some(anon) = read_persisted_catalog_bucket(paths, base_url, "anon") {
-        return Some(anon.body);
-    }
+    read_persisted_catalog_bucket(paths, base_url, "anon").map(|anon| anon.body)
+}
+
+pub fn remove_persisted_catalog_bucket(
+    paths: &AppPaths,
+    base_url: &str,
+    cred_tag: &str,
+) -> Result<bool, String> {
     let path = paths.catalog_cache_path();
-    let raw = fs::read_to_string(&path).ok()?;
-    let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-    let parsed: PersistedCatalogFile = serde_json::from_str(raw).ok()?;
-    let norm_base = base_url.trim().trim_end_matches('/');
-    parsed
-        .buckets
-        .values()
-        .filter(|b| b.base_url.trim().trim_end_matches('/') == norm_base)
-        .max_by_key(|b| b.saved_at_unix)
-        .map(|b| b.body.clone())
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Ok(false);
+    };
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let Ok(mut file_data) = serde_json::from_str::<PersistedCatalogFile>(trimmed) else {
+        return Ok(false);
+    };
+    let key = catalog_bucket_key(base_url, cred_tag);
+    if file_data.buckets.remove(&key).is_none() {
+        return Ok(false);
+    }
+    file_data.version = 2;
+    let bytes = serde_json::to_vec(&file_data)
+        .map_err(|e| format!("序列化 catalog-cache.json 失败: {e}"))?;
+    write_atomic(&path, &bytes, true)?;
+    Ok(true)
+}
+
+/// Removes persisted catalog buckets belonging to keys that are no longer active/saved (or were
+/// explicitly evicted on logout/key removal), while always keeping the public `"anon"` bucket.
+/// Returns the `(base_url, cred_tag)` pairs removed from disk.
+pub fn prune_orphan_catalog_buckets(
+    paths: &AppPaths,
+    extra_evict_keys: &[&str],
+) -> Vec<(String, String)> {
+    let auth = read_switch_auth(paths);
+    let state = read_switch_state(paths);
+    let mut valid_tags: HashSet<String> = HashSet::new();
+    valid_tags.insert("anon".to_string());
+    if let Some(key) = auth.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        valid_tags.insert(catalog_credential_tag(key));
+    }
+    for saved in &auth.saved_keys {
+        let trimmed = saved.api_key.trim();
+        if !trimmed.is_empty() {
+            valid_tags.insert(catalog_credential_tag(trimmed));
+        }
+    }
+    let agy_tag = state
+        .agy_api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(catalog_credential_tag);
+    if let Some(ref tag) = agy_tag {
+        valid_tags.insert(tag.clone());
+    }
+
+    let mut evict_tags: HashSet<String> = HashSet::new();
+    for raw in extra_evict_keys {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let tag = catalog_credential_tag(trimmed);
+            if agy_tag.as_deref() != Some(tag.as_str()) {
+                evict_tags.insert(tag);
+            }
+        }
+    }
+
+    let path = paths.catalog_cache_path();
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let Ok(mut file_data) = serde_json::from_str::<PersistedCatalogFile>(trimmed) else {
+        return Vec::new();
+    };
+
+    let mut removed = Vec::new();
+    file_data.buckets.retain(|_, bucket| {
+        let keep = valid_tags.contains(&bucket.cred_tag) && !evict_tags.contains(&bucket.cred_tag);
+        if !keep {
+            removed.push((bucket.base_url.clone(), bucket.cred_tag.clone()));
+        }
+        keep
+    });
+
+    if !removed.is_empty() {
+        file_data.version = 2;
+        if let Ok(bytes) = serde_json::to_vec(&file_data) {
+            let _ = write_atomic(&path, &bytes, true);
+        }
+    }
+    removed
 }
 
 pub fn write_persisted_catalog_bucket(
@@ -2245,14 +2370,15 @@ pub fn write_persisted_catalog_bucket(
 
     let bytes = serde_json::to_vec(&file_data)
         .map_err(|e| format!("序列化 catalog-cache.json 失败: {e}"))?;
-    write_atomic(&path, &bytes, false)
+    write_atomic(&path, &bytes, true)
 }
 
 pub fn read_persisted_client_presets(
     paths: &AppPaths,
     base_url: &str,
+    preferred_cred_tag: Option<&str>,
 ) -> Option<serde_json::Value> {
-    let body = read_any_persisted_catalog_body(paths, base_url, None)?;
+    let body = read_any_persisted_catalog_body(paths, base_url, preferred_cred_tag)?;
     body.get("client_presets")
         .or_else(|| body.pointer("/data/client_presets"))
         .filter(|v| v.is_object())
@@ -2882,5 +3008,126 @@ mod tests {
             next_wave.enabled_ids,
             vec!["claude-opus-6-1".to_string(), "claude-opus-5-5".to_string()]
         );
+    }
+
+    #[test]
+    fn persisted_catalog_strictly_isolates_accounts_and_writes_secret_mode() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let base_url = "https://catalog.tako.example";
+
+        let key_a = "cr_account_a_11112222";
+        let key_b = "cr_account_b_33334444";
+        let key_c = "cr_account_c_55556666";
+        let agy_key = "cr_agy_dedicated_7777";
+
+        let tag_a = catalog_credential_tag(key_a);
+        let tag_b = catalog_credential_tag(key_b);
+        let tag_c = catalog_credential_tag(key_c);
+        let tag_agy = catalog_credential_tag(agy_key);
+
+        // Deterministic SHA-256 fingerprint matches key_profile_id.
+        assert_eq!(tag_a, key_profile_id(key_a));
+        assert_eq!(catalog_credential_tag("   "), "anon");
+        assert_ne!(tag_a, tag_b);
+
+        let anon_body = serde_json::json!({
+            "models": [{"id": "anon-model"}],
+            "client_presets": {
+                "desktop": {
+                    "claude": {"featured_models": ["claude-anon-1"]}
+                }
+            }
+        });
+        let acct_a_body = serde_json::json!({
+            "models": [{"id": "acct-a-model"}],
+            "client_presets": {
+                "desktop": {
+                    "claude": {"featured_models": ["claude-acct-a-1"]},
+                    "antigravity": {"featured_models": ["gemini-acct-a"]}
+                }
+            }
+        });
+        let agy_body = serde_json::json!({
+            "models": [{"id": "agy-only-model"}],
+            "client_presets": {
+                "desktop": {
+                    "antigravity": {"featured_models": ["gemini-agy-dedicated"]}
+                }
+            }
+        });
+
+        write_persisted_catalog_bucket(&paths, base_url, "anon", Some("e-anon".into()), anon_body)
+            .unwrap();
+        write_persisted_catalog_bucket(&paths, base_url, &tag_a, Some("e-a".into()), acct_a_body)
+            .unwrap();
+        write_persisted_catalog_bucket(&paths, base_url, &tag_agy, Some("e-agy".into()), agy_body)
+            .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(paths.catalog_cache_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "catalog-cache.json must be owner-only (0600)");
+        }
+
+        // Logged-in account A gets A's bucket even when anon exists.
+        let hit_a = read_any_persisted_catalog_body(&paths, base_url, Some(&tag_a)).unwrap();
+        assert_eq!(hit_a["models"][0]["id"], "acct-a-model");
+
+        // Logged-in account C (missing bucket) falls back to anon, never to A.
+        let hit_c_anon = read_any_persisted_catalog_body(&paths, base_url, Some(&tag_c)).unwrap();
+        assert_eq!(hit_c_anon["models"][0]["id"], "anon-model");
+
+        // Logged-out reads only anon.
+        let hit_logged_out = read_any_persisted_catalog_body(&paths, base_url, None).unwrap();
+        assert_eq!(hit_logged_out["models"][0]["id"], "anon-model");
+
+        // Remove anon: neither logged-out nor account B/C may ever read account A's bucket!
+        assert!(remove_persisted_catalog_bucket(&paths, base_url, "anon").unwrap());
+        assert!(read_any_persisted_catalog_body(&paths, base_url, None).is_none());
+        assert!(read_any_persisted_catalog_body(&paths, base_url, Some(&tag_b)).is_none());
+        assert!(read_any_persisted_catalog_body(&paths, base_url, Some(&tag_c)).is_none());
+
+        // effective_model_filter_for_paths scopes Claude to main key and Antigravity to agy_api_key.
+        save_switch_auth(&paths, Some(key_a), None, Some("manual_key")).unwrap();
+        let mut state = SwitchState::default_for(&paths);
+        state.base_url = base_url.to_string();
+        state.ui_mode = UiMode::Simple;
+        state.agy_api_key = Some(agy_key.to_string());
+        save_switch_state(&paths, &state).unwrap();
+
+        assert_eq!(
+            state.effective_model_filter_for_paths(&paths, AppId::Claude).enabled_ids,
+            vec!["claude-acct-a-1".to_string()]
+        );
+        assert_eq!(
+            state.effective_model_filter_for_paths(&paths, AppId::Antigravity).enabled_ids,
+            vec!["gemini-agy-dedicated".to_string()]
+        );
+
+        // Switch to account B (no bucket, no anon): falls back to built-in defaults, never account A.
+        save_switch_auth(&paths, Some(key_b), None, Some("manual_key")).unwrap();
+        let claude_b = state.effective_model_filter_for_paths(&paths, AppId::Claude);
+        assert!(!claude_b.enabled_ids.iter().any(|id| id == "claude-acct-a-1"));
+
+        // Pruning orphan/evicted buckets drops key_a while keeping agy_key and anon.
+        write_persisted_catalog_bucket(
+            &paths,
+            base_url,
+            "anon",
+            None,
+            serde_json::json!({"models": [{"id": "anon-kept"}]}),
+        )
+        .unwrap();
+        let removed = prune_orphan_catalog_buckets(&paths, &[key_a]);
+        assert!(removed.iter().any(|(_, tag)| tag == &tag_a));
+        assert!(read_persisted_catalog_bucket(&paths, base_url, &tag_a).is_none());
+        assert!(read_persisted_catalog_bucket(&paths, base_url, &tag_agy).is_some());
+        assert!(read_persisted_catalog_bucket(&paths, base_url, "anon").is_some());
     }
 }

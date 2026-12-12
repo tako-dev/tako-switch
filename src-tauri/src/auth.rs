@@ -1186,6 +1186,7 @@ pub async fn remove_saved_key(paths: &AppPaths, key_id: &str) -> Result<AccountS
         clear_balance_cache(paths);
     }
     crate::growth::prune_orphan_cache_buckets(paths);
+    crate::agy_proxy::prune_orphan_catalog_cache_buckets(paths, &[removed.api_key.as_str()]).await;
     Ok(fetch_account_status(paths).await)
 }
 
@@ -1211,8 +1212,14 @@ pub async fn logout(paths: &AppPaths) -> Result<AccountStatus, String> {
     let state = read_switch_state(paths);
     let base_url = state.normalized_base_url();
     let auth = read_switch_auth(paths);
+    let logged_out_key = auth
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     if auth.auth_source.as_deref() == Some("oauth") {
-        if let Some(key) = auth.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(key) = logged_out_key.as_deref() {
             if let Ok(client) = build_http_client(state.bypass_system_proxy) {
                 let _ = client
                     .post(format!("{base_url}/api/desktop/revoke"))
@@ -1225,6 +1232,8 @@ pub async fn logout(paths: &AppPaths) -> Result<AccountStatus, String> {
     deactivate_current_auth(paths, true)?;
     clear_balance_cache(paths);
     crate::growth::prune_orphan_cache_buckets(paths);
+    let evict_keys: Vec<&str> = logged_out_key.as_deref().into_iter().collect();
+    crate::agy_proxy::prune_orphan_catalog_cache_buckets(paths, &evict_keys).await;
     Ok(fetch_account_status(paths).await)
 }
 
@@ -1362,19 +1371,23 @@ pub async fn fetch_account_status(paths: &AppPaths) -> AccountStatus {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        let paths_clone = paths.clone();
-                        let base_clone = base_url.clone();
-                        let key_clone = key.clone();
-                        let etag_clone = cat_etag.to_string();
-                        tokio::spawn(async move {
-                            crate::agy_proxy::notify_heartbeat_catalog_etag(
-                                &paths_clone,
-                                &base_clone,
-                                &key_clone,
-                                &etag_clone,
-                            )
-                            .await;
-                        });
+                        if read_switch_state(paths).normalized_base_url() == base_url
+                            && read_main_api_key(paths).as_deref() == Some(key.as_str())
+                        {
+                            let paths_clone = paths.clone();
+                            let base_clone = base_url.clone();
+                            let key_clone = key.clone();
+                            let etag_clone = cat_etag.to_string();
+                            tokio::spawn(async move {
+                                crate::agy_proxy::notify_heartbeat_catalog_etag(
+                                    &paths_clone,
+                                    &base_clone,
+                                    &key_clone,
+                                    &etag_clone,
+                                )
+                                .await;
+                            });
+                        }
                     }
                     if let Some(manifest_etag) = val
                         .pointer("/data/client_manifest_etag")
@@ -2192,5 +2205,63 @@ mod tests {
         assert_eq!(local.wallet_used_usd, Some(5.0));
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn logout_and_remove_saved_key_prune_catalog_buckets() {
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let base_url = "http://127.0.0.1:9";
+        let mut st = read_switch_state(&paths);
+        st.base_url = base_url.to_string();
+        crate::config::save_switch_state(&paths, &st).unwrap();
+
+        let key_a = "cr_prune_key_a_1111";
+        let key_b = "cr_prune_key_b_2222";
+        let tag_a = crate::config::catalog_credential_tag(key_a);
+        let tag_b = crate::config::catalog_credential_tag(key_b);
+
+        save_switch_auth(&paths, Some(key_a), Some("101"), Some("manual_key")).unwrap();
+        save_switch_auth(&paths, Some(key_b), Some("102"), Some("manual_key")).unwrap();
+
+        crate::config::write_persisted_catalog_bucket(
+            &paths,
+            base_url,
+            "anon",
+            Some("e-anon".into()),
+            serde_json::json!({"models": [{"id": "anon-m"}]}),
+        )
+        .unwrap();
+        crate::config::write_persisted_catalog_bucket(
+            &paths,
+            base_url,
+            &tag_a,
+            Some("e-a".into()),
+            serde_json::json!({"models": [{"id": "a-m"}]}),
+        )
+        .unwrap();
+        crate::config::write_persisted_catalog_bucket(
+            &paths,
+            base_url,
+            &tag_b,
+            Some("e-b".into()),
+            serde_json::json!({"models": [{"id": "b-m"}]}),
+        )
+        .unwrap();
+
+        // Logout active key_b evicts key_b's bucket while preserving anon and saved key_a.
+        let after_logout = logout(&paths).await.unwrap();
+        assert!(!after_logout.logged_in);
+        assert!(crate::config::read_persisted_catalog_bucket(&paths, base_url, &tag_b).is_none());
+        assert!(crate::config::read_persisted_catalog_bucket(&paths, base_url, &tag_a).is_some());
+        assert!(crate::config::read_persisted_catalog_bucket(&paths, base_url, "anon").is_some());
+
+        // Removing saved key_a evicts key_a's bucket while preserving anon.
+        let id_a = crate::config::key_profile_id(key_a);
+        let _ = remove_saved_key(&paths, &id_a).await.unwrap();
+        assert!(crate::config::read_persisted_catalog_bucket(&paths, base_url, &tag_a).is_none());
+        assert!(crate::config::read_persisted_catalog_bucket(&paths, base_url, "anon").is_some());
     }
 }

@@ -1355,7 +1355,12 @@ fn extract_gemini_image(body: &Value) -> Result<(Vec<u8>, String, Option<String>
 pub fn build_tools_catalog_for_paths(paths: &AppPaths, cfg: &McpToolsConfig) -> Vec<Value> {
     let mut tools = build_tools_catalog(cfg);
     let base_url = read_switch_state(paths).normalized_base_url();
-    let Some(cat_body) = crate::config::read_any_persisted_catalog_body(paths, &base_url, None) else {
+    let cred_tag = crate::config::catalog_cred_tag_for_main_key(paths);
+    let Some(cat_body) = crate::config::read_any_persisted_catalog_body(
+        paths,
+        &base_url,
+        cred_tag.as_deref(),
+    ) else {
         return tools;
     };
     let Some(models) = cat_body.get("models").and_then(Value::as_array) else {
@@ -1391,7 +1396,12 @@ pub fn build_tools_catalog_for_paths(paths: &AppPaths, cfg: &McpToolsConfig) -> 
 
 fn lookup_cached_model_entry(paths: &AppPaths, model_id: &str) -> Option<Value> {
     let base_url = read_switch_state(paths).normalized_base_url();
-    let body = crate::config::read_any_persisted_catalog_body(paths, &base_url, None)?;
+    let cred_tag = crate::config::catalog_cred_tag_for_main_key(paths);
+    let body = crate::config::read_any_persisted_catalog_body(
+        paths,
+        &base_url,
+        cred_tag.as_deref(),
+    )?;
     let arr = body.get("models")?.as_array()?;
     let target = model_id.trim();
     arr.iter()
@@ -1405,7 +1415,12 @@ fn lookup_cached_model_entry(paths: &AppPaths, model_id: &str) -> Option<Value> 
 
 fn lookup_cached_mcp_preset_default(paths: &AppPaths, slot: &str) -> Option<String> {
     let base_url = read_switch_state(paths).normalized_base_url();
-    let body = crate::config::read_any_persisted_catalog_body(paths, &base_url, None)?;
+    let cred_tag = crate::config::catalog_cred_tag_for_main_key(paths);
+    let body = crate::config::read_any_persisted_catalog_body(
+        paths,
+        &base_url,
+        cred_tag.as_deref(),
+    )?;
     let presets = body.get("client_presets")?;
     crate::config::extract_preset_default_model(presets, "mcp", slot)
 }
@@ -4656,5 +4671,102 @@ mod tests {
 
         server.await.unwrap();
         assert_eq!(hits.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn mcp_catalog_media_spec_and_presets_isolate_accounts() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let base_url = "https://mcp-catalog.tako.example";
+        let mut st = read_switch_state(&paths);
+        st.base_url = base_url.to_string();
+        save_switch_state(&paths, &st).unwrap();
+
+        let key_a = "cr_mcp_acct_a_1111";
+        let key_b = "cr_mcp_acct_b_2222";
+        let tag_a = crate::config::catalog_credential_tag(key_a);
+
+        crate::config::write_persisted_catalog_bucket(
+            &paths,
+            base_url,
+            "anon",
+            None,
+            json!({
+                "models": [
+                    {"id": "anon-video-1", "capability": "video"},
+                    {
+                        "id": "mimo-v2.5-tts",
+                        "capability": "tts",
+                        "media_spec": {"tts": {"default_voice": "匿名音色"}}
+                    }
+                ],
+                "client_presets": {
+                    "mcp": {"video": {"default_model": "anon-video-1"}}
+                }
+            }),
+        )
+        .unwrap();
+        crate::config::write_persisted_catalog_bucket(
+            &paths,
+            base_url,
+            &tag_a,
+            None,
+            json!({
+                "models": [
+                    {"id": "acct-a-video-9", "capability": "video"},
+                    {
+                        "id": "mimo-v2.5-tts",
+                        "capability": "tts",
+                        "media_spec": {"tts": {"default_voice": "账号A专属音色"}}
+                    }
+                ],
+                "client_presets": {
+                    "mcp": {"video": {"default_model": "acct-a-video-9"}}
+                }
+            }),
+        )
+        .unwrap();
+
+        // Logged in as account A: reads account A's bucket even though anon exists.
+        crate::config::save_switch_auth(&paths, Some(key_a), None, Some("manual_key")).unwrap();
+        let tools_a = build_tools_catalog_for_paths(&paths, &st.mcp);
+        let video_enum_a = tools_a
+            .iter()
+            .find(|t| t["name"] == "tako_generate_video")
+            .unwrap()
+            .pointer("/inputSchema/properties/model/enum")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert!(video_enum_a.iter().any(|v| v == "acct-a-video-9"));
+        assert!(!video_enum_a.iter().any(|v| v == "anon-video-1"));
+        assert_eq!(
+            normalize_video_model_for_paths(&paths, None).unwrap(),
+            "acct-a-video-9"
+        );
+        let (_, _, _, voice_a) =
+            build_audio_request_payload(&paths, &json!({"input": "hello"})).unwrap();
+        assert_eq!(voice_a.as_deref(), Some("账号A专属音色"));
+
+        // Remove anon and switch to account B (no bucket): must never inherit account A's video/voice.
+        crate::config::remove_persisted_catalog_bucket(&paths, base_url, "anon").unwrap();
+        crate::config::save_switch_auth(&paths, Some(key_b), None, Some("manual_key")).unwrap();
+        let tools_b = build_tools_catalog_for_paths(&paths, &st.mcp);
+        let video_enum_b = tools_b
+            .iter()
+            .find(|t| t["name"] == "tako_generate_video")
+            .unwrap()
+            .pointer("/inputSchema/properties/model/enum")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert!(!video_enum_b.iter().any(|v| v == "acct-a-video-9"));
+        assert_eq!(
+            normalize_video_model_for_paths(&paths, None).unwrap(),
+            "grok-imagine-video-1.5"
+        );
+        let (_, _, _, voice_b) =
+            build_audio_request_payload(&paths, &json!({"input": "hello"})).unwrap();
+        assert_eq!(voice_b.as_deref(), Some("冰糖"));
     }
 }
