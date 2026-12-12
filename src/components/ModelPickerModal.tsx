@@ -11,10 +11,16 @@ import {
   Download,
   ExternalLink,
   Flame,
+  GitFork,
+  Globe,
+  Image as ImageIcon,
   Info,
   Layers,
   LayoutGrid,
   Lock,
+  MessageSquare,
+  Mic,
+  Music,
   Percent,
   Play,
   RefreshCw,
@@ -25,6 +31,8 @@ import {
   Sparkles,
   Terminal,
   TrendingUp,
+  Video as VideoIcon,
+  Volume2,
   X,
 } from "lucide-react";
 import {
@@ -150,6 +158,31 @@ const CAPABILITY_LABELS: Record<string, string> = {
   embed: "向量",
 };
 
+const PRIMARY_CAPABILITY_ICONS: Record<
+  string,
+  React.ComponentType<{ className?: string }>
+> = {
+  __all__: LayoutGrid,
+  chat: MessageSquare,
+  image: ImageIcon,
+  video: VideoIcon,
+  music: Music,
+  tts: Volume2,
+  asr: Mic,
+  audio: Volume2,
+  search: Globe,
+  systemone: GitFork,
+};
+
+const NON_TEXT_CONTEXT_CAPABILITIES = new Set([
+  "image",
+  "video",
+  "music",
+  "tts",
+  "asr",
+  "search",
+]);
+
 const SUB_CAPABILITY_TAG_LABELS: Record<string, string> = {
   "video.first_last_frame": "首尾帧",
   "video.audio_sync": "音画同步",
@@ -157,14 +190,25 @@ const SUB_CAPABILITY_TAG_LABELS: Record<string, string> = {
   "video.edit": "视频编辑",
   "video.extend": "视频续写",
   "video.camera_control": "运镜控制",
+  "video.auto_duration": "智能时长",
   "video.4k": "4K 超清",
+  "image.reference": "参考图",
   "image.multi_reference": "多参考图",
+  "image.edit": "图像编辑",
+  "image.inpaint": "局部重绘",
   "image.inpaint_mask": "局部重绘",
-  "image.4k": "4K 超清",
+  "image.4k": "4K 画质",
   "music.vocal": "人声演唱",
-  "music.split_stems": "音轨分离",
+  "music.instrumental": "纯音乐",
+  "music.split_stems": "分轨提取",
+  "music.extend": "音乐续写",
+  "music.cover": "翻唱改编",
   "tts.voice_clone": "声音克隆",
   "tts.voice_design": "音色设计",
+  "tts.multi_speaker": "多角色对话",
+  "asr.diarize": "说话人分离",
+  "asr.diarization": "说话人分离",
+  "asr.timestamps": "词级时间戳",
   reasoning: "深度推理",
   code: "编程专长",
   tool_use: "工具调用",
@@ -211,16 +255,28 @@ function deriveModelSubCapabilityTags(m: ClientModelOption): string[] {
       out.add("video.audio_sync");
     }
     if ((v.camera_control ?? []).length > 0) out.add("video.camera_control");
+    if (v.durations?.supports_auto_duration) out.add("video.auto_duration");
     if ((v.resolutions ?? []).some((r) => r.toLowerCase() === "4k")) out.add("video.4k");
   }
   const img = m.mediaSpec?.image;
   if (img) {
     const modes = img.modes ?? [];
+    if (modes.includes("reference")) out.add("image.reference");
     if (modes.includes("multi_reference") || (img.max_reference_images ?? 0) > 1) {
       out.add("image.multi_reference");
     }
+    if (modes.includes("edit")) out.add("image.edit");
     if (modes.includes("inpaint_mask")) out.add("image.inpaint_mask");
     if ((img.resolutions ?? []).some((r) => r.toLowerCase() === "4k")) out.add("image.4k");
+  }
+  const mus = m.mediaSpec?.music;
+  if (mus) {
+    const modes = mus.modes ?? [];
+    if (modes.includes("vocal")) out.add("music.vocal");
+    if (modes.includes("instrumental")) out.add("music.instrumental");
+    if (modes.includes("split_stems")) out.add("music.split_stems");
+    if (modes.includes("extend")) out.add("music.extend");
+    if (modes.includes("cover")) out.add("music.cover");
   }
   return Array.from(out);
 }
@@ -400,7 +456,10 @@ const ModelRow = memo(function ModelRow({
 }: ModelRowProps) {
   const [applyMenuOpen, setApplyMenuOpen] = useState(false);
 
-  const ctxLabel = formatContextWindow(model.contextWindow);
+  const isNonTextMedia = NON_TEXT_CONTEXT_CAPABILITIES.has(
+    resolvePrimaryCapabilityOf(model),
+  );
+  const ctxLabel = isNonTextMedia ? null : formatContextWindow(model.contextWindow);
   const speedText =
     model.avgTps != null && model.avgTps > 0
       ? model.avgTps >= 10
@@ -1373,7 +1432,11 @@ export function ModelPickerModal({
     for (const m of scopedModels) {
       for (const tag of deriveModelSubCapabilityTags(m)) {
         if (primaryCapTab === "chat" && tag.includes(".")) continue;
-        if (primaryCapTab !== "chat" && !tag.startsWith(`${primaryCapTab}.`) && !(primaryCapTab === "audio" && tag.startsWith("tts."))) {
+        if (
+          primaryCapTab !== "chat" &&
+          !tag.startsWith(`${primaryCapTab}.`) &&
+          !(primaryCapTab === "audio" && (tag.startsWith("tts.") || tag.startsWith("asr.")))
+        ) {
           continue;
         }
         counts.set(tag, (counts.get(tag) ?? 0) + 1);
@@ -2103,11 +2166,20 @@ export function ModelPickerModal({
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* Left Unified Filter Sidebar (Shortcuts · Capabilities · Vendors) */}
         <aside className="hidden min-[600px]:flex w-[142px] min-[860px]:w-[152px] shrink-0 border-r border-[var(--border)] bg-[var(--bg-canvas)]/60 p-2 overflow-y-auto subtle-scroll flex-col gap-0.5">
-          {/* Group 1: Shortcuts */}
+          {/* Group 1: Shortcuts (context-aware on non-chat media tabs) */}
           <div className="px-2 pb-1 pt-0.5 text-[10.5px] font-semibold text-[var(--text-muted)]">
             快捷
           </div>
-          {SIDEBAR_QUICK_FILTERS.map((qf) => {
+          {SIDEBAR_QUICK_FILTERS.filter((qf) => {
+            const isNonChatMediaTab =
+              isPlazaOverview &&
+              primaryCapTab !== "chat" &&
+              primaryCapTab !== "__all__";
+            if (isNonChatMediaTab && (qf.id === "pareto" || qf.id === "long")) {
+              return false;
+            }
+            return true;
+          }).map((qf) => {
             const active =
               qf.id === "all"
                 ? quickFilter === "all" &&
@@ -2179,54 +2251,60 @@ export function ModelPickerModal({
             </button>
           )}
 
-          {/* Group 2: Capabilities (2-col compact grid; merges 编程/生图 with quick testids) */}
-          <div className="mt-2 mb-1 px-2 flex items-center justify-between">
-            <span className="text-[10.5px] font-semibold text-[var(--text-muted)]">
-              能力
-            </span>
-            {(capabilityFilter ||
-              quickFilter === "code" ||
-              quickFilter === "image") && (
-              <button
-                type="button"
-                onClick={() => {
-                  setCapabilityFilter(null);
-                  if (quickFilter === "code" || quickFilter === "image") {
-                    setQuickFilter("all");
-                  }
-                }}
-                className="text-[10px] text-[var(--accent)] hover:underline cursor-pointer"
-              >
-                清除
-              </button>
-            )}
-          </div>
-          <div className="grid grid-cols-2 gap-1 px-0.5">
-            {CAPABILITY_FILTERS.map((cap) => {
-              const active = cap.quickTestId
-                ? quickFilter === cap.quickTestId
-                : capabilityFilter === cap.id;
-              return (
-                <button
-                  key={cap.id}
-                  type="button"
-                  data-testid={
-                    cap.quickTestId
-                      ? `plaza-quick-${cap.quickTestId}`
-                      : undefined
-                  }
-                  onClick={() => handleSelectCapability(cap)}
-                  className={`h-6 rounded-[6px] text-[11px] transition cursor-pointer border ${
-                    active
-                      ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent)] font-medium"
-                      : "bg-[var(--bg-card)]/75 border-[var(--border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-card)]"
-                  }`}
-                >
-                  {cap.label}
-                </button>
-              );
-            })}
-          </div>
+          {/* Group 2: Capabilities (hidden on scoped non-chat media tabs where top dock + sub-capability bar own filtering) */}
+          {(!isPlazaOverview ||
+            primaryCapTab === "chat" ||
+            primaryCapTab === "__all__") && (
+            <>
+              <div className="mt-2 mb-1 px-2 flex items-center justify-between">
+                <span className="text-[10.5px] font-semibold text-[var(--text-muted)]">
+                  能力
+                </span>
+                {(capabilityFilter ||
+                  quickFilter === "code" ||
+                  quickFilter === "image") && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCapabilityFilter(null);
+                      if (quickFilter === "code" || quickFilter === "image") {
+                        setQuickFilter("all");
+                      }
+                    }}
+                    className="text-[10px] text-[var(--accent)] hover:underline cursor-pointer"
+                  >
+                    清除
+                  </button>
+                )}
+              </div>
+              <div className="grid grid-cols-2 gap-1 px-0.5">
+                {CAPABILITY_FILTERS.map((cap) => {
+                  const active = cap.quickTestId
+                    ? quickFilter === cap.quickTestId
+                    : capabilityFilter === cap.id;
+                  return (
+                    <button
+                      key={cap.id}
+                      type="button"
+                      data-testid={
+                        cap.quickTestId
+                          ? `plaza-quick-${cap.quickTestId}`
+                          : undefined
+                      }
+                      onClick={() => handleSelectCapability(cap)}
+                      className={`h-6 rounded-[6px] text-[11px] transition cursor-pointer border ${
+                        active
+                          ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent)] font-medium"
+                          : "bg-[var(--bg-card)]/75 border-[var(--border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-card)]"
+                      }`}
+                    >
+                      {cap.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
 
           {/* Group 3: Vendors */}
           {familyStats.length > 0 && (
@@ -2285,12 +2363,13 @@ export function ModelPickerModal({
 
         {/* Right List Column: Sticky List Header (~34px) + Single-Column Grouped Rows */}
         <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden bg-[var(--bg-canvas)]/35">
-          {/* Open Capability Registry Tabs + Dynamic Sub-Capability Tag Chips (Plaza Overview) */}
+          {/* Open Capability Registry Dock + Attached Sub-Capability Tag Chips (aligned with Web Model Square) */}
           {isPlazaOverview && plazaCapabilityTabs.length > 1 && (
-            <div className="px-3.5 py-1.5 border-b border-[var(--border)] bg-[var(--bg-card)]/90 flex flex-col gap-1.5 shrink-0">
-              <div className="flex items-center gap-1 overflow-x-auto subtle-scroll">
+            <div className="px-3.5 py-2 border-b border-[var(--border)] bg-[var(--bg-card)]/95 backdrop-blur-sm flex flex-col gap-1.5 shrink-0">
+              <div className="flex items-center gap-0.5 p-0.5 rounded-[10px] border border-[var(--border)] bg-[var(--bg-canvas)]/75 overflow-x-auto subtle-scroll">
                 {plazaCapabilityTabs.map((tab) => {
                   const active = primaryCapTab === tab.id;
+                  const TabIcon = PRIMARY_CAPABILITY_ICONS[tab.id] ?? Sparkles;
                   return (
                     <button
                       key={tab.id}
@@ -2300,26 +2379,43 @@ export function ModelPickerModal({
                         setPrimaryCapTab(tab.id);
                         setSubCapTagFilter(null);
                         setCapabilityFilter(null);
-                        if (quickFilter === "image" && tab.id !== "image") {
+                        if (
+                          tab.id !== "chat" &&
+                          tab.id !== "__all__" &&
+                          (quickFilter === "pareto" ||
+                            quickFilter === "long" ||
+                            quickFilter === "code" ||
+                            (quickFilter === "image" && tab.id !== "image"))
+                        ) {
                           setQuickFilter("all");
                         }
                       }}
-                      className={`h-6 px-2.5 rounded-[7px] text-[11.5px] whitespace-nowrap inline-flex items-center gap-1 transition cursor-pointer border ${
+                      className={`h-6 px-2 rounded-[8px] text-[11.5px] whitespace-nowrap inline-flex items-center gap-1 transition-all cursor-pointer shrink-0 ${
                         active
-                          ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent)] font-semibold"
-                          : "bg-transparent border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]/70"
+                          ? "bg-[var(--accent)] text-white font-semibold shadow-xs"
+                          : "bg-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]/80"
                       }`}
                     >
+                      <TabIcon className="h-3 w-3 shrink-0 opacity-85" />
                       <span>{tab.label}</span>
-                      <span className="text-[10px] opacity-75 tabular-nums">{tab.count}</span>
+                      <span
+                        className={`rounded px-1 py-px font-mono text-[10px] tabular-nums ${
+                          active
+                            ? "bg-white/20 text-white"
+                            : "bg-[var(--bg-subtle)] text-[var(--text-muted)]"
+                        }`}
+                      >
+                        {tab.count}
+                      </span>
                     </button>
                   );
                 })}
               </div>
               {activeSubCapabilityChips.length > 0 && (
-                <div className="flex items-center gap-1 overflow-x-auto subtle-scroll">
-                  <span className="text-[10.5px] text-[var(--text-muted)] mr-0.5 shrink-0">
-                    细分能力:
+                <div className="flex items-center gap-1 overflow-x-auto subtle-scroll px-0.5">
+                  <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-[var(--text-muted)] mr-0.5 shrink-0">
+                    <Sparkles className="h-3 w-3 opacity-75" />
+                    <span>细分能力</span>
                   </span>
                   {activeSubCapabilityChips.map((chip) => {
                     const active = subCapTagFilter === chip.id;
