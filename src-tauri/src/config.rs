@@ -624,6 +624,24 @@ impl ClientModelFilter {
         out
     }
 
+    /// Simple Mode roster resolution with an optional cloud-catalog-derived roster.
+    ///
+    /// When the caller supplies a non-empty deterministic roster (built from the
+    /// live `/api/catalog` model list), it fully replaces the static/preset list so
+    /// Simple Mode only ever shows the latest flagship per family/tier. When the
+    /// roster is unavailable (offline, first launch), the legacy preset/static
+    /// fallback keeps the UI usable.
+    pub fn simple_mode_ids_with_presets_and_roster(
+        app_id: AppId,
+        client_presets: Option<&serde_json::Value>,
+        simple_roster: Option<&[String]>,
+    ) -> Vec<String> {
+        if let Some(roster) = simple_roster.filter(|ids| !ids.is_empty()) {
+            return roster.to_vec();
+        }
+        Self::simple_mode_ids_with_presets(app_id, client_presets)
+    }
+
     pub fn normalized(self) -> Self {
         let mut seen = HashSet::new();
         let mut enabled_ids = Vec::with_capacity(self.enabled_ids.len());
@@ -649,6 +667,212 @@ impl ClientModelFilter {
             enabled_ids,
         }
     }
+}
+
+/// Flagship tiers rendered in Simple Mode, ordered by product priority.
+pub const SIMPLE_GPT_TIERS: &[&str] = &["astra", "sol", "terra", "luna"];
+pub const SIMPLE_CLAUDE_TIERS: &[&str] = &["opus", "sonnet", "haiku"];
+pub const SIMPLE_GEMINI_TIERS: &[&str] = &["neon", "carbon", "hydrogen"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SimpleModelFamily {
+    Gpt,
+    Claude,
+    Gemini,
+}
+
+fn parse_two_part_version(raw: &str) -> Option<(u32, u32)> {
+    let mut parts = raw.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = match parts.next() {
+        Some(minor) => minor.parse::<u32>().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor))
+}
+
+/// Parses `gpt-<major>[.<minor>]-<tier>` (e.g. `gpt-6.3-astra`, `gpt-6-luna`).
+fn parse_simple_gpt_id(id: &str) -> Option<(u32, u32, usize)> {
+    let lower = id.trim().to_ascii_lowercase();
+    let rest = lower.strip_prefix("gpt-")?;
+    let (version, tier) = rest.split_once('-')?;
+    if tier.contains('-') {
+        return None;
+    }
+    let (major, minor) = parse_two_part_version(version)?;
+    let tier_rank = SIMPLE_GPT_TIERS.iter().position(|t| *t == tier)?;
+    Some((major, minor, tier_rank))
+}
+
+/// Parses `claude-<tier>-<major>[.<minor>]` (e.g. `claude-opus-5-5`), tolerating a
+/// trailing `YYYYMMDD` snapshot suffix. `dated` lets the caller prefer the stable
+/// alias when both `claude-haiku-4-5` and `claude-haiku-4-5-20251001` are listed.
+fn parse_simple_claude_id(id: &str) -> Option<(u32, u32, usize, bool)> {
+    let lower = id.trim().to_ascii_lowercase();
+    let lower = lower.strip_suffix("[1m]").unwrap_or(&lower);
+    let rest = lower.strip_prefix("claude-")?;
+    let mut segs: Vec<&str> = rest.split('-').collect();
+    let mut dated = false;
+    if segs.len() >= 3 {
+        if let Some(last) = segs.last() {
+            if last.len() == 8 && last.chars().all(|c| c.is_ascii_digit()) {
+                dated = true;
+                segs.pop();
+            }
+        }
+    }
+    if segs.len() < 2 || segs.len() > 3 {
+        return None;
+    }
+    let tier_rank = SIMPLE_CLAUDE_TIERS.iter().position(|t| *t == segs[0])?;
+    let (major, minor) = if segs.len() == 2 {
+        parse_two_part_version(segs[1])?
+    } else {
+        (
+            segs[1].parse::<u32>().ok()?,
+            segs[2].parse::<u32>().ok()?,
+        )
+    };
+    Some((major, minor, tier_rank, dated))
+}
+
+/// Parses `gemini-<major>[.<minor>]-<tier>` or `gemini-<major>-<minor>-<tier>`
+/// (e.g. `gemini-4-neon`, `gemini-4.5-neon`, `gemini-4-5-carbon`).
+pub(crate) fn parse_simple_gemini_id(id: &str) -> Option<(u32, u32, usize)> {
+    let lower = id.trim().to_ascii_lowercase();
+    let rest = lower.strip_prefix("gemini-")?;
+    let segs: Vec<&str> = rest.split('-').collect();
+    if segs.len() < 2 || segs.len() > 3 {
+        return None;
+    }
+    let tier_rank = SIMPLE_GEMINI_TIERS
+        .iter()
+        .position(|t| *t == segs[segs.len() - 1])?;
+    let (major, minor) = if segs.len() == 2 {
+        parse_two_part_version(segs[0])?
+    } else {
+        (
+            segs[0].parse::<u32>().ok()?,
+            segs[1].parse::<u32>().ok()?,
+        )
+    };
+    Some((major, minor, tier_rank))
+}
+
+fn prefer_simple_candidate(
+    current: &Option<(u32, u32, bool, String)>,
+    major: u32,
+    minor: u32,
+    dated: bool,
+    id: &str,
+) -> Option<(u32, u32, bool, String)> {
+    let candidate = (major, minor, dated, id.to_ascii_lowercase());
+    match current {
+        None => Some(candidate),
+        Some(existing) => {
+            let better_version = (major, minor) > (existing.0, existing.1);
+            let same_version = (major, minor) == (existing.0, existing.1);
+            // Stable aliases beat dated snapshots; otherwise keep the shorter,
+            // lexicographically smaller id for deterministic output.
+            let better_alias = same_version && existing.2 && !dated;
+            let better_id = same_version
+                && existing.2 == dated
+                && (candidate.3.len(), &candidate.3) < (existing.3.len(), &existing.3);
+            if better_version || better_alias || better_id {
+                Some(candidate)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Derives the Simple Mode roster from the live catalog: latest flagship per
+/// family/tier, native family first. Because the input is the cloud catalog,
+/// future releases (GPT-6.4, Gemini 5, Claude 6, ...) appear automatically
+/// without shipping a new Tako Switch build.
+///
+/// `available_ids` must already be filtered to chat-capable models that the
+/// target client can actually reach.
+pub fn derive_latest_simple_roster(
+    app_id: AppId,
+    available_ids: &HashSet<String>,
+) -> Vec<String> {
+    let family_order: &[SimpleModelFamily] = match app_id {
+        AppId::Claude => &[
+            SimpleModelFamily::Claude,
+            SimpleModelFamily::Gpt,
+            SimpleModelFamily::Gemini,
+        ],
+        AppId::Codex => &[
+            SimpleModelFamily::Gpt,
+            SimpleModelFamily::Claude,
+            SimpleModelFamily::Gemini,
+        ],
+        AppId::WorkBuddy => &[
+            SimpleModelFamily::Gemini,
+            SimpleModelFamily::Gpt,
+            SimpleModelFamily::Claude,
+        ],
+        // Antigravity keeps its own Gemini-first curated preset; DSH Tako is not
+        // a desktop coding client.
+        AppId::Antigravity | AppId::DshTako => return Vec::new(),
+    };
+
+    let mut gpt: Vec<Option<(u32, u32, bool, String)>> =
+        vec![None; SIMPLE_GPT_TIERS.len()];
+    let mut claude: Vec<Option<(u32, u32, bool, String)>> =
+        vec![None; SIMPLE_CLAUDE_TIERS.len()];
+    let mut gemini: Vec<Option<(u32, u32, bool, String)>> =
+        vec![None; SIMPLE_GEMINI_TIERS.len()];
+
+    for raw in available_ids {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            continue;
+        }
+        if let Some((major, minor, rank)) = parse_simple_gpt_id(&lower) {
+            if let Some(next) =
+                prefer_simple_candidate(&gpt[rank], major, minor, false, &lower)
+            {
+                gpt[rank] = Some(next);
+            }
+        }
+        if let Some((major, minor, rank, dated)) = parse_simple_claude_id(&lower) {
+            if let Some(next) =
+                prefer_simple_candidate(&claude[rank], major, minor, dated, &lower)
+            {
+                claude[rank] = Some(next);
+            }
+        }
+        if let Some((major, minor, rank)) = parse_simple_gemini_id(&lower) {
+            if let Some(next) =
+                prefer_simple_candidate(&gemini[rank], major, minor, false, &lower)
+            {
+                gemini[rank] = Some(next);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(
+        SIMPLE_GPT_TIERS.len() + SIMPLE_CLAUDE_TIERS.len() + SIMPLE_GEMINI_TIERS.len(),
+    );
+    for family in family_order {
+        let buckets: &[Option<(u32, u32, bool, String)>] = match family {
+            SimpleModelFamily::Gpt => &gpt,
+            SimpleModelFamily::Claude => &claude,
+            SimpleModelFamily::Gemini => &gemini,
+        };
+        for candidate in buckets.iter().flatten() {
+            if !out.iter().any(|id: &String| id.eq_ignore_ascii_case(&candidate.3)) {
+                out.push(candidate.3.clone());
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -987,6 +1211,11 @@ pub struct SwitchState {
     /// (`claude` | `codex` | `antigravity` | `workbuddy`), so user removals are respected.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub dismissed_pinned_models: BTreeMap<String, Vec<String>>,
+    /// Tako in-app announcements the user has already acknowledged locally
+    /// (`GET /api/status` → `data.announcements[].id`). Used to suppress the
+    /// startup popup, the top banner, and the header unread badge.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_announcement_ids: Vec<String>,
 }
 
 impl SwitchState {
@@ -1027,6 +1256,7 @@ impl SwitchState {
             cli_work_dir: None,
             cli_tool_prefs: BTreeMap::new(),
             dismissed_pinned_models: BTreeMap::new(),
+            read_announcement_ids: Vec::new(),
         }
     }
 
@@ -1109,7 +1339,19 @@ impl SwitchState {
             &self.normalized_base_url(),
             cred_tag.as_deref(),
         );
-        self.effective_model_filter_with_presets(app_id, presets.as_ref())
+        // Adapters apply modes without network I/O; reuse the persisted cloud
+        // catalog so Simple Mode still resolves the latest flagship roster.
+        let roster = if self.ui_mode == UiMode::Simple {
+            read_any_persisted_catalog_body(
+                paths,
+                &self.normalized_base_url(),
+                cred_tag.as_deref(),
+            )
+            .map(|body| crate::agy_proxy::simple_mode_roster_from_catalog_body(app_id, &body))
+        } else {
+            None
+        };
+        self.effective_model_filter_with_catalog(app_id, presets.as_ref(), roster.as_deref())
     }
 
     /// Resolves the runtime model selection filter for a desktop client, merging
@@ -1120,17 +1362,32 @@ impl SwitchState {
         app_id: AppId,
         client_presets: Option<&serde_json::Value>,
     ) -> ClientModelFilter {
+        self.effective_model_filter_with_catalog(app_id, client_presets, None)
+    }
+
+    /// Same as [`Self::effective_model_filter_with_presets`], but Simple Mode uses
+    /// the deterministic cloud-catalog roster when one is available so only the
+    /// latest flagship per family/tier is shown.
+    pub fn effective_model_filter_with_catalog(
+        &self,
+        app_id: AppId,
+        client_presets: Option<&serde_json::Value>,
+        simple_roster: Option<&[String]>,
+    ) -> ClientModelFilter {
         let dismissed_set: HashSet<String> = ClientModelFilter::desktop_preset_slot(app_id)
             .and_then(|slot| self.dismissed_pinned_models.get(slot))
             .map(|list| list.iter().map(|s| s.trim().to_ascii_lowercase()).collect())
             .unwrap_or_default();
 
         if self.ui_mode == UiMode::Simple {
-            let ids: Vec<String> =
-                ClientModelFilter::simple_mode_ids_with_presets(app_id, client_presets)
-                    .into_iter()
-                    .filter(|id| !dismissed_set.contains(&id.to_ascii_lowercase()))
-                    .collect();
+            let ids: Vec<String> = ClientModelFilter::simple_mode_ids_with_presets_and_roster(
+                app_id,
+                client_presets,
+                simple_roster,
+            )
+            .into_iter()
+            .filter(|id| !dismissed_set.contains(&id.to_ascii_lowercase()))
+            .collect();
             if !ids.is_empty() {
                 return ClientModelFilter {
                     mode: ModelFilterMode::Custom,
@@ -2966,6 +3223,163 @@ mod tests {
         assert_eq!(
             state.effective_model_filter_for(AppId::Antigravity).mode,
             ModelFilterMode::All
+        );
+    }
+
+    #[test]
+    fn simple_roster_keeps_only_latest_flagship_per_family_and_tier() {
+        let available: HashSet<String> = [
+            "gpt-6.3-astra",
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-6.1-sol",
+            "gpt-6.1-terra",
+            "gpt-6-sol",
+            "gpt-6-astra",
+            "gpt-6-luna",
+            "gpt-5.6",
+            "gpt-4o-mini",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+            "claude-opus-4-8",
+            "claude-haiku-4-5",
+            "claude-haiku-4-5-20251001",
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash",
+            "gemini-3.1-flash-image",
+            "gpt-4o-mini-tts",
+            "whisper-1",
+            "lyria-3.5",
+            "grok-imagine-video-1.5",
+        ]
+        .iter()
+        .map(|id| (*id).to_string())
+        .collect();
+
+        let claude = derive_latest_simple_roster(AppId::Claude, &available);
+        assert_eq!(
+            claude,
+            vec![
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+                "claude-haiku-5-5",
+                "gpt-6.3-astra",
+                "gpt-6.2-sol",
+                "gpt-6.1-terra",
+                "gpt-6-luna",
+                "gemini-4-neon",
+                "gemini-4-carbon",
+                "gemini-4-hydrogen",
+            ]
+        );
+
+        let codex = derive_latest_simple_roster(AppId::Codex, &available);
+        assert_eq!(codex.first().map(String::as_str), Some("gpt-6.3-astra"));
+        assert_eq!(codex[1], "gpt-6.2-sol");
+        assert_eq!(codex[2], "gpt-6.1-terra");
+        assert_eq!(codex[3], "gpt-6-luna");
+        assert!(codex.contains(&"claude-opus-5-5".to_string()));
+        assert!(codex.contains(&"gemini-4-neon".to_string()));
+        assert!(!codex.iter().any(|id| id == "gpt-6.2-astra"));
+        assert!(!codex.iter().any(|id| id == "claude-fable-5-2"));
+        assert!(!codex.iter().any(|id| id == "gemini-3.8-flash"));
+
+        let workbuddy = derive_latest_simple_roster(AppId::WorkBuddy, &available);
+        assert_eq!(workbuddy.first().map(String::as_str), Some("gemini-4-neon"));
+        assert!(workbuddy.contains(&"gpt-6.3-astra".to_string()));
+        assert!(workbuddy.contains(&"claude-opus-5-5".to_string()));
+
+        assert!(derive_latest_simple_roster(AppId::Antigravity, &available).is_empty());
+    }
+
+    #[test]
+    fn simple_roster_auto_picks_future_versions_without_client_release() {
+        let available: HashSet<String> = [
+            "gpt-7.1-astra",
+            "gpt-6.3-astra",
+            "gpt-6.4-sol",
+            "gpt-6.2-sol",
+            "claude-opus-6-1",
+            "claude-opus-5-5",
+            "gemini-5-neon",
+            "gemini-4-neon",
+        ]
+        .iter()
+        .map(|id| (*id).to_string())
+        .collect();
+        let codex = derive_latest_simple_roster(AppId::Codex, &available);
+        assert_eq!(
+            &codex[..3],
+            ["gpt-7.1-astra", "gpt-6.4-sol", "claude-opus-6-1"]
+        );
+        assert!(codex.contains(&"gemini-5-neon".to_string()));
+    }
+
+    #[test]
+    fn simple_mode_uses_cloud_roster_over_stale_presets() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let mut state = SwitchState::default_for(&paths);
+        state.ui_mode = UiMode::Simple;
+        let presets = serde_json::json!({
+            "desktop": {
+                "codex": {
+                    "featured_models": ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol"]
+                }
+            }
+        });
+        let roster = vec![
+            "gpt-6.3-astra".to_string(),
+            "gpt-6.2-sol".to_string(),
+            "claude-opus-5-5".to_string(),
+            "gemini-4-neon".to_string(),
+        ];
+        let filter =
+            state.effective_model_filter_with_catalog(AppId::Codex, Some(&presets), Some(&roster));
+        assert_eq!(filter.mode, ModelFilterMode::Custom);
+        assert_eq!(filter.enabled_ids, roster);
+
+        // Without a roster (offline first launch) the server preset still applies
+        // and #84 Codex series collapsing still folds older generations.
+        let fallback = state.effective_model_filter_with_catalog(AppId::Codex, Some(&presets), None);
+        assert!(fallback.enabled_ids.iter().any(|id| id == "gpt-6.2-astra"));
+        assert!(!fallback.enabled_ids.iter().any(|id| id == "gpt-6.1-sol"));
+    }
+
+    #[test]
+    fn simple_roster_handles_dotted_gemini_and_three_part_dated_claude_snapshots() {
+        let available: HashSet<String> = [
+            "claude-opus-5-5",
+            "claude-opus-5-20260501",
+            "claude-sonnet-5-5",
+            "claude-sonnet-4-20250514",
+            "claude-haiku-5-5",
+            "gemini-4-neon",
+            "gemini-4.5-neon",
+            "gemini-4-carbon",
+            "gemini-4-5-carbon",
+            "gemini-4-hydrogen",
+            "gemini-5.1-hydrogen",
+        ]
+        .iter()
+        .map(|id| (*id).to_string())
+        .collect();
+
+        let claude = derive_latest_simple_roster(AppId::Claude, &available);
+        assert_eq!(
+            claude,
+            vec![
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+                "claude-haiku-5-5",
+                "gemini-4.5-neon",
+                "gemini-4-5-carbon",
+                "gemini-5.1-hydrogen",
+            ]
         );
     }
 

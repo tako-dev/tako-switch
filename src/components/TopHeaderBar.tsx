@@ -40,6 +40,7 @@ import {
   resolveEnterpriseUsedUsd,
 } from "../lib/growth";
 import { TakoBrandMark } from "./BrandIcons";
+import { AnnouncementBell } from "./AnnouncementCenter";
 import {
   APP_DISPLAY_NAMES,
   CLI_TOOL_DISPLAY_NAMES,
@@ -69,6 +70,8 @@ interface TopHeaderBarProps {
   checkingUpdates: boolean;
   loggingIn: boolean;
   switchingKeyId: string | null;
+  unreadAnnouncements?: number;
+  onOpenAnnouncements?: () => void;
   onGoHome: () => void;
   onOpenGrowth: () => void;
   onToggleTheme: () => void;
@@ -141,6 +144,8 @@ export function TopHeaderBar({
   checkingUpdates,
   loggingIn,
   switchingKeyId,
+  unreadAnnouncements = 0,
+  onOpenAnnouncements,
   onGoHome,
   onOpenGrowth,
   onToggleTheme,
@@ -920,6 +925,13 @@ export function TopHeaderBar({
                 {loggingIn ? "登录中..." : "登录 Tako"}
               </button>
             </div>
+          )}
+
+          {onOpenAnnouncements && (
+            <AnnouncementBell
+              unreadCount={unreadAnnouncements}
+              onClick={onOpenAnnouncements}
+            />
           )}
 
           <button

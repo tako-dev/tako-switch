@@ -557,6 +557,35 @@ export interface SwitchState {
   uiModeSelected?: boolean;
   preferredTerminal?: string | null;
   cliWorkDir?: string | null;
+  readAnnouncementIds?: string[];
+}
+
+export type AnnouncementType =
+  | "default"
+  | "ongoing"
+  | "success"
+  | "warning"
+  | "error";
+
+export interface TakoAnnouncementAction {
+  type: "quick_use_model" | string;
+  label?: string;
+  modelId?: string;
+  targetHarnesses?: string[];
+  url?: string;
+}
+
+export interface TakoAnnouncement {
+  id: string;
+  content: string;
+  extra: string;
+  type: AnnouncementType | string;
+  publishDate: string;
+  popup: boolean;
+  popupVersion: number;
+  popupExpiresAt?: string;
+  republishedAt?: string;
+  action?: TakoAnnouncementAction;
 }
 
 export interface InstallInfo {
@@ -825,6 +854,7 @@ export interface SettingsPatch {
   uiModeSelected?: boolean;
   preferredTerminal?: string | null;
   cliWorkDir?: string | null;
+  readAnnouncementIds?: string[];
 }
 
 export interface UsageAccount {
@@ -1488,6 +1518,10 @@ export const api = {
     invoke<ClientModelsResponse>("list_plaza_models", { forceRefresh }),
   saveClientModelFilter: (appId: AppId, filter: ClientModelFilter) =>
     invoke<SwitchState>("save_client_model_filter", { appId, filter }),
+  fetchTakoAnnouncements: (forceRefresh = false) =>
+    invoke<TakoAnnouncement[]>("fetch_tako_announcements", { forceRefresh }),
+  markAnnouncementsRead: (ids: string[]) =>
+    invoke<SwitchState>("mark_announcements_read", { ids }),
   checkAppUpdates: () => invoke<ManifestCheckResult>("check_app_updates"),
   installOrUpgradeApp: (appId: AppId) =>
     invoke<InstallOutcome>("install_or_upgrade_app", { appId }),

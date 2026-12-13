@@ -1,5 +1,6 @@
 pub mod adapters;
 pub mod agy_proxy;
+pub mod announcements;
 pub mod auth;
 pub mod cli_tools;
 pub mod client_monitor;
@@ -227,6 +228,7 @@ pub struct SettingsPatch {
     pub ui_mode_selected: Option<bool>,
     pub preferred_terminal: Option<String>,
     pub cli_work_dir: Option<String>,
+    pub read_announcement_ids: Option<Vec<String>>,
 }
 
 fn current_cached_account(app: &AppHandle, paths: &AppPaths) -> Option<AccountStatus> {
@@ -1530,6 +1532,19 @@ pub fn apply_settings_patch_for_paths(
         let clean = wd.trim();
         state.cli_work_dir = (!clean.is_empty()).then(|| clean.to_string());
     }
+    if let Some(raw_ids) = input.read_announcement_ids {
+        let mut deduped: Vec<String> = Vec::with_capacity(raw_ids.len());
+        for raw in raw_ids {
+            let id = raw.trim();
+            if !id.is_empty() && !deduped.iter().any(|existing| existing.eq_ignore_ascii_case(id)) {
+                deduped.push(id.to_string());
+            }
+        }
+        if deduped.len() > 200 {
+            deduped.drain(..deduped.len() - 200);
+        }
+        state.read_announcement_ids = deduped;
+    }
 
     save_switch_state(paths, &state)?;
 
@@ -1660,6 +1675,52 @@ async fn save_settings(app: AppHandle, input: SettingsPatch) -> Result<SwitchSta
         }
     }
     refresh_tray(&app, &paths);
+    Ok(state)
+}
+
+/// Fetches the public Tako announcement feed (`GET /api/status` → `data.announcements`).
+/// Network errors are surfaced to the caller so the UI can degrade silently.
+#[tauri::command]
+async fn fetch_tako_announcements(
+    force_refresh: Option<bool>,
+) -> Result<Vec<announcements::TakoAnnouncement>, String> {
+    let paths = AppPaths::detect()?;
+    let state = read_switch_state(&paths);
+    announcements::fetch_announcements(
+        &state.normalized_base_url(),
+        state.bypass_system_proxy,
+        force_refresh.unwrap_or(false),
+    )
+    .await
+}
+
+/// Marks one or more announcements as read in the local SwitchState ledger.
+#[tauri::command]
+fn mark_announcements_read(ids: Vec<String>) -> Result<SwitchState, String> {
+    let paths = AppPaths::detect()?;
+    let mut state = read_switch_state(&paths);
+    let mut changed = false;
+    for raw in ids {
+        let id = raw.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if !state
+            .read_announcement_ids
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(id))
+        {
+            state.read_announcement_ids.push(id.to_string());
+            changed = true;
+        }
+    }
+    if state.read_announcement_ids.len() > 200 {
+        let keep_from = state.read_announcement_ids.len() - 200;
+        state.read_announcement_ids.drain(..keep_from);
+    }
+    if changed {
+        save_switch_state(&paths, &state)?;
+    }
     Ok(state)
 }
 
@@ -4178,6 +4239,8 @@ pub fn run() {
             logout_account,
             open_url,
             save_settings,
+            fetch_tako_announcements,
+            mark_announcements_read,
             sync_window_theme,
             show_window_system_menu,
             set_prefer_chinese_ui,

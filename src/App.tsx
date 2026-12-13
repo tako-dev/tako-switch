@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { AlertCircle, ExternalLink, FileText, Globe, MessageSquare, Trash2, X } from "lucide-react";
 import packageJson from "../package.json";
@@ -30,6 +31,8 @@ import {
   type SelfUpdateCheckResult,
   type SelfUpdateProgressEvent,
   type SettingsPatch,
+  type TakoAnnouncement,
+  type TakoAnnouncementAction,
   type UiMode,
   type UiPatchPermissionPrompt,
   type UiPatchProgressEvent,
@@ -41,6 +44,16 @@ import {
   resolveSimpleLaunchTargetMode,
   shouldApplyInstallProgressEvent,
 } from "./lib/install-progress";
+import {
+  AnnouncementBanner,
+  AnnouncementDetailModal,
+  AnnouncementDrawer,
+  AnnouncementPopupModal,
+  announcementReadKey,
+  isAnnouncementPopupEligible,
+  isAnnouncementPublished,
+  isAnnouncementRead,
+} from "./components/AnnouncementCenter";
 import { ClientSettingsPanel } from "./components/ClientSettingsPanel";
 import { CliToolDetailPanel } from "./components/CliToolDetailPanel";
 import { FeedbackModal } from "./components/FeedbackModal";
@@ -238,6 +251,42 @@ function browserPreviewDashboard(): DashboardPayload {
   };
 }
 
+function browserPreviewAnnouncements(): TakoAnnouncement[] {
+  const now = Date.now();
+  return [
+    {
+      id: "preview-gpt63-price",
+      content:
+        "# GPT-6.3 Astra 限时降价\n\n- 同步 OpenAI 官方 **3 倍用量福利**，Tako 限时降至 **官方 0.03 倍**，直接调用自动生效\n- 1.05M 上下文 / 强推理与代码能力，其余 GPT 系列价格不变",
+      extra: "",
+      type: "default",
+      publishDate: new Date(now - 2 * 3600 * 1000).toISOString(),
+      popup: true,
+      popupVersion: 1,
+    },
+    {
+      id: "preview-gemini-recovery",
+      content:
+        "# 谷歌系列模型全面恢复，降价一倍\n\n- 搜索渠道新增 Google 选项，可在个人设置中切换\n- Claude Opus 5.5 / Sonnet 5.5 倍率同步下调",
+      extra: "",
+      type: "success",
+      publishDate: "2026-12-10T02:14:52.245Z",
+      popup: false,
+      popupVersion: 1,
+    },
+    {
+      id: "preview-swe-ratio",
+      content:
+        "# SWE 系列模型倍率调整\n\n影响模型：`swe-2`、`swe-2-1`、`swe-2-flash`。",
+      extra: "",
+      type: "warning",
+      publishDate: "2026-12-07T14:26:17.039Z",
+      popup: false,
+      popupVersion: 1,
+    },
+  ];
+}
+
 function loadInitialTheme(): ThemePref {
   try {
     const saved = localStorage.getItem("tako-switch-theme");
@@ -271,6 +320,18 @@ export default function App() {
   const [codexSwitchError, setCodexSwitchError] = useState<string | null>(null);
   const [modelModalApp, setModelModalApp] = useState<AppId | null>(null);
   const [modelSquareTarget, setModelSquareTarget] = useState<ModelSquareTarget>("dsh-tako");
+  const [announcements, setAnnouncements] = useState<TakoAnnouncement[]>([]);
+  const [announcementsLoading, setAnnouncementsLoading] = useState(false);
+  const [showAnnouncementDrawer, setShowAnnouncementDrawer] = useState(false);
+  const [announcementDetail, setAnnouncementDetail] =
+    useState<TakoAnnouncement | null>(null);
+  const [announcementPopup, setAnnouncementPopup] =
+    useState<TakoAnnouncement | null>(null);
+  const [dismissedBannerIds, setDismissedBannerIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const announcementPopupShownRef = useRef(false);
+  const lastAnnouncementBaseUrlRef = useRef<string | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -748,7 +809,10 @@ export default function App() {
             "写入 ~/.codex/config.toml 失败（EACCES）。已全部回滚，没有写一半；官方登录和历史都没动。",
           );
         }
-        setActiveRoute("codex");
+        // `route=overview` keeps the preview on the home dashboard for screenshots.
+        if (params.get("route") !== "overview") {
+          setActiveRoute("codex");
+        }
         setErrorMsg(null);
         return preview;
       }
@@ -758,6 +822,158 @@ export default function App() {
       setLoading(false);
     }
   }, []);
+
+  const loadAnnouncements = useCallback(async (forceRefresh = false) => {
+    setAnnouncementsLoading(true);
+    try {
+      const items = await api.fetchTakoAnnouncements(forceRefresh);
+      setAnnouncements(Array.isArray(items) ? items : []);
+    } catch {
+      // Announcements are decorative: never block the dashboard or surface errors.
+      if (isBrowserPreview()) {
+        setAnnouncements((prev) =>
+          prev.length === 0 ? browserPreviewAnnouncements() : prev,
+        );
+      }
+    } finally {
+      setAnnouncementsLoading(false);
+    }
+  }, []);
+
+  const currentBaseUrl = dashboard?.state.baseUrl?.trim() ?? "";
+
+  useEffect(() => {
+    if (!currentBaseUrl) {
+      if (lastAnnouncementBaseUrlRef.current === null) {
+        lastAnnouncementBaseUrlRef.current = "";
+        void loadAnnouncements(false);
+      }
+      return;
+    }
+    if (lastAnnouncementBaseUrlRef.current === currentBaseUrl) return;
+    const switchedHost =
+      lastAnnouncementBaseUrlRef.current !== null &&
+      lastAnnouncementBaseUrlRef.current !== "" &&
+      lastAnnouncementBaseUrlRef.current !== currentBaseUrl;
+    lastAnnouncementBaseUrlRef.current = currentBaseUrl;
+    if (switchedHost) {
+      announcementPopupShownRef.current = false;
+      setDismissedBannerIds(new Set());
+      setAnnouncementPopup(null);
+    }
+    void loadAnnouncements(switchedHost);
+  }, [currentBaseUrl, loadAnnouncements]);
+
+  const publishedAnnouncements = useMemo(
+    () => announcements.filter((item) => isAnnouncementPublished(item)),
+    [announcements],
+  );
+
+  const readAnnouncementIds = useMemo(
+    () =>
+      new Set(
+        (dashboard?.state.readAnnouncementIds ?? [])
+          .map((id) => id.trim().toLowerCase())
+          .filter(Boolean),
+      ),
+    [dashboard?.state.readAnnouncementIds],
+  );
+  const unreadAnnouncements = useMemo(
+    () =>
+      dashboard
+        ? publishedAnnouncements.filter(
+            (item) => !isAnnouncementRead(item, readAnnouncementIds),
+          )
+        : [],
+    [dashboard, publishedAnnouncements, readAnnouncementIds],
+  );
+
+  const markAnnouncementsRead = useCallback(async (ids: string[]) => {
+    const clean = Array.from(
+      new Set(ids.map((id) => id.trim().toLowerCase()).filter(Boolean)),
+    );
+    if (clean.length === 0) return;
+    setDashboard((prev) => {
+      if (!prev) return prev;
+      const merged = new Set(
+        (prev.state.readAnnouncementIds ?? [])
+          .map((id) => id.trim().toLowerCase())
+          .filter(Boolean),
+      );
+      clean.forEach((id) => merged.add(id));
+      return {
+        ...prev,
+        state: { ...prev.state, readAnnouncementIds: Array.from(merged) },
+      };
+    });
+    try {
+      const nextState = await api.markAnnouncementsRead(clean);
+      if (nextState && typeof nextState === "object") {
+        setDashboard((prev) =>
+          prev ? { ...prev, state: nextState } : prev,
+        );
+      }
+    } catch {
+      // Local optimistic ledger already suppresses repeats for this session.
+    }
+  }, []);
+
+  const handleAnnouncementQuickAction = useCallback(
+    (action: TakoAnnouncementAction) => {
+      const url = action.url?.trim() ?? "";
+      if (url && /^https?:\/\//i.test(url)) {
+        try {
+          if (isTauri()) {
+            void api.openUrl(url);
+            return;
+          }
+        } catch {
+          // Fall through to browser window.open.
+        }
+        window.open(url, "_blank", "noopener,noreferrer");
+        return;
+      }
+      const harnesses = (action.targetHarnesses ?? []).map((h) =>
+        h.trim().toLowerCase(),
+      );
+      const mappedApp: AppId = harnesses.includes("claude")
+        ? "claude"
+        : harnesses.includes("codex")
+          ? "codex"
+          : harnesses.includes("antigravity")
+            ? "antigravity"
+            : harnesses.includes("workbuddy")
+              ? "workbuddy"
+              : "dsh-tako";
+      setModelSquareTarget(mappedApp);
+      setModelModalApp(mappedApp);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (announcementPopupShownRef.current) return;
+    // Wait for the dashboard so the persisted read ledger is available, and do
+    // not interrupt unauthenticated first-launch onboarding with popups.
+    if (!dashboard) return;
+    if (!dashboard.account.loggedIn && !isBrowserPreview()) return;
+    if (publishedAnnouncements.length === 0) return;
+    const popup = publishedAnnouncements.find((item) =>
+      isAnnouncementPopupEligible(item, readAnnouncementIds),
+    );
+    if (popup) {
+      announcementPopupShownRef.current = true;
+      setAnnouncementPopup(popup);
+    }
+  }, [dashboard, publishedAnnouncements, readAnnouncementIds]);
+
+  const bannerAnnouncement = useMemo(
+    () =>
+      unreadAnnouncements.find(
+        (item) => !dismissedBannerIds.has(announcementReadKey(item)),
+      ) ?? null,
+    [unreadAnnouncements, dismissedBannerIds],
+  );
 
   const applySelfUpdateCheckResult = useCallback((res: SelfUpdateCheckResult) => {
     setSelfUpdateError(null);
@@ -2612,6 +2828,8 @@ export default function App() {
         checkingUpdates={checkingUpdates}
         loggingIn={loggingIn}
         switchingKeyId={switchingKeyId}
+        unreadAnnouncements={unreadAnnouncements.length}
+        onOpenAnnouncements={() => setShowAnnouncementDrawer(true)}
         onGoHome={() => navigate("overview")}
         onOpenGrowth={() => {
           setGrowthAutoOpenPoster(false);
@@ -2721,6 +2939,28 @@ export default function App() {
                 : "tako-view-enter w-full"
           }
         >
+        {activeRoute === "overview" && bannerAnnouncement && (
+          <div className="w-full max-w-[var(--density-page-max-w)] mx-auto px-[var(--density-page-px)] pt-[var(--density-page-py)]">
+            <AnnouncementBanner
+              announcement={bannerAnnouncement}
+              onOpen={() => {
+                setAnnouncementDetail(bannerAnnouncement);
+                void markAnnouncementsRead([
+                  announcementReadKey(bannerAnnouncement),
+                ]);
+              }}
+              onDismiss={() => {
+                const key = announcementReadKey(bannerAnnouncement);
+                setDismissedBannerIds((prev) => {
+                  const next = new Set(prev);
+                  next.add(key);
+                  return next;
+                });
+                void markAnnouncementsRead([key]);
+              }}
+            />
+          </div>
+        )}
         {activeRoute === "overview" && uiMode === "simple" && (
           <SimpleOverviewPanel
             dashboard={dashboard}
@@ -3803,6 +4043,39 @@ export default function App() {
           }
         }}
       />
+
+      {/* Tako In-App Announcements (bell drawer + banner detail + important popup) */}
+      {showAnnouncementDrawer && (
+        <AnnouncementDrawer
+          announcements={publishedAnnouncements}
+          readIds={readAnnouncementIds}
+          loading={announcementsLoading}
+          onClose={() => setShowAnnouncementDrawer(false)}
+          onRefresh={() => void loadAnnouncements(true)}
+          onMarkRead={(ids) => void markAnnouncementsRead(ids)}
+          onOpen={(announcement) => setAnnouncementDetail(announcement)}
+        />
+      )}
+      {announcementDetail && (
+        <AnnouncementDetailModal
+          announcement={announcementDetail}
+          onClose={() => setAnnouncementDetail(null)}
+          onMarkRead={(ids) => void markAnnouncementsRead(ids)}
+          onQuickAction={handleAnnouncementQuickAction}
+        />
+      )}
+      {announcementPopup && (
+        <AnnouncementPopupModal
+          announcement={announcementPopup}
+          onAcknowledge={() => {
+            void markAnnouncementsRead([
+              announcementReadKey(announcementPopup),
+            ]);
+            setAnnouncementPopup(null);
+          }}
+          onQuickAction={handleAnnouncementQuickAction}
+        />
+      )}
 
       {/* In-App Problem Feedback Modal */}
       <FeedbackModal
