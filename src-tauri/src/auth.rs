@@ -461,7 +461,9 @@ pub fn mask_api_key(key: &str) -> String {
 
 pub(crate) fn build_http_client(bypass_system_proxy: bool) -> Result<Client, String> {
     crate::config::apply_proxy_policy(
-        Client::builder().timeout(Duration::from_secs(20)),
+        Client::builder()
+            .timeout(Duration::from_secs(20))
+            .user_agent(format!("TakoSwitch/{}", env!("CARGO_PKG_VERSION"))),
         bypass_system_proxy,
     )
     .build()
@@ -613,15 +615,38 @@ pub fn build_oauth_authorize_url(
     code_challenge: &str,
     device_name: &str,
 ) -> String {
+    build_oauth_authorize_url_with_invite(
+        base_url,
+        redirect_uri,
+        oauth_state,
+        code_challenge,
+        device_name,
+        None,
+    )
+}
+
+pub fn build_oauth_authorize_url_with_invite(
+    base_url: &str,
+    redirect_uri: &str,
+    oauth_state: &str,
+    code_challenge: &str,
+    device_name: &str,
+    aff_code: Option<&str>,
+) -> String {
     let base = base_url.trim_end_matches('/');
-    format!(
+    let mut url = format!(
         "{base}/app/authorize?client_id={}&response_type=code&redirect_uri={}&state={}&code_challenge={}&code_challenge_method=S256&device_name={}",
         url_encode_component(DESKTOP_OAUTH_CLIENT_ID),
         url_encode_component(redirect_uri),
         url_encode_component(oauth_state),
         url_encode_component(code_challenge),
         url_encode_component(device_name),
-    )
+    );
+    if let Some(code) = aff_code.map(str::trim).filter(|c| !c.is_empty()) {
+        url.push_str("&aff=");
+        url.push_str(&url_encode_component(code));
+    }
+    url
 }
 
 const OAUTH_CALLBACK_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -788,12 +813,14 @@ pub async fn start_oauth_login(paths: &AppPaths) -> Result<AccountStatus, String
     let code_challenge = pkce_s256_challenge(&code_verifier);
     let device_name = crate::config::build_desktop_device_name(paths);
 
-    let auth_url = build_oauth_authorize_url(
+    let install_aff = read_install_invite_code(paths);
+    let auth_url = build_oauth_authorize_url_with_invite(
         &base_url,
         &redirect_uri,
         &oauth_state,
         &code_challenge,
         &device_name,
+        install_aff.as_deref(),
     );
 
     open_external_url(&auth_url)?;
@@ -857,6 +884,8 @@ pub struct RegisterRequirements {
     pub register_enabled: bool,
     pub password_register_enabled: bool,
     pub email_verification: bool,
+    pub turnstile_check: bool,
+    pub turnstile_site_key: String,
 }
 
 pub async fn fetch_register_requirements(paths: &AppPaths) -> Result<RegisterRequirements, String> {
@@ -876,22 +905,43 @@ pub async fn fetch_register_requirements(paths: &AppPaths) -> Result<RegisterReq
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
     };
+    let turnstile_site_key = data
+        .and_then(|d| d.get("turnstile_site_key"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
     Ok(RegisterRequirements {
         register_enabled: flag("register_enabled"),
         password_register_enabled: flag("password_register_enabled"),
         email_verification: flag("email_verification"),
+        turnstile_check: flag("turnstile_check") && !turnstile_site_key.is_empty(),
+        turnstile_site_key,
     })
 }
 
-pub async fn send_register_verification_code(paths: &AppPaths, email: &str) -> Result<(), String> {
+pub async fn send_register_verification_code(
+    paths: &AppPaths,
+    email: &str,
+    turnstile_token: Option<&str>,
+) -> Result<(), String> {
     let state = read_switch_state(paths);
     let client = build_http_client(state.bypass_system_proxy)?;
-    let payload: serde_json::Value = client
+    let mut query_params = vec![("email", email)];
+    let clean_turnstile = turnstile_token.map(str::trim).filter(|t| !t.is_empty());
+    if let Some(tok) = clean_turnstile {
+        query_params.push(("turnstile", tok));
+    }
+    let mut req = client
         .get(format!(
             "{}/api/desktop/verification",
             state.normalized_base_url()
         ))
-        .query(&[("email", email)])
+        .query(&query_params);
+    if let Some(tok) = clean_turnstile {
+        req = req.header("X-Turnstile-Token", tok);
+    }
+    let payload: serde_json::Value = req
         .send()
         .await
         .map_err(|e| format!("发送验证码请求失败: {e}"))?
@@ -922,7 +972,14 @@ pub fn read_install_invite_code(paths: &AppPaths) -> Option<String> {
         .1;
     // Browsers append " (n)" when the same download is saved more than once.
     let code = code.split_whitespace().next()?;
-    if code.is_empty() || code.len() > 32 || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
+    let valid_chars = code
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+        && code
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if code.is_empty() || code.len() > 32 || !valid_chars {
         return None;
     }
     Some(code.to_string())
@@ -935,6 +992,7 @@ pub async fn register_account(
     email: Option<&str>,
     verification_code: Option<&str>,
     aff_code: Option<&str>,
+    turnstile_token: Option<&str>,
 ) -> Result<AccountStatus, String> {
     let state = read_switch_state(paths);
     let base_url = state.normalized_base_url();
@@ -942,15 +1000,22 @@ pub async fn register_account(
     let code_verifier = generate_random_url_safe(48);
     let code_challenge = pkce_s256_challenge(&code_verifier);
     let device_name = crate::config::build_desktop_device_name(paths);
+    let clean_turnstile = turnstile_token.map(str::trim).filter(|t| !t.is_empty());
 
-    let payload: serde_json::Value = client
-        .post(format!("{base_url}/api/desktop/register"))
+    let mut req = client.post(format!("{base_url}/api/desktop/register"));
+    if let Some(tok) = clean_turnstile {
+        req = req
+            .query(&[("turnstile", tok)])
+            .header("X-Turnstile-Token", tok);
+    }
+    let payload: serde_json::Value = req
         .json(&serde_json::json!({
             "username": username,
             "password": password,
             "email": email.unwrap_or_default(),
             "verification_code": verification_code.unwrap_or_default(),
             "aff_code": aff_code.unwrap_or_default(),
+            "turnstile": clean_turnstile.unwrap_or_default(),
             "client_id": DESKTOP_OAUTH_CLIENT_ID,
             "redirect_uri": DESKTOP_REGISTER_REDIRECT_URI,
             "code_challenge": code_challenge,
@@ -2075,6 +2140,25 @@ mod tests {
         let (_t, paths) =
             write_invite_file(r"C:\dl\Tako-Switch_2.4.7_windows-x64-setup_ABC123 (1).exe");
         assert_eq!(read_install_invite_code(&paths).as_deref(), Some("ABC123"));
+
+        // Custom short invite codes with '-' and '_' are preserved.
+        let (_t, paths) =
+            write_invite_file(r"C:\dl\Tako-Switch_2.4.15_windows-x64-setup_KOL-88.exe");
+        assert_eq!(read_install_invite_code(&paths).as_deref(), Some("KOL-88"));
+        let (_t, paths) =
+            write_invite_file(r"C:\dl\Tako-Switch_2.4.15_windows-x64-setup_TAKO_VIP.exe");
+        assert_eq!(read_install_invite_code(&paths).as_deref(), Some("TAKO_VIP"));
+
+        // OAuth authorize URL appends install invite code as `&aff=` when present.
+        let auth_with_aff = build_oauth_authorize_url_with_invite(
+            "https://tako.shiroha.tech/",
+            "http://127.0.0.1:43210/tako/callback",
+            "state-xyz",
+            "challenge-abc",
+            "Win11-PC",
+            Some("KOL-88"),
+        );
+        assert!(auth_with_aff.contains("&aff=KOL-88"));
 
         // Official installer without invite code yields nothing.
         let (_t, paths) = write_invite_file(r"C:\dl\Tako-Switch_2.4.7_windows-x64-setup.exe");

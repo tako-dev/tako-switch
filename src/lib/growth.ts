@@ -126,6 +126,13 @@ export function extractReferralCode(raw: string): string {
     }
   }
 
+  const shortMatch = cleaned.match(
+    /(?:^|https?:\/\/[^/?#\s]+)\/i\/([0-9A-Za-z][0-9A-Za-z_-]{0,31})(?:[/?#\s]|$)/,
+  );
+  if (shortMatch && shortMatch[1]) {
+    return shortMatch[1].trim();
+  }
+
   // Strip surrounding quotes or punctuation if pasted from chat
   return cleaned.replace(/^["'`(<[]+|[>"'`)\],.。！!]+$/g, "").trim();
 }
@@ -166,8 +173,8 @@ export function buildInviteLink(
   return withUtm;
 }
 
-// Invite download page: detects the visitor's OS, serves the matching installer
-// and shows the invite code, so one shared link covers download and referral.
+// Invite download short link: detects the visitor's OS, seeds invite cookies &
+// clipboard, serves the matching installer, and provides 1-click web registration.
 export function buildInviteDownloadLink(
   baseUrl: string | null | undefined,
   code: string,
@@ -177,7 +184,7 @@ export function buildInviteDownloadLink(
   if (!cleanCode) {
     return `${origin}/tako-switch/download`;
   }
-  return `${origin}/tako-switch/download?aff=${encodeURIComponent(cleanCode)}`;
+  return `${origin}/i/${encodeURIComponent(cleanCode)}`;
 }
 
 export function buildSignUpUrl(
@@ -444,7 +451,13 @@ export function buildInviteRuleSummary(referral?: DesktopReferral | null): strin
     parts.push(`新人注册领 ${trialUsdText}`);
   }
   if (referral.program.rebateRateBps > 0) {
-    parts.push(`好友付费返 ${rebateText}`);
+    parts.push(`直邀返 ${rebateText}`);
+  }
+  if (referral.program.seniorInviter) {
+    const seniorText = formatRebatePercent(
+      referral.program.seniorRebateRateBps || 300,
+    );
+    parts.push(`伞下裂变返 ${seniorText}`);
   }
   return parts.length > 0 ? parts.join(" · ") : "邀请好友注册使用 Tako";
 }

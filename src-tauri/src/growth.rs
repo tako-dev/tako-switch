@@ -182,6 +182,10 @@ pub struct ReferralProgram {
     #[serde(default)]
     pub rebate_rate_bps: i32,
     #[serde(default)]
+    pub senior_inviter: bool,
+    #[serde(default)]
+    pub senior_rebate_rate_bps: i32,
+    #[serde(default)]
     pub available_slots: i64,
     #[serde(default)]
     pub slot_expiring_at: i64,
@@ -197,13 +201,19 @@ pub struct ReferralStats {
     #[serde(default)]
     pub invitee_total: i64,
     #[serde(default)]
+    pub indirect_invitee_total: i64,
+    #[serde(default)]
     pub current_month_rebate_quota: i64,
     #[serde(default)]
     pub current_month_rebate_usd: f64,
     #[serde(default)]
+    pub current_month_senior_rebate_usd: f64,
+    #[serde(default)]
     pub total_rebate_quota: i64,
     #[serde(default)]
     pub total_rebate_usd: f64,
+    #[serde(default)]
+    pub total_senior_rebate_usd: f64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -528,6 +538,10 @@ struct WireReferralProgram {
     #[serde(default)]
     rebate_rate_bps: i32,
     #[serde(default)]
+    senior_inviter: bool,
+    #[serde(default)]
+    senior_rebate_rate_bps: i32,
+    #[serde(default)]
     available_slots: i64,
     #[serde(default)]
     slot_expiring_at: i64,
@@ -542,13 +556,19 @@ struct WireReferralStats {
     #[serde(default)]
     invitee_total: i64,
     #[serde(default)]
+    indirect_invitee_total: i64,
+    #[serde(default)]
     current_month_rebate_quota: i64,
     #[serde(default)]
     current_month_rebate_usd: f64,
     #[serde(default)]
+    current_month_senior_rebate_usd: f64,
+    #[serde(default)]
     total_rebate_quota: i64,
     #[serde(default)]
     total_rebate_usd: f64,
+    #[serde(default)]
+    total_senior_rebate_usd: f64,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -610,6 +630,8 @@ impl From<WireDesktopReferral> for DesktopReferral {
                 trial_active: w.program.trial_active,
                 trial_usd: w.program.trial_usd,
                 rebate_rate_bps: w.program.rebate_rate_bps,
+                senior_inviter: w.program.senior_inviter,
+                senior_rebate_rate_bps: w.program.senior_rebate_rate_bps,
                 available_slots: w.program.available_slots,
                 slot_expiring_at: w.program.slot_expiring_at,
                 rewarded_invite_limit: w.program.rewarded_invite_limit,
@@ -617,10 +639,13 @@ impl From<WireDesktopReferral> for DesktopReferral {
             },
             stats: ReferralStats {
                 invitee_total: w.stats.invitee_total,
+                indirect_invitee_total: w.stats.indirect_invitee_total,
                 current_month_rebate_quota: w.stats.current_month_rebate_quota,
                 current_month_rebate_usd: w.stats.current_month_rebate_usd,
+                current_month_senior_rebate_usd: w.stats.current_month_senior_rebate_usd,
                 total_rebate_quota: w.stats.total_rebate_quota,
                 total_rebate_usd: w.stats.total_rebate_usd,
+                total_senior_rebate_usd: w.stats.total_senior_rebate_usd,
             },
             invites: w
                 .invites
