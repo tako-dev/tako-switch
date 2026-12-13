@@ -892,9 +892,20 @@ async fn get_register_requirements() -> Result<RegisterRequirements, String> {
 }
 
 #[tauri::command]
-async fn send_register_verification_code(email: String) -> Result<(), String> {
+async fn send_register_verification_code(
+    email: String,
+    turnstile_token: Option<String>,
+) -> Result<(), String> {
     let paths = AppPaths::detect()?;
-    auth::send_register_verification_code(&paths, email.trim()).await
+    auth::send_register_verification_code(
+        &paths,
+        email.trim(),
+        turnstile_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty()),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -905,6 +916,7 @@ async fn register_account(
     email: Option<String>,
     verification_code: Option<String>,
     aff_code: Option<String>,
+    turnstile_token: Option<String>,
 ) -> Result<AccountStatus, String> {
     let paths = AppPaths::detect()?;
     let status = auth_register_account(
@@ -917,6 +929,10 @@ async fn register_account(
             .map(str::trim)
             .filter(|v| !v.is_empty()),
         aff_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty()),
+        turnstile_token
             .as_deref()
             .map(str::trim)
             .filter(|v| !v.is_empty()),

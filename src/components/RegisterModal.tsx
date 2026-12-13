@@ -1,7 +1,11 @@
-import { useEffect, useState } from "react";
-import { Loader2, X } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { ClipboardPaste, ExternalLink, Loader2, X } from "lucide-react";
 import { api, type RegisterRequirements } from "../lib/api";
-import { buildSignUpUrl, extractReferralCode } from "../lib/growth";
+import {
+  buildSignUpUrl,
+  extractReferralCode,
+  normalizeOrigin,
+} from "../lib/growth";
 
 interface RegisterModalProps {
   baseUrl?: string | null;
@@ -27,9 +31,14 @@ export function RegisterModal({
   const [email, setEmail] = useState("");
   const [verificationCode, setVerificationCode] = useState("");
   const [inviteCode, setInviteCode] = useState("");
+  const [turnstileToken, setTurnstileToken] = useState("");
+  const [turnstileKey, setTurnstileKey] = useState(0);
+  const [turnstileError, setTurnstileError] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [sendingCode, setSendingCode] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const normalizedOrigin = useMemo(() => normalizeOrigin(baseUrl), [baseUrl]);
 
   useEffect(() => {
     let cancelled = false;
@@ -53,6 +62,66 @@ export function RegisterModal({
     };
   }, []);
 
+  const needsTurnstile = Boolean(
+    requirements?.turnstileCheck && requirements?.turnstileSiteKey,
+  );
+  const turnstileReady = !needsTurnstile || Boolean(turnstileToken);
+
+  useEffect(() => {
+    if (!needsTurnstile) return;
+    const onMessage = (ev: MessageEvent) => {
+      if (ev.origin !== normalizedOrigin) return;
+      const data = ev.data as
+        | { source?: string; event?: string; token?: string }
+        | undefined;
+      if (!data || data.source !== "tako-desktop-turnstile") return;
+      if (data.event === "verify" && data.token) {
+        setTurnstileToken(data.token);
+        setTurnstileError(false);
+      } else if (data.event === "expire") {
+        setTurnstileToken("");
+      } else if (data.event === "error") {
+        setTurnstileToken("");
+        setTurnstileError(true);
+      } else if (data.event === "disabled") {
+        setRequirements((prev) =>
+          prev ? { ...prev, turnstileCheck: false } : prev,
+        );
+      }
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [needsTurnstile, normalizedOrigin]);
+
+  const refreshTurnstile = () => {
+    if (!needsTurnstile) return;
+    setTurnstileToken("");
+    setTurnstileError(false);
+    setTurnstileKey((k) => k + 1);
+  };
+
+  const handlePasteClipboardInvite = async () => {
+    try {
+      if (!navigator.clipboard?.readText) {
+        onToast("当前环境不支持直接读取剪贴板，请按 ⌘V / Ctrl+V 粘贴");
+        return;
+      }
+      const text = await navigator.clipboard.readText();
+      const extracted = extractReferralCode(text);
+      if (
+        extracted &&
+        /^[0-9A-Za-z][0-9A-Za-z_-]{1,31}$/.test(extracted)
+      ) {
+        setInviteCode(extracted);
+        onToast(`已填入邀请码：${extracted}`);
+      } else {
+        onToast("剪贴板中未识别到有效邀请码或推广链接");
+      }
+    } catch {
+      onToast("请点击输入框后按 ⌘V / Ctrl+V 粘贴邀请码");
+    }
+  };
+
   const registrationOpen = Boolean(
     requirements?.registerEnabled && requirements?.passwordRegisterEnabled,
   );
@@ -61,14 +130,22 @@ export function RegisterModal({
   const handleSendCode = async () => {
     const trimmed = email.trim();
     if (!trimmed || sendingCode) return;
+    if (needsTurnstile && !turnstileToken) {
+      setError("请先完成下方安全人机验证");
+      return;
+    }
+    const tokenToConsume = needsTurnstile ? turnstileToken : null;
     setSendingCode(true);
     setError(null);
     try {
-      await api.sendRegisterVerificationCode(trimmed);
+      await api.sendRegisterVerificationCode(trimmed, tokenToConsume);
       onToast("验证码已发送，请查收邮件");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      if (needsTurnstile) {
+        refreshTurnstile();
+      }
       setSendingCode(false);
     }
   };
@@ -76,6 +153,11 @@ export function RegisterModal({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting) return;
+    if (needsTurnstile && !turnstileToken) {
+      setError("请先完成下方安全人机验证后再提交注册");
+      return;
+    }
+    const tokenToConsume = needsTurnstile ? turnstileToken : null;
     setSubmitting(true);
     setError(null);
     try {
@@ -85,10 +167,14 @@ export function RegisterModal({
         email: email.trim() || null,
         verificationCode: verificationCode.trim() || null,
         affCode: extractReferralCode(inviteCode) || null,
+        turnstileToken: tokenToConsume,
       });
       await onRegistered();
       onClose();
     } catch (err) {
+      if (needsTurnstile) {
+        refreshTurnstile();
+      }
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSubmitting(false);
@@ -215,7 +301,7 @@ export function RegisterModal({
                       <button
                         type="button"
                         onClick={() => void handleSendCode()}
-                        disabled={sendingCode || !email.trim()}
+                        disabled={sendingCode || !email.trim() || !turnstileReady}
                         className="h-9 px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1.5 shrink-0 transition cursor-pointer disabled:opacity-50"
                       >
                         {sendingCode && (
@@ -229,20 +315,69 @@ export function RegisterModal({
               )}
 
               <div className="flex flex-col gap-1">
-                <label className="text-[11.5px] font-medium text-[var(--text-secondary)]">
-                  邀请码（选填）
-                </label>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-[11.5px] font-medium text-[var(--text-secondary)]">
+                    邀请码（选填）
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => void handlePasteClipboardInvite()}
+                    className="text-[11px] font-medium text-[var(--accent)] hover:underline inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <ClipboardPaste className="h-3 w-3" />
+                    <span>粘贴剪贴板邀请码</span>
+                  </button>
+                </div>
                 <input
                   type="text"
                   value={inviteCode}
                   onChange={(e) => setInviteCode(e.target.value)}
-                  placeholder="粘贴好友的邀请码或邀请链接"
+                  placeholder="粘贴好友的邀请码或 /i/推广短链"
                   className={inputClass}
                 />
                 <span className="text-[11px] text-[var(--text-muted)]">
-                  填写后注册即完成邀请，好友获得返利。
+                  填写后注册即绑定邀请归属，立享新人体验金。
                 </span>
               </div>
+
+              {needsTurnstile && (
+                <div className="flex flex-col gap-1">
+                  <div className="flex items-center justify-between">
+                    <label className="text-[11.5px] font-medium text-[var(--text-secondary)]">
+                      安全人机验证
+                    </label>
+                    {turnstileError && (
+                      <button
+                        type="button"
+                        onClick={refreshTurnstile}
+                        className="text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
+                      >
+                        重新加载验证
+                      </button>
+                    )}
+                  </div>
+                  <div className="rounded-[8px] border border-[var(--border)] bg-[var(--bg-subtle)]/50 overflow-hidden flex items-center justify-center min-h-[70px]">
+                    <iframe
+                      key={turnstileKey}
+                      title="Cloudflare Turnstile"
+                      src={`${normalizedOrigin}/desktop/turnstile?k=${turnstileKey}`}
+                      className="w-full h-[70px] border-0"
+                    />
+                  </div>
+                  {turnstileError && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void api.openUrl(buildSignUpUrl(baseUrl, inviteCode))
+                      }
+                      className="text-[11px] text-[var(--text-secondary)] hover:text-[var(--accent)] inline-flex items-center gap-1 self-start cursor-pointer"
+                    >
+                      <ExternalLink className="h-3 w-3" />
+                      <span>网络受限无法加载验证框？打开浏览器完成注册</span>
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
             {error && (
@@ -264,7 +399,7 @@ export function RegisterModal({
               </button>
               <button
                 type="submit"
-                disabled={submitting}
+                disabled={submitting || !turnstileReady}
                 className="h-9 px-4 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--on-accent)] text-[12.5px] font-medium inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-60"
               >
                 {submitting && (

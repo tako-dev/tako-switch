@@ -109,6 +109,14 @@ export function InviteCenter({
           <h2 className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
             邀请中心
           </h2>
+          {referral?.program.seniorInviter && (
+            <span
+              data-testid="growth-senior-sharer-badge"
+              className="text-[10.5px] font-semibold px-1.5 py-0.5 rounded-[5px] bg-[var(--coral-soft)] text-[var(--coral)] shrink-0"
+            >
+              高级分享者
+            </span>
+          )}
         </div>
         <span
           data-testid="growth-invite-rule"
@@ -310,6 +318,15 @@ export function InviteCenter({
               >
                 {formatCompactNumber(referral.stats.inviteeTotal)} 人
               </strong>
+              {referral.program.seniorInviter && (
+                <span className="text-[10.5px] text-[var(--text-muted)] truncate">
+                  伞下裂变 +
+                  {formatCompactNumber(
+                    referral.stats.indirectInviteeTotal ?? 0,
+                  )}{" "}
+                  人
+                </span>
+              )}
             </div>
 
             <div className="rounded-[9px] bg-[var(--bg-subtle)]/70 px-2.5 py-2 flex flex-col gap-0.5 min-w-0">

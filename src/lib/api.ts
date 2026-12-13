@@ -908,6 +908,8 @@ export interface ReferralProgram {
   trialActive: boolean;
   trialUsd: string;
   rebateRateBps: number;
+  seniorInviter?: boolean;
+  seniorRebateRateBps?: number;
   availableSlots: number;
   slotExpiringAt: number;
   rewardedInviteLimit: number;
@@ -916,10 +918,13 @@ export interface ReferralProgram {
 
 export interface ReferralStats {
   inviteeTotal: number;
+  indirectInviteeTotal?: number;
   currentMonthRebateQuota: number;
   currentMonthRebateUsd: number;
+  currentMonthSeniorRebateUsd?: number;
   totalRebateQuota: number;
   totalRebateUsd: number;
+  totalSeniorRebateUsd?: number;
 }
 
 export interface ReferralInvite {
@@ -938,6 +943,8 @@ export interface RegisterRequirements {
   registerEnabled: boolean;
   passwordRegisterEnabled: boolean;
   emailVerification: boolean;
+  turnstileCheck?: boolean;
+  turnstileSiteKey?: string;
 }
 
 export interface RegisterAccountInput {
@@ -946,6 +953,7 @@ export interface RegisterAccountInput {
   email?: string | null;
   verificationCode?: string | null;
   affCode?: string | null;
+  turnstileToken?: string | null;
 }
 
 export interface DesktopReferral {
@@ -1394,8 +1402,14 @@ export const api = {
   getInstallInviteCode: () => invoke<string | null>("get_install_invite_code"),
   getRegisterRequirements: () =>
     invoke<RegisterRequirements>("get_register_requirements"),
-  sendRegisterVerificationCode: (email: string) =>
-    invoke<void>("send_register_verification_code", { email }),
+  sendRegisterVerificationCode: (
+    email: string,
+    turnstileToken?: string | null,
+  ) =>
+    invoke<void>("send_register_verification_code", {
+      email,
+      turnstileToken: turnstileToken ?? null,
+    }),
   registerAccount: (input: RegisterAccountInput) =>
     invoke<AccountStatus>("register_account", { ...input }),
   addSavedKey: (key: string, alias?: string | null, activate = true) =>
