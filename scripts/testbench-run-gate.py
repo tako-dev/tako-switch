@@ -46,7 +46,12 @@ def _detect_platform(requested: str) -> str:
 
 
 def _prepare_proxy_env(plat: str) -> None:
-    https_proxy = (os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or "").strip()
+    https_proxy = (
+        os.environ.get("HTTPS_PROXY")
+        or os.environ.get("https_proxy")
+        or os.environ.get("TESTBENCH_PROXY")
+        or ""
+    ).strip()
     if https_proxy:
         env_key = "WIN_LAB_EGRESS_PROXY" if plat == "windows" else "MAC_LAB_EGRESS_PROXY"
         if not os.environ.get(env_key):
@@ -358,8 +363,10 @@ def _download_github_file(url: str, dest: Path) -> None:
         raise RuntimeError("curl not found for patcher auto-sync")
     proxy = (
         os.environ.get("WIN_LAB_EGRESS_PROXY")
+        or os.environ.get("MAC_LAB_EGRESS_PROXY")
         or os.environ.get("HTTPS_PROXY")
         or os.environ.get("https_proxy")
+        or os.environ.get("TESTBENCH_PROXY")
         or ""
     ).strip()
     cmd = [curl_bin, "-fsSL", "--connect-timeout", "20", "--max-time", "120", "--retry", "2"]
