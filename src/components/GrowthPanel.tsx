@@ -290,7 +290,7 @@ export function GrowthPanel({
   }, [isLoggedIn, days, fetchTwoStep]);
 
   const handleBindInviter = useCallback(
-    async (code: string) => {
+    async (code: string): Promise<string | void> => {
       const capturedIdentity = activeIdentityRef.current;
       const updated = await api.bindReferralInviter(code);
       if (activeIdentityRef.current !== capturedIdentity) return;
@@ -301,12 +301,14 @@ export function GrowthPanel({
         return {
           ...prev,
           referral: updated.referral,
+          lastBindTrialUsd: updated.lastBindTrialUsd,
           fetchedAtUnix: updated.fetchedAtUnix || prev.fetchedAtUnix,
           stale: false,
           error: null,
         };
       });
       onSummaryUpdatedRef.current?.(updated);
+      return updated.lastBindTrialUsd ?? undefined;
     },
     [days],
   );

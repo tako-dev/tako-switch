@@ -2,19 +2,23 @@ import { useMemo, useState } from "react";
 import {
   AlertTriangle,
   Check,
+  ClipboardPaste,
   Copy,
   Download,
   Gift,
   Link2,
   Loader2,
+  MessageSquareQuote,
   UserPlus,
 } from "lucide-react";
 import { api, type DesktopReferral } from "../../lib/api";
 import {
+  buildInviteCommandCopywriting,
   buildInviteDownloadLink,
   buildInviteLink,
   buildInviteRuleSummary,
   copyTextWithFallback,
+  extractReferralCode,
   formatCompactNumber,
   formatUnixDateShort,
   formatUsd,
@@ -24,7 +28,7 @@ interface InviteCenterProps {
   referral: DesktopReferral | null;
   baseUrl?: string | null;
   loading: boolean;
-  onBindInviter: (code: string) => Promise<void>;
+  onBindInviter: (code: string) => Promise<string | void>;
   onToast: (message: string) => void;
 }
 
@@ -36,7 +40,7 @@ export function InviteCenter({
   onToast,
 }: InviteCenterProps) {
   const [copiedKind, setCopiedKind] = useState<
-    "code" | "link" | "download" | null
+    "code" | "link" | "download" | "command" | null
   >(null);
   const [inviterCode, setInviterCode] = useState("");
   const [binding, setBinding] = useState(false);
@@ -53,10 +57,24 @@ export function InviteCenter({
     return buildInviteDownloadLink(baseUrl, referral.code);
   }, [baseUrl, referral?.code]);
 
+  const commandCopywriting = useMemo(() => {
+    if (!referral?.code) return "";
+    return buildInviteCommandCopywriting(
+      baseUrl,
+      referral.code,
+      referral.program.trialActive ? referral.program.trialUsd : null,
+    );
+  }, [
+    baseUrl,
+    referral?.code,
+    referral?.program.trialActive,
+    referral?.program.trialUsd,
+  ]);
+
   const ruleSummary = useMemo(() => buildInviteRuleSummary(referral), [referral]);
 
   const handleCopy = async (
-    kind: "code" | "link" | "download",
+    kind: "code" | "link" | "download" | "command",
     value: string,
   ) => {
     if (!value) return;
@@ -70,25 +88,58 @@ export function InviteCenter({
           ? "邀请码已复制"
           : kind === "download"
             ? "下载链接已复制"
-            : "邀请链接已复制",
+            : kind === "command"
+              ? "推广口令文案已复制，发给好友复制后打开客户端即可自动识别"
+              : "邀请链接已复制",
       );
-      void api.trackGrowthShare("copy_link");
+      void api.trackGrowthShare(kind === "command" ? "copy_text" : "copy_link");
     } else {
       setManualCopyText(value);
       onToast("自动复制受限，请选中下方文本按 ⌘C / Ctrl+C 复制");
     }
   };
 
+  const handlePasteClipboardToken = async () => {
+    try {
+      if (typeof api.readClipboardInviteCode === "function") {
+        const nativeCode = await api.readClipboardInviteCode().catch(() => null);
+        if (nativeCode) {
+          setInviterCode(nativeCode);
+          if (bindError) setBindError(null);
+          onToast(`已识别剪贴板口令：${nativeCode}`);
+          return;
+        }
+      }
+      if (navigator.clipboard?.readText) {
+        const text = await navigator.clipboard.readText();
+        const extracted = extractReferralCode(text);
+        if (extracted) {
+          setInviterCode(extracted);
+          if (bindError) setBindError(null);
+          onToast(`已识别剪贴板口令：${extracted}`);
+          return;
+        }
+      }
+      onToast("剪贴板中未识别到有效邀请口令");
+    } catch {
+      onToast("请点击输入框后按 ⌘V / Ctrl+V 粘贴口令");
+    }
+  };
+
   const handleSubmitInviter = async (e: React.FormEvent) => {
     e.preventDefault();
-    const trimmed = inviterCode.trim();
-    if (!trimmed || binding) return;
+    const extracted = extractReferralCode(inviterCode);
+    if (!extracted || binding) return;
     setBinding(true);
     setBindError(null);
     try {
-      await onBindInviter(trimmed);
+      const grantedUsd = await onBindInviter(extracted);
       setInviterCode("");
-      onToast("已绑定好友邀请人，对方后续可获得返利");
+      if (grantedUsd) {
+        onToast(`邀请口令已绑定，$${grantedUsd} 体验额度已到账！`);
+      } else {
+        onToast("已绑定好友邀请人，对方后续可获得返利");
+      }
     } catch (err) {
       setBindError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -134,16 +185,31 @@ export function InviteCenter({
         </div>
       ) : (
         <>
-          {/* State B: Late-bind inviter banner (strictly no trial-USD promise) */}
+          {/* State B: Late-bind inviter banner (72h new accounts claim welcome trial directly) */}
           {!referral.inviterBound && (
             <form
               data-testid="growth-bind-inviter-banner"
               onSubmit={handleSubmitInviter}
               className="rounded-[9px] border border-[var(--accent-border)] bg-[var(--accent-soft)]/55 px-2.5 py-2 flex flex-col gap-1.5"
             >
-              <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-primary)]">
-                <UserPlus className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
-                <span>有朋友推荐你来的吗？补填邀请码，帮 TA 拿返利</span>
+              <div className="flex items-center justify-between gap-1.5 text-[11.5px] font-medium text-[var(--text-primary)]">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <UserPlus className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
+                  <span>
+                    {referral.canClaimLateTrial
+                      ? "新账号专享：输入博主/好友口令，立即补领新客免费体验额度"
+                      : "有朋友推荐你来的吗？补填邀请码，帮 TA 拿返利"}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handlePasteClipboardToken()}
+                  disabled={binding}
+                  className="text-[11px] font-medium text-[var(--accent)] hover:underline inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                >
+                  <ClipboardPaste className="h-3 w-3" />
+                  <span>粘贴口令</span>
+                </button>
               </div>
               <div className="flex items-center gap-1.5">
                 <input
@@ -154,7 +220,7 @@ export function InviteCenter({
                     setInviterCode(e.target.value);
                     if (bindError) setBindError(null);
                   }}
-                  placeholder="粘贴好友的邀请码或完整邀请链接"
+                  placeholder="输入口令如 TAKO88 或粘贴【Tako口令:...】"
                   disabled={binding}
                   className="flex-1 min-w-0 h-[28px] px-2.5 rounded-[7px] border border-[var(--border)] bg-[var(--bg-card)] text-[11.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
                 />
@@ -165,7 +231,7 @@ export function InviteCenter({
                   className="h-[28px] px-2.5 rounded-[7px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--on-accent)] text-[11.5px] font-medium inline-flex items-center gap-1 shrink-0 transition cursor-pointer disabled:opacity-50"
                 >
                   {binding && <Loader2 className="h-3 w-3 animate-spin" />}
-                  <span>补填</span>
+                  <span>{referral.canClaimLateTrial ? "立即领取" : "补填"}</span>
                 </button>
               </div>
               {bindError && (
@@ -285,6 +351,40 @@ export function InviteCenter({
                   <>
                     <Copy className="h-3 w-3" />
                     <span>复制下载链接</span>
+                  </>
+                )}
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 rounded-[8px] border border-[var(--border)] bg-[var(--bg-subtle)]/60 px-2.5 py-1.5 min-w-0">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <MessageSquareQuote
+                  className="h-3.5 w-3.5 text-[var(--text-muted)] shrink-0"
+                  strokeWidth={1.9}
+                />
+                <span
+                  data-testid="growth-invite-command-preview"
+                  className="text-[11.5px] text-[var(--text-secondary)] truncate"
+                  title={commandCopywriting}
+                >
+                  【Tako口令:{referral.code}】（发微信/评论区自动识别）
+                </span>
+              </div>
+              <button
+                type="button"
+                data-testid="growth-copy-command-token"
+                onClick={() => void handleCopy("command", commandCopywriting)}
+                className="h-[24px] px-2 rounded-[6px] border border-[var(--accent-border)] bg-[var(--accent-soft)]/75 hover:bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-medium inline-flex items-center gap-1 shrink-0 transition cursor-pointer"
+              >
+                {copiedKind === "command" ? (
+                  <>
+                    <Check className="h-3 w-3" />
+                    <span>已复制</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3" />
+                    <span>复制推广口令</span>
                   </>
                 )}
               </button>

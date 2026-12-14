@@ -956,6 +956,15 @@ export interface RegisterAccountInput {
   turnstileToken?: string | null;
 }
 
+export interface InviteHint {
+  matched: boolean;
+  code: string;
+  source: string;
+  autoApply: boolean;
+  trialUsd: string;
+  commandToken: string;
+}
+
 export interface DesktopReferral {
   schemaVersion: number;
   restricted?: boolean;
@@ -963,6 +972,7 @@ export interface DesktopReferral {
   signUpPath: string;
   rewardsFrozen: boolean;
   inviterBound: boolean;
+  canClaimLateTrial?: boolean;
   program: ReferralProgram;
   stats: ReferralStats;
   invites: ReferralInvite[];
@@ -978,6 +988,7 @@ export interface GrowthSnapshot {
   stale: boolean;
   usage: DesktopUsage | null;
   referral: DesktopReferral | null;
+  lastBindTrialUsd?: string | null;
   error: string | null;
 }
 
@@ -1400,6 +1411,10 @@ export const api = {
   loginOAuth: () => invoke<AccountStatus>("login_oauth"),
   loginWithKey: (key: string) => invoke<AccountStatus>("login_with_key", { key }),
   getInstallInviteCode: () => invoke<string | null>("get_install_invite_code"),
+  detectInviteHint: (inspectClipboard = true) =>
+    invoke<InviteHint>("detect_invite_hint", { inspectClipboard }),
+  readClipboardInviteCode: () =>
+    invoke<string | null>("read_clipboard_invite_code"),
   getRegisterRequirements: () =>
     invoke<RegisterRequirements>("get_register_requirements"),
   sendRegisterVerificationCode: (

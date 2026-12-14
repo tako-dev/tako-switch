@@ -31,6 +31,7 @@ export function RegisterModal({
   const [email, setEmail] = useState("");
   const [verificationCode, setVerificationCode] = useState("");
   const [inviteCode, setInviteCode] = useState("");
+  const [inviteHintSource, setInviteHintSource] = useState<string | null>(null);
   const [turnstileToken, setTurnstileToken] = useState("");
   const [turnstileKey, setTurnstileKey] = useState(0);
   const [turnstileError, setTurnstileError] = useState(false);
@@ -44,13 +45,26 @@ export function RegisterModal({
     let cancelled = false;
     void (async () => {
       try {
-        const [req, installCode] = await Promise.all([
+        const [req, installCode, detectedHint] = await Promise.all([
           api.getRegisterRequirements(),
           api.getInstallInviteCode(),
+          typeof api.detectInviteHint === "function"
+            ? api.detectInviteHint(true).catch(() => null)
+            : Promise.resolve(null),
         ]);
         if (cancelled) return;
         setRequirements(req);
-        if (installCode) setInviteCode(installCode);
+        if (installCode) {
+          setInviteCode(installCode);
+          setInviteHintSource("installer");
+        } else if (
+          detectedHint?.matched &&
+          detectedHint.autoApply &&
+          detectedHint.code
+        ) {
+          setInviteCode(detectedHint.code);
+          setInviteHintSource(detectedHint.source || "clipboard");
+        }
       } catch (err) {
         if (!cancelled) {
           setError(err instanceof Error ? err.message : String(err));
@@ -102,6 +116,18 @@ export function RegisterModal({
 
   const handlePasteClipboardInvite = async () => {
     try {
+      if (typeof api.readClipboardInviteCode === "function") {
+        const nativeCode = await api.readClipboardInviteCode().catch(() => null);
+        if (
+          nativeCode &&
+          /^[0-9A-Za-z][0-9A-Za-z_-]{1,31}$/.test(nativeCode)
+        ) {
+          setInviteCode(nativeCode);
+          setInviteHintSource("clipboard");
+          onToast(`已填入邀请口令：${nativeCode}`);
+          return;
+        }
+      }
       if (!navigator.clipboard?.readText) {
         onToast("当前环境不支持直接读取剪贴板，请按 ⌘V / Ctrl+V 粘贴");
         return;
@@ -113,9 +139,10 @@ export function RegisterModal({
         /^[0-9A-Za-z][0-9A-Za-z_-]{1,31}$/.test(extracted)
       ) {
         setInviteCode(extracted);
+        setInviteHintSource("clipboard");
         onToast(`已填入邀请码：${extracted}`);
       } else {
-        onToast("剪贴板中未识别到有效邀请码或推广链接");
+        onToast("剪贴板中未识别到有效邀请码或推广口令");
       }
     } catch {
       onToast("请点击输入框后按 ⌘V / Ctrl+V 粘贴邀请码");
@@ -316,16 +343,27 @@ export function RegisterModal({
 
               <div className="flex flex-col gap-1">
                 <div className="flex items-center justify-between gap-2">
-                  <label className="text-[11.5px] font-medium text-[var(--text-secondary)]">
-                    邀请码（选填）
-                  </label>
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <label className="text-[11.5px] font-medium text-[var(--text-secondary)]">
+                      邀请码（选填）
+                    </label>
+                    {inviteHintSource && inviteCode && (
+                      <span className="text-[10.5px] font-medium px-1.5 py-0.5 rounded bg-[var(--success-soft)] text-[var(--success)] truncate">
+                        {inviteHintSource === "installer"
+                          ? "已从安装包识别"
+                          : inviteHintSource === "clipboard"
+                            ? "已从剪贴板识别口令"
+                            : "已自动识别邀请来源"}
+                      </span>
+                    )}
+                  </div>
                   <button
                     type="button"
                     onClick={() => void handlePasteClipboardInvite()}
-                    className="text-[11px] font-medium text-[var(--accent)] hover:underline inline-flex items-center gap-1 cursor-pointer"
+                    className="text-[11px] font-medium text-[var(--accent)] hover:underline inline-flex items-center gap-1 cursor-pointer shrink-0"
                   >
                     <ClipboardPaste className="h-3 w-3" />
-                    <span>粘贴剪贴板邀请码</span>
+                    <span>粘贴剪贴板口令</span>
                   </button>
                 </div>
                 <input

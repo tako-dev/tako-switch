@@ -112,10 +112,17 @@ export function normalizeOrigin(baseUrl?: string | null): string {
 }
 
 const ZERO_WIDTH_RE = /[\u200B-\u200D\uFEFF\u2060]/g;
+const TAGGED_COMMAND_RE =
+  /(?:【\s*tako\s*口令\s*[:：]\s*|\[\s*tako\s*口令\s*[:：]\s*|\$tako\s*:\s*|#tako\s*:\s*|(?:tako\s*)?(?:专属)?(?:口令|邀请码|推荐码|invite\s*code)\s*[:：]\s*[【[]?\s*)([0-9A-Za-z][0-9A-Za-z_-]{0,31})/i;
 
 export function extractReferralCode(raw: string): string {
   const cleaned = raw.replace(ZERO_WIDTH_RE, "").trim();
   if (!cleaned) return "";
+
+  const taggedMatch = cleaned.match(TAGGED_COMMAND_RE);
+  if (taggedMatch && taggedMatch[1]) {
+    return taggedMatch[1].trim();
+  }
 
   const affMatch = cleaned.match(/[?&#]aff=([^&#\s]+)/i);
   if (affMatch && affMatch[1]) {
@@ -134,7 +141,23 @@ export function extractReferralCode(raw: string): string {
   }
 
   // Strip surrounding quotes or punctuation if pasted from chat
-  return cleaned.replace(/^["'`(<[]+|[>"'`)\],.。！!]+$/g, "").trim();
+  return cleaned.replace(/^["'`(<[【]+|[>"'`)\],.。！!】]+$/g, "").trim();
+}
+
+export function buildInviteCommandCopywriting(
+  baseUrl: string | null | undefined,
+  code: string,
+  trialUsd?: string | null,
+): string {
+  const cleanCode = extractReferralCode(code);
+  if (!cleanCode) return "";
+  const shortLink = buildInviteDownloadLink(baseUrl, cleanCode);
+  const parsedTrial = Number.parseFloat((trialUsd ?? "").trim());
+  const amountPrefix =
+    Number.isFinite(parsedTrial) && parsedTrial > 0
+      ? `送你 $${(trialUsd ?? "").trim()} Tako AI 免费体验额度！`
+      : "送你 Tako AI 免费体验额度！";
+  return `${amountPrefix}复制本条口令打开 Tako Switch 客户端或网页注册自动领取：【Tako口令:${cleanCode}】 下载与注册：${shortLink}`;
 }
 
 function utf8ByteLength(input: string): number {

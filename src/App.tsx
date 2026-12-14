@@ -55,6 +55,7 @@ import {
 } from "./components/SimpleOverviewPanel";
 import { WebPagePanel } from "./components/WebPagePanel";
 import { RegisterModal } from "./components/RegisterModal";
+import { InviteWelcomeStrip } from "./components/InviteWelcomeStrip";
 import { TopHeaderBar } from "./components/TopHeaderBar";
 import { UiPatchPermissionModal } from "./components/UiPatchPermissionModal";
 import {
@@ -2491,6 +2492,21 @@ export default function App() {
               </button>
             </div>
           </div>
+        )}
+
+        {activeRoute === "overview" && dashboard && (
+          <InviteWelcomeStrip
+            loggedIn={Boolean(dashboard.account.loggedIn)}
+            loggingIn={loggingIn}
+            referral={growthSummary?.referral ?? null}
+            onOAuthLogin={() => void handleOAuthLogin()}
+            onOpenRegister={() => setShowRegisterModal(true)}
+            onBound={(updated) => {
+              setGrowthSummary(updated);
+              void handleRefresh();
+            }}
+            onToast={showTransientNote}
+          />
         )}
 
         <div

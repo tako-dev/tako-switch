@@ -813,7 +813,17 @@ pub async fn start_oauth_login(paths: &AppPaths) -> Result<AccountStatus, String
     let code_challenge = pkce_s256_challenge(&code_verifier);
     let device_name = crate::config::build_desktop_device_name(paths);
 
-    let install_aff = read_install_invite_code(paths);
+    let install_aff = match read_install_invite_code(paths) {
+        Some(code) => Some(code),
+        None => {
+            let hint = detect_invite_hint_for_paths(paths, true).await;
+            if hint.matched && hint.auto_apply && !hint.code.is_empty() {
+                Some(hint.code)
+            } else {
+                None
+            }
+        }
+    };
     let auth_url = build_oauth_authorize_url_with_invite(
         &base_url,
         &redirect_uri,
@@ -983,6 +993,383 @@ pub fn read_install_invite_code(paths: &AppPaths) -> Option<String> {
         return None;
     }
     Some(code.to_string())
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct InviteHint {
+    pub matched: bool,
+    pub code: String,
+    pub source: String,
+    pub auto_apply: bool,
+    pub trial_usd: String,
+    pub command_token: String,
+}
+
+fn is_valid_invite_code_token(token: &str) -> bool {
+    if token.len() < 2 || token.len() > 32 {
+        return false;
+    }
+    let mut chars = token.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn looks_like_secret_or_reserved_token(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "http" | "https" | "localhost" | "true" | "false" | "null" | "none" | "tako"
+    ) {
+        return true;
+    }
+    for prefix in [
+        "sk-",
+        "pk-",
+        "rk-",
+        "ak-",
+        "tk-",
+        "eyj",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+    ] {
+        if lower.starts_with(prefix) {
+            return true;
+        }
+    }
+    false
+}
+
+fn clean_zero_width_head(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|c| !matches!(*c, '\u{200b}'..='\u{200d}' | '\u{feff}' | '\u{2060}'))
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn take_leading_code_token(s: &str) -> Option<String> {
+    let trimmed = s
+        .trim_start()
+        .trim_start_matches(['【', '[', '"', '\'', '`']);
+    let code: String = trimmed
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if is_valid_invite_code_token(&code) && !looks_like_secret_or_reserved_token(&code) {
+        Some(code)
+    } else {
+        None
+    }
+}
+
+/// Extracts an invite candidate from clipboard text strictly locally without
+/// ever uploading raw clipboard text. Returns `(query_candidate, extracted_code, is_explicit)`.
+pub fn extract_clipboard_invite_candidate(raw: &str) -> Option<(String, String, bool)> {
+    let cleaned = clean_zero_width_head(raw, 512);
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    let lower = cleaned.to_lowercase();
+    for marker in [
+        "【tako口令:",
+        "【tako口令：",
+        "[tako口令:",
+        "[tako口令：",
+        "$tako:",
+        "#tako:",
+        "tako口令:",
+        "tako口令：",
+        "专属口令:",
+        "专属口令：",
+        "口令:",
+        "口令：",
+        "邀请码:",
+        "邀请码：",
+        "推荐码:",
+        "推荐码：",
+        "invite code:",
+    ] {
+        if let Some(idx) = lower.find(marker) {
+            let after = &cleaned[idx + marker.len()..];
+            if let Some(code) = take_leading_code_token(after) {
+                return Some((format!("【Tako口令:{code}】"), code, true));
+            }
+        }
+    }
+
+    // URL forms: `/i/<CODE>` or `?aff=<CODE>` / `&aff=<CODE>`
+    for key in ["?aff=", "&aff=", "#aff="] {
+        if let Some(idx) = lower.find(key) {
+            let after = &cleaned[idx + key.len()..];
+            if let Some(code) = take_leading_code_token(after) {
+                return Some((format!("https://tako.shiroha.tech/i/{code}"), code, true));
+            }
+        }
+    }
+    if let Some(idx) = lower.find("/i/") {
+        let before_ok = idx == 0
+            || cleaned[..idx].ends_with(|c: char| {
+                c.is_ascii_alphanumeric() || matches!(c, ':' | '/' | '.' | '-' | ' ' | '\n' | '\t')
+            });
+        if before_ok {
+            let after = &cleaned[idx + 3..];
+            if let Some(code) = take_leading_code_token(after) {
+                return Some((format!("https://tako.shiroha.tech/i/{code}"), code, true));
+            }
+        }
+    }
+
+    // Standalone short code copied from comments (e.g. `TAKO88`), excluding
+    // pure digits (email OTPs like `654321`) and API-key prefixes (`sk-...`).
+    if !cleaned.chars().any(char::is_whitespace)
+        && cleaned.len() >= 3
+        && cleaned.len() <= 24
+        && is_valid_invite_code_token(&cleaned)
+        && !cleaned.chars().all(|c| c.is_ascii_digit())
+        && !looks_like_secret_or_reserved_token(&cleaned)
+    {
+        return Some((cleaned.clone(), cleaned, false));
+    }
+
+    None
+}
+
+pub fn extract_referral_code_from_text(raw: &str) -> Option<String> {
+    extract_clipboard_invite_candidate(raw).map(|(_, code, _)| code)
+}
+
+#[cfg(target_os = "macos")]
+pub fn read_system_clipboard_text_head() -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("/usr/bin/pbpaste")
+        .env("LC_CTYPE", "UTF-8")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut buf = [0u8; 1024];
+    let mut total = 0usize;
+    if let Some(mut stdout) = child.stdout.take() {
+        while total < buf.len() {
+            match stdout.read(&mut buf[total..]) {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(_) => break,
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    if total == 0 {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf[..total]).into_owned())
+}
+
+#[cfg(target_os = "windows")]
+pub fn read_system_clipboard_text_head() -> Option<String> {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, OpenClipboard,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+
+    const CF_UNICODETEXT_FMT: u32 = 13;
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        struct ClipboardGuard;
+        impl Drop for ClipboardGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = CloseClipboard();
+                }
+            }
+        }
+        let _guard = ClipboardGuard;
+        let handle = GetClipboardData(CF_UNICODETEXT_FMT);
+        if handle.is_null() {
+            return None;
+        }
+        let ptr = GlobalLock(handle) as *const u16;
+        if ptr.is_null() {
+            return None;
+        }
+        let mut units = Vec::with_capacity(256);
+        for i in 0..512usize {
+            let ch = *ptr.add(i);
+            if ch == 0 {
+                break;
+            }
+            units.push(ch);
+        }
+        let _ = GlobalUnlock(handle);
+        if units.is_empty() {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&units))
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn read_system_clipboard_text_head() -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    for (bin, args) in [
+        ("wl-paste", &["-n"][..]),
+        ("xclip", &["-selection", "clipboard", "-o"][..]),
+    ] {
+        let Ok(mut child) = Command::new(bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        let mut buf = [0u8; 1024];
+        let mut total = 0usize;
+        if let Some(mut stdout) = child.stdout.take() {
+            while total < buf.len() {
+                match stdout.read(&mut buf[total..]) {
+                    Ok(0) => break,
+                    Ok(n) => total += n,
+                    Err(_) => break,
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        if total > 0 {
+            return Some(String::from_utf8_lossy(&buf[..total]).into_owned());
+        }
+    }
+    None
+}
+
+pub fn read_clipboard_invite_code_local() -> Option<String> {
+    read_system_clipboard_text_head().and_then(|raw| extract_referral_code_from_text(&raw))
+}
+
+pub async fn detect_invite_hint_with_clipboard_text(
+    paths: &AppPaths,
+    clipboard_text: Option<&str>,
+) -> InviteHint {
+    if let Some(install_code) = read_install_invite_code(paths) {
+        return InviteHint {
+            matched: true,
+            code: install_code.clone(),
+            source: "installer".to_string(),
+            auto_apply: true,
+            trial_usd: "5".to_string(),
+            command_token: format!("【Tako口令:{install_code}】"),
+        };
+    }
+
+    let parsed_clip = clipboard_text.and_then(extract_clipboard_invite_candidate);
+    let state = read_switch_state(paths);
+    let base_url = state.normalized_base_url();
+
+    if !(paths.is_test && !base_url.contains("127.0.0.1") && !base_url.contains("localhost")) {
+        if let Ok(client) = build_http_client(state.bypass_system_proxy) {
+            let mut params: Vec<(&str, String)> = vec![("os", std::env::consts::OS.to_string())];
+            if let Some((ref query_cand, _, _)) = parsed_clip {
+                params.push(("candidate", query_cand.clone()));
+            }
+            if let Ok(resp) = client
+                .get(format!("{base_url}/api/desktop/invite-hint"))
+                .query(&params)
+                .timeout(Duration::from_millis(2500))
+                .send()
+                .await
+            {
+                if let Ok(payload) = resp.json::<serde_json::Value>().await {
+                    if payload.get("success").and_then(|v| v.as_bool()) == Some(true) {
+                        if let Some(data) = payload.get("data") {
+                            let matched = data
+                                .get("matched")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            let code = data
+                                .get("code")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            if matched && !code.is_empty() {
+                                return InviteHint {
+                                    matched: true,
+                                    code: code.clone(),
+                                    source: data
+                                        .get("source")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("server")
+                                        .to_string(),
+                                    auto_apply: data
+                                        .get("auto_apply")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(false),
+                                    trial_usd: data
+                                        .get("trial_usd")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("0")
+                                        .to_string(),
+                                    command_token: data
+                                        .get("command_token")
+                                        .and_then(|v| v.as_str())
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToString::to_string)
+                                        .unwrap_or_else(|| format!("【Tako口令:{code}】")),
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Offline / pre-upgrade fallback ONLY for explicit unambiguous Tako command tokens or `/i/` URLs.
+    if let Some((_, code, true)) = parsed_clip {
+        return InviteHint {
+            matched: true,
+            code: code.clone(),
+            source: "clipboard".to_string(),
+            auto_apply: true,
+            trial_usd: "5".to_string(),
+            command_token: format!("【Tako口令:{code}】"),
+        };
+    }
+
+    InviteHint::default()
+}
+
+pub async fn detect_invite_hint_for_paths(paths: &AppPaths, inspect_clipboard: bool) -> InviteHint {
+    let clip = if inspect_clipboard {
+        read_system_clipboard_text_head()
+    } else {
+        None
+    };
+    detect_invite_hint_with_clipboard_text(paths, clip.as_deref()).await
 }
 
 pub async fn register_account(
@@ -2347,5 +2734,51 @@ mod tests {
         let _ = remove_saved_key(&paths, &id_a).await.unwrap();
         assert!(crate::config::read_persisted_catalog_bucket(&paths, base_url, &tag_a).is_none());
         assert!(crate::config::read_persisted_catalog_bucket(&paths, base_url, "anon").is_some());
+    }
+
+    #[test]
+    fn extract_clipboard_invite_candidate_parses_command_tokens_and_rejects_secrets() {
+        // Explicit command tokens & copywriting
+        assert_eq!(
+            extract_clipboard_invite_candidate("【Tako口令:TAKO88】"),
+            Some((
+                "【Tako口令:TAKO88】".to_string(),
+                "TAKO88".to_string(),
+                true
+            ))
+        );
+        assert_eq!(
+            extract_clipboard_invite_candidate(
+                "送你 $5 免费额度！复制口令打开客户端自动领取：【Tako口令：KOL-VIP_01】 下载：https://tako.shiroha.tech/i/KOL-VIP_01"
+            ),
+            Some((
+                "【Tako口令:KOL-VIP_01】".to_string(),
+                "KOL-VIP_01".to_string(),
+                true
+            ))
+        );
+        assert_eq!(
+            extract_clipboard_invite_candidate("点这个短链 https://tako.shiroha.tech/i/SHORT_99 下载"),
+            Some((
+                "https://tako.shiroha.tech/i/SHORT_99".to_string(),
+                "SHORT_99".to_string(),
+                true
+            ))
+        );
+        // Standalone bare code requires server verification (`is_explicit = false`)
+        assert_eq!(
+            extract_clipboard_invite_candidate("  TAKO88  "),
+            Some(("TAKO88".to_string(), "TAKO88".to_string(), false))
+        );
+
+        // Must never mistake 6-digit email OTPs, API keys, JWTs, or random sentences
+        assert_eq!(extract_clipboard_invite_candidate("654321"), None);
+        assert_eq!(extract_clipboard_invite_candidate("sk-proj-AbCdEf123456"), None);
+        assert_eq!(extract_clipboard_invite_candidate("gho_AbCdEf1234567890"), None);
+        assert_eq!(extract_clipboard_invite_candidate("eyJhbGciOiJIUzI1NiJ9"), None);
+        assert_eq!(
+            extract_clipboard_invite_candidate("git commit -m 'fix bug'"),
+            None
+        );
     }
 }
