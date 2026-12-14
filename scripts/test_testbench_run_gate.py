@@ -251,5 +251,31 @@ class TestTestbenchRunGate(unittest.TestCase):
             self.assertEqual(len(seen_urls), 1)
             self.assertIn("github.com/tako-dev/tako-switch/releases/download/v2.4.8/", seen_urls[0])
 
+    def test_prepare_proxy_env_falls_back_to_testbench_proxy(self) -> None:
+        keys = (
+            "HTTPS_PROXY",
+            "https_proxy",
+            "TESTBENCH_PROXY",
+            "WIN_LAB_EGRESS_PROXY",
+            "MAC_LAB_EGRESS_PROXY",
+            "NO_PROXY",
+            "no_proxy",
+        )
+        saved = {k: os.environ.get(k) for k in keys}
+        try:
+            for k in keys:
+                os.environ.pop(k, None)
+            os.environ["TESTBENCH_PROXY"] = "http://172.17.66.30:3128"
+            MOD._prepare_proxy_env("windows")
+            self.assertEqual(os.environ.get("WIN_LAB_EGRESS_PROXY"), "http://172.17.66.30:3128")
+            self.assertIsNone(os.environ.get("HTTPS_PROXY"))
+            self.assertIn("dl.lven.asia", os.environ.get("NO_PROXY", ""))
+        finally:
+            for k, val in saved.items():
+                if val is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = val
+
 if __name__ == "__main__":
     unittest.main()
