@@ -19,12 +19,13 @@ use adapters::{
     get_adapter, snapshot_app, AppId, AppMode, AppSnapshot, DesktopAppAdapter, DiagnosticResult,
 };
 use auth::{
-    add_saved_key as auth_add_saved_key, build_local_account_status, fetch_account_status,
-    format_usd, list_saved_key_summaries, login_with_key as auth_login_with_key,
-    logout as auth_logout, open_external_url, read_balance_cache, read_install_invite_code,
+    add_saved_key as auth_add_saved_key, build_local_account_status,
+    detect_invite_hint_for_paths, fetch_account_status, format_usd, list_saved_key_summaries,
+    login_with_key as auth_login_with_key, logout as auth_logout, open_external_url,
+    read_balance_cache, read_clipboard_invite_code_local, read_install_invite_code,
     register_account as auth_register_account, remove_saved_key as auth_remove_saved_key,
     rename_saved_key_alias as auth_rename_saved_key_alias, start_oauth_login,
-    switch_saved_key as auth_switch_saved_key, AccountStatus, RegisterRequirements,
+    switch_saved_key as auth_switch_saved_key, AccountStatus, InviteHint, RegisterRequirements,
 };
 use config::{
     read_switch_state, save_switch_state, AppPaths, McpToolsConfig, SwitchState,
@@ -883,6 +884,17 @@ async fn login_oauth(app: AppHandle) -> Result<AccountStatus, String> {
 fn get_install_invite_code() -> Result<Option<String>, String> {
     let paths = AppPaths::detect()?;
     Ok(read_install_invite_code(&paths))
+}
+
+#[tauri::command]
+async fn detect_invite_hint(inspect_clipboard: Option<bool>) -> Result<InviteHint, String> {
+    let paths = AppPaths::detect()?;
+    Ok(detect_invite_hint_for_paths(&paths, inspect_clipboard.unwrap_or(true)).await)
+}
+
+#[tauri::command]
+fn read_clipboard_invite_code() -> Result<Option<String>, String> {
+    Ok(read_clipboard_invite_code_local())
 }
 
 #[tauri::command]
@@ -4141,6 +4153,8 @@ pub fn run() {
             login_oauth,
             login_with_key,
             get_install_invite_code,
+            detect_invite_hint,
+            read_clipboard_invite_code,
             get_register_requirements,
             send_register_verification_code,
             register_account,

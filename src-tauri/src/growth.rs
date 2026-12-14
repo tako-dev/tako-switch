@@ -255,6 +255,8 @@ pub struct DesktopReferral {
     #[serde(default)]
     pub inviter_bound: bool,
     #[serde(default)]
+    pub can_claim_late_trial: bool,
+    #[serde(default)]
     pub program: ReferralProgram,
     #[serde(default)]
     pub stats: ReferralStats,
@@ -283,6 +285,8 @@ pub struct GrowthSnapshot {
     pub usage: Option<DesktopUsage>,
     #[serde(default)]
     pub referral: Option<DesktopReferral>,
+    #[serde(default)]
+    pub last_bind_trial_usd: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
 }
@@ -608,6 +612,8 @@ struct WireDesktopReferral {
     #[serde(default)]
     inviter_bound: bool,
     #[serde(default)]
+    can_claim_late_trial: bool,
+    #[serde(default)]
     program: WireReferralProgram,
     #[serde(default)]
     stats: WireReferralStats,
@@ -626,6 +632,7 @@ impl From<WireDesktopReferral> for DesktopReferral {
             sign_up_path: w.sign_up_path,
             rewards_frozen: w.rewards_frozen,
             inviter_bound: w.inviter_bound,
+            can_claim_late_trial: w.can_claim_late_trial,
             program: ReferralProgram {
                 trial_active: w.program.trial_active,
                 trial_usd: w.program.trial_usd,
@@ -1024,6 +1031,7 @@ fn stale_fallback(
             stale: true,
             usage: None,
             referral: None,
+            last_bind_trial_usd: None,
             error: Some(err_msg),
         }
     }
@@ -1061,6 +1069,7 @@ pub async fn get_growth_snapshot_for_paths(
             stale: false,
             usage: None,
             referral: None,
+            last_bind_trial_usd: None,
             error: None,
         };
     };
@@ -1080,6 +1089,7 @@ pub async fn get_growth_snapshot_for_paths(
             stale: false,
             usage: None,
             referral: None,
+            last_bind_trial_usd: None,
             error: None,
         };
     }
@@ -1116,6 +1126,7 @@ pub async fn get_growth_snapshot_for_paths(
             stale: false,
             usage: None,
             referral: None,
+            last_bind_trial_usd: None,
             error: None,
         };
     }
@@ -1147,6 +1158,7 @@ pub async fn get_growth_snapshot_for_paths(
                     stale: false,
                     usage: None,
                     referral: None,
+                    last_bind_trial_usd: None,
                     error: None,
                 };
             }
@@ -1172,6 +1184,7 @@ pub async fn get_growth_snapshot_for_paths(
                         stale: false,
                         usage: Some(usage),
                         referral: None,
+                        last_bind_trial_usd: None,
                         error: None,
                     };
                     write_cached_snapshot(paths, &account_key, days, &snap);
@@ -1191,6 +1204,7 @@ pub async fn get_growth_snapshot_for_paths(
                             stale: false,
                             usage: Some(usage),
                             referral: if still_ent { None } else { Some(referral) },
+                            last_bind_trial_usd: None,
                             error: None,
                         };
                         write_cached_snapshot(paths, &account_key, days, &snap);
@@ -1206,6 +1220,7 @@ pub async fn get_growth_snapshot_for_paths(
                             stale: false,
                             usage: None,
                             referral: None,
+                            last_bind_trial_usd: None,
                             error: None,
                         };
                     }
@@ -1219,6 +1234,7 @@ pub async fn get_growth_snapshot_for_paths(
                             stale: false,
                             usage: None,
                             referral: None,
+                            last_bind_trial_usd: None,
                             error: Some(msg),
                         };
                     }
@@ -1237,6 +1253,7 @@ pub async fn get_growth_snapshot_for_paths(
                     stale: false,
                     usage: None,
                     referral: None,
+                    last_bind_trial_usd: None,
                     error: None,
                 };
             }
@@ -1250,6 +1267,7 @@ pub async fn get_growth_snapshot_for_paths(
                     stale: false,
                     usage: None,
                     referral: None,
+                    last_bind_trial_usd: None,
                     error: Some(msg),
                 };
             }
@@ -1277,6 +1295,7 @@ pub async fn get_growth_snapshot_for_paths(
                 stale: false,
                 usage: Some(usage),
                 referral: if is_enterprise { None } else { Some(referral) },
+                last_bind_trial_usd: None,
                 error: None,
             };
             write_cached_snapshot(paths, &account_key, days, &snap);
@@ -1292,6 +1311,7 @@ pub async fn get_growth_snapshot_for_paths(
                 stale: false,
                 usage: Some(usage),
                 referral: None,
+                last_bind_trial_usd: None,
                 error: None,
             };
             write_cached_snapshot(paths, &account_key, days, &snap);
@@ -1306,6 +1326,7 @@ pub async fn get_growth_snapshot_for_paths(
             stale: false,
             usage: None,
             referral: None,
+            last_bind_trial_usd: None,
             error: None,
         },
         (Err(FetchError::Unauthorized(msg)), _) | (_, Err(FetchError::Unauthorized(msg))) => {
@@ -1318,6 +1339,7 @@ pub async fn get_growth_snapshot_for_paths(
                 stale: false,
                 usage: None,
                 referral: None,
+                last_bind_trial_usd: None,
                 error: Some(msg),
             }
         }
@@ -1338,6 +1360,7 @@ pub async fn get_growth_summary_for_paths(paths: &AppPaths) -> GrowthSnapshot {
             stale: false,
             usage: None,
             referral: None,
+            last_bind_trial_usd: None,
             error: None,
         };
     };
@@ -1353,6 +1376,7 @@ pub async fn get_growth_summary_for_paths(paths: &AppPaths) -> GrowthSnapshot {
             stale: false,
             usage: None,
             referral: None,
+            last_bind_trial_usd: None,
             error: None,
         };
     }
@@ -1441,8 +1465,20 @@ pub async fn bind_referral_inviter_for_paths(
         return Err(mapped.to_string());
     }
 
+    let granted_trial_usd = env
+        .data
+        .as_ref()
+        .filter(|d| d.get("trial_granted").and_then(|v| v.as_bool()) == Some(true))
+        .and_then(|d| d.get("trial_usd"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0")
+        .map(ToString::to_string);
+
     mark_cached_inviter_bound(paths, &account_key);
-    Ok(get_growth_snapshot_for_paths(paths, true, 7).await)
+    let mut snapshot = get_growth_snapshot_for_paths(paths, true, 7).await;
+    snapshot.last_bind_trial_usd = granted_trial_usd;
+    Ok(snapshot)
 }
 
 fn format_shanghai_filename_stamp(unix_secs: u64) -> String {
@@ -1760,6 +1796,7 @@ mod tests {
                 code: "CODE_ACCOUNT_A".to_string(),
                 ..Default::default()
             }),
+            last_bind_trial_usd: None,
             error: None,
         };
         let snap_b = GrowthSnapshot {
@@ -1774,6 +1811,7 @@ mod tests {
                 code: "CODE_ACCOUNT_B".to_string(),
                 ..Default::default()
             }),
+            last_bind_trial_usd: None,
             error: None,
         };
 
