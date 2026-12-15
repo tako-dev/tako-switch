@@ -699,6 +699,19 @@ function installDualModesMock(config) {
     pending.resolve(completeMockInstall(appId));
     return true;
   };
+  window.__TAKO_TEST__.rejectInstall = (appId, message = "安装失败") => {
+    const pending = pendingInstalls.get(appId);
+    if (!pending) return false;
+    pendingInstalls.delete(appId);
+    emitMockEvent("install-progress", {
+      appId,
+      stage: "error",
+      percent: 0,
+      message,
+    });
+    pending.reject(message);
+    return true;
+  };
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
     unregisterListener: (eventName, eventId) => {
       const ids = eventListeners.get(eventName);
@@ -2351,6 +2364,108 @@ try {
     assert.ok(
       calls.some((c) => c.command === "cancel_app_install" && c.args.appId === "antigravity"),
       "Per-app cancel should invoke cancel_app_install(antigravity)",
+    );
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+  }
+
+  // 16. Simple Mode: one-click update all installed clients, preview first, then sequential installs
+  {
+    const { context, page, pageErrors } = await openPage(
+      {
+        uiMode: "simple",
+        uiModeSelected: true,
+        theme: "light",
+        workbuddyInstalled: true,
+        mockAppUpdates: true,
+        deferredInstalls: true,
+      },
+      { width: 820, height: 650 },
+    );
+    await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
+    assert.equal(
+      await page.getByTestId("simple-update-all-clients").count(),
+      0,
+      "Update-all stays hidden until a client update is detected",
+    );
+    await page.getByTestId("simple-check-updates-btn").click();
+    const updateAll = page.getByTestId("simple-update-all-clients");
+    await updateAll.waitFor({ state: "visible" });
+    assert.equal(await updateAll.innerText(), "一键更新所有客户端");
+    await page.screenshot({ path: path.join(outputDir, "27-simple-update-all.png") });
+
+    await updateAll.click();
+    await page.getByTestId("update-preview-modal").waitFor({ state: "visible" });
+    assert.equal(
+      await page.getByTestId("update-preview-modal").getAttribute("data-preview-kind"),
+      "batch",
+    );
+    await page.getByTestId("update-preview-batch-antigravity").waitFor({ state: "visible" });
+    await page.getByTestId("update-preview-batch-claude").waitFor({ state: "visible" });
+    const callsBeforeConfirm = await page.evaluate(() => window.__TAKO_TEST__.calls);
+    assert.ok(
+      !callsBeforeConfirm.some((c) => c.command === "install_or_upgrade_app"),
+      "Update-all must preview before invoking install_or_upgrade_app",
+    );
+    assert.ok(
+      !callsBeforeConfirm.some((c) => c.command === "install_self_update"),
+      "Update-all must not restart Tako Switch via install_self_update",
+    );
+
+    await page.getByTestId("update-preview-confirm").click();
+    await page.getByTestId("update-preview-modal").waitFor({ state: "hidden" });
+    await page.getByText("32%").waitFor({ state: "visible" });
+    assert.equal(await updateAll.isDisabled(), true, "Update-all stays disabled while installing");
+    assert.match(await updateAll.innerText(), /更新中/);
+
+    assert.equal(
+      await page.evaluate(() => window.__TAKO_TEST__.resolveInstall("antigravity")),
+      true,
+    );
+    await page.getByText("48%").waitFor({ state: "visible" });
+    assert.equal(
+      await page.evaluate(() => window.__TAKO_TEST__.rejectInstall("claude", "磁盘空间不足")),
+      true,
+    );
+    await page.getByText("1 个已更新，1 个失败：Claude Desktop").waitFor({ state: "visible" });
+
+    const calls = await page.evaluate(() => window.__TAKO_TEST__.calls);
+    const installed = calls
+      .filter((c) => c.command === "install_or_upgrade_app")
+      .map((c) => c.args.appId);
+    assert.deepEqual(installed, ["antigravity", "claude"]);
+    assert.ok(
+      !calls.some((c) => c.command === "install_self_update"),
+      "Successful batch must still not call install_self_update",
+    );
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+  }
+
+  // 17. Simple Mode: update-all reports a single success summary, not per-app toasts
+  {
+    const { context, page, pageErrors } = await openPage(
+      {
+        uiMode: "simple",
+        uiModeSelected: true,
+        theme: "light",
+        mockAppUpdates: true,
+      },
+      { width: 820, height: 650 },
+    );
+    await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
+    await page.getByTestId("simple-check-updates-btn").click();
+    await page.getByTestId("simple-update-all-clients").click();
+    await page.getByTestId("update-preview-confirm").click();
+    await page.getByText("2 个客户端已更新完成").waitFor({ state: "visible" });
+    assert.equal(
+      await page.getByText("Antigravity 安装更新完成", { exact: true }).count(),
+      0,
+    );
+    const calls = await page.evaluate(() => window.__TAKO_TEST__.calls);
+    assert.deepEqual(
+      calls.filter((c) => c.command === "install_or_upgrade_app").map((c) => c.args.appId),
+      ["antigravity", "claude"],
     );
     assert.deepEqual(pageErrors, []);
     await context.close();

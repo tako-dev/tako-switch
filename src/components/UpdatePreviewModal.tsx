@@ -30,6 +30,16 @@ export type UpdatePreviewTarget =
       targetVersion: string;
       source: string;
       notes: string | null;
+    }
+  | {
+      kind: "batch";
+      apps: Array<{
+        appId: AppId;
+        currentVersion: string | null;
+        running: boolean;
+        update: AppUpdateStatus;
+      }>;
+      preferChineseUi: boolean;
     };
 
 interface UpdatePreviewModalProps {
@@ -64,6 +74,174 @@ function formatShortDate(raw?: string | null): string | null {
   return trimmed;
 }
 
+function BatchUpdatePreview({
+  target,
+  confirming,
+  onConfirm,
+  onCancel,
+}: {
+  target: Extract<UpdatePreviewTarget, { kind: "batch" }>;
+  confirming: boolean;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !confirming) {
+        e.preventDefault();
+        onCancel();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [confirming, onCancel]);
+
+  const runningNames = target.apps
+    .filter((item) => item.running)
+    .map((item) => APP_DISPLAY_NAMES[item.appId] ?? item.appId);
+  const chineseNames = target.preferChineseUi
+    ? target.apps
+        .filter((item) => item.appId === "antigravity" || item.appId === "claude")
+        .map((item) => APP_DISPLAY_NAMES[item.appId] ?? item.appId)
+    : [];
+  const totalBytes = target.apps.reduce(
+    (sum, item) => sum + (item.update.artifact?.size ?? 0),
+    0,
+  );
+  const sizeText = formatPackageSize(totalBytes);
+  const title = `更新 ${target.apps.length} 个客户端`;
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
+      data-testid="update-preview-modal"
+      data-preview-kind="batch"
+      className="tako-backdrop-enter fixed inset-0 z-50 modal-backdrop backdrop-blur-[3px] flex items-center justify-center p-4"
+      onClick={() => {
+        if (!confirming) onCancel();
+      }}
+    >
+      <div
+        className="tako-modal-enter w-full max-w-[464px] rounded-[14px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-modal)] overflow-hidden flex flex-col"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="px-5 py-4 border-b border-[var(--border)] flex items-start justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <span className="h-9 w-9 rounded-[9px] bg-[var(--accent-soft)] text-[var(--accent)] inline-flex items-center justify-center shrink-0">
+              <ArrowUpCircle className="h-4.5 w-4.5" />
+            </span>
+            <div className="min-w-0">
+              <h2 className="text-[14.5px] font-semibold text-[var(--text-primary)] truncate">
+                {title}
+              </h2>
+              <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums">
+                <span className="inline-flex items-center px-1.5 py-0.5 rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent)] font-medium">
+                  逐个下载并安装
+                </span>
+                {sizeText && (
+                  <span className="px-1.5 py-0.5 rounded-[5px] bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
+                    约 {sizeText}
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={confirming}
+            onClick={onCancel}
+            aria-label="关闭"
+            className="h-7 w-7 rounded-[7px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] inline-flex items-center justify-center cursor-pointer disabled:opacity-50 shrink-0"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="px-5 py-4 flex flex-col gap-3 max-h-[56vh] overflow-y-auto subtle-scroll">
+          <ul
+            data-testid="update-preview-batch-list"
+            className="rounded-[10px] border border-[var(--border)] bg-[var(--bg-subtle)]/55 divide-y divide-[var(--border)]"
+          >
+            {target.apps.map((item) => {
+              const name = APP_DISPLAY_NAMES[item.appId] ?? item.appId;
+              const from = item.currentVersion
+                ? formatVersion(item.currentVersion)
+                : "当前版本";
+              const to = item.update.remoteVersion
+                ? formatVersion(item.update.remoteVersion)
+                : "最新版";
+              return (
+                <li
+                  key={item.appId}
+                  data-testid={`update-preview-batch-${item.appId}`}
+                  className="px-3 py-2.5 flex items-center gap-2.5 min-w-0"
+                >
+                  <AppBrandIcon appId={item.appId} className="h-7 w-7 rounded-[7px] shrink-0" />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[12.5px] font-medium text-[var(--text-primary)] truncate">
+                      {name}
+                    </div>
+                    <div className="mt-0.5 text-[11px] tabular-nums text-[var(--text-secondary)] inline-flex items-center gap-1">
+                      <span>{from}</span>
+                      <ArrowRight className="h-3 w-3 shrink-0" />
+                      <span className="font-semibold text-[var(--accent)]">{to}</span>
+                    </div>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+
+          {(runningNames.length > 0 || chineseNames.length > 0) && (
+            <div className="rounded-[9px] border border-[var(--border)] bg-[var(--bg-card)] px-3 py-2 text-[11.5px] leading-[1.55] text-[var(--text-secondary)] flex flex-col gap-1">
+              {runningNames.length > 0 && (
+                <div className="flex items-start gap-2">
+                  <Info className="h-3.5 w-3.5 text-[var(--text-muted)] shrink-0 mt-0.5" />
+                  <span>
+                    {runningNames.join("、")} 正在运行，开始安装时会自动关闭，更新完成后可重新打开。
+                  </span>
+                </div>
+              )}
+              {chineseNames.length > 0 && (
+                <div className="flex items-start gap-2">
+                  <Info className="h-3.5 w-3.5 text-[var(--text-muted)] shrink-0 mt-0.5" />
+                  <span>
+                    你已开启中文界面，{chineseNames.join("、")} 升级完成后会自动重新应用简体中文汉化。
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="px-5 py-3 border-t border-[var(--border)] bg-[var(--bg-canvas)]/55 flex items-center justify-end gap-2">
+          <button
+            type="button"
+            data-testid="update-preview-cancel"
+            disabled={confirming}
+            onClick={onCancel}
+            className="h-8 px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer disabled:opacity-50"
+          >
+            暂不更新
+          </button>
+          <button
+            type="button"
+            data-testid="update-preview-confirm"
+            disabled={confirming}
+            onClick={onConfirm}
+            className="h-8 px-3.5 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 shadow-[0_1px_2px_rgba(81,71,229,0.22)]"
+          >
+            <Download className="h-3.5 w-3.5 shrink-0" />
+            <span>{confirming ? "准备中..." : "开始全部更新"}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function UpdatePreviewModal({
   target,
   confirming = false,
@@ -84,6 +262,17 @@ export function UpdatePreviewModal({
   }, [confirming, onCancel, target]);
 
   if (!target) return null;
+
+  if (target.kind === "batch") {
+    return (
+      <BatchUpdatePreview
+        target={target}
+        confirming={confirming}
+        onConfirm={onConfirm}
+        onCancel={onCancel}
+      />
+    );
+  }
 
   const isSelf = target.kind === "self";
   const title = isSelf
