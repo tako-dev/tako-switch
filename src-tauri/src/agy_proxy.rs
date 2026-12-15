@@ -3500,11 +3500,31 @@ fn strip_dated_snapshot_suffix(id: &str) -> Option<&str> {
     None
 }
 
+/// Whether `id` is a duplicate alias of another catalog entry and should be
+/// hidden from client model pickers.
+///
+/// Two cases qualify:
+/// - the short alias `k3` when `kimi-k3` is also listed;
+/// - a full-date snapshot (`-YYYYMMDD`, e.g. `claude-haiku-4-5-20251001`) whose
+///   undated base is already in the catalog. Upstream publishes that pair as
+///   one model under two ids.
+///
+/// Short dated suffixes (`-MMDD`, e.g. `deepseek-v4.1-flash-1214` and
+/// `-1017`) are independent locked-version models the server lists next to the
+/// floating base. Treating them as aliases hid them from every client picker
+/// while the public model plaza kept them, so they stay visible.
 fn is_duplicate_alias(id: &str, all_ids: &HashSet<String>) -> bool {
     if id.eq_ignore_ascii_case("k3") && all_ids.contains("kimi-k3") {
         return true;
     }
-    if let Some(base) = strip_dated_snapshot_suffix(id) {
+    let Some(idx) = id.rfind('-') else {
+        return false;
+    };
+    let suffix = &id[idx + 1..];
+    // Only an 8-digit YYYYMMDD pin is an upstream alias. A 4-digit MMDD pin is
+    // a separately published locked snapshot and must not be collapsed.
+    if suffix.len() == 8 && suffix.chars().all(|c| c.is_ascii_digit()) {
+        let base = &id[..idx];
         if all_ids.contains(base) {
             return true;
         }
@@ -9333,9 +9353,10 @@ mod tests {
         assert!(displays.contains(&"Claude Opus 4.8"));
         assert!(displays.contains(&"GPT-6.2 Sol"));
         assert!(displays.contains(&"DeepSeek V4.1 Flash"));
+        // Dated snapshot ids are independent locked-version models, not aliases.
+        assert!(names.contains(&"models/deepseek-v4.1-flash-1017"));
 
         assert!(!names.contains(&"models/claude-haiku-4-5-20251001"));
-        assert!(!names.contains(&"models/deepseek-v4.1-flash-1017"));
         assert!(!names.contains(&"models/k3"));
         assert!(!names.contains(&"models/hy4flash-free"));
         assert!(names.contains(&"models/gemini-3.1-flash-image"));
@@ -9462,12 +9483,13 @@ mod tests {
                 "swe-2",
                 "claude-opus-4-8",
                 "deepseek-v4.1-flash",
+                "deepseek-v4.1-flash-1017",
                 "gemini-3.8-flash",
                 "kimi-k3",
                 "codex-auto-review"
             ]
         );
-        assert!(!slugs.contains(&"deepseek-v4.1-flash-1017"));
+        assert!(slugs.contains(&"deepseek-v4.1-flash-1017"));
         assert!(!slugs.contains(&"k3"));
         assert!(!slugs.contains(&"hy4flash-free"));
         assert!(!slugs.contains(&"gpt-image-2"));
@@ -9545,13 +9567,14 @@ mod tests {
                 "claude-haiku-4-5",
                 "gpt-6.2-sol",
                 "deepseek-v4.1-flash",
+                "deepseek-v4.1-flash-1017",
                 "gemini-3.8-flash",
                 "kimi-k3"
             ]
         );
         assert!(!ids.contains(&"claude-haiku-4-5-20251001"));
         assert!(!ids.contains(&"deepseek-v4-pro"));
-        assert!(!ids.contains(&"deepseek-v4.1-flash-1017"));
+        assert!(ids.contains(&"deepseek-v4.1-flash-1017"));
         assert!(ids.contains(&"gemini-3.8-flash"));
         assert!(!ids.contains(&"gemma-3-27b"));
         assert!(!ids.contains(&"k3"));
@@ -9895,6 +9918,41 @@ mod tests {
         );
         assert_eq!(strip_dated_snapshot_suffix("gpt-6.2-sol"), None);
         assert_eq!(strip_dated_snapshot_suffix("model-9999"), None);
+        // A dated suffix is parsed for display, but it is no longer treated as a
+        // duplicate alias: locked snapshot models stay listed next to the floating base.
+        assert_eq!(
+            strip_dated_snapshot_suffix("deepseek-v4.1-flash-1214"),
+            Some("deepseek-v4.1-flash")
+        );
+        let dated_ids = [
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash-1017",
+            "deepseek-v4.1-flash-1214",
+        ];
+        let dated_set: HashSet<String> = dated_ids.iter().map(|id| (*id).to_string()).collect();
+        for id in dated_ids {
+            assert!(
+                !is_duplicate_alias(id, &dated_set),
+                "{id} is an independent locked snapshot and must stay visible"
+            );
+        }
+        // A full-date pin whose undated base is also listed is still an alias.
+        let haiku_set: HashSet<String> = ["claude-haiku-4-5", "claude-haiku-4-5-20251001"]
+            .iter()
+            .map(|id| (*id).to_string())
+            .collect();
+        assert!(is_duplicate_alias("claude-haiku-4-5-20251001", &haiku_set));
+        assert!(!is_duplicate_alias("claude-haiku-4-5", &haiku_set));
+        // A full-date pin with no undated base in the catalog is its own model.
+        let orphan: HashSet<String> = ["claude-haiku-4-5-20251001"]
+            .iter()
+            .map(|id| (*id).to_string())
+            .collect();
+        assert!(!is_duplicate_alias("claude-haiku-4-5-20251001", &orphan));
+        // The short-alias dedupe is unchanged.
+        let k3_set: HashSet<String> = ["k3", "kimi-k3"].iter().map(|id| (*id).to_string()).collect();
+        assert!(is_duplicate_alias("k3", &k3_set));
+        assert!(!is_duplicate_alias("kimi-k3", &k3_set));
 
         let sanitized = concise_model_description(
             "future-model-x",
@@ -9902,6 +9960,72 @@ mod tests {
         );
         assert_eq!(sanitized, "专注超快代码重构与单测生成");
         assert_eq!(concise_model_description("unknown-empty", None), "Tako 托管模型");
+    }
+
+    #[test]
+    fn dated_locked_snapshots_stay_visible_beside_the_floating_base() {
+        // The public catalog lists the floating model and its locked pins as
+        // separate rows. Every client picker must keep all three.
+        let locked = [
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash-1017",
+            "deepseek-v4.1-flash-1214",
+        ];
+        let pricing = PricingCache::default();
+        let perf = HashMap::new();
+        let all_filter = ClientModelFilter {
+            mode: ModelFilterMode::All,
+            enabled_ids: vec![],
+        };
+
+        let v1 = json!({
+            "data": locked
+                .iter()
+                .map(|id| json!({"id": id, "supported_endpoint_types": ["openai", "openai-response", "anthropic"]}))
+                .collect::<Vec<_>>()
+        });
+        for id in locked {
+            let claude = build_claude_models_catalog(&v1, &pricing);
+            let claude_ids: Vec<&str> = claude["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|m| m["id"].as_str())
+                .collect();
+            assert!(claude_ids.contains(&id), "claude catalog hid {id}");
+
+            let codex = build_codex_models_catalog(&v1, &pricing, None);
+            let codex_slugs: Vec<&str> = codex["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|m| m["slug"].as_str())
+                .collect();
+            assert!(codex_slugs.contains(&id), "codex catalog hid {id}");
+
+            let wb = build_workbuddy_model_options(&v1, &pricing, &perf, &all_filter);
+            assert!(wb.models.iter().any(|m| m.id == id), "workbuddy picker hid {id}");
+        }
+
+        let agy = json!({
+            "models": locked
+                .iter()
+                .map(|id| json!({"name": format!("models/{id}"), "displayName": id}))
+                .collect::<Vec<_>>()
+        });
+        let (expanded, _) = expand_models_catalog(agy, &pricing);
+        let agy_names: Vec<&str> = expanded["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["name"].as_str())
+            .collect();
+        for id in locked {
+            assert!(
+                agy_names.contains(&format!("models/{id}").as_str()),
+                "antigravity catalog hid {id}"
+            );
+        }
     }
 
     #[test]
