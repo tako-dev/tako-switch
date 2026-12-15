@@ -226,6 +226,11 @@ APP_ASAR_REFERENCE_EXCEPTIONS = {
         '        self.assertNotIn("app.asar", out["releaseNotes"])',
         '            self.assertNotIn("app.asar", h)',
     ),
+    "scripts/extract_claude_diff_profile.py": (
+        '    cands = sorted(root.rglob("app.asar"))',
+        '    raise FileNotFoundError("app.asar not found (non-default_app)")',
+        '                            n.lower().endswith((".nupkg", "app.asar", "ion-dist.asar", "claude.exe"))',
+    ),
 }
 
 
@@ -1096,7 +1101,9 @@ export const Leaky = () => (
         (root / "src-tauri" / "src" / "adapters").mkdir(parents=True)
         (root / "scripts").mkdir(parents=True)
         for rel, excerpts in APP_ASAR_REFERENCE_EXCEPTIONS.items():
-            (root / rel).write_text("\n\n".join(excerpts) + "\n", encoding="utf-8")
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("\n\n".join(excerpts) + "\n", encoding="utf-8")
 
         (root / CONTROLLED_AGY_I18N_REL).write_text(
             """
