@@ -28,7 +28,7 @@ assert.match(app, /manualUrlFromError\(raw\)/);
 
 const auth = await readFile(path.join(root, "src-tauri/src/auth.rs"), "utf8");
 const spawnHidden = auth.split("fn spawn_hidden").at(1)?.split("fn registry_app_path")[0] ?? "";
-assert.match(spawnHidden, /creation_flags\(CREATE_NO_WINDOW\)/);
+assert.match(spawnHidden, /win_quiet::quiet\(cmd\)/);
 const launcher = (auth.split("fn open_external_url_windows").at(1) ?? "").split(
   "pub fn open_external_url",
 )[0];

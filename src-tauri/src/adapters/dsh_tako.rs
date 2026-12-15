@@ -508,13 +508,16 @@ impl DesktopAppAdapter for DshTakoAdapter {
 
 #[cfg(target_os = "windows")]
 fn ps_hidden(script: &str) -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
+    let out = { let mut cmd = std::process::Command::new("powershell.exe"); cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ]); crate::win_quiet::quiet(cmd) }
+    .output()
+    .ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -600,12 +603,8 @@ fn detect_windows_dsh_tako(paths: &AppPaths) -> Option<(Option<String>, String, 
 
 #[cfg(target_os = "windows")]
 fn quit_windows_dsh_tako() -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    let _ = std::process::Command::new("taskkill.exe")
+    let _ = crate::win_quiet::quiet(std::process::Command::new("taskkill.exe"))
         .args(["/IM", "DSH Tako.exe"])
-        .creation_flags(CREATE_NO_WINDOW)
         .output();
 
     for _ in 0..10 {
@@ -615,9 +614,8 @@ fn quit_windows_dsh_tako() -> Result<(), String> {
         std::thread::sleep(std::time::Duration::from_millis(150));
     }
 
-    let _ = std::process::Command::new("taskkill.exe")
+    let _ = crate::win_quiet::quiet(std::process::Command::new("taskkill.exe"))
         .args(["/F", "/IM", "DSH Tako.exe"])
-        .creation_flags(CREATE_NO_WINDOW)
         .output();
     Ok(())
 }
@@ -626,8 +624,17 @@ fn quit_windows_dsh_tako() -> Result<(), String> {
 fn launch_windows_dsh_tako(paths: &AppPaths) -> Result<(), String> {
     let (_, exe_opt) = find_windows_dsh_tako_exe(paths);
     let exe = exe_opt.ok_or_else(|| "未找到 DeepSeek（DSH Tako.exe）安装路径".to_string())?;
-    std::process::Command::new(&exe)
-        .spawn()
+    let mut cmd = std::process::Command::new(&exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(
+            crate::win_quiet::CREATE_NO_WINDOW
+                | crate::win_quiet::DETACHED_PROCESS
+                | crate::win_quiet::CREATE_NEW_PROCESS_GROUP,
+        );
+    }
+    cmd.spawn()
         .map_err(|e| format!("启动 DeepSeek 失败: {e}"))?;
     Ok(())
 }

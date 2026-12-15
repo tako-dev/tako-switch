@@ -536,10 +536,7 @@ fn percent_decode(input: &str) -> String {
 pub const OPEN_URL_MANUAL_MARKER: &str = "OPEN_URL_MANUAL:";
 
 /// Windows child processes that only exist to hand a URL to a browser must not
-/// flash a console. `0x08000000` is `CREATE_NO_WINDOW`.
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
+/// flash a console. `win_quiet::quiet` applies `CREATE_NO_WINDOW` (`0x08000000`).
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const BROWSER_APP_PATHS: &[&str] = &[
     "msedge.exe",
@@ -675,11 +672,9 @@ fn shell_execute_open(url: &str) -> isize {
 
 #[cfg(target_os = "windows")]
 fn spawn_hidden(program: &str, args: &[&str]) -> std::io::Result<std::process::Child> {
-    use std::os::windows::process::CommandExt;
-    std::process::Command::new(program)
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    crate::win_quiet::quiet(cmd).spawn()
 }
 
 #[cfg(target_os = "windows")]
@@ -1077,7 +1072,28 @@ async fn await_oauth_callback(
     }
 }
 
+pub struct OAuthLoginStart {
+    pub result: Result<AccountStatus, String>,
+    /// Present only when the browser could not be opened. The loopback listener
+    /// is still running; awaiting it exchanges the code from a pasted URL.
+    pub manual_completion: Option<tokio::task::JoinHandle<Result<AccountStatus, String>>>,
+}
+
 pub async fn start_oauth_login(paths: &AppPaths) -> Result<AccountStatus, String> {
+    let started = start_oauth_login_with_fallback(paths).await?;
+    if let Some(manual) = started.manual_completion {
+        // The command already returned the copyable URL. Completing in the
+        // background lets a pasted link finish this same login attempt.
+        tokio::spawn(async move {
+            let _ = manual.await;
+        });
+    }
+    started.result
+}
+
+pub async fn start_oauth_login_with_fallback(
+    paths: &AppPaths,
+) -> Result<OAuthLoginStart, String> {
     let state_cfg = read_switch_state(paths);
     let base_url = state_cfg.normalized_base_url();
 
@@ -1121,12 +1137,21 @@ pub async fn start_oauth_login(paths: &AppPaths) -> Result<AccountStatus, String
     });
 
     if let Err(err) = open_external_url(&auth_url) {
-        // Detach the loopback listener so a pasted URL can still complete login
-        // after this command returns the copyable link.
-        tokio::spawn(async move {
-            let _ = callback.await;
+        let paths = paths.clone();
+        let base_url = base_url.clone();
+        let code_verifier = code_verifier.clone();
+        let redirect_uri = redirect_uri.clone();
+        let manual_completion = tokio::spawn(async move {
+            let code = callback
+                .await
+                .map_err(|e| format!("本地 OAuth 回调任务失败: {e}"))??;
+            exchange_desktop_token(&paths, &base_url, &code, &code_verifier, &redirect_uri).await?;
+            Ok(fetch_account_status(&paths).await)
         });
-        return Err(attach_manual_login_url(&err, &auth_url));
+        return Ok(OAuthLoginStart {
+            result: Err(attach_manual_login_url(&err, &auth_url)),
+            manual_completion: Some(manual_completion),
+        });
     }
 
     let code = callback
@@ -1134,7 +1159,10 @@ pub async fn start_oauth_login(paths: &AppPaths) -> Result<AccountStatus, String
         .map_err(|e| format!("本地 OAuth 回调任务失败: {e}"))??;
 
     exchange_desktop_token(paths, &base_url, &code, &code_verifier, &redirect_uri).await?;
-    Ok(fetch_account_status(paths).await)
+    Ok(OAuthLoginStart {
+        result: Ok(fetch_account_status(paths).await),
+        manual_completion: None,
+    })
 }
 
 pub async fn exchange_desktop_token(
@@ -2482,7 +2510,7 @@ mod tests {
             .next()
             .unwrap();
         assert!(
-            spawn_hidden.contains("creation_flags(CREATE_NO_WINDOW)"),
+            spawn_hidden.contains("crate::win_quiet::quiet(cmd)"),
             "browser launcher children must not flash a console"
         );
         let launch = source
@@ -2492,13 +2520,14 @@ mod tests {
             .split("pub fn open_external_url")
             .next()
             .unwrap();
+        let bare_spawn = ["Command", "::", "new"].concat();
         assert!(
-            !launch.contains("Command::new"),
+            !launch.contains(&bare_spawn),
             "launcher must go through spawn_hidden"
         );
         assert!(
-            source.contains("const CREATE_NO_WINDOW: u32 = 0x0800_0000;"),
-            "CREATE_NO_WINDOW must stay the Win32 no-console flag"
+            source.contains("win_quiet::quiet"),
+            "browser launcher must use the shared no-console wrapper"
         );
         assert!(BROWSER_APP_PATHS.contains(&"msedge.exe"));
         assert!(BROWSER_APP_PATHS.contains(&"chrome.exe"));

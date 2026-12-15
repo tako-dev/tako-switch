@@ -585,7 +585,8 @@ fn windows_command(cli: &Path, args: &[&str]) -> Result<Command, PluginError> {
         .and_then(|value| value.to_str())
         .unwrap_or("");
     if !extension.eq_ignore_ascii_case("cmd") && !extension.eq_ignore_ascii_case("bat") {
-        return Ok(Command::new(cli));
+        let command = crate::win_quiet::quiet_tokio(Command::new(cli));
+        return Ok(command);
     }
     let normalized: PathBuf = cli.components().collect();
     let executable = normalized.to_string_lossy();
@@ -598,7 +599,9 @@ fn windows_command(cli: &Path, args: &[&str]) -> Result<Command, PluginError> {
     }
     let system_root = std::env::var_os("SystemRoot")
         .ok_or_else(|| PluginError::new("PLUGIN_CLI_ERROR", "无法定位 Windows 命令解释器。"))?;
-    let mut command = Command::new(PathBuf::from(system_root).join("System32").join("cmd.exe"));
+    let mut command = crate::win_quiet::quiet_tokio(Command::new(
+        PathBuf::from(system_root).join("System32").join("cmd.exe"),
+    ));
     let quoted_args = args
         .iter()
         .map(|arg| format!("\"{arg}\""))
@@ -653,10 +656,9 @@ async fn run_cli(
     #[cfg(windows)]
     let mut command = windows_command(&cli.path, args)?;
     #[cfg(not(windows))]
-    let mut command = Command::new(&cli.path);
+    let mut command = crate::win_quiet::quiet_tokio(Command::new(&cli.path));
     #[cfg(windows)]
     {
-        command.creation_flags(0x0800_0000);
         let extension = cli
             .path
             .extension()

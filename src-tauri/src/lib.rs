@@ -14,6 +14,7 @@ pub mod manifest;
 pub mod mcp_bridge;
 pub mod mcp_server;
 pub mod telemetry;
+pub mod win_quiet;
 
 use adapters::{
     get_adapter, snapshot_app, AppId, AppMode, AppSnapshot, DesktopAppAdapter, DiagnosticResult,
@@ -24,7 +25,7 @@ use auth::{
     login_with_key as auth_login_with_key, logout as auth_logout, open_external_url,
     read_balance_cache, read_clipboard_invite_code_local, read_install_invite_code,
     register_account as auth_register_account, remove_saved_key as auth_remove_saved_key,
-    rename_saved_key_alias as auth_rename_saved_key_alias, start_oauth_login,
+    rename_saved_key_alias as auth_rename_saved_key_alias, start_oauth_login_with_fallback,
     switch_saved_key as auth_switch_saved_key, AccountStatus, InviteHint, RegisterRequirements,
 };
 use config::{
@@ -874,7 +875,19 @@ async fn sync_after_key_change(paths: &AppPaths) {
 #[tauri::command]
 async fn login_oauth(app: AppHandle) -> Result<AccountStatus, String> {
     let paths = AppPaths::detect()?;
-    let status = start_oauth_login(&paths).await?;
+    let started = start_oauth_login_with_fallback(&paths).await?;
+    if let Some(manual) = started.manual_completion {
+        let app_for_manual = app.clone();
+        let paths_for_manual = paths.clone();
+        tokio::spawn(async move {
+            if let Ok(Ok(status)) = manual.await {
+                sync_after_key_change(&paths_for_manual).await;
+                update_account_and_tray(&app_for_manual, &paths_for_manual, status, false);
+            }
+        });
+        return started.result;
+    }
+    let status = started.result?;
     sync_after_key_change(&paths).await;
     update_account_and_tray(&app, &paths, status.clone(), false);
     Ok(status)
@@ -2251,19 +2264,22 @@ fn try_windows_elevated_ui_patch(
     if paths.is_test || std::env::var("TAKO_SWITCH_ELEVATED").as_deref() == Ok("1") {
         return Ok(false);
     }
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序路径: {e}"))?;
     let exe_escaped = exe.to_string_lossy().replace('\'', "''");
     let app_str = app_id.as_str();
     let script = format!(
         "$p = Start-Process -FilePath '{exe_escaped}' -ArgumentList 'ui-patch-worker','--app','{app_str}','--action','{action}' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; if ($null -eq $p) {{ exit 1 }}; exit $p.ExitCode"
     );
-    let out = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("拉起管理员提权进程失败: {e}"))?;
+    let out = { let mut cmd = std::process::Command::new("powershell.exe"); cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &script,
+        ]); crate::win_quiet::quiet(cmd) }
+    .output()
+    .map_err(|e| format!("拉起管理员提权进程失败: {e}"))?;
     Ok(out.status.success())
 }
 
@@ -3647,16 +3663,19 @@ async fn check_self_update_smart(app: AppHandle) -> Result<SelfUpdateCheckResult
 
 #[cfg(target_os = "windows")]
 fn stop_auxiliary_windows_gateway_processes() {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let current_pid = std::process::id();
     let script = format!(
         "Get-CimInstance Win32_Process -Filter \"Name='tako-switch.exe'\" | Where-Object {{ $_.ProcessId -ne {current_pid} -and $_.CommandLine -match 'gateway-proxy|agy-proxy' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
     );
-    let _ = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    let _ = { let mut cmd = std::process::Command::new("powershell"); cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &script,
+        ]); crate::win_quiet::quiet(cmd) }
+    .output();
 }
 
 #[tauri::command]

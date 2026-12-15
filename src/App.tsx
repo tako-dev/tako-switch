@@ -1444,7 +1444,10 @@ export default function App() {
     }
   };
 
-  const handleInstallOrUpgrade = async (appId: AppId): Promise<boolean> => {
+  const handleInstallOrUpgrade = async (
+    appId: AppId,
+    options?: { quiet?: boolean },
+  ): Promise<boolean> => {
     if (busyAppsRef.current[appId]) return false;
     setAppBusy(appId, true);
     setErrorMsg(null);
@@ -1460,12 +1463,16 @@ export default function App() {
           : prev,
       );
       await runUpdateChecks(true);
-      showTransientNote(`${APP_DISPLAY_NAMES[appId]} 安装更新完成`);
+      if (!options?.quiet) {
+        showTransientNote(`${APP_DISPLAY_NAMES[appId]} 安装更新完成`);
+      }
       return true;
     } catch (err) {
       const msg = String(err);
       if (msg.includes("已取消下载")) {
-        showTransientNote(`已取消 ${APP_DISPLAY_NAMES[appId]} 下载`);
+        if (!options?.quiet) {
+          showTransientNote(`已取消 ${APP_DISPLAY_NAMES[appId]} 下载`);
+        }
       } else {
         setErrorMsg(msg);
       }
@@ -2303,6 +2310,66 @@ export default function App() {
     void handleInstallOrUpgrade(appId);
   };
 
+  const requestUpdateAllClients = () => {
+    if (!dashboard) return;
+    const apps = dashboard.apps
+      .filter(
+        (app) =>
+          app.install.installed &&
+          Boolean(updatesMap[app.id]?.hasUpdate) &&
+          !busyAppsRef.current[app.id],
+      )
+      .map((app) => ({
+        appId: app.id,
+        currentVersion: app.install.version,
+        running: app.running,
+        update: updatesMap[app.id]!,
+      }));
+    if (apps.length === 0) {
+      showTransientNote("当前没有可更新的客户端");
+      return;
+    }
+    setUpdatePreviewTarget({
+      kind: "batch",
+      apps,
+      preferChineseUi: Boolean(dashboard.state.preferChineseUi),
+    });
+  };
+
+  const runBatchClientUpdates = async (
+    apps: Array<{ appId: AppId }>,
+  ) => {
+    const failed: string[] = [];
+    let succeeded = 0;
+    let skipped = 0;
+    for (const item of apps) {
+      if (busyAppsRef.current[item.appId]) {
+        skipped += 1;
+        continue;
+      }
+      const ok = await handleInstallOrUpgrade(item.appId, { quiet: true });
+      if (ok) succeeded += 1;
+      else failed.push(APP_DISPLAY_NAMES[item.appId] ?? item.appId);
+    }
+    if (failed.length === 0 && skipped === 0) {
+      showTransientNote(
+        succeeded > 0 ? `${succeeded} 个客户端已更新完成` : "没有需要更新的客户端",
+      );
+    } else if (failed.length === 0) {
+      showTransientNote(
+        succeeded > 0
+          ? `${succeeded} 个已更新，${skipped} 个正在更新中已跳过`
+          : `${skipped} 个客户端正在更新中`,
+      );
+    } else if (succeeded === 0) {
+      showTransientNote(`客户端更新失败：${failed.join("、")}`);
+    } else {
+      showTransientNote(
+        `${succeeded} 个已更新，${failed.length} 个失败：${failed.join("、")}`,
+      );
+    }
+  };
+
   const requestSelfUpdate = () => {
     if (
       selfUpdate?.version &&
@@ -2327,6 +2394,8 @@ export default function App() {
     setUpdatePreviewTarget(null);
     if (pending.kind === "self") {
       void handleInstallSelfUpdate();
+    } else if (pending.kind === "batch") {
+      void runBatchClientUpdates(pending.apps);
     } else {
       void handleInstallOrUpgrade(pending.appId);
     }
@@ -2578,6 +2647,7 @@ export default function App() {
             onCloseApp={(id) => void handleCloseApp(id)}
             onRestartApp={(id) => void handleRestartApp(id)}
             onInstallApp={requestInstallOrUpgrade}
+            onUpdateAllClients={requestUpdateAllClients}
             onCancelInstall={(id) => void handleCancelAppInstall(id)}
             onCheckUpdates={() => void runUpdateChecks(false)}
             onInstallSelfUpdate={requestSelfUpdate}
