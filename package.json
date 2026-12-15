@@ -13,6 +13,7 @@
     "dev:skills-preview": "node scripts/test_skills_hub_ui.mjs --preview",
     "test:plugins-ui": "node scripts/test_ext_hub_phase3_ui.mjs",
     "test:growth-ui": "node scripts/test_growth_ui.mjs",
+    "test:register-turnstile-ui": "node scripts/test_register_turnstile_ui.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

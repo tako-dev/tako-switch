@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ClipboardPaste, ExternalLink, Loader2, X } from "lucide-react";
 import { api, type RegisterRequirements } from "../lib/api";
 import {
@@ -17,6 +17,18 @@ interface RegisterModalProps {
 const inputClass =
   "h-9 px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]";
 
+const TURNSTILE_LOAD_TIMEOUT_MS = 10_000;
+
+type TurnstileFrameStatus = "loading" | "verified" | "error" | "disabled";
+
+function canonicalMessageOrigin(rawOrigin: string): string {
+  try {
+    return new URL(rawOrigin).origin;
+  } catch {
+    return rawOrigin.trim().replace(/\/+$/, "");
+  }
+}
+
 export function RegisterModal({
   baseUrl,
   onClose,
@@ -34,12 +46,22 @@ export function RegisterModal({
   const [inviteHintSource, setInviteHintSource] = useState<string | null>(null);
   const [turnstileToken, setTurnstileToken] = useState("");
   const [turnstileKey, setTurnstileKey] = useState(0);
-  const [turnstileError, setTurnstileError] = useState(false);
+  const [turnstileStatus, setTurnstileStatus] =
+    useState<TurnstileFrameStatus>("loading");
   const [submitting, setSubmitting] = useState(false);
   const [sendingCode, setSendingCode] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const consumedTurnstileTokensRef = useRef<Set<string>>(new Set());
 
   const normalizedOrigin = useMemo(() => normalizeOrigin(baseUrl), [baseUrl]);
+  const expectedMessageOrigin = useMemo(
+    () => canonicalMessageOrigin(normalizedOrigin),
+    [normalizedOrigin],
+  );
+  const fallbackSignUpUrl = useMemo(
+    () => buildSignUpUrl(baseUrl, inviteCode),
+    [baseUrl, inviteCode],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -84,20 +106,24 @@ export function RegisterModal({
   useEffect(() => {
     if (!needsTurnstile) return;
     const onMessage = (ev: MessageEvent) => {
-      if (ev.origin !== normalizedOrigin) return;
+      if (ev.origin !== expectedMessageOrigin) return;
       const data = ev.data as
         | { source?: string; event?: string; token?: string }
         | undefined;
       if (!data || data.source !== "tako-desktop-turnstile") return;
       if (data.event === "verify" && data.token) {
+        if (consumedTurnstileTokensRef.current.has(data.token)) return;
         setTurnstileToken(data.token);
-        setTurnstileError(false);
+        setTurnstileStatus("verified");
       } else if (data.event === "expire") {
         setTurnstileToken("");
+        setTurnstileStatus((prev) => (prev === "verified" ? "loading" : prev));
       } else if (data.event === "error") {
         setTurnstileToken("");
-        setTurnstileError(true);
+        setTurnstileStatus("error");
       } else if (data.event === "disabled") {
+        setTurnstileToken("");
+        setTurnstileStatus("disabled");
         setRequirements((prev) =>
           prev ? { ...prev, turnstileCheck: false } : prev,
         );
@@ -105,13 +131,31 @@ export function RegisterModal({
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [needsTurnstile, normalizedOrigin]);
+  }, [needsTurnstile, expectedMessageOrigin]);
+
+  useEffect(() => {
+    if (!needsTurnstile || turnstileStatus !== "loading") return;
+    const timer = window.setTimeout(() => {
+      setTurnstileStatus((current) => {
+        if (current !== "loading") return current;
+        setTurnstileToken("");
+        return "error";
+      });
+    }, TURNSTILE_LOAD_TIMEOUT_MS);
+    return () => window.clearTimeout(timer);
+  }, [needsTurnstile, turnstileStatus]);
 
   const refreshTurnstile = () => {
     if (!needsTurnstile) return;
     setTurnstileToken("");
-    setTurnstileError(false);
+    setTurnstileStatus("loading");
     setTurnstileKey((k) => k + 1);
+  };
+
+  const openBrowserSignUp = () => {
+    void api.openUrl(fallbackSignUpUrl).catch((err) => {
+      setError(err instanceof Error ? err.message : String(err));
+    });
   };
 
   const handlePasteClipboardInvite = async () => {
@@ -162,6 +206,9 @@ export function RegisterModal({
       return;
     }
     const tokenToConsume = needsTurnstile ? turnstileToken : null;
+    if (tokenToConsume) {
+      consumedTurnstileTokensRef.current.add(tokenToConsume);
+    }
     setSendingCode(true);
     setError(null);
     try {
@@ -185,6 +232,9 @@ export function RegisterModal({
       return;
     }
     const tokenToConsume = needsTurnstile ? turnstileToken : null;
+    if (tokenToConsume) {
+      consumedTurnstileTokensRef.current.add(tokenToConsume);
+    }
     setSubmitting(true);
     setError(null);
     try {
@@ -253,9 +303,8 @@ export function RegisterModal({
             </p>
             <button
               type="button"
-              onClick={() =>
-                void api.openUrl(buildSignUpUrl(baseUrl, inviteCode))
-              }
+              data-testid="register-browser-fallback"
+              onClick={openBrowserSignUp}
               className="h-9 px-3 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--on-accent)] text-[12.5px] font-medium transition cursor-pointer"
             >
               打开网页注册
@@ -327,8 +376,14 @@ export function RegisterModal({
                       />
                       <button
                         type="button"
+                        data-testid="send-register-code"
                         onClick={() => void handleSendCode()}
                         disabled={sendingCode || !email.trim() || !turnstileReady}
+                        title={
+                          needsTurnstile && !turnstileToken
+                            ? "请先完成下方人机验证"
+                            : undefined
+                        }
                         className="h-9 px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1.5 shrink-0 transition cursor-pointer disabled:opacity-50"
                       >
                         {sendingCode && (
@@ -379,14 +434,16 @@ export function RegisterModal({
               </div>
 
               {needsTurnstile && (
-                <div className="flex flex-col gap-1">
+                <div className="flex flex-col gap-1.5">
                   <div className="flex items-center justify-between">
                     <label className="text-[11.5px] font-medium text-[var(--text-secondary)]">
                       安全人机验证
                     </label>
-                    {turnstileError && (
+                    {(turnstileStatus === "error" ||
+                      turnstileStatus === "verified") && (
                       <button
                         type="button"
+                        data-testid="turnstile-reload"
                         onClick={refreshTurnstile}
                         className="text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
                       >
@@ -394,26 +451,68 @@ export function RegisterModal({
                       </button>
                     )}
                   </div>
-                  <div className="rounded-[8px] border border-[var(--border)] bg-[var(--bg-subtle)]/50 overflow-hidden flex items-center justify-center min-h-[70px]">
+                  <div
+                    data-testid="turnstile-frame-shell"
+                    className="relative rounded-[8px] border border-[var(--border)] bg-[var(--bg-subtle)]/50 overflow-hidden min-h-[70px]"
+                  >
                     <iframe
                       key={turnstileKey}
                       title="Cloudflare Turnstile"
                       src={`${normalizedOrigin}/desktop/turnstile?k=${turnstileKey}`}
-                      className="w-full h-[70px] border-0"
+                      className="w-full h-[70px] border-0 relative z-10"
                     />
+                    {turnstileStatus === "loading" && (
+                      <div
+                        data-testid="turnstile-loading"
+                        className="absolute inset-0 z-0 flex items-center justify-center gap-2 px-3 text-[11.5px] text-[var(--text-muted)]"
+                      >
+                        <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                        <span>正在加载人机验证…</span>
+                      </div>
+                    )}
+                    {turnstileStatus === "error" && (
+                      <div
+                        data-testid="turnstile-error"
+                        className="absolute inset-0 z-20 flex items-center justify-between gap-2 px-3 bg-[var(--bg-card)]/95 text-[11.5px] text-[var(--danger)]"
+                      >
+                        <span className="min-w-0 break-words">
+                          人机验证加载失败，可能是网络无法访问验证服务
+                        </span>
+                        <button
+                          type="button"
+                          onClick={refreshTurnstile}
+                          className="shrink-0 font-medium text-[var(--accent)] hover:underline cursor-pointer"
+                        >
+                          重试
+                        </button>
+                      </div>
+                    )}
                   </div>
-                  {turnstileError && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void api.openUrl(buildSignUpUrl(baseUrl, inviteCode))
-                      }
-                      className="text-[11px] text-[var(--text-secondary)] hover:text-[var(--accent)] inline-flex items-center gap-1 self-start cursor-pointer"
+                  {turnstileStatus === "verified" && (
+                    <span
+                      data-testid="turnstile-verified"
+                      className="text-[11px] text-[var(--success)]"
                     >
-                      <ExternalLink className="h-3 w-3" />
-                      <span>网络受限无法加载验证框？打开浏览器完成注册</span>
-                    </button>
+                      人机验证已通过，可以继续发送验证码或注册
+                    </span>
                   )}
+                  {needsTurnstile && !turnstileToken && (
+                    <span
+                      data-testid="turnstile-required-hint"
+                      className="text-[11px] text-[var(--text-muted)]"
+                    >
+                      请先完成上方人机验证，再发送验证码或提交注册。
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="turnstile-browser-fallback"
+                    onClick={openBrowserSignUp}
+                    className="text-[11px] text-[var(--text-secondary)] hover:text-[var(--accent)] inline-flex items-center gap-1 self-start cursor-pointer"
+                  >
+                    <ExternalLink className="h-3 w-3" />
+                    <span>去官网浏览器注册{inviteCode.trim() ? "（自动携带邀请码）" : ""}</span>
+                  </button>
                 </div>
               )}
             </div>
@@ -437,7 +536,13 @@ export function RegisterModal({
               </button>
               <button
                 type="submit"
+                data-testid="register-submit"
                 disabled={submitting || !turnstileReady}
+                title={
+                  needsTurnstile && !turnstileToken
+                    ? "请先完成上方人机验证"
+                    : undefined
+                }
                 className="h-9 px-4 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--on-accent)] text-[12.5px] font-medium inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-60"
               >
                 {submitting && (
