@@ -597,10 +597,7 @@ pub fn pick_deploy_source(kind: &str) -> Result<Option<String>, String> {
         } else {
             "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Web Files (*.html;*.htm;*.zip)|*.html;*.htm;*.zip|All Files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output $d.FileName }"
         };
-        let out = crate::win_quiet::quiet(
-            std::process::Command::new("powershell")
-                .args(["-NoProfile", "-WindowStyle", "Hidden", "-STA", "-Command", ps_script]),
-        )
+        let out = { let mut cmd = std::process::Command::new("powershell"); cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-STA", "-Command", ps_script]); crate::win_quiet::quiet(cmd) }
         .output()
         .map_err(|e| format!("打开系统文件选择器失败: {e}"))?;
         let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();

@@ -2258,16 +2258,14 @@ fn try_windows_elevated_ui_patch(
     let script = format!(
         "$p = Start-Process -FilePath '{exe_escaped}' -ArgumentList 'ui-patch-worker','--app','{app_str}','--action','{action}' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; if ($null -eq $p) {{ exit 1 }}; exit $p.ExitCode"
     );
-    let out = crate::win_quiet::quiet(
-        std::process::Command::new("powershell.exe").args([
+    let out = { let mut cmd = std::process::Command::new("powershell.exe"); cmd.args([
             "-NoProfile",
             "-NonInteractive",
             "-WindowStyle",
             "Hidden",
             "-Command",
             &script,
-        ]),
-    )
+        ]); crate::win_quiet::quiet(cmd) }
     .output()
     .map_err(|e| format!("拉起管理员提权进程失败: {e}"))?;
     Ok(out.status.success())
@@ -3657,16 +3655,14 @@ fn stop_auxiliary_windows_gateway_processes() {
     let script = format!(
         "Get-CimInstance Win32_Process -Filter \"Name='tako-switch.exe'\" | Where-Object {{ $_.ProcessId -ne {current_pid} -and $_.CommandLine -match 'gateway-proxy|agy-proxy' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
     );
-    let _ = crate::win_quiet::quiet(
-        std::process::Command::new("powershell").args([
+    let _ = { let mut cmd = std::process::Command::new("powershell"); cmd.args([
             "-NoProfile",
             "-NonInteractive",
             "-WindowStyle",
             "Hidden",
             "-Command",
             &script,
-        ]),
-    )
+        ]); crate::win_quiet::quiet(cmd) }
     .output();
 }
 

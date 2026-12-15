@@ -863,22 +863,18 @@ fn run_msix_ps_script(script_path: &Path, log_path: &Path, elevated: bool) -> Re
 
     let out = if elevated {
         let wrapper = build_elevated_msix_wrapper(script_path);
-        crate::win_quiet::quiet(
-            std::process::Command::new("powershell.exe").args([
+        { let mut cmd = std::process::Command::new("powershell.exe"); cmd.args([
                 "-NoProfile",
                 "-NonInteractive",
                 "-WindowStyle",
                 "Hidden",
                 "-Command",
                 &wrapper,
-            ]),
-        )
+            ]); crate::win_quiet::quiet(cmd) }
         .output()
         .map_err(|e| format!("拉起管理员安装进程失败: {e}"))?
     } else {
-        crate::win_quiet::quiet(
-            std::process::Command::new("powershell.exe")
-                .args([
+        { let mut cmd = std::process::Command::new("powershell.exe"); cmd.args([
                     "-NoProfile",
                     "-NonInteractive",
                     "-WindowStyle",
@@ -887,8 +883,7 @@ fn run_msix_ps_script(script_path: &Path, log_path: &Path, elevated: bool) -> Re
                     "Bypass",
                     "-File",
                 ])
-                .arg(script_path),
-        )
+                .arg(script_path); crate::win_quiet::quiet(cmd) }
         .output()
         .map_err(|e| format!("启动 PowerShell 安装进程失败: {e}"))?
     };
@@ -939,16 +934,14 @@ fn ensure_msix_registered_for_current_user(
     let script = format!(
         "Add-AppxPackage -RegisterByFamilyName -MainPackage '{pfn_escaped}' -ErrorAction SilentlyContinue"
     );
-    let _ = crate::win_quiet::quiet(
-        std::process::Command::new("powershell.exe").args([
+    let _ = { let mut cmd = std::process::Command::new("powershell.exe"); cmd.args([
             "-NoProfile",
             "-NonInteractive",
             "-WindowStyle",
             "Hidden",
             "-Command",
             &script,
-        ]),
-    )
+        ]); crate::win_quiet::quiet(cmd) }
     .output();
 }
 

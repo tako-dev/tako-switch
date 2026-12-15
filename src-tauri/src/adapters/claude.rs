@@ -1209,16 +1209,14 @@ impl DesktopAppAdapter for ClaudeAdapter {
 
 #[cfg(target_os = "windows")]
 fn ps_hidden(script: &str) -> Option<String> {
-    let out = crate::win_quiet::quiet(
-        std::process::Command::new("powershell.exe").args([
+    let out = { let mut cmd = std::process::Command::new("powershell.exe"); cmd.args([
             "-NoProfile",
             "-NonInteractive",
             "-WindowStyle",
             "Hidden",
             "-Command",
             script,
-        ]),
-    )
+        ]); crate::win_quiet::quiet(cmd) }
     .output()
     .ok()?;
     out.status

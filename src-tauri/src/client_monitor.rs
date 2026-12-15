@@ -581,16 +581,14 @@ fn collect_os_crash_evidence(paths: &AppPaths, app_id: AppId, baseline: &LaunchB
              Where-Object {{ $_.Message -match '{pattern}' }} | Select-Object -First 1; \
              if ($ev) {{ Write-Output $ev.Message }}"
         );
-        let out = crate::win_quiet::quiet(
-            std::process::Command::new("powershell.exe").args([
+        let out = { let mut cmd = std::process::Command::new("powershell.exe"); cmd.args([
                 "-NoProfile",
                 "-NonInteractive",
                 "-WindowStyle",
                 "Hidden",
                 "-Command",
                 &script,
-            ]),
-        )
+            ]); crate::win_quiet::quiet(cmd) }
         .output()
         .ok()?;
         if !out.status.success() {

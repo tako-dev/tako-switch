@@ -1673,8 +1673,7 @@ pub fn install_or_update_tako_cli_for_paths(paths: &AppPaths) -> Result<CliActio
         }
         #[cfg(target_os = "windows")]
         {
-            crate::win_quiet::quiet(
-                Command::new("powershell").args([
+            { let mut cmd = Command::new("powershell"); cmd.args([
                     "-NoProfile",
                     "-NonInteractive",
                     "-WindowStyle",
@@ -1683,8 +1682,7 @@ pub fn install_or_update_tako_cli_for_paths(paths: &AppPaths) -> Result<CliActio
                     "Bypass",
                     "-Command",
                     TAKO_CLI_INSTALL_CMD,
-                ]),
-            )
+                ]); crate::win_quiet::quiet(cmd) }
                 .output()
                 .map_err(|e| format!("安装 Tako CLI 失败: {e}"))?
         }

@@ -1993,16 +1993,14 @@ fn read_windows_registry_candidates() -> WindowsRegistryProbe {
 
 #[cfg(target_os = "windows")]
 fn read_exe_file_version(exe: &Path) -> Option<String> {
-    let out = crate::win_quiet::quiet(
-        std::process::Command::new("powershell.exe").args([
+    let out = { let mut cmd = std::process::Command::new("powershell.exe"); cmd.args([
             "-NoProfile",
             "-NonInteractive",
             "-WindowStyle",
             "Hidden",
             "-Command",
             "(Get-Item -LiteralPath $env:TAKO_SWITCH_WORKBUDDY_EXE).VersionInfo.ProductVersion",
-        ]),
-    )
+        ]); crate::win_quiet::quiet(cmd) }
     .env("TAKO_SWITCH_WORKBUDDY_EXE", exe)
     .output()
     .ok()?;

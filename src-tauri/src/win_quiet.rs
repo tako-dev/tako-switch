@@ -22,6 +22,10 @@ pub const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 /// 给 `std::process::Command` 打上 `CREATE_NO_WINDOW` 后交还，方便链式调用。
 /// 非 Windows 原样返回。
+///
+/// 调用点必须先把命令绑成 `let mut cmd = Command::new(...); cmd.args(...);`，
+/// 再传 `cmd`。不要写 `quiet(Command::new(x).args(...))`：Windows 上 `.args()`
+/// 返回 `&mut Command`，Unix 上返回 `Command`。
 pub fn quiet(mut cmd: std::process::Command) -> std::process::Command {
     hide_console(&mut cmd);
     cmd
