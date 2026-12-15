@@ -547,7 +547,10 @@ fn probe_cli_version(paths: &AppPaths, binary: &Path) -> Option<String> {
     if paths.is_test {
         return None;
     }
-    let output = Command::new(binary).arg("--version").output().ok()?;
+    let output = crate::win_quiet::quiet(Command::new(binary))
+        .arg("--version")
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -1655,8 +1658,9 @@ pub fn install_or_update_tako_cli_for_paths(paths: &AppPaths) -> Result<CliActio
 
     let existing = find_tako_cli_binary(paths);
     let output = if let Some(tako_bin) = existing {
-        Command::new(&tako_bin)
-            .arg("update")
+        let mut cmd = Command::new(&tako_bin);
+        cmd.arg("update");
+        crate::win_quiet::quiet(cmd)
             .output()
             .map_err(|e| format!("执行 tako update 失败: {e}"))?
     } else {
@@ -1669,14 +1673,16 @@ pub fn install_or_update_tako_cli_for_paths(paths: &AppPaths) -> Result<CliActio
         }
         #[cfg(target_os = "windows")]
         {
-            Command::new("powershell")
-                .args([
+            { let mut cmd = Command::new("powershell"); cmd.args([
                     "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
                     "-ExecutionPolicy",
                     "Bypass",
                     "-Command",
                     TAKO_CLI_INSTALL_CMD,
-                ])
+                ]); crate::win_quiet::quiet(cmd) }
                 .output()
                 .map_err(|e| format!("安装 Tako CLI 失败: {e}"))?
         }
@@ -1745,20 +1751,20 @@ pub fn install_or_update_cli_tool_for_paths(
 
     let was_installed = detect_tako_managed_client(paths, tool_id).0;
     let output = if tool_id == CliToolId::AgyCli && was_installed {
-        let upd = Command::new(&tako_bin)
+        let upd = crate::win_quiet::quiet(Command::new(&tako_bin))
             .args(["update", "agy"])
             .output()
             .map_err(|e| format!("更新 Antigravity CLI 失败: {e}"))?;
         if upd.status.success() {
             upd
         } else {
-            Command::new(&tako_bin)
+            crate::win_quiet::quiet(Command::new(&tako_bin))
                 .args(["install", "agy", "latest"])
                 .output()
                 .map_err(|e| format!("安装 Antigravity CLI 失败: {e}"))?
         }
     } else {
-        Command::new(&tako_bin)
+        crate::win_quiet::quiet(Command::new(&tako_bin))
             .args(["install", tako_client_id, "latest"])
             .output()
             .map_err(|e| format!("通过 Tako CLI 安装 {} 失败: {e}", tool_id.display_name()))?
@@ -1988,12 +1994,12 @@ pub fn launch_cli_in_terminal_for_paths(
         #[cfg(target_os = "windows")]
         {
             if term.id == "wt" {
-                Command::new("wt")
+                crate::win_quiet::allow_visible_console(Command::new("wt"))
                     .args(["-d", &dir_str, "powershell", "-NoExit", "-Command", &launch_cmd])
                     .spawn()
                     .map_err(|e| format!("拉起 Windows Terminal 失败: {e}"))?;
             } else {
-                Command::new("powershell")
+                crate::win_quiet::allow_visible_console(Command::new("powershell"))
                     .args([
                         "-NoExit",
                         "-Command",

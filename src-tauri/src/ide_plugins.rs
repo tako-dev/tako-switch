@@ -519,7 +519,7 @@ fn is_editor_running(paths: &AppPaths, editor: IdeEditorId) -> bool {
             IdeEditorId::Windsurf => "Windsurf.exe",
         };
         let _ = spec;
-        Command::new("tasklist")
+        crate::win_quiet::quiet(Command::new("tasklist"))
             .args(["/FI", &format!("IMAGENAME eq {image}"), "/NH"])
             .output()
             .map(|o| {
@@ -1252,7 +1252,7 @@ pub fn install_or_uninstall_ide_plugin_for_paths(
     };
     let ext_id = plugin.extension_id();
 
-    let output = Command::new(&cli)
+    let output = crate::win_quiet::quiet(Command::new(&cli))
         .args([flag, ext_id])
         .output()
         .map_err(|e| format!("执行 {} 失败: {e}", cli.display()))?;
@@ -1381,8 +1381,17 @@ pub fn launch_ide_editor_for_paths(
             let exe = app_path
                 .or_else(|| find_editor_cli(paths, editor, None))
                 .ok_or_else(|| format!("未找到 {} 安装路径", editor.display_name()))?;
-            Command::new(&exe)
-                .spawn()
+            let mut cmd = Command::new(&exe);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(
+                    crate::win_quiet::CREATE_NO_WINDOW
+                        | crate::win_quiet::DETACHED_PROCESS
+                        | crate::win_quiet::CREATE_NEW_PROCESS_GROUP,
+                );
+            }
+            cmd.spawn()
                 .map_err(|e| format!("启动 {} 失败: {e}", editor.display_name()))?;
         }
     }
@@ -1393,7 +1402,7 @@ pub fn launch_ide_editor_for_paths(
         if !paths.is_test {
             let cli = find_editor_cli(paths, editor, app_path.as_deref())
                 .ok_or_else(|| format!("未找到 {} 命令", editor.display_name()))?;
-            Command::new(&cli)
+            crate::win_quiet::quiet(Command::new(&cli))
                 .spawn()
                 .map_err(|e| format!("启动 {} 失败: {e}", editor.display_name()))?;
         }
@@ -1430,7 +1439,9 @@ pub fn restart_ide_editor_for_paths(
             IdeEditorId::Windsurf => "Windsurf.exe",
         };
         let _ = spec;
-        let _ = Command::new("taskkill").args(["/IM", image]).output();
+        let _ = crate::win_quiet::quiet(Command::new("taskkill"))
+            .args(["/IM", image])
+            .output();
         std::thread::sleep(std::time::Duration::from_millis(600));
     }
 
