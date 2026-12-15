@@ -25,6 +25,11 @@ assert.match(app, /复制登录链接/);
 assert.match(app, /本机登录回调会继续等待约 3 分钟/);
 assert.match(app, /navigator\.clipboard\.writeText\(loginFallbackUrl\)/);
 assert.match(app, /manualUrlFromError\(raw\)/);
+assert.match(app, /listen<AccountStatus>\("account-updated"/);
+
+const lib = await readFile(path.join(root, "src-tauri/src/lib.rs"), "utf8");
+const manual = lib.split("if let Some(manual) = started.manual_completion").at(1) ?? "";
+assert.match(manual, /update_account_and_tray\(&app_for_manual, &paths_for_manual, status, true\)/);
 
 const auth = await readFile(path.join(root, "src-tauri/src/auth.rs"), "utf8");
 const spawnHidden = auth.split("fn spawn_hidden").at(1)?.split("fn registry_app_path")[0] ?? "";
@@ -34,7 +39,18 @@ const launcher = (auth.split("fn open_external_url_windows").at(1) ?? "").split(
 )[0];
 assert.doesNotMatch(launcher, /Command::new/);
 assert.match(launcher, /spawn_hidden\("explorer\.exe"/);
+assert.match(launcher, /exited-without-open/);
+assert.match(launcher, /shell_association_failed => match child\.try_wait/);
+const explorerArm = launcher.split("BrowserLaunchStep::Explorer =>").at(1)?.split("BrowserLaunchStep::DirectBrowser")[0] ?? "";
+const brokenAssociationArm = explorerArm.split("if shell_association_failed").at(1)?.split("Ok(_) => return Ok(())")[0] ?? "";
+assert.match(explorerArm, /if shell_association_failed/);
+assert.doesNotMatch(brokenAssociationArm, /return Ok\(\(\)\)/);
+assert.match(launcher, /exit-0-association-unverified/);
 assert.match(launcher, /spawn_hidden\(\s*"powershell\.exe"/);
+const plan = auth.split("fn browser_launch_plan").at(1)?.split("fn redact_attempt_detail")[0] ?? "";
+const directAt = plan.indexOf("BrowserLaunchStep::DirectBrowser");
+const explorerAt = plan.lastIndexOf("BrowserLaunchStep::Explorer");
+assert.ok(directAt > 0 && explorerAt > directAt, "direct exe must precede explorer.exe");
 assert.match(auth, /Start-Process -FilePath/);
 assert.match(auth, /msedge\.exe/);
 assert.match(auth, /chrome\.exe/);

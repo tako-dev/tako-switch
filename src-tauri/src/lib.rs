@@ -882,7 +882,7 @@ async fn login_oauth(app: AppHandle) -> Result<AccountStatus, String> {
         tokio::spawn(async move {
             if let Ok(Ok(status)) = manual.await {
                 sync_after_key_change(&paths_for_manual).await;
-                update_account_and_tray(&app_for_manual, &paths_for_manual, status, false);
+                update_account_and_tray(&app_for_manual, &paths_for_manual, status, true);
             }
         });
         return started.result;

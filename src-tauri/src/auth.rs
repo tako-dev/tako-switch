@@ -588,15 +588,24 @@ fn powershell_start_process_command(url: &str) -> String {
     )
 }
 
+/// Shell association is already known broken when ShellExecuteW returns
+/// `SE_ERR_NOASSOC` (31). explorer.exe and PowerShell `Start-Process` both
+/// re-resolve the same https association and cannot report that failure:
+/// explorer is a shell that exits after handing the URL off, so a successful
+/// spawn is not evidence the page opened. Direct exe launch is the first
+/// step whose spawn actually starts a browser, so it runs before those two.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn browser_launch_plan(url: &str, discovered_exes: &[(String, String)]) -> Vec<BrowserLaunchStep> {
-    let mut steps = vec![BrowserLaunchStep::ShellExecute, BrowserLaunchStep::Explorer];
+    let mut steps = vec![BrowserLaunchStep::ShellExecute];
     for (label, exe) in discovered_exes {
         steps.push(BrowserLaunchStep::DirectBrowser {
             label: label.clone(),
             exe: exe.clone(),
         });
     }
+    // Association-based fallbacks stay last and only matter when no installed
+    // browser exe was found. Their spawn success is not treated as an open.
+    steps.push(BrowserLaunchStep::Explorer);
     steps.push(BrowserLaunchStep::PowerShell);
     let _ = url;
     steps
@@ -766,6 +775,7 @@ fn open_external_url_windows(url: &str) -> Result<(), String> {
     validate_external_http_url(url)?;
     let discovered = discover_installed_browsers();
     let mut attempts = Vec::new();
+    let mut shell_association_failed = false;
     for step in browser_launch_plan(url, &discovered) {
         match step {
             BrowserLaunchStep::ShellExecute => {
@@ -773,9 +783,27 @@ fn open_external_url_windows(url: &str) -> Result<(), String> {
                 if ret > 32 {
                     return Ok(());
                 }
+                shell_association_failed = true;
                 attempts.push(format!("ShellExecuteW={ret}"));
             }
             BrowserLaunchStep::Explorer => match spawn_hidden("explorer.exe", &[url]) {
+                // After ShellExecute already reported a broken https association,
+                // explorer.exe forwards through that same association and exits.
+                // A live child is not proof the page opened, so keep walking.
+                // Without that failure, a still-running explorer is the opener.
+                Ok(mut child) if shell_association_failed => match child.try_wait() {
+                    Ok(Some(status)) if !status.success() => {
+                        attempts.push(format!("explorer={status}"));
+                    }
+                    Ok(Some(_)) => attempts.push("explorer=exited-without-open".into()),
+                    Ok(None) => {
+                        let _ = child.kill();
+                        attempts.push("explorer=spawned-shell-not-browser".into());
+                    }
+                    Err(e) => {
+                        attempts.push(format!("explorer={}", redact_attempt_detail(&e.to_string())))
+                    }
+                },
                 Ok(_) => return Ok(()),
                 Err(e) => attempts.push(format!("explorer={}", redact_attempt_detail(&e.to_string()))),
             },
@@ -804,6 +832,13 @@ fn open_external_url_windows(url: &str) -> Result<(), String> {
                     Ok(child) => {
                         let mut child = child;
                         match child.wait() {
+                            // Once ShellExecute already reported a broken https
+                            // association, Start-Process uses that same
+                            // association and exit 0 only means the shell
+                            // returned. Do not treat it as an opened page.
+                            Ok(status) if status.success() && shell_association_failed => {
+                                attempts.push("PowerShell=exit-0-association-unverified".into());
+                            }
                             Ok(status) if status.success() => return Ok(()),
                             Ok(status) => attempts.push(format!(
                                 "PowerShell={}",
@@ -1030,6 +1065,7 @@ async fn await_oauth_callback(
     listener: TcpListener,
     oauth_state: &str,
     timeout: Duration,
+    manual_url: Option<&str>,
 ) -> Result<String, String> {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<String, String>>(4);
     let expected_state = oauth_state.to_string();
@@ -1052,7 +1088,13 @@ async fn await_oauth_callback(
     match wait_res {
         Ok(Some(outcome)) => outcome,
         Ok(None) => Err("本地 OAuth 回调监听意外中断，请重试".to_string()),
-        Err(_) => Err("等待浏览器授权超时（180s），请重试或改用手动粘贴 API Key".to_string()),
+        Err(_) => {
+            let message = "等待浏览器授权超时（180s）。未能自动唤起浏览器，请复制链接后手动粘贴到 Chrome/Edge 打开完成登录，或改用手动粘贴 API Key".to_string();
+            match manual_url {
+                Some(url) => Err(attach_manual_login_url(&message, url)),
+                None => Err(message),
+            }
+        }
     }
 }
 
@@ -1117,7 +1159,16 @@ pub async fn start_oauth_login_with_fallback(
 
     let callback = tokio::spawn({
         let expected = oauth_state.clone();
-        async move { await_oauth_callback(listener, &expected, Duration::from_secs(180)).await }
+        let manual_url = auth_url.clone();
+        async move {
+            await_oauth_callback(
+                listener,
+                &expected,
+                Duration::from_secs(180),
+                Some(&manual_url),
+            )
+            .await
+        }
     });
 
     if let Err(err) = open_external_url(&auth_url) {
@@ -2469,7 +2520,6 @@ mod tests {
             plan,
             vec![
                 BrowserLaunchStep::ShellExecute,
-                BrowserLaunchStep::Explorer,
                 BrowserLaunchStep::DirectBrowser {
                     label: "edge".into(),
                     exe: r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe".into(),
@@ -2478,8 +2528,21 @@ mod tests {
                     label: "chrome".into(),
                     exe: r"C:\Program Files\Google\Chrome\Application\chrome.exe".into(),
                 },
+                BrowserLaunchStep::Explorer,
                 BrowserLaunchStep::PowerShell,
             ]
+        );
+        let direct_pos = plan
+            .iter()
+            .position(|step| matches!(step, BrowserLaunchStep::DirectBrowser { .. }))
+            .expect("direct browser step");
+        let explorer_pos = plan
+            .iter()
+            .position(|step| matches!(step, BrowserLaunchStep::Explorer))
+            .expect("explorer step");
+        assert!(
+            direct_pos < explorer_pos,
+            "a spawnable browser exe must run before explorer.exe, whose spawn cannot prove the page opened"
         );
         let failure = browser_open_failure(
             url,
@@ -2488,6 +2551,12 @@ mod tests {
         assert!(failure.contains("ShellExecuteW=31"));
         assert!(failure.contains(OPEN_URL_MANUAL_MARKER));
         assert!(failure.ends_with(url));
+        let timed_out = attach_manual_login_url(
+            "等待浏览器授权超时（180s）。未能自动唤起浏览器，请复制链接后手动粘贴到 Chrome/Edge 打开完成登录",
+            url,
+        );
+        assert!(timed_out.contains("180s"));
+        assert_eq!(manual_url_from_open_error(&timed_out), Some(url));
         assert_eq!(
             redact_url_for_log(url),
             "https://tako.example/app/authorize?[redacted:state,redirect]"
@@ -2896,7 +2965,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let callback_task = tokio::spawn(async move {
-            await_oauth_callback(listener, "state_xyz", Duration::from_secs(5)).await
+            await_oauth_callback(listener, "state_xyz", Duration::from_secs(5), None).await
         });
 
         // 1. Open an idle speculative preconnect socket (like Chrome/Edge) that sends nothing
