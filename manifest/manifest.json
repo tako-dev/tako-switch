@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-15T16:20:03Z",
+  "generatedAt": "2026-12-15T17:04:18Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -51,25 +51,31 @@
       "compatibilityNote": "已通过 macOS arm64 与 Windows 双端沙盒三门禁验收（TestBench run-20261215-016 / run-20261215-017，2026-12-15T16:11Z，6/6 PASS，cleaned=true）。Windows overall=warn 仅因 owlAppIni AppVersion 版本跟进，无新增异常。Windows MSIX Identity 26.1212.4238.0 与内嵌 AppVersion 26.1212.32238 错位，属上游编号惯例不阻塞。codex 不在打补丁名单，realPatch 按设计不执行，汉化以 localeOverride 锚点与 zh-CN pak 静态门禁为准。win11 Hyper-V 母盘缺位，实机冷启动冒烟按既定口径待补验。中间版本 26.1209.41xxx / 26.1212.21740 按工单跳过。",
       "platforms": {
         "macos-arm64": {
-          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1212.32238.zip",
+          "url": "https://dl.lven.asia/apps/codex/macos-arm64/26.1212.32238/ChatGPT-darwin-arm64-26.1212.32238.zip",
           "version": "26.1212.32238",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 718810635
+          "size": 718810635,
+          "sha256": "54780ce75b1cd2ed86891b67bcb59ca0351122580beea4dc45ab193c3c5fd6c8",
+          "fallbackUrl": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1212.32238.zip"
         },
         "macos-x64": {
-          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1212.32238.zip",
+          "url": "https://dl.lven.asia/apps/codex/macos-x64/26.1212.32238/ChatGPT-darwin-x64-26.1212.32238.zip",
           "version": "26.1212.32238",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 746394090
+          "size": 746394090,
+          "sha256": "b65cf13fe48e5b93b9dd7ec3a7378e5b01be3bb672033ed0680bf245e09dbead",
+          "fallbackUrl": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1212.32238.zip"
         },
         "windows-x64": {
-          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix",
+          "url": "https://dl.lven.asia/apps/codex/windows-x64/26.1212.4238.0/ChatGPT-x64.msix",
           "version": "26.1212.4238.0",
           "installType": "msix",
           "packageFamilyName": "OpenAI.Codex_2p2nqsd0c76g0",
-          "size": 776539121
+          "size": 776539121,
+          "sha256": "44aa7d35e7a6928e7f3a3a759a69848625e2742db0e32cb11a4a6eeb1bf2c317",
+          "fallbackUrl": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix"
         }
       }
     },
