@@ -71,7 +71,8 @@ pub const DEFAULT_WORKBUDDY_RECOMMENDED_MODELS: &[&str] = &[
 /// Curated Simple Mode default models per desktop client:
 /// - Antigravity: Gemini 4 series (Neon / Hydrogen / Carbon) + Claude 5.5 duo + image
 /// - Claude Desktop: Claude flagship/workhorse/light tiers (Opus 5.5 default)
-/// - Codex: GPT-6.2 flagship default + broader GPT-6 / GPT-5.6 lineup
+/// - Codex: latest astra/sol/terra/luna in this fallback list; live catalogs
+///   collapse to whichever generation is actually newest
 /// - WorkBuddy: Balanced flagship roster led by Gemini 4 Neon (default) + Claude 5.5 + GPT 6.2
 pub const SIMPLE_MODE_ANTIGRAVITY_MODELS: &[&str] = &[
     "gemini-4-neon",
@@ -577,7 +578,7 @@ impl ClientModelFilter {
             let list = extract_preset_string_list(presets, "desktop", slot, "featured_models");
             if !list.is_empty() {
                 push_unique(list);
-                return out;
+                return Self::collapse_codex_simple_series(app_id, out);
             }
         }
         push_unique(
@@ -586,6 +587,40 @@ impl ClientModelFilter {
                 .map(|s| (*s).to_string())
                 .collect(),
         );
+        Self::collapse_codex_simple_series(app_id, out)
+    }
+
+    /// Codex simple mode shows one row per astra/sol/terra/luna series: the
+    /// highest version present in the candidate list. Non-series ids (SWE,
+    /// Claude, pinned extras) stay. An empty catalog falls back unchanged.
+    fn collapse_codex_simple_series(app_id: AppId, ids: Vec<String>) -> Vec<String> {
+        if app_id != AppId::Codex {
+            return ids;
+        }
+        let latest = crate::agy_proxy::latest_codex_series_ids(ids.iter().map(String::as_str));
+        if latest.is_empty() {
+            return ids;
+        }
+        let latest_keys: HashSet<String> = latest.iter().map(|id| id.to_ascii_lowercase()).collect();
+        let mut out = Vec::with_capacity(ids.len());
+        let mut seen = HashSet::new();
+        for id in latest {
+            if seen.insert(id.to_ascii_lowercase()) {
+                out.push(id);
+            }
+        }
+        for id in ids {
+            let key = id.to_ascii_lowercase();
+            if latest_keys.contains(&key) {
+                continue;
+            }
+            if crate::agy_proxy::codex_series_id(&id).is_some() {
+                continue;
+            }
+            if seen.insert(key) {
+                out.push(id);
+            }
+        }
         out
     }
 
@@ -2904,8 +2939,15 @@ mod tests {
         );
 
         let codex_simple = state.effective_model_filter_for(AppId::Codex);
-        assert_eq!(codex_simple.enabled_ids.first().map(String::as_str), Some("gpt-6.2-sol"));
-        assert!(codex_simple.enabled_ids.len() >= 6);
+        assert_eq!(
+            codex_simple.enabled_ids,
+            vec![
+                "gpt-6.2-astra".to_string(),
+                "gpt-6.2-sol".to_string(),
+                "gpt-6.1-terra".to_string(),
+                "gpt-6-luna".to_string(),
+            ]
+        );
         assert!(codex_simple.enabled_ids.iter().all(|id| id.starts_with("gpt-")));
 
         let wb_simple = state.effective_model_filter_for(AppId::WorkBuddy);
@@ -3002,6 +3044,45 @@ mod tests {
             next_wave.enabled_ids,
             vec!["claude-opus-6-1".to_string(), "claude-opus-5-5".to_string()]
         );
+
+        // Codex simple mode collapses a server featured list to the latest of
+        // each series. A saved custom selection of an older model is not rewritten.
+        let codex_presets = serde_json::json!({
+            "desktop": {
+                "codex": {
+                    "featured_models": [
+                        "gpt-6.3-astra",
+                        "gpt-6.2-astra",
+                        "gpt-6.2-sol",
+                        "gpt-6.1-sol",
+                        "gpt-6.1-terra",
+                        "gpt-6-luna",
+                        "swe-2-1"
+                    ]
+                }
+            }
+        });
+        state.ui_mode = UiMode::Simple;
+        let codex_simple =
+            state.effective_model_filter_with_presets(AppId::Codex, Some(&codex_presets));
+        assert_eq!(
+            codex_simple.enabled_ids,
+            vec![
+                "gpt-6.3-astra".to_string(),
+                "gpt-6.2-sol".to_string(),
+                "gpt-6.1-terra".to_string(),
+                "gpt-6-luna".to_string(),
+                "swe-2-1".to_string(),
+            ]
+        );
+        state.ui_mode = UiMode::Developer;
+        state.model_filters.codex = ClientModelFilter {
+            mode: ModelFilterMode::Custom,
+            enabled_ids: vec!["gpt-6.1-sol".to_string()],
+        };
+        let saved_older =
+            state.effective_model_filter_with_presets(AppId::Codex, Some(&codex_presets));
+        assert_eq!(saved_older.enabled_ids, vec!["gpt-6.1-sol".to_string()]);
     }
 
     #[test]

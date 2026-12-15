@@ -4047,6 +4047,120 @@ fn codex_efforts_for_model(id: &str, pricing: &PricingCache) -> (&'static str, V
     ("medium", vec!["low", "medium", "high"])
 }
 
+/// Codex desktop series whose older generations stay in the catalog but are
+/// folded out of the default picker. Order is the default display order.
+const CODEX_FOLDABLE_SERIES: [&str; 4] = ["astra", "sol", "terra", "luna"];
+
+/// A `gpt-<version>-<series>` id, with an optional dated snapshot suffix stripped
+/// so `gpt-6.3-astra-20260101` still belongs to the astra series.
+///
+/// Version segments are compared numerically left to right (`6.4` beats `6.3`,
+/// `6.10` beats `6.9`). A longer version wins when the shared prefix ties, so a
+/// newly published generation replaces the previous default without a hardcoded
+/// version bump.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CodexSeriesVersion {
+    series: &'static str,
+    version: Vec<u32>,
+}
+
+/// Series name when `id` is a foldable Codex generation (`astra` / `sol` /
+/// `terra` / `luna`), otherwise `None`. Dated snapshot suffixes are ignored.
+pub fn codex_series_id(id: &str) -> Option<&'static str> {
+    parse_codex_series_version(id).map(|parsed| parsed.series)
+}
+
+fn parse_codex_series_version(id: &str) -> Option<CodexSeriesVersion> {
+    let lower = id.trim().to_ascii_lowercase();
+    let bare = lower.strip_prefix("models/").unwrap_or(&lower);
+    let base = strip_dated_snapshot_suffix(bare).unwrap_or(bare);
+    let rest = base.strip_prefix("gpt-")?;
+    let (version_text, series) = CODEX_FOLDABLE_SERIES
+        .iter()
+        .find_map(|series| rest.strip_suffix(&format!("-{series}")).map(|ver| (ver, *series)))?;
+    if version_text.is_empty()
+        || !version_text
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.')
+        || version_text.starts_with('.')
+        || version_text.ends_with('.')
+        || version_text.contains("..")
+    {
+        return None;
+    }
+    let version = version_text
+        .split('.')
+        .map(|part| part.parse::<u32>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    if version.is_empty() {
+        return None;
+    }
+    Some(CodexSeriesVersion { series, version })
+}
+
+fn codex_series_version_cmp(left: &[u32], right: &[u32]) -> std::cmp::Ordering {
+    let len = left.len().max(right.len());
+    for idx in 0..len {
+        let l = left.get(idx).copied().unwrap_or(0);
+        let r = right.get(idx).copied().unwrap_or(0);
+        if l != r {
+            return l.cmp(&r);
+        }
+    }
+    left.len().cmp(&right.len())
+}
+
+/// Latest catalog id of each foldable Codex series, in default display order.
+/// Series absent from `ids` are omitted. Comparison is case-insensitive and
+/// ignores a trailing dated snapshot suffix.
+pub fn latest_codex_series_ids<'a>(ids: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut best: Vec<Option<(&'a str, Vec<u32>)>> = vec![None; CODEX_FOLDABLE_SERIES.len()];
+    for id in ids {
+        let Some(parsed) = parse_codex_series_version(id) else {
+            continue;
+        };
+        let Some(slot) = CODEX_FOLDABLE_SERIES
+            .iter()
+            .position(|series| *series == parsed.series)
+        else {
+            continue;
+        };
+        let replace = match &best[slot] {
+            None => true,
+            Some((_, version)) => {
+                codex_series_version_cmp(&parsed.version, version) == std::cmp::Ordering::Greater
+            }
+        };
+        if replace {
+            best[slot] = Some((id, parsed.version));
+        }
+    }
+    best.into_iter()
+        .flatten()
+        .map(|(id, _)| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect()
+}
+
+/// Default Codex picker: the latest astra/sol/terra/luna when the catalog has
+/// them, otherwise the curated fallback (so an empty or unrelated catalog does
+/// not wipe the picker). Older generations are not deleted — callers fold them.
+pub fn default_codex_visible_ids<'a>(ids: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let owned: Vec<String> = ids
+        .into_iter()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    let latest = latest_codex_series_ids(owned.iter().map(String::as_str));
+    if latest.is_empty() {
+        return crate::config::SIMPLE_MODE_CODEX_MODELS
+            .iter()
+            .map(|id| (*id).to_string())
+            .collect();
+    }
+    latest
+}
+
 /// Converts upstream OpenAI `/v1/models` + `/api/pricing` metadata into Codex's `ModelsResponse` schema.
 pub fn build_codex_models_catalog(
     upstream_models: &Value,
@@ -4253,6 +4367,20 @@ pub fn filter_codex_models_catalog(full_catalog: &Value, filter: &ClientModelFil
     }
 
     let allowed = normalized_filter_set(AppId::Codex, filter);
+    let catalog_ids: Vec<String> = selectable
+        .iter()
+        .filter_map(|item| {
+            item.get("slug")
+                .and_then(Value::as_str)
+                .map(|slug| slug.trim().to_string())
+        })
+        .filter(|slug| !slug.is_empty())
+        .collect();
+    let latest_series = latest_codex_series_ids(catalog_ids.iter().map(String::as_str));
+    let latest_keys: HashSet<String> = latest_series
+        .iter()
+        .map(|id| id.to_ascii_lowercase())
+        .collect();
     let mut kept_selectable: Vec<Value> = match allowed {
         None => selectable,
         Some(ref set) => {
@@ -4269,7 +4397,49 @@ pub fn filter_codex_models_catalog(full_catalog: &Value, filter: &ClientModelFil
             if matched.is_empty() && !selectable.is_empty() {
                 selectable.into_iter().take(3).collect()
             } else {
-                matched
+                let matched_keys: HashSet<String> = matched
+                    .iter()
+                    .filter_map(|row| {
+                        row.get("slug")
+                            .and_then(Value::as_str)
+                            .map(|slug| slug.trim().to_ascii_lowercase())
+                    })
+                    .collect();
+                let mut folded = Vec::new();
+                for item in selectable {
+                    let slug = item
+                        .get("slug")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let kept = matched_keys.contains(&slug);
+                    // Older generations of a series that already has a newer
+                    // default stay in the catalog (visibility=hide) so the
+                    // desktop picker can unfold them. A selected older model is
+                    // not folded — the user's current choice must remain listed.
+                    let fold = !kept
+                        && !latest_keys.contains(&slug)
+                        && parse_codex_series_version(&slug).is_some_and(|parsed| {
+                            latest_series.iter().any(|latest| {
+                                parse_codex_series_version(latest)
+                                    .is_some_and(|winner| winner.series == parsed.series)
+                            })
+                        });
+                    if kept {
+                        folded.push(item);
+                    } else if fold {
+                        let mut obj = item;
+                        if let Some(map) = obj.as_object_mut() {
+                            map.insert(
+                                "visibility".to_string(),
+                                Value::String("hide".to_string()),
+                            );
+                        }
+                        hidden.push(obj);
+                    }
+                }
+                folded
             }
         }
     };
@@ -9838,6 +10008,83 @@ mod tests {
         assert_eq!(ui_opts.visible_count, 3);
         assert_eq!(ui_opts.total_count, 6);
         assert!(!ui_opts.models.iter().any(|m| m.id == "codex-auto-review"));
+    }
+
+    #[test]
+    fn codex_series_fold_keeps_latest_and_preserves_selected_older() {
+        assert_eq!(
+            latest_codex_series_ids([
+                "gpt-6.2-sol",
+                "gpt-6.3-astra",
+                "gpt-6.2-astra",
+                "GPT-6-Astra",
+                "gpt-6.1-terra",
+                "gpt-5.6-terra",
+                "gpt-6-luna",
+                "gpt-6.4-luna",
+                "swe-2-1",
+                "gpt-6.3-astra-20260101",
+            ]),
+            vec![
+                "gpt-6.3-astra".to_string(),
+                "gpt-6.2-sol".to_string(),
+                "gpt-6.1-terra".to_string(),
+                "gpt-6.4-luna".to_string(),
+            ]
+        );
+        // A longer version wins a shared prefix, and 6.10 beats 6.9.
+        assert_eq!(
+            latest_codex_series_ids(["gpt-6.9-sol", "gpt-6.10-sol", "gpt-6-sol"]),
+            vec!["gpt-6.10-sol".to_string()]
+        );
+        assert!(latest_codex_series_ids(["swe-2-1", "claude-opus-5-5"]).is_empty());
+        assert_eq!(codex_series_id("models/gpt-6.3-astra-20260101"), Some("astra"));
+        assert_eq!(codex_series_id("gpt-image-1"), None);
+
+        let pricing = PricingCache::default();
+        let upstream = json!({
+            "data": [
+                {"id": "gpt-6.3-astra", "supported_endpoint_types": ["openai", "openai-response"]},
+                {"id": "gpt-6.2-astra", "supported_endpoint_types": ["openai", "openai-response"]},
+                {"id": "gpt-6-astra", "supported_endpoint_types": ["openai", "openai-response"]},
+                {"id": "gpt-6.2-sol", "supported_endpoint_types": ["openai", "openai-response"]},
+                {"id": "gpt-6.1-sol", "supported_endpoint_types": ["openai", "openai-response"]},
+                {"id": "gpt-6.1-terra", "supported_endpoint_types": ["openai", "openai-response"]},
+                {"id": "gpt-6-luna", "supported_endpoint_types": ["openai", "openai-response"]},
+                {"id": "swe-2-1", "supported_endpoint_types": ["openai", "openai-response"]},
+                {"id": "codex-auto-review", "supported_endpoint_types": ["openai-response"]}
+            ]
+        });
+        let full = build_codex_models_catalog(&upstream, &pricing, None);
+        let selected_older = ClientModelFilter {
+            mode: ModelFilterMode::Custom,
+            enabled_ids: vec!["gpt-6.1-sol".to_string(), "swe-2-1".to_string()],
+        };
+        let filtered = filter_codex_models_catalog(&full, &selected_older);
+        let rows = filtered["models"].as_array().unwrap();
+        let vis = |slug: &str| {
+            rows.iter()
+                .find(|row| row["slug"].as_str() == Some(slug))
+                .and_then(|row| row["visibility"].as_str())
+        };
+        // Selected older sol stays listed. Unselected older astra is folded,
+        // not deleted. The review router stays hidden.
+        assert_eq!(vis("gpt-6.1-sol"), Some("list"));
+        assert_eq!(vis("gpt-6.2-astra"), Some("hide"));
+        assert_eq!(vis("gpt-6-astra"), Some("hide"));
+        assert_eq!(vis("swe-2-1"), Some("list"));
+        assert_eq!(vis("codex-auto-review"), Some("hide"));
+        assert!(rows.iter().any(|row| row["slug"] == "gpt-6.2-astra"));
+        assert!(!rows.iter().any(|row| row["slug"] == "gpt-6.3-astra"));
+
+        let empty = filter_codex_models_catalog(
+            &json!({ "models": [] }),
+            &ClientModelFilter {
+                mode: ModelFilterMode::Custom,
+                enabled_ids: vec!["gpt-6.2-sol".to_string()],
+            },
+        );
+        assert!(empty["models"].as_array().unwrap().is_empty());
     }
 
     #[test]
