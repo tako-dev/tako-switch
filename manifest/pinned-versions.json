@@ -9,7 +9,7 @@
     ],
     "notes": "所有桌面客户端与受控 CLI 工具（如 agy）版本由此锁文件统一管控。上线新版前须先拉取官方 changelog 分析并通过对应门禁验收（Desktop 三门禁 + Win-Lab；agy 须先通过 agy-gateway Gate 5 并扩窗），再由人工 promote 更新此文件并渲染 manifest/manifest.json 与 manifest/agy-cli/manifests/*.json。"
   },
-  "updatedAt": "2026-12-15T15:45:36Z",
+  "updatedAt": "2026-12-15T16:16:48Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -60,10 +60,10 @@
     },
     "codex": {
       "displayName": "Codex Desktop",
-      "version": "26.1209.32027",
+      "version": "26.1212.32238",
       "status": "approved",
-      "approvedAt": "2026-12-12T14:09:57Z",
-      "changelogSummary": "26.1209.32027: Sparkle appcast 无正文更新日志，依据 openai/codex CLI rust-v0.177.3 发布说明与双平台包差分核验。macOS arm64 三门禁 pass（TestBench run-20261212-007，2026-12-12T13:33:58Z，exit 0，checks 3/3，sha256 8953b2422557bb9b72d8174b7c8475bbb3d36266b88bd142178b6cdfe3b5c29c，687680377 bytes）。Windows MSIX 三门禁 pass（run-20261212-009，2026-12-12T13:09:42Z，exit 0，checks 3/3，overall=warn，仅 owlAppIni AppVersion 版本跟进，无新增异常）。Windows MSIX Identity=OpenAI.Codex v26.1209.2770.0 与内嵌 AppVersion 26.1209.22210 错位（HEAD x-ms-meta-package_version=26.1209.2770.0，773568003 bytes），放行记录显式保留该错位。解包差分 run-20261212-015/016/017/019 均 passed：锚点计数逐字一致，登录/计费/区域/URL 字面量增删均为 0；内嵌 CLI macOS 0.177.1→0.177.3、Windows 0.177.0-alpha.2.1→0.177.1。codex 不在打补丁名单，realPatch 为空属设计如此，汉化以 localeOverride 锚点与 Windows zh-CN pak 静态门禁为准。macOS x64 补充校验 run-20261212-010 截止 2026-12-12T14:02Z 仍在下载，不阻塞本次放行。win11 Hyper-V 母盘缺位，Gate 4 冷启动冒烟按 2026-12-07 口径不阻塞。",
+      "approvedAt": "2026-12-15T16:16:48Z",
+      "changelogSummary": "26.1212.32238: Sparkle appcast 无正文更新日志，以双平台沙盒三门禁实测放行。macOS arm64 三门禁 pass（TestBench run-20261215-016，2026-12-15T16:11Z，exit 0，checks 3/3，sha256 54780ce75b1cd2ed86891b67bcb59ca0351122580beea4dc45ab193c3c5fd6c8，718810635 bytes，与 macOS 基线档案对比零异常新增项）。Windows MSIX 三门禁 pass（run-20261215-017，exit 0，checks 3/3，overall=warn 仅因 owlAppIni AppVersion 26.1201.41126→26.1212.32238 版本跟进，无新增异常；sha256 44aa7d35e7a6928e7f3a3a759a69848625e2742db0e32cb11a4a6eeb1bf2c317，776539121 bytes，Authenticode Valid / Microsoft Marketplace CA）。Windows MSIX Identity=OpenAI.Codex v26.1212.4238.0 与内嵌 AppVersion 26.1212.32238 错位，属上游编号惯例，放行记录显式保留该错位。Windows 检出 zh-CN 全套语言资源 pak，双端 app.asar 均保留 desktop.localeOverride 锚点，model_catalog_url / default_tools_approval_mode / approval_mode 注入锚点完整，config.toml 隔离沙箱干跑校验通过。codex 不在打补丁名单，realPatch 按设计不执行为空，汉化以 localeOverride 锚点与 zh-CN pak 静态门禁为准。中间版本 26.1209.41xxx / 26.1212.21740 按工单跳过。win11 Hyper-V 母盘缺位，Gate 4 冷启动冒烟按 2026-12-07 口径不阻塞。",
       "gates": {
         "localization": "pass",
         "injection": "pass",
@@ -72,40 +72,40 @@
         "dualPlatform": true,
         "macosStatus": "pass",
         "windowsStatus": "warn",
-        "windowsAnomalyAuditNote": "owlAppIni AppVersion 版本跟进告警，无新增异常；Windows MSIX Identity 26.1209.2770.0 与内嵌 AppVersion 26.1209.22210 错位，属版本跟进不阻塞放行"
+        "windowsAnomalyAuditNote": "owlAppIni AppVersion 26.1201.41126→26.1212.32238 版本跟进告警，无新增异常；Windows MSIX Identity 26.1212.4238.0 与内嵌 AppVersion 26.1212.32238 错位，属上游编号惯例不阻塞放行"
       },
       "platforms": {
         "macos-arm64": {
-          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1209.32027.zip",
-          "version": "26.1209.32027",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1212.32238.zip",
+          "version": "26.1212.32238",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 687680377
+          "size": 718810635
         },
         "macos-x64": {
-          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1209.32027.zip",
-          "version": "26.1209.32027",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1212.32238.zip",
+          "version": "26.1212.32238",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 712868161
+          "size": 746394090
         },
         "windows-x64": {
           "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix",
-          "version": "26.1209.2770.0",
+          "version": "26.1212.4238.0",
           "installType": "msix",
           "packageFamilyName": "OpenAI.Codex_2p2nqsd0c76g0",
-          "size": 773568003
+          "size": 776539121
         }
       },
-      "releaseNotes": "Codex Desktop 26.1209.32027（macOS）/ 26.1209.2770.0（Windows MSIX，内嵌 AppVersion 26.1209.22210，与 MSIX Identity 错位），内嵌 CLI macOS 升级至 0.177.3、Windows 0.177.1，双平台三门禁实测通过。",
+      "releaseNotes": "Codex Desktop 26.1212.32238（macOS）/ 26.1212.4238.0（Windows MSIX，内嵌 AppVersion 26.1212.32238，与 MSIX Identity 错位属上游编号惯例），双平台三门禁实测通过，保留 Tako 网关配置与简体中文汉化。",
       "highlights": [
-        "内嵌 Codex CLI macOS 0.177.1→0.177.3、Windows 0.177.0-alpha.2.1→0.177.1",
-        "解包差分核验登录/计费/区域/URL 字面量增删为 0，localeOverride 等注入锚点计数逐字一致",
-        "Windows MSIX Identity 26.1209.2770.0 与内嵌 AppVersion 26.1209.22210 错位，属版本跟进不阻塞放行"
+        "macOS arm64 与 Windows 双端沙盒三门禁全过：localeOverride 汉化锚点与网关注入锚点逐项完整，异常审计零新增",
+        "Windows 检出 zh-CN 全套语言资源 pak，双端 app.asar 保留 desktop.localeOverride 汉化锚点",
+        "保留原有 Tako 网关配置与账号登录态，平滑升级"
       ],
-      "publishedAt": "2026-12-12T06:57:12Z",
+      "publishedAt": "2026-12-15T08:30:00Z",
       "changelogUrl": "https://github.com/openai/codex/releases",
-      "compatibilityNote": "已通过 macOS arm64 与 Windows 双端沙箱三门禁验收（TestBench run-20261212-007/009）；解包差分 run-20261212-015/016/017/019。Windows overall=warn 仅因 owlAppIni AppVersion 版本跟进，无新增异常。Windows MSIX Identity 26.1209.2770.0 与内嵌 AppVersion 26.1209.22210 错位，放行记录显式保留该错位。macOS x64 补充校验 run-20261212-010 截止 2026-12-12T14:02Z 仍在下载，不阻塞本次放行。codex 不在打补丁名单，汉化以 localeOverride 锚点与 Windows zh-CN pak 静态门禁为准。win11 Hyper-V 母盘缺位，实机冷启动冒烟按既定口径待补验。"
+      "compatibilityNote": "已通过 macOS arm64 与 Windows 双端沙盒三门禁验收（TestBench run-20261215-016 / run-20261215-017，2026-12-15T16:11Z，6/6 PASS，cleaned=true）。Windows overall=warn 仅因 owlAppIni AppVersion 版本跟进，无新增异常。Windows MSIX Identity 26.1212.4238.0 与内嵌 AppVersion 26.1212.32238 错位，属上游编号惯例不阻塞。codex 不在打补丁名单，realPatch 按设计不执行，汉化以 localeOverride 锚点与 zh-CN pak 静态门禁为准。win11 Hyper-V 母盘缺位，实机冷启动冒烟按既定口径待补验。中间版本 26.1209.41xxx / 26.1212.21740 按工单跳过。"
     },
     "claude": {
       "displayName": "Claude Desktop",
