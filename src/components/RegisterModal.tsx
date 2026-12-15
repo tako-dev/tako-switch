@@ -22,11 +22,38 @@ const TURNSTILE_LOAD_TIMEOUT_MS = 10_000;
 type TurnstileFrameStatus = "loading" | "verified" | "error" | "disabled";
 
 function canonicalMessageOrigin(rawOrigin: string): string {
+  const trimmed = rawOrigin.trim().replace(/\/+$/, "");
   try {
-    return new URL(rawOrigin).origin;
+    const parsed = new URL(trimmed).origin;
+    // Non-special schemes (tauri:, app:) serialize to "null" per the URL spec;
+    // keep the raw scheme://host form so WebView self-origins stay comparable.
+    if (parsed && parsed !== "null") return parsed;
   } catch {
-    return rawOrigin.trim().replace(/\/+$/, "");
+    // fall through to the raw form
   }
+  return trimmed;
+}
+
+// Production Tauri windows are not served from the backend origin: WebView2 uses
+// http(s)://tauri.localhost while WKWebView uses tauri://localhost (app:// on some
+// Linux builds). Verification postMessages arriving in those windows can carry
+// these WebView self-origins instead of the backend origin, so they must be
+// accepted alongside it — anything else (notably foreign https origins) is dropped.
+const TAURI_WEBVIEW_SELF_ORIGINS = new Set([
+  "tauri://localhost",
+  "http://tauri.localhost",
+  "https://tauri.localhost",
+  "app://localhost",
+]);
+
+export function isAcceptedTurnstileMessageOrigin(
+  messageOrigin: string,
+  backendOrigin: string,
+): boolean {
+  if (!messageOrigin) return false;
+  const canonical = canonicalMessageOrigin(messageOrigin);
+  if (canonical === backendOrigin) return true;
+  return TAURI_WEBVIEW_SELF_ORIGINS.has(canonical);
 }
 
 export function RegisterModal({
@@ -52,6 +79,7 @@ export function RegisterModal({
   const [sendingCode, setSendingCode] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const consumedTurnstileTokensRef = useRef<Set<string>>(new Set());
+  const turnstileFrameRef = useRef<HTMLIFrameElement | null>(null);
 
   const normalizedOrigin = useMemo(() => normalizeOrigin(baseUrl), [baseUrl]);
   const expectedMessageOrigin = useMemo(
@@ -106,7 +134,17 @@ export function RegisterModal({
   useEffect(() => {
     if (!needsTurnstile) return;
     const onMessage = (ev: MessageEvent) => {
-      if (ev.origin !== expectedMessageOrigin) return;
+      // Source identity is the unforgeable check: a real postMessage carries the
+      // sender's WindowProxy, so anything genuinely sent from a different frame
+      // (or window) is dropped here regardless of its origin string. Synthetic
+      // dispatchEvent messages have ev.source === null and fall through to the
+      // origin allowlist below.
+      const frameWindow = turnstileFrameRef.current?.contentWindow;
+      if (ev.source && frameWindow && ev.source !== frameWindow) return;
+      const canonical = canonicalMessageOrigin(ev.origin);
+      if (!isAcceptedTurnstileMessageOrigin(canonical, expectedMessageOrigin)) {
+        return;
+      }
       const data = ev.data as
         | { source?: string; event?: string; token?: string }
         | undefined;
@@ -456,6 +494,7 @@ export function RegisterModal({
                     className="relative rounded-[8px] border border-[var(--border)] bg-[var(--bg-subtle)]/50 overflow-hidden min-h-[70px]"
                   >
                     <iframe
+                      ref={turnstileFrameRef}
                       key={turnstileKey}
                       title="Cloudflare Turnstile"
                       src={`${normalizedOrigin}/desktop/turnstile?k=${turnstileKey}`}

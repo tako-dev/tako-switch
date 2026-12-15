@@ -209,6 +209,29 @@ try {
         frameRequests += 1;
         await route.abort();
       });
+    } else if (frameMode === "posting") {
+      await page.route("**/desktop/turnstile**", async (route) => {
+        frameRequests += 1;
+        await route.fulfill({
+          status: 200,
+          contentType: "text/html; charset=utf-8",
+          body: `<!doctype html><html><body>turnstile posting fixture frame<script>
+            // 刻意延迟 2s 再首发：E 场景要求诱骗 iframe 的消息先到、
+            // 真实验证 iframe 的消息后到，保证断言窗口确定无竞态。
+            const post = () => {
+              try {
+                parent.postMessage(
+                  { source: "tako-desktop-turnstile", event: "verify", token: "real-frame-token" },
+                  "*",
+                );
+              } catch (err) { /* ignore */ }
+            };
+            setTimeout(post, 2000);
+            setTimeout(post, 2600);
+            setTimeout(post, 3300);
+          </script></body></html>`,
+        });
+      });
     } else {
       await page.route("**/desktop/turnstile**", async (route) => {
         frameRequests += 1;
@@ -389,6 +412,126 @@ try {
       timeout: 5000,
     });
     assert.deepEqual(pageErrors, [], "C6: 验证与注册流程不得产生页面异常");
+    await context.close();
+  }
+
+  // =========================================================================
+  // D. 生产 WebView 自报 origin 必须放行（macOS tauri://localhost /
+  //    Windows http(s)://tauri.localhost / Linux app://localhost），
+  //    伪造/前缀蹲守/opaque origin 一律拒绝
+  // =========================================================================
+  {
+    const { context, page, pageErrors } = await openRegisterModal({
+      frameMode: "fixture",
+    });
+    const sendCode = page.getByTestId("send-register-code");
+    // 发送验证码按钮同时要求邮箱非空，先填好以隔离出纯验证解锁语义
+    await page.locator('input[placeholder="you@example.com"]').fill("d@example.com");
+    for (const webviewOrigin of [
+      "tauri://localhost",
+      "http://tauri.localhost",
+      "app://localhost",
+    ]) {
+      await postTurnstileMessage(page, webviewOrigin, "verify", `wv-${webviewOrigin}`);
+      await page.getByTestId("turnstile-verified").waitFor({ state: "visible" });
+      assert.equal(
+        await sendCode.isDisabled(),
+        false,
+        `D1: 生产 WebView 自报 origin ${webviewOrigin} 的 verify 必须被放行`,
+      );
+      await postTurnstileMessage(page, webviewOrigin, "expire");
+      await page.getByTestId("turnstile-required-hint").waitFor({ state: "visible" });
+    }
+
+    for (const evilOrigin of [
+      "https://evil.example.com",
+      "https://tako.example.com.evil.com",
+      "https://tauri.localhost.evil.com",
+      "null",
+      "",
+    ]) {
+      await postTurnstileMessage(page, evilOrigin, "verify", `evil-${evilOrigin}`);
+      await page.waitForTimeout(200);
+      assert.equal(
+        await sendCode.isDisabled(),
+        true,
+        `D2: 伪造 origin ${JSON.stringify(evilOrigin)} 的 verify 必须被拒绝`,
+      );
+      assert.equal(
+        await page.getByTestId("turnstile-verified").count(),
+        0,
+        `D2b: 伪造 origin ${JSON.stringify(evilOrigin)} 不得显示已通过`,
+      );
+    }
+    assert.deepEqual(pageErrors, [], "D3: origin 放行/拒绝流程不得产生页面异常");
+    await context.close();
+  }
+
+  // =========================================================================
+  // E. 真实 iframe postMessage 放行 + 同源不同窗口的诱骗 iframe 拒绝
+  //    （验证 ev.source 身份校验，而不只看 origin 字符串）
+  //    注入顺序刻意倒置：先让诱骗 iframe 持续发消息并证明其无法解锁，
+  //    再由真实验证 iframe 的消息解锁，规避任何发信时序竞态。
+  // =========================================================================
+  {
+    const { context, page, pageErrors } = await openRegisterModal({
+      frameMode: "posting",
+    });
+    // 发送验证码按钮同时要求邮箱非空，先填好以隔离出纯验证解锁语义
+    await page.locator('input[placeholder="you@example.com"]').fill("e@example.com");
+    await page.route("**/desktop/decoy**", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: `<!doctype html><html><body>decoy<script>
+          const post = () => {
+            try {
+              parent.postMessage(
+                { source: "tako-desktop-turnstile", event: "verify", token: "decoy-token" },
+                "*",
+              );
+            } catch (err) { /* ignore */ }
+          };
+          post();
+          setTimeout(post, 150);
+          setTimeout(post, 350);
+          setTimeout(post, 700);
+        </script></body></html>`,
+      });
+    });
+    // 诱骗 iframe 与真实验证 iframe 同源（ev.origin 与真实验证消息完全相同），
+    // 唯一区别是发送窗口不是我们的验证 iframe。
+    await page.evaluate((base) => {
+      const decoy = document.createElement("iframe");
+      decoy.src = `${base}/desktop/decoy`;
+      decoy.style.width = "1px";
+      decoy.style.height = "1px";
+      document.body.appendChild(decoy);
+    }, BASE_ORIGIN);
+    await page.waitForTimeout(1000);
+    const sendCode = page.getByTestId("send-register-code");
+    assert.equal(
+      await sendCode.isDisabled(),
+      true,
+      "E1: 同源但非验证 iframe 的诱骗消息必须被 ev.source 身份校验拒绝",
+    );
+    assert.equal(
+      await page.getByTestId("turnstile-verified").count(),
+      0,
+      "E1b: 诱骗 iframe 不得把界面带入已通过状态",
+    );
+
+    // 真实验证 iframe 自己 postMessage 出来的消息（ev.source 指向验证 iframe）
+    await page.getByTestId("turnstile-verified").waitFor({
+      state: "visible",
+      timeout: 8000,
+    });
+    assert.equal(
+      await sendCode.isDisabled(),
+      false,
+      "E2: 真实验证 iframe 跨源 postMessage 必须解锁发送验证码",
+    );
+    assert.deepEqual(pageErrors, [], "E3: 真实/诱骗 iframe 流程不得产生页面异常");
     await context.close();
   }
 
