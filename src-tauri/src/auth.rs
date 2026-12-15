@@ -535,7 +535,6 @@ fn percent_decode(input: &str) -> String {
 fn open_external_url_windows(url: &str) -> Result<(), String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::process::CommandExt;
 
     #[link(name = "shell32")]
     extern "system" {

@@ -54,7 +54,6 @@ pub fn quiet_tokio(mut cmd: tokio::process::Command) -> tokio::process::Command 
 pub fn hide_console_tokio(cmd: &mut tokio::process::Command) {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     #[cfg(not(windows))]

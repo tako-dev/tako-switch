@@ -81,9 +81,8 @@ fn has_quiet_wrapper(text: &str, command_new_idx: usize) -> bool {
 fn sets_no_window_in_statement(text: &str, command_new_idx: usize) -> bool {
     let rest = &text[command_new_idx..];
     let next_spawn = rest[1..].find("Command::new").map(|pos| pos + 1).unwrap_or(rest.len());
-    let next_fn = rest.find("\nfn ").unwrap_or(rest.len());
-    let horizon = &rest[..next_spawn.min(next_fn).min(800)];
-    horizon.contains("CREATE_NO_WINDOW")
+    let horizon = &rest[..next_spawn.min(600)];
+    horizon.contains("win_quiet::quiet(cmd)") || horizon.contains("CREATE_NO_WINDOW")
 }
 
 fn quiets_bound_command_later(text: &str, command_new_idx: usize) -> bool {
