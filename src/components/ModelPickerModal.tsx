@@ -71,6 +71,7 @@ import {
   type PlazaQuickFilterId,
   type TokenUnit,
 } from "../lib/plaza-pricing";
+import { collapseCodexSimpleIds, foldCodexSeries } from "../lib/codex-series";
 
 export type ModelSquareTarget = AppId | CliDetailRoute | "pareto";
 
@@ -351,7 +352,7 @@ const SIMPLE_MODE_MODELS_BY_APP: Partial<Record<AppId, string[]>> = {
     "gemini-3.1-flash-image",
   ],
   claude: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"],
-  codex: [
+  codex: collapseCodexSimpleIds([
     "gpt-6.2-sol",
     "gpt-6.2-astra",
     "gpt-6.1-sol",
@@ -362,7 +363,7 @@ const SIMPLE_MODE_MODELS_BY_APP: Partial<Record<AppId, string[]>> = {
     "gpt-5.6-sol",
     "gpt-5.6-terra",
     "gpt-5.6-luna",
-  ],
+  ]),
   workbuddy: [
     "gemini-4-neon",
     "gemini-4-hydrogen",
@@ -415,6 +416,7 @@ interface ModelRowProps {
   isCliCandidate: boolean;
   lockedLast: boolean;
   isPrimaryPick: boolean;
+  newerSeriesAvailable?: boolean;
   isParetoFrontier?: boolean;
   copied: boolean;
   expanded: boolean;
@@ -440,6 +442,7 @@ const ModelRow = memo(function ModelRow({
   isCliCandidate,
   lockedLast,
   isPrimaryPick,
+  newerSeriesAvailable = false,
   isParetoFrontier = false,
   copied,
   expanded,
@@ -587,6 +590,15 @@ const ModelRow = memo(function ModelRow({
             <span className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
               {model.displayName}
             </span>
+            {newerSeriesAvailable && (
+              <span
+                data-testid={`codex-newer-series-${model.id}`}
+                title="同系列已有更新版本，当前选择保持不变"
+                className="h-[18px] px-1.5 rounded-[5px] border border-[var(--border)] bg-[var(--bg-subtle)] text-[10px] font-medium text-[var(--text-muted)] inline-flex items-center shrink-0 whitespace-nowrap"
+              >
+                已有新版
+              </span>
+            )}
 
             {model.aihotRank != null && model.aihotRank > 0 && (
               <span
@@ -1071,6 +1083,7 @@ export function ModelPickerModal({
   const [primaryCapTab, setPrimaryCapTab] = useState<string>("chat");
   const [subCapTagFilter, setSubCapTagFilter] = useState<string | null>(null);
   const [simpleShowAll, setSimpleShowAll] = useState<boolean>(false);
+  const [showOlderCodex, setShowOlderCodex] = useState(false);
   const [sortBy, setSortBy] = useState<ModelSortBy>("default");
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -1114,6 +1127,7 @@ export function ModelPickerModal({
   // Reset pending CLI candidate when switching CLI tool or when its saved model updates
   useEffect(() => {
     setPendingCliModel(null);
+    setShowOlderCodex(false);
   }, [activeCliId, activeCliTool?.model]);
 
   const activeClientRunning = useMemo(() => {
@@ -1317,6 +1331,11 @@ export function ModelPickerModal({
     return Object.keys(map).length > 0 ? map : null;
   }, [data?.clientPresets]);
 
+  const codexSeriesFold = useMemo(() => {
+    if (activeFetchAppId !== "codex" || !data) return null;
+    return foldCodexSeries(data.models.map((model) => model.id));
+  }, [activeFetchAppId, data]);
+
   const baseScopedModels = useMemo(() => {
     if (!data) return [];
     // CLI model pickers strictly keep only chat / router models (never video/music/image/TTS)
@@ -1332,6 +1351,20 @@ export function ModelPickerModal({
         const allow = new Set(targetIds.map((id) => id.toLowerCase()));
         const exact = pool.filter((m) => allow.has(m.id.toLowerCase()));
         if (exact.length > 0) return exact;
+      }
+      // Codex simple mode never falls back to every GPT row: an unmatched
+      // allowlist still shows only the latest of each series.
+      if (activeFetchAppId === "codex" && codexSeriesFold && codexSeriesFold.latestIds.length > 0) {
+        const allow = new Set(codexSeriesFold.latestIds.map((id) => id.toLowerCase()));
+        if (showOlderCodex) {
+          for (const id of codexSeriesFold.foldedIds) allow.add(id.toLowerCase());
+        }
+        for (const id of checkedIds) {
+          if (codexSeriesFold.foldedIds.some((folded) => folded.toLowerCase() === id)) {
+            allow.add(id);
+          }
+        }
+        return pool.filter((m) => allow.has(m.id.toLowerCase()));
       }
       const byFamily = pool.filter((m) => {
         if (activeFetchAppId === "antigravity") {
@@ -1363,12 +1396,15 @@ export function ModelPickerModal({
     return familyUnion.length > 0 ? familyUnion : pool;
   }, [
     activeFetchAppId,
+    checkedIds,
+    codexSeriesFold,
     data,
     deferredSearch,
     isCliMode,
     isDesktopTarget,
     isSimpleMode,
     serverSimpleIdsByApp,
+    showOlderCodex,
     simpleShowAll,
   ]);
 
@@ -1525,9 +1561,22 @@ export function ModelPickerModal({
       );
     });
 
-    if (sortBy === "default") return matched;
+    const foldedKeys = new Set(
+      (codexSeriesFold?.foldedIds ?? []).map((id) => id.toLowerCase()),
+    );
+    const visible = matched.filter((m) => {
+      if (activeFetchAppId !== "codex" || foldedKeys.size === 0) return true;
+      const key = m.id.toLowerCase();
+      if (!foldedKeys.has(key)) return true;
+      // Search, an explicit expand, or an already-selected older model keeps
+      // the row visible. Nothing here rewrites the saved selection.
+      if (q || showOlderCodex || checkedIds.has(key)) return true;
+      return false;
+    });
 
-    const indexed = matched.map((item, idx) => ({ item, idx }));
+    if (sortBy === "default") return visible;
+
+    const indexed = visible.map((item, idx) => ({ item, idx }));
     if (sortBy === "rank") {
       indexed.sort((a, b) => {
         const ra =
@@ -1565,14 +1614,17 @@ export function ModelPickerModal({
     return indexed.map((entry) => entry.item);
   }, [
     activeCategory,
+    activeFetchAppId,
     capabilityFilter,
     checkedIds,
+    codexSeriesFold,
     data,
     deferredSearch,
     paretoData.frontierIds,
     priceMode,
     quickFilter,
     scopedModels,
+    showOlderCodex,
     sortBy,
     subCapTagFilter,
   ]);
@@ -2455,6 +2507,20 @@ export function ModelPickerModal({
                   {simpleShowAll ? "返回精选推荐" : "展开全部模型"}
                 </button>
               )}
+              {activeFetchAppId === "codex" &&
+                (codexSeriesFold?.foldedIds.length ?? 0) > 0 &&
+                !deferredSearch.trim() && (
+                  <button
+                    type="button"
+                    data-testid="codex-older-models-toggle"
+                    onClick={() => setShowOlderCodex((prev) => !prev)}
+                    className="h-6 px-2 rounded-[6px] border border-[var(--border)] bg-[var(--bg-canvas)]/70 hover:bg-[var(--bg-subtle)] text-[10.5px] text-[var(--accent)] font-medium transition cursor-pointer whitespace-nowrap"
+                  >
+                    {showOlderCodex
+                      ? "收起旧版模型"
+                      : `展开旧版模型 (${codexSeriesFold?.foldedIds.length ?? 0})`}
+                  </button>
+                )}
 
               <div className="tako-tab-seg tako-tab-seg-sm">
                 {(
@@ -2709,6 +2775,11 @@ export function ModelPickerModal({
                         (group.id === "daily" && idx === 0) ||
                         recommendedSet.has(key) ||
                         model.recommended;
+                      const newerSeriesAvailable = Boolean(
+                        codexSeriesFold?.foldedIds.some(
+                          (id) => id.toLowerCase() === key,
+                        ) && checkedIds.has(key),
+                      );
 
                       return (
                         <ModelRow
@@ -2722,6 +2793,7 @@ export function ModelPickerModal({
                           isCliCandidate={isCliCandidate}
                           lockedLast={lockedLast}
                           isPrimaryPick={isPrimaryPick}
+                          newerSeriesAvailable={newerSeriesAvailable}
                           isParetoFrontier={paretoData.frontierIds.has(key)}
                           copied={copiedId === model.id}
                           expanded={expandedId === model.id}
@@ -2751,7 +2823,7 @@ export function ModelPickerModal({
       {isDesktopTarget && isSimpleMode ? (
         <div className="min-h-[46px] px-4 py-2 border-t border-[var(--border)] bg-[var(--bg-card)] flex flex-wrap items-center justify-between gap-2 shrink-0">
           <span className="text-[11.5px] text-[var(--text-secondary)] truncate">
-            简洁模式下 {activeDesktopLabel} 自动下发以上 {scopedModels.length} 款默认主力模型；切回开发者模式自动恢复原有配置。
+            简洁模式下 {activeDesktopLabel} 自动下发以上 {filteredModels.length} 款默认主力模型；切回开发者模式自动恢复原有配置。
           </span>
           <div className="flex items-center gap-1.5 shrink-0 ml-auto">
             {onSwitchToDeveloperMode && (
