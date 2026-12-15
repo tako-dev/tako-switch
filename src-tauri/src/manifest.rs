@@ -569,6 +569,12 @@ mod tests {
         );
         assert_eq!(compare_versions("1.20.0", "1.20.0-beta.1"), Ordering::Greater);
         assert_eq!(compare_versions("1.3.0", "1.12.0"), Ordering::Less);
+        // DSH product versions may ship as RC. A release beats the same numeric
+        // RC, and a higher RC is still an upgrade. The prerelease tag is not dropped.
+        assert_eq!(compare_versions("0.1.61", "0.1.61-rc.2"), Ordering::Greater);
+        assert_eq!(compare_versions("0.1.61-rc.2", "0.1.61-rc.1"), Ordering::Greater);
+        assert_eq!(compare_versions("0.1.61-rc.2", "0.1.60"), Ordering::Greater);
+        assert_eq!(compare_versions("0.1.61-rc.2", "0.1.61-rc.2"), Ordering::Equal);
     }
 
     #[test]
