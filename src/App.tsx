@@ -4,6 +4,8 @@ import { AlertCircle, ExternalLink, FileText, Globe, MessageSquare, Trash2, X } 
 import packageJson from "../package.json";
 import {
   api,
+  displayErrorText,
+  manualUrlFromError,
   parseUiPatchBlockError,
   TAKO_RELEASES_URL,
   type AccountStatus,
@@ -320,6 +322,8 @@ export default function App() {
   const lastCheckTsRef = useRef<number>(0);
 
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [loginFallbackUrl, setLoginFallbackUrl] = useState<string | null>(null);
+  const [loginLinkCopied, setLoginLinkCopied] = useState(false);
   const [statusNote, setStatusNote] = useState<string | null>(null);
 
   const [showKeyModal, setShowKeyModal] = useState(false);
@@ -1137,12 +1141,21 @@ export default function App() {
   const handleOAuthLogin = async () => {
     setLoggingIn(true);
     setErrorMsg(null);
+    setLoginFallbackUrl(null);
     try {
       await api.loginOAuth();
       await loadDashboard(true);
       showTransientNote("Tako 账号已登录");
     } catch (err) {
-      setErrorMsg(`登录失败：${String(err)}`);
+      const raw = String(err);
+      const manualUrl = manualUrlFromError(raw);
+      setLoginFallbackUrl(manualUrl);
+      setLoginLinkCopied(false);
+      setErrorMsg(
+        manualUrl
+          ? "未能自动唤起浏览器。请复制链接，粘贴到 Chrome 或 Edge 打开；本机登录回调会继续等待约 3 分钟"
+          : `登录失败：${displayErrorText(raw)}`,
+      );
     } finally {
       setLoggingIn(false);
     }
@@ -2549,16 +2562,36 @@ export default function App() {
             >
               <div className="flex items-center gap-2 min-w-0">
                 <AlertCircle className="h-4 w-4 shrink-0" />
-                <span className="break-words">{errorMsg}</span>
+                <span className="break-words">{displayErrorText(errorMsg)}</span>
               </div>
-              <button
-                type="button"
-                onClick={() => setErrorMsg(null)}
-                className="p-0.5 rounded hover:bg-black/5 cursor-pointer shrink-0"
-                aria-label="关闭错误提示"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {loginFallbackUrl && (
+                  <button
+                    type="button"
+                    data-testid="copy-login-link"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(loginFallbackUrl).then(() => {
+                        setLoginLinkCopied(true);
+                      });
+                    }}
+                    className="rounded-md border px-2 py-1 text-[11px] font-medium cursor-pointer"
+                    style={{ borderColor: "rgba(201, 76, 76, 0.35)" }}
+                  >
+                    {loginLinkCopied ? "已复制" : "复制登录链接"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setErrorMsg(null);
+                    setLoginFallbackUrl(null);
+                  }}
+                  className="p-0.5 rounded hover:bg-black/5 cursor-pointer shrink-0"
+                  aria-label="关闭错误提示"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
             </div>
           </div>
         )}

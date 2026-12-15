@@ -1,4 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
+export {
+  displayErrorText,
+  manualUrlFromError,
+  OPEN_URL_MANUAL_MARKER,
+} from "./login-fallback.js";
 
 export type AppId = "dsh-tako" | "codex" | "claude" | "antigravity" | "workbuddy";
 export type AppMode = "official" | "tako" | "fusion";

@@ -25,7 +25,7 @@ use auth::{
     login_with_key as auth_login_with_key, logout as auth_logout, open_external_url,
     read_balance_cache, read_clipboard_invite_code_local, read_install_invite_code,
     register_account as auth_register_account, remove_saved_key as auth_remove_saved_key,
-    rename_saved_key_alias as auth_rename_saved_key_alias, start_oauth_login,
+    rename_saved_key_alias as auth_rename_saved_key_alias, start_oauth_login_with_fallback,
     switch_saved_key as auth_switch_saved_key, AccountStatus, InviteHint, RegisterRequirements,
 };
 use config::{
@@ -875,7 +875,19 @@ async fn sync_after_key_change(paths: &AppPaths) {
 #[tauri::command]
 async fn login_oauth(app: AppHandle) -> Result<AccountStatus, String> {
     let paths = AppPaths::detect()?;
-    let status = start_oauth_login(&paths).await?;
+    let started = start_oauth_login_with_fallback(&paths).await?;
+    if let Some(manual) = started.manual_completion {
+        let app_for_manual = app.clone();
+        let paths_for_manual = paths.clone();
+        tokio::spawn(async move {
+            if let Ok(Ok(status)) = manual.await {
+                sync_after_key_change(&paths_for_manual).await;
+                update_account_and_tray(&app_for_manual, &paths_for_manual, status, true);
+            }
+        });
+        return started.result;
+    }
+    let status = started.result?;
     sync_after_key_change(&paths).await;
     update_account_and_tray(&app, &paths, status.clone(), false);
     Ok(status)
