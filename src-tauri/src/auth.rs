@@ -610,22 +610,6 @@ fn redact_attempt_detail(detail: &str) -> String {
         .join(" ")
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn redact_url_for_log(url: &str) -> String {
-    let Some((base, query)) = url.split_once('?') else {
-        return url.to_string();
-    };
-    let keys: Vec<&str> = query
-        .split('&')
-        .filter_map(|pair| pair.split_once('=').map(|(k, _)| k).or(Some(pair)))
-        .filter(|k| !k.is_empty())
-        .collect();
-    if keys.is_empty() {
-        return base.to_string();
-    }
-    format!("{base}?[redacted:{}]", keys.join(","))
-}
-
 fn browser_open_failure(url: &str, attempts: &[String]) -> String {
     let detail = if attempts.is_empty() {
         "未尝试任何拉起方式".to_string()
@@ -2425,6 +2409,21 @@ pub async fn fetch_account_status(paths: &AppPaths) -> AccountStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn redact_url_for_log(url: &str) -> String {
+        let Some((base, query)) = url.split_once('?') else {
+            return url.to_string();
+        };
+        let keys: Vec<&str> = query
+            .split('&')
+            .filter_map(|pair| pair.split_once('=').map(|(k, _)| k).or(Some(pair)))
+            .filter(|k| !k.is_empty())
+            .collect();
+        if keys.is_empty() {
+            return base.to_string();
+        }
+        format!("{base}?[redacted:{}]", keys.join(","))
+    }
 
     #[test]
     fn pkce_and_url_encode_work() {
