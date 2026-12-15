@@ -924,13 +924,18 @@ fn clear_windows_hkcu_env() -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 fn ps_hidden(script: &str) -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-    let out = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
+    let out = crate::win_quiet::quiet(
+        std::process::Command::new("powershell.exe").args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ]),
+    )
+    .output()
+    .ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -981,6 +986,15 @@ fn launch_windows_antigravity(paths: &AppPaths) -> Result<(), String> {
             let _ = ensure_gateway_service(paths);
         }
         let mut cmd = std::process::Command::new(exe);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(
+                crate::win_quiet::CREATE_NO_WINDOW
+                    | crate::win_quiet::DETACHED_PROCESS
+                    | crate::win_quiet::CREATE_NEW_PROCESS_GROUP,
+            );
+        }
         for key in [
             "AGY_LLM_GATEWAY_URL",
             "AGY_LLM_GATEWAY_API_KEY",

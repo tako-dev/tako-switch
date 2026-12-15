@@ -1209,13 +1209,18 @@ impl DesktopAppAdapter for ClaudeAdapter {
 
 #[cfg(target_os = "windows")]
 fn ps_hidden(script: &str) -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-    let out = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
+    let out = crate::win_quiet::quiet(
+        std::process::Command::new("powershell.exe").args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ]),
+    )
+    .output()
+    .ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -1260,8 +1265,18 @@ fn launch_windows_claude(paths: &AppPaths) -> Result<(), String> {
         .unwrap_or_else(|| paths.home.join("AppData").join("Local"));
     let exe = local_app_data.join("AnthropicClaude").join("Claude.exe");
     if exe.exists() {
-        std::process::Command::new(&exe)
-            .spawn()
+        // DETACHED_PROCESS: GUI 子进程不挂到父进程控制台上，更新重启后也能独立存活。
+        let mut cmd = std::process::Command::new(&exe);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(
+                crate::win_quiet::CREATE_NO_WINDOW
+                    | crate::win_quiet::DETACHED_PROCESS
+                    | crate::win_quiet::CREATE_NEW_PROCESS_GROUP,
+            );
+        }
+        cmd.spawn()
             .map_err(|e| format!("启动 Claude 失败: {e}"))?;
         return Ok(());
     }
@@ -1270,11 +1285,8 @@ fn launch_windows_claude(paths: &AppPaths) -> Result<(), String> {
     )
     .filter(|s| !s.is_empty())
     .unwrap_or_else(|| "Claude_pzs8sxrjxfjjc!Claude".to_string());
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-    std::process::Command::new("explorer.exe")
+    crate::win_quiet::quiet(std::process::Command::new("explorer.exe"))
         .arg(format!("shell:AppsFolder\\{app_id}"))
-        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("启动 Claude 失败: {e}"))?;
     Ok(())

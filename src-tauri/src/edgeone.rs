@@ -591,9 +591,7 @@ fn probe_node_version_sync(node_exe: &Path) -> Option<(String, u32)> {
 
 #[cfg(windows)]
 fn apply_no_window_std(cmd: &mut std::process::Command) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    crate::win_quiet::hide_console(cmd);
 }
 
 #[cfg(not(windows))]
@@ -601,8 +599,7 @@ fn apply_no_window_std(_cmd: &mut std::process::Command) {}
 
 #[cfg(windows)]
 fn apply_no_window_tokio(cmd: &mut Command) {
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    crate::win_quiet::hide_console_tokio(cmd);
 }
 
 #[cfg(not(windows))]
@@ -1004,11 +1001,11 @@ async fn run_npm_install_once(
     registry: &str,
 ) -> Result<(), String> {
     let mut cmd = if let Some(ref npm_cli_js) = node.npm_cli_js {
-        let mut c = Command::new(&node.node_exe);
+        let mut c = crate::win_quiet::quiet_tokio(Command::new(&node.node_exe));
         c.arg(npm_cli_js);
         c
     } else if let Some(ref npm_exe) = node.npm_exe {
-        Command::new(npm_exe)
+        crate::win_quiet::quiet_tokio(Command::new(npm_exe))
     } else {
         return Err(format!(
             "在 {} 附近未找到 npm，无法安装 EdgeOne 组件",

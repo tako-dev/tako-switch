@@ -442,16 +442,10 @@ pub fn detect_node_runtime() -> NodeRuntimeInfo {
         .or_else(|| find_in_dirs(&search_dirs, npx_names));
 
     let mut cmd = match &node_path {
-        Some(p) => std::process::Command::new(p),
-        None => std::process::Command::new("node"),
+        Some(p) => crate::win_quiet::quiet(std::process::Command::new(p)),
+        None => crate::win_quiet::quiet(std::process::Command::new("node")),
     };
     cmd.arg("-v");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
 
     let parsed = cmd
         .output()

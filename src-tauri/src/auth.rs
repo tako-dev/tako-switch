@@ -567,20 +567,19 @@ fn open_external_url_windows(url: &str) -> Result<(), String> {
     }
 
     // Fallback: PowerShell Start-Process with single-quoted literal URL (never parses '&' or '%')
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let escaped = url.replace('\'', "''");
     let ps_cmd = format!("Start-Process -FilePath '{escaped}'");
-    let status = std::process::Command::new("powershell")
-        .args([
+    let status = crate::win_quiet::quiet(
+        std::process::Command::new("powershell").args([
             "-NoProfile",
             "-NonInteractive",
             "-WindowStyle",
             "Hidden",
             "-Command",
             &ps_cmd,
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .status();
+        ]),
+    )
+    .status();
     match status {
         Ok(s) if s.success() => Ok(()),
         Ok(s) => Err(format!("打开浏览器失败（ShellExecuteW={ret}, PowerShell={s}）")),

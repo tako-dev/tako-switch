@@ -1993,19 +1993,19 @@ fn read_windows_registry_candidates() -> WindowsRegistryProbe {
 
 #[cfg(target_os = "windows")]
 fn read_exe_file_version(exe: &Path) -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = std::process::Command::new("powershell.exe")
-        .args([
+    let out = crate::win_quiet::quiet(
+        std::process::Command::new("powershell.exe").args([
             "-NoProfile",
             "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
             "-Command",
             "(Get-Item -LiteralPath $env:TAKO_SWITCH_WORKBUDDY_EXE).VersionInfo.ProductVersion",
-        ])
-        .env("TAKO_SWITCH_WORKBUDDY_EXE", exe)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
+        ]),
+    )
+    .env("TAKO_SWITCH_WORKBUDDY_EXE", exe)
+    .output()
+    .ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -2269,29 +2269,30 @@ fn detect_windows_workbuddy(paths: &AppPaths) -> Option<(Option<String>, String,
 
 #[cfg(target_os = "windows")]
 fn quit_windows_workbuddy() -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let _ = std::process::Command::new("taskkill")
+    let _ = crate::win_quiet::quiet(std::process::Command::new("taskkill"))
         .args(["/IM", "WorkBuddy.exe", "/T", "/F"])
-        .creation_flags(CREATE_NO_WINDOW)
         .output();
     Ok(())
 }
 
 #[cfg(target_os = "windows")]
 fn launch_windows_workbuddy(paths: &AppPaths) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-
     let (exe, _) = probe_windows_workbuddy(paths)
         .ok_or_else(|| "未检测到 WorkBuddy.exe，请先安装 WorkBuddy".to_string())?;
     let mut cmd = std::process::Command::new(&exe);
     if let Some(parent) = exe.parent() {
         cmd.current_dir(parent);
     }
-    cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-        .spawn()
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(
+            crate::win_quiet::CREATE_NO_WINDOW
+                | crate::win_quiet::DETACHED_PROCESS
+                | crate::win_quiet::CREATE_NEW_PROCESS_GROUP,
+        );
+    }
+    cmd.spawn()
         .map_err(|e| format!("启动 WorkBuddy 失败: {e}"))?;
     Ok(())
 }

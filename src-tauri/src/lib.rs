@@ -14,6 +14,7 @@ pub mod manifest;
 pub mod mcp_bridge;
 pub mod mcp_server;
 pub mod telemetry;
+pub mod win_quiet;
 
 use adapters::{
     get_adapter, snapshot_app, AppId, AppMode, AppSnapshot, DesktopAppAdapter, DiagnosticResult,
@@ -2251,19 +2252,24 @@ fn try_windows_elevated_ui_patch(
     if paths.is_test || std::env::var("TAKO_SWITCH_ELEVATED").as_deref() == Ok("1") {
         return Ok(false);
     }
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序路径: {e}"))?;
     let exe_escaped = exe.to_string_lossy().replace('\'', "''");
     let app_str = app_id.as_str();
     let script = format!(
         "$p = Start-Process -FilePath '{exe_escaped}' -ArgumentList 'ui-patch-worker','--app','{app_str}','--action','{action}' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; if ($null -eq $p) {{ exit 1 }}; exit $p.ExitCode"
     );
-    let out = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("拉起管理员提权进程失败: {e}"))?;
+    let out = crate::win_quiet::quiet(
+        std::process::Command::new("powershell.exe").args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &script,
+        ]),
+    )
+    .output()
+    .map_err(|e| format!("拉起管理员提权进程失败: {e}"))?;
     Ok(out.status.success())
 }
 
@@ -3647,16 +3653,21 @@ async fn check_self_update_smart(app: AppHandle) -> Result<SelfUpdateCheckResult
 
 #[cfg(target_os = "windows")]
 fn stop_auxiliary_windows_gateway_processes() {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let current_pid = std::process::id();
     let script = format!(
         "Get-CimInstance Win32_Process -Filter \"Name='tako-switch.exe'\" | Where-Object {{ $_.ProcessId -ne {current_pid} -and $_.CommandLine -match 'gateway-proxy|agy-proxy' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
     );
-    let _ = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    let _ = crate::win_quiet::quiet(
+        std::process::Command::new("powershell").args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &script,
+        ]),
+    )
+    .output();
 }
 
 #[tauri::command]

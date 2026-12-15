@@ -592,18 +592,17 @@ pub fn pick_deploy_source(kind: &str) -> Result<Option<String>, String> {
 
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let ps_script = if want_folder {
             "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = '选择要部署的网站文件夹'; if ($d.ShowDialog() -eq 'OK') { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output $d.SelectedPath }"
         } else {
             "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Web Files (*.html;*.htm;*.zip)|*.html;*.htm;*.zip|All Files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output $d.FileName }"
         };
-        let out = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-STA", "-Command", ps_script])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("打开系统文件选择器失败: {e}"))?;
+        let out = crate::win_quiet::quiet(
+            std::process::Command::new("powershell")
+                .args(["-NoProfile", "-WindowStyle", "Hidden", "-STA", "-Command", ps_script]),
+        )
+        .output()
+        .map_err(|e| format!("打开系统文件选择器失败: {e}"))?;
         let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if chosen.is_empty() {
             Ok(None)
@@ -664,7 +663,7 @@ pub fn open_local_path(paths: &AppPaths, raw_path: &str) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = std::process::Command::new("explorer");
+        let mut cmd = crate::win_quiet::quiet(std::process::Command::new("explorer"));
         if target.is_file() {
             cmd.arg(format!("/select,{}", target.display()));
         } else {
