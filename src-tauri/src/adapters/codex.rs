@@ -1184,13 +1184,16 @@ impl DesktopAppAdapter for CodexAdapter {
 
 #[cfg(target_os = "windows")]
 fn ps_hidden(script: &str) -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-    let out = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
+    let out = { let mut cmd = std::process::Command::new("powershell.exe"); cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ]); crate::win_quiet::quiet(cmd) }
+    .output()
+    .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -1237,11 +1240,8 @@ fn launch_windows_codex() -> Result<(), String> {
     )
     .filter(|s| !s.is_empty())
     .unwrap_or_else(|| "OpenAI.Codex_2p2nqsd0c76g0!App".to_string());
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-    std::process::Command::new("explorer.exe")
+    crate::win_quiet::quiet(std::process::Command::new("explorer.exe"))
         .arg(format!("shell:AppsFolder\\{app_id}"))
-        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("启动 Codex 失败: {e}"))?;
     Ok(())

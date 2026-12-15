@@ -317,7 +317,6 @@ fn tc_p2_02_unix_removes_directory_links_without_following_their_targets() {
 #[test]
 fn tc_p2_02_windows_removes_junction_without_deleting_master_files() {
     use std::os::windows::fs::{FileTypeExt, MetadataExt};
-    use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     let (_directory, paths) = sandbox();
     let source = paths.home.join("imports/junction");
@@ -325,11 +324,10 @@ fn tc_p2_02_windows_removes_junction_without_deleting_master_files() {
     import_directory(&paths, &source, Vec::new());
     let destination = target(&paths, ExtPlatform::Codex, "junction");
     fs::create_dir_all(destination.parent().unwrap()).unwrap();
-    let status = Command::new("cmd.exe")
+    let status = tako_switch_lib::win_quiet::quiet(Command::new("cmd.exe"))
         .args(["/d", "/c", "mklink", "/J"])
         .arg(&destination)
         .arg(master(&paths, "junction"))
-        .creation_flags(0x0800_0000)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

@@ -859,38 +859,33 @@ fn open_file_with_windows_shell(file_path: &Path) -> bool {
 
 #[cfg(target_os = "windows")]
 fn run_msix_ps_script(script_path: &Path, log_path: &Path, elevated: bool) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
     let _ = fs::remove_file(log_path);
 
     let out = if elevated {
         let wrapper = build_elevated_msix_wrapper(script_path);
-        std::process::Command::new("powershell.exe")
-            .args([
+        { let mut cmd = std::process::Command::new("powershell.exe"); cmd.args([
                 "-NoProfile",
                 "-NonInteractive",
                 "-WindowStyle",
                 "Hidden",
                 "-Command",
                 &wrapper,
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("拉起管理员安装进程失败: {e}"))?
+            ]); crate::win_quiet::quiet(cmd) }
+        .output()
+        .map_err(|e| format!("拉起管理员安装进程失败: {e}"))?
     } else {
-        std::process::Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-            ])
-            .arg(script_path)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("启动 PowerShell 安装进程失败: {e}"))?
+        { let mut cmd = std::process::Command::new("powershell.exe"); cmd.args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                ])
+                .arg(script_path); crate::win_quiet::quiet(cmd) }
+        .output()
+        .map_err(|e| format!("启动 PowerShell 安装进程失败: {e}"))?
     };
 
     if out.status.success() {
@@ -935,16 +930,19 @@ fn ensure_msix_registered_for_current_user(
     else {
         return;
     };
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let pfn_escaped = pfn.replace('\'', "''");
     let script = format!(
         "Add-AppxPackage -RegisterByFamilyName -MainPackage '{pfn_escaped}' -ErrorAction SilentlyContinue"
     );
-    let _ = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    let _ = { let mut cmd = std::process::Command::new("powershell.exe"); cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &script,
+        ]); crate::win_quiet::quiet(cmd) }
+    .output();
 }
 
 #[cfg(target_os = "windows")]
@@ -1030,9 +1028,6 @@ fn install_platform_package(
     artifact: &PlatformArtifact,
     work_dir: &Path,
 ) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-
     match artifact.install_type.as_str() {
         "msix" | "appxbundle" | "msixbundle" => {
             install_windows_msix(paths, app_id, package_path, artifact, work_dir)
@@ -1053,9 +1048,8 @@ fn install_platform_package(
             if app_id == AppId::Antigravity && is_nsis_installer(package_path) {
                 args = vec!["/S".to_string()];
             }
-            let out = std::process::Command::new(package_path)
+            let out = crate::win_quiet::quiet(std::process::Command::new(package_path))
                 .args(args)
-                .creation_flags(CREATE_NO_WINDOW)
                 .output()
                 .map_err(|e| format!("运行安装程序失败: {e}"))?;
             if !out.status.success() {

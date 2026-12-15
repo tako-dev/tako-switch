@@ -3667,7 +3667,7 @@ mod tests {
         }
         #[cfg(windows)]
         {
-            let status = std::process::Command::new("cmd")
+            let status = crate::win_quiet::quiet(std::process::Command::new("cmd"))
                 .args([
                     "/C",
                     "mklink",

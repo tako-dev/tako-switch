@@ -581,13 +581,16 @@ fn collect_os_crash_evidence(paths: &AppPaths, app_id: AppId, baseline: &LaunchB
              Where-Object {{ $_.Message -match '{pattern}' }} | Select-Object -First 1; \
              if ($ev) {{ Write-Output $ev.Message }}"
         );
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let out = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .ok()?;
+        let out = { let mut cmd = std::process::Command::new("powershell.exe"); cmd.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &script,
+            ]); crate::win_quiet::quiet(cmd) }
+        .output()
+        .ok()?;
         if !out.status.success() {
             return None;
         }

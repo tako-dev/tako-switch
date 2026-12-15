@@ -82,6 +82,7 @@ interface SimpleOverviewPanelProps {
   onCloseApp?: (id: AppId) => void;
   onRestartApp?: (id: AppId) => void;
   onInstallApp: (id: AppId) => void;
+  onUpdateAllClients?: () => void;
   onCancelInstall?: (id: AppId) => void;
   onCheckUpdates?: () => void;
   onInstallSelfUpdate?: () => void;
@@ -235,6 +236,7 @@ export function SimpleOverviewPanel({
   onCloseApp,
   onRestartApp,
   onInstallApp,
+  onUpdateAllClients,
   onCancelInstall,
   onCheckUpdates,
   onInstallSelfUpdate,
@@ -308,6 +310,10 @@ export function SimpleOverviewPanel({
   ).length;
   const totalUpdateCount =
     updatableAppsCount + (selfUpdateSummary?.status === "available" ? 1 : 0);
+  const updatingAppsCount = allApps.filter(
+    (a) => Boolean(busyApps[a.id]) || Boolean(installProgress[a.id]),
+  ).length;
+  const batchUpdateBusy = updatingAppsCount > 0;
 
   const usage = growthSummary?.usage ?? null;
   const referral = growthSummary?.referral ?? null;
@@ -488,6 +494,32 @@ export function SimpleOverviewPanel({
               <LayoutGrid className="h-3 w-3 text-[var(--accent)] shrink-0" />
               <span>模型广场</span>
             </button>
+
+            {onUpdateAllClients && updatableAppsCount > 0 && (
+              <button
+                type="button"
+                data-testid="simple-update-all-clients"
+                disabled={batchUpdateBusy || checkingUpdates}
+                onClick={onUpdateAllClients}
+                title={
+                  batchUpdateBusy
+                    ? `正在更新 ${updatingAppsCount} 个客户端`
+                    : `更新 ${updatableAppsCount} 个可升级的桌面客户端`
+                }
+                className="h-6 px-2.5 rounded-full border border-[var(--accent-border)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11px] font-medium inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-60 shrink-0"
+              >
+                {batchUpdateBusy ? (
+                  <Loader2 className="h-3 w-3 animate-spin shrink-0" />
+                ) : (
+                  <ArrowUpCircle className="h-3 w-3 shrink-0" />
+                )}
+                <span className="tabular-nums">
+                  {batchUpdateBusy
+                    ? `更新中 ${updatingAppsCount}`
+                    : "一键更新所有客户端"}
+                </span>
+              </button>
+            )}
 
             {onCheckUpdates && (
               <button

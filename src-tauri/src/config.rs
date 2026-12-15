@@ -2066,13 +2066,7 @@ pub fn detect_raw_hostname() -> Option<String> {
             }
         }
     }
-    let mut cmd = std::process::Command::new("hostname");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    let mut cmd = crate::win_quiet::quiet(std::process::Command::new("hostname"));
     let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
