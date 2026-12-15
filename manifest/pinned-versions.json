@@ -9,14 +9,14 @@
     ],
     "notes": "所有桌面客户端与受控 CLI 工具（如 agy）版本由此锁文件统一管控。上线新版前须先拉取官方 changelog 分析并通过对应门禁验收（Desktop 三门禁 + Win-Lab；agy 须先通过 agy-gateway Gate 5 并扩窗），再由人工 promote 更新此文件并渲染 manifest/manifest.json 与 manifest/agy-cli/manifests/*.json。"
   },
-  "updatedAt": "2026-12-15T16:16:48Z",
+  "updatedAt": "2026-12-15T18:12:00Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
-      "version": "0.1.60",
+      "version": "0.1.61",
       "status": "approved",
-      "approvedAt": "2026-12-10T19:18:07Z",
-      "changelogSummary": "0.1.60：DSH 内核整树同步至 0.2.2-rc.5（PR #68，5 提交），内置 dsh-tako 插件钉至 0.7.2；macOS 三门禁 pass（TestBench run-20261210-068，签名 Developer ID feixiao liu 2UU65K4YLY，sha256 cedf943b 与官方 SHA256SUMS 一致），Windows 汉化/注入 pass、异常审计 warn（run-20261210-069，sha256 121c576c 一致；warn 仅因仓库尚无 dsh-tako.windows.json 基线档案，不构成放行阻塞）。win11 Hyper-V 母盘缺位，冷启动冒烟按口径不阻塞。",
+      "approvedAt": "2026-12-15T18:12:00Z",
+      "changelogSummary": "0.1.61：DSH 内核整树同步至上游 0.3.0-rc.2；Windows 安装包不再预装外部电脑操作插件；新装默认开启内置自动电脑操作，已保存的关闭不重开。macOS 三门禁 pass（TestBench run-20261215-021，sha256 61da3801 与官方 SHA256SUMS 一致），Windows 汉化/注入 pass、异常审计 warn（run-20261215-020，sha256 fa03153e 一致；warn 仅因仓库尚无 dsh-tako.windows.json 基线档案，不构成放行阻塞）。",
       "gates": {
         "localization": "pass",
         "injection": "pass",
@@ -28,35 +28,35 @@
       },
       "platforms": {
         "macos-arm64": {
-          "url": "https://dsh-tako-dl.oss-cn-shanghai.aliyuncs.com/releases/v0.1.60/DSH-Tako-0.1.60-mac-arm64.dmg",
-          "version": "0.1.60",
+          "url": "https://dl.lven.asia/apps/dsh-tako/macos-arm64/0.1.61/DSH-Tako-0.1.61-mac-arm64.dmg",
+          "version": "0.1.61",
           "installType": "dmg",
-          "fallbackUrl": "https://github.com/tako-dev/dsh-tako-desktop/releases/download/v0.1.60/DSH-Tako-0.1.60-mac-arm64.dmg",
-          "sha256": "cedf943bf123c0ba8630765cd3d27a629807d6ad0236214a6bc141ca813d6f90",
-          "size": 285944700,
+          "fallbackUrl": "https://dsh-tako-dl.oss-cn-shanghai.aliyuncs.com/releases/v0.1.61/DSH-Tako-0.1.61-mac-arm64.dmg",
+          "sha256": "61da3801ac3bb05d2fca20adf129de0270943252189bc8f7b68beb618604735b",
+          "size": 295524655,
           "appBundleName": "DSH Tako.app"
         },
         "windows-x64": {
-          "url": "https://dsh-tako-dl.oss-cn-shanghai.aliyuncs.com/releases/v0.1.60/DSH-Tako-0.1.60-win-x64.exe",
-          "version": "0.1.60",
+          "url": "https://dl.lven.asia/apps/dsh-tako/windows-x64/0.1.61/DSH-Tako-0.1.61-win-x64.exe",
+          "version": "0.1.61",
           "installType": "exe",
-          "fallbackUrl": "https://github.com/tako-dev/dsh-tako-desktop/releases/download/v0.1.60/DSH-Tako-0.1.60-win-x64.exe",
-          "sha256": "121c576cf8d59796f08b20b09332a050a455c3b19797e601f846e6497837ab1f",
-          "size": 329746627,
+          "fallbackUrl": "https://dsh-tako-dl.oss-cn-shanghai.aliyuncs.com/releases/v0.1.61/DSH-Tako-0.1.61-win-x64.exe",
+          "sha256": "fa03153edceedf2ce618f53841f345ee725feca1d174b7244074acef3a5d62ad",
+          "size": 342228167,
           "silentArgs": [
             "/S"
           ]
         }
       },
-      "releaseNotes": "DeepSeek（原 DSH Tako）0.1.60：DSH 内核整树同步至 0.2.2-rc.5，内置 dsh-tako 插件钉至 0.7.2，已通过 macOS 与 Windows 双平台三门禁验收。",
+      "releaseNotes": "DeepSeek（原 DSH Tako）0.1.61：内核升至 0.3.0-rc.2，Windows 不再预装外部电脑操作插件，新装默认开启内置自动电脑操作，已通过 macOS 与 Windows 双平台三门禁验收。",
       "highlights": [
-        "DSH 内核整树同步至 0.2.2-rc.5，新增拒绝码与网页搜索默认模型升级指引",
-        "内置 dsh-tako 插件钉至 0.7.2，账号凭据一键同步保持不变",
-        "macOS 签名公证与 Windows 安装包均通过双平台三门禁实测"
+        "DSH 内核整树同步至上游 0.3.0-rc.2",
+        "Windows 安装包不再预装外部电脑操作插件",
+        "新装默认开启内置自动电脑操作，已经关掉的设置不会被重新打开"
       ],
-      "publishedAt": "2026-12-10T17:04:02Z",
+      "publishedAt": "2026-12-15T17:27:06Z",
       "changelogUrl": "https://github.com/tako-dev/dsh-tako-desktop/releases",
-      "compatibilityNote": "已通过 macOS 与 Windows 双平台三门禁验收（TestBench run-20261210-068 / run-20261210-069，2026-12-10T19:08Z）；自研原生简体中文客户端。Windows 异常审计仅因首次无基线档案提示 warn，不构成放行阻塞；国内加速镜像待合入后由 mirror-pinned 流水线补齐。"
+      "compatibilityNote": "已通过 macOS 与 Windows 双平台三门禁验收（TestBench run-20261215-021 / run-20261215-020，2026-12-15T18:11Z）；自研原生简体中文客户端。Windows 异常审计仅因首次无基线档案提示 warn，不构成放行阻塞。国内加速镜像待合入后由 mirror-pinned 流水线补齐。"
     },
     "codex": {
       "displayName": "Codex Desktop",
