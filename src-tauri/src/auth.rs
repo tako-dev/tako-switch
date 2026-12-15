@@ -531,11 +531,119 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+/// Marker returned by [`open_external_url`] when every launcher failed but the
+/// caller still has a local listener waiting on this exact URL.
+pub const OPEN_URL_MANUAL_MARKER: &str = "OPEN_URL_MANUAL:";
+
+/// Windows child processes that only exist to hand a URL to a browser must not
+/// flash a console. `0x08000000` is `CREATE_NO_WINDOW`.
 #[cfg(target_os = "windows")]
-fn open_external_url_windows(url: &str) -> Result<(), String> {
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const BROWSER_APP_PATHS: &[&str] = &[
+    "msedge.exe",
+    "chrome.exe",
+    "firefox.exe",
+    "brave.exe",
+    "360chrome.exe",
+    "360se.exe",
+    "QQBrowser.exe",
+    "quark.exe",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+enum BrowserLaunchStep {
+    ShellExecute,
+    Explorer,
+    DirectBrowser { label: String, exe: String },
+    PowerShell,
+}
+
+fn validate_external_http_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed != url {
+        return Err("打开浏览器失败：链接为空或含首尾空白".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c == '"' || c == '\'') {
+        return Err("打开浏览器失败：链接含非法控制字符或引号".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return Err("打开浏览器失败：仅允许 http/https 链接".to_string());
+    }
+    Ok(())
+}
+
+/// Quote a URL as a PowerShell single-quoted literal. `&`, `%`, `$` and spaces
+/// stay inside the quotes, so `Start-Process` cannot split `?state=a&redirect=b`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn powershell_single_quoted(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn powershell_start_process_command(url: &str) -> String {
+    format!(
+        "Start-Process -FilePath {}",
+        powershell_single_quoted(url)
+    )
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn browser_launch_plan(url: &str, discovered_exes: &[(String, String)]) -> Vec<BrowserLaunchStep> {
+    let mut steps = vec![BrowserLaunchStep::ShellExecute, BrowserLaunchStep::Explorer];
+    for (label, exe) in discovered_exes {
+        steps.push(BrowserLaunchStep::DirectBrowser {
+            label: label.clone(),
+            exe: exe.clone(),
+        });
+    }
+    steps.push(BrowserLaunchStep::PowerShell);
+    let _ = url;
+    steps
+}
+
+fn redact_attempt_detail(detail: &str) -> String {
+    detail
+        .split_whitespace()
+        .map(|part| if part.contains("://") { "url" } else { part })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn redact_url_for_log(url: &str) -> String {
+    let Some((base, query)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let keys: Vec<&str> = query
+        .split('&')
+        .filter_map(|pair| pair.split_once('=').map(|(k, _)| k).or(Some(pair)))
+        .filter(|k| !k.is_empty())
+        .collect();
+    if keys.is_empty() {
+        return base.to_string();
+    }
+    format!("{base}?[redacted:{}]", keys.join(","))
+}
+
+fn browser_open_failure(url: &str, attempts: &[String]) -> String {
+    let detail = if attempts.is_empty() {
+        "未尝试任何拉起方式".to_string()
+    } else {
+        attempts.join("; ")
+    };
+    format!(
+        "打开浏览器失败（{detail}）。未能自动唤起浏览器，请复制链接后手动粘贴到 Chrome/Edge 打开完成登录 {OPEN_URL_MANUAL_MARKER}{url}"
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn shell_execute_open(url: &str) -> isize {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::process::CommandExt;
 
     #[link(name = "shell32")]
     extern "system" {
@@ -552,7 +660,8 @@ fn open_external_url_windows(url: &str) -> Result<(), String> {
     const SW_SHOWNORMAL: i32 = 1;
     let op: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
     let target: Vec<u16> = OsStr::new(url).encode_wide().chain(Some(0)).collect();
-    let ret = unsafe {
+    // SAFETY: both buffers are NUL-terminated and live for the call.
+    unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
             op.as_ptr(),
@@ -561,34 +670,185 @@ fn open_external_url_windows(url: &str) -> Result<(), String> {
             std::ptr::null(),
             SW_SHOWNORMAL,
         )
-    };
-    if ret > 32 {
-        return Ok(());
-    }
-
-    // Fallback: PowerShell Start-Process with single-quoted literal URL (never parses '&' or '%')
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let escaped = url.replace('\'', "''");
-    let ps_cmd = format!("Start-Process -FilePath '{escaped}'");
-    let status = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            &ps_cmd,
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .status();
-    match status {
-        Ok(s) if s.success() => Ok(()),
-        Ok(s) => Err(format!("打开浏览器失败（ShellExecuteW={ret}, PowerShell={s}）")),
-        Err(e) => Err(format!("拉起浏览器失败（ShellExecuteW={ret}）: {e}")),
     }
 }
 
+#[cfg(target_os = "windows")]
+fn spawn_hidden(program: &str, args: &[&str]) -> std::io::Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new(program)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+}
+
+#[cfg(target_os = "windows")]
+fn registry_app_path(exe_name: &str) -> Option<String> {
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    use winreg::RegKey;
+    let subkey = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}");
+    for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        let root = RegKey::predef(hive);
+        if let Ok(key) = root.open_subkey(&subkey) {
+            if let Ok(path) = key.get_value::<String, _>("") {
+                let trimmed = path.trim().trim_matches('"').to_string();
+                if !trimmed.is_empty() && std::path::Path::new(&trimmed).is_file() {
+                    return Some(trimmed);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn standard_browser_install_paths() -> Vec<(String, String)> {
+    let program_files = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+    let program_files_x86 =
+        std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into());
+    let local_app_data = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let candidates = [
+        (
+            "edge",
+            format!(r"{program_files_x86}\Microsoft\Edge\Application\msedge.exe"),
+        ),
+        (
+            "edge",
+            format!(r"{program_files}\Microsoft\Edge\Application\msedge.exe"),
+        ),
+        (
+            "chrome",
+            format!(r"{program_files}\Google\Chrome\Application\chrome.exe"),
+        ),
+        (
+            "chrome",
+            format!(r"{local_app_data}\Google\Chrome\Application\chrome.exe"),
+        ),
+        (
+            "firefox",
+            format!(r"{program_files}\Mozilla Firefox\firefox.exe"),
+        ),
+        (
+            "brave",
+            format!(r"{program_files}\BraveSoftware\Brave-Browser\Application\brave.exe"),
+        ),
+        (
+            "brave",
+            format!(r"{local_app_data}\BraveSoftware\Brave-Browser\Application\brave.exe"),
+        ),
+        (
+            "360chrome",
+            format!(r"{local_app_data}\360Chrome\Chrome\Application\360chrome.exe"),
+        ),
+        (
+            "360se",
+            format!(r"{program_files}\360se6\Application\360se.exe"),
+        ),
+        (
+            "qqbrowser",
+            format!(r"{local_app_data}\Tencent\QQBrowser\QQBrowser.exe"),
+        ),
+        (
+            "quark",
+            format!(r"{local_app_data}\Quark\quark.exe"),
+        ),
+    ];
+    candidates
+        .into_iter()
+        .filter(|(_, path)| !path.is_empty() && std::path::Path::new(path).is_file())
+        .map(|(label, path)| (label.to_string(), path))
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
+fn discover_installed_browsers() -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for exe_name in BROWSER_APP_PATHS {
+        if let Some(path) = registry_app_path(exe_name) {
+            let key = path.to_ascii_lowercase();
+            if seen.insert(key) {
+                let label = exe_name.trim_end_matches(".exe").to_ascii_lowercase();
+                found.push((label, path));
+            }
+        }
+    }
+    for (label, path) in standard_browser_install_paths() {
+        let key = path.to_ascii_lowercase();
+        if seen.insert(key) {
+            found.push((label, path));
+        }
+    }
+    found
+}
+
+#[cfg(target_os = "windows")]
+fn open_external_url_windows(url: &str) -> Result<(), String> {
+    validate_external_http_url(url)?;
+    let discovered = discover_installed_browsers();
+    let mut attempts = Vec::new();
+    for step in browser_launch_plan(url, &discovered) {
+        match step {
+            BrowserLaunchStep::ShellExecute => {
+                let ret = shell_execute_open(url);
+                if ret > 32 {
+                    return Ok(());
+                }
+                attempts.push(format!("ShellExecuteW={ret}"));
+            }
+            BrowserLaunchStep::Explorer => match spawn_hidden("explorer.exe", &[url]) {
+                Ok(_) => return Ok(()),
+                Err(e) => attempts.push(format!("explorer={}", redact_attempt_detail(&e.to_string()))),
+            },
+            BrowserLaunchStep::DirectBrowser { label, exe } => {
+                match spawn_hidden(&exe, &[url]) {
+                    Ok(_) => return Ok(()),
+                    Err(e) => attempts.push(format!(
+                        "{label}={}",
+                        redact_attempt_detail(&e.to_string())
+                    )),
+                }
+            }
+            BrowserLaunchStep::PowerShell => {
+                let ps_cmd = powershell_start_process_command(url);
+                match spawn_hidden(
+                    "powershell.exe",
+                    &[
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-Command",
+                        &ps_cmd,
+                    ],
+                ) {
+                    Ok(child) => {
+                        let mut child = child;
+                        match child.wait() {
+                            Ok(status) if status.success() => return Ok(()),
+                            Ok(status) => attempts.push(format!(
+                                "PowerShell={}",
+                                redact_attempt_detail(&status.to_string())
+                            )),
+                            Err(e) => attempts.push(format!(
+                                "PowerShell={}",
+                                redact_attempt_detail(&e.to_string())
+                            )),
+                        }
+                    }
+                    Err(e) => attempts.push(format!(
+                        "PowerShell={}",
+                        redact_attempt_detail(&e.to_string())
+                    )),
+                }
+            }
+        }
+    }
+    Err(browser_open_failure(url, &attempts))
+}
+
 pub fn open_external_url(url: &str) -> Result<(), String> {
+    validate_external_http_url(url)?;
     #[cfg(target_os = "windows")]
     {
         open_external_url_windows(url)
@@ -602,10 +862,32 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
 
         match status {
             Ok(s) if s.success() => Ok(()),
-            Ok(s) => Err(format!("打开浏览器失败，退出码: {s}")),
-            Err(e) => Err(format!("拉起浏览器失败: {e}")),
+            Ok(s) => Err(browser_open_failure(
+                url,
+                &[format!("退出码: {}", redact_attempt_detail(&s.to_string()))],
+            )),
+            Err(e) => Err(browser_open_failure(
+                url,
+                &[format!("拉起失败: {}", redact_attempt_detail(&e.to_string()))],
+            )),
         }
     }
+}
+
+/// Append the exact URL the user can paste, without putting secrets into the
+/// human-readable prefix. Callers that already include the marker are unchanged.
+pub fn attach_manual_login_url(error: &str, url: &str) -> String {
+    if error.contains(OPEN_URL_MANUAL_MARKER) {
+        return error.to_string();
+    }
+    format!("{error} {OPEN_URL_MANUAL_MARKER}{url}")
+}
+
+pub fn manual_url_from_open_error(error: &str) -> Option<&str> {
+    error
+        .split_once(OPEN_URL_MANUAL_MARKER)
+        .map(|(_, url)| url.trim())
+        .filter(|url| !url.is_empty())
 }
 
 pub fn build_oauth_authorize_url(
@@ -833,9 +1115,23 @@ pub async fn start_oauth_login(paths: &AppPaths) -> Result<AccountStatus, String
         install_aff.as_deref(),
     );
 
-    open_external_url(&auth_url)?;
+    let callback = tokio::spawn({
+        let expected = oauth_state.clone();
+        async move { await_oauth_callback(listener, &expected, Duration::from_secs(180)).await }
+    });
 
-    let code = await_oauth_callback(listener, &oauth_state, Duration::from_secs(180)).await?;
+    if let Err(err) = open_external_url(&auth_url) {
+        // Detach the loopback listener so a pasted URL can still complete login
+        // after this command returns the copyable link.
+        tokio::spawn(async move {
+            let _ = callback.await;
+        });
+        return Err(attach_manual_login_url(&err, &auth_url));
+    }
+
+    let code = callback
+        .await
+        .map_err(|e| format!("本地 OAuth 回调任务失败: {e}"))??;
 
     exchange_desktop_token(paths, &base_url, &code, &code_verifier, &redirect_uri).await?;
     Ok(fetch_account_status(paths).await)
@@ -2110,6 +2406,118 @@ mod tests {
             url_encode_component("http://127.0.0.1:8080/tako/callback"),
             "http%3A%2F%2F127.0.0.1%3A8080%2Ftako%2Fcallback"
         );
+    }
+
+    #[test]
+    fn browser_launch_keeps_ampersand_inside_powershell_literal() {
+        let url = "https://tako.example/app/authorize?state=abc&redirect=http%3A%2F%2F127.0.0.1%3A9%2Ftako%2Fcallback&code_challenge=xyz";
+        let cmd = powershell_start_process_command(url);
+        assert!(cmd.starts_with("Start-Process -FilePath '"));
+        assert!(cmd.ends_with('\''));
+        assert!(cmd.contains("&redirect="));
+        assert!(!cmd.contains("''&"));
+        assert_eq!(
+            powershell_start_process_command("https://tako.example/a?q=o'brien"),
+            "Start-Process -FilePath 'https://tako.example/a?q=o''brien'"
+        );
+    }
+
+    #[test]
+    fn browser_launch_plan_falls_through_association_then_direct_exe() {
+        let url = "https://tako.example/app/authorize?state=secret&redirect=1";
+        let plan = browser_launch_plan(
+            url,
+            &[
+                (
+                    "edge".into(),
+                    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe".into(),
+                ),
+                (
+                    "chrome".into(),
+                    r"C:\Program Files\Google\Chrome\Application\chrome.exe".into(),
+                ),
+            ],
+        );
+        assert_eq!(
+            plan,
+            vec![
+                BrowserLaunchStep::ShellExecute,
+                BrowserLaunchStep::Explorer,
+                BrowserLaunchStep::DirectBrowser {
+                    label: "edge".into(),
+                    exe: r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe".into(),
+                },
+                BrowserLaunchStep::DirectBrowser {
+                    label: "chrome".into(),
+                    exe: r"C:\Program Files\Google\Chrome\Application\chrome.exe".into(),
+                },
+                BrowserLaunchStep::PowerShell,
+            ]
+        );
+        let failure = browser_open_failure(
+            url,
+            &["ShellExecuteW=31".into(), "explorer=os error 2".into()],
+        );
+        assert!(failure.contains("ShellExecuteW=31"));
+        assert!(failure.contains(OPEN_URL_MANUAL_MARKER));
+        assert!(failure.ends_with(url));
+        assert_eq!(
+            redact_url_for_log(url),
+            "https://tako.example/app/authorize?[redacted:state,redirect]"
+        );
+        assert!(!redact_url_for_log(url).contains("secret"));
+        assert!(validate_external_http_url(url).is_ok());
+        assert!(validate_external_http_url(" https://tako.example").is_err());
+        assert!(validate_external_http_url("file:///C:/Windows/notepad.exe").is_err());
+    }
+
+    #[test]
+    fn no_console_window_guard_covers_browser_launch_children() {
+        let source = include_str!("auth.rs");
+        let spawn_hidden = source
+            .split("fn spawn_hidden")
+            .nth(1)
+            .expect("hidden spawn helper")
+            .split("fn registry_app_path")
+            .next()
+            .unwrap();
+        assert!(
+            spawn_hidden.contains("creation_flags(CREATE_NO_WINDOW)"),
+            "browser launcher children must not flash a console"
+        );
+        let launch = source
+            .split("fn open_external_url_windows")
+            .nth(1)
+            .expect("windows launcher")
+            .split("pub fn open_external_url")
+            .next()
+            .unwrap();
+        assert!(
+            !launch.contains("Command::new"),
+            "launcher must go through spawn_hidden"
+        );
+        assert!(
+            source.contains("const CREATE_NO_WINDOW: u32 = 0x0800_0000;"),
+            "CREATE_NO_WINDOW must stay the Win32 no-console flag"
+        );
+        assert!(BROWSER_APP_PATHS.contains(&"msedge.exe"));
+        assert!(BROWSER_APP_PATHS.contains(&"chrome.exe"));
+        assert!(BROWSER_APP_PATHS.contains(&"firefox.exe"));
+        assert!(BROWSER_APP_PATHS.contains(&"brave.exe"));
+    }
+
+    #[test]
+    fn manual_login_url_round_trips_without_leaking_into_prefix() {
+        let url = "https://tako.example/app/authorize?state=secret&redirect=1";
+        let err = attach_manual_login_url("打开浏览器失败（ShellExecuteW=31）", url);
+        assert_eq!(manual_url_from_open_error(&err), Some(url));
+        assert!(err
+            .split(OPEN_URL_MANUAL_MARKER)
+            .next()
+            .unwrap()
+            .contains("ShellExecuteW=31"));
+        let already = browser_open_failure(url, &["ShellExecuteW=31".into()]);
+        assert_eq!(attach_manual_login_url(&already, url), already);
     }
 
     #[test]
