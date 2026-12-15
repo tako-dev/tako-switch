@@ -27,6 +27,12 @@ jobs:
       - name: Typecheck and build frontend
         run: npm run build
 
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Register turnstile browser regression
+        run: npm run test:register-turnstile-ui
+
       - name: Validate manifest sync, release gates, and win-lab unit tests
         run: |
           python3 -m unittest -v scripts/test_sync_manifest.py

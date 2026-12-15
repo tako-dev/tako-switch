@@ -34,6 +34,7 @@ async function launchBrowser(chromium) {
 }
 
 const BASE_ORIGIN = "https://tako.example.com";
+const EVIL_ORIGIN = "https://evil.example.com";
 
 function installRegisterMock() {
   const BASE_ORIGIN = "https://tako.example.com";
@@ -166,18 +167,50 @@ function installRegisterMock() {
   };
 }
 
-function postTurnstileMessage(page, origin, event, token = "") {
-  return page.evaluate(
-    ({ origin: o, event: e, token: t }) => {
-      window.dispatchEvent(
-        new MessageEvent("message", {
-          data: { source: "tako-desktop-turnstile", event: e, token: t },
-          origin: o,
-        }),
+// 与生产后端 /desktop/turnstile 相同的静默骨架：页面本身不主动发任何消息，
+// 所有 verify/expire/error/disabled 事件都由测试通过 frame.evaluate 在
+// iframe 内部真实执行 parent.postMessage —— 与生产路径完全一致：
+// ev.source 指向验证 iframe 的 contentWindow，ev.origin 是 iframe 的 https 源。
+const SILENT_FRAME_BODY =
+  "<!doctype html><html><body>turnstile silent fixture frame</body></html>";
+
+// 在指定 iframe 内真实执行跨源 postMessage（与后端模板 notify() 完全同构）。
+function emitFromFrame(frame, event, token = "") {
+  return frame.evaluate(
+    ([evt, tok]) => {
+      window.parent.postMessage(
+        { source: "tako-desktop-turnstile", event: evt, token: tok },
+        "*",
       );
     },
-    { origin, event, token },
+    [event, token],
   );
+}
+
+// 验证 iframe 的 URL 带 ?k=<generation>，按代数精确定位当前这一帧，
+// 规避 key 重挂载后旧 frame 对象短暂的歧义窗口；同时等到 iframe 的
+// JS 执行上下文真正可用，规避 evaluate 撞上导航中瞬时上下文的竞态。
+async function waitForTurnstileFrame(page, generation, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const frame = page
+      .frames()
+      .find((f) => f.url().includes(`/desktop/turnstile?k=${generation}`));
+    if (frame) {
+      try {
+        await frame.evaluate(() => true);
+        return frame;
+      } catch {
+        // execution context not ready yet — keep polling
+      }
+    }
+    if (Date.now() > deadline) {
+      throw new Error(
+        `turnstile frame generation ${generation} did not appear within ${timeoutMs}ms`,
+      );
+    }
+    await page.waitForTimeout(50);
+  }
 }
 
 const server = await createServer({
@@ -205,32 +238,11 @@ try {
     await page.addInitScript(installRegisterMock);
     let frameRequests = 0;
     if (frameMode === "hang") {
+      // 黑洞路由：永不响应也不失败，模拟受限网络下的静默挂起——
+      // iframe 的 load 事件永不触发，超时检测必须在 pre-load 状态成立。
       await page.route("**/desktop/turnstile**", async (route) => {
         frameRequests += 1;
-        await route.abort();
-      });
-    } else if (frameMode === "posting") {
-      await page.route("**/desktop/turnstile**", async (route) => {
-        frameRequests += 1;
-        await route.fulfill({
-          status: 200,
-          contentType: "text/html; charset=utf-8",
-          body: `<!doctype html><html><body>turnstile posting fixture frame<script>
-            // 刻意延迟 2s 再首发：E 场景要求诱骗 iframe 的消息先到、
-            // 真实验证 iframe 的消息后到，保证断言窗口确定无竞态。
-            const post = () => {
-              try {
-                parent.postMessage(
-                  { source: "tako-desktop-turnstile", event: "verify", token: "real-frame-token" },
-                  "*",
-                );
-              } catch (err) { /* ignore */ }
-            };
-            setTimeout(post, 2000);
-            setTimeout(post, 2600);
-            setTimeout(post, 3300);
-          </script></body></html>`,
-        });
+        await new Promise(() => {});
       });
     } else {
       await page.route("**/desktop/turnstile**", async (route) => {
@@ -238,7 +250,7 @@ try {
         await route.fulfill({
           status: 200,
           contentType: "text/html; charset=utf-8",
-          body: "<!doctype html><html><body>turnstile fixture frame</body></html>",
+          body: SILENT_FRAME_BODY,
         });
       });
     }
@@ -254,7 +266,7 @@ try {
   }
 
   // =========================================================================
-  // A. 加载态 -> 10s 超时失败 -> 显式重试刷新 iframe
+  // A. 加载态 -> 10s 超时失败 -> 显式重试刷新 iframe（iframe 从未 load 的场景）
   // =========================================================================
   {
     const { context, page, pageErrors, getFrameRequests } =
@@ -265,6 +277,11 @@ try {
       "A1: 初次打开必须显示明确加载态而不是死灰空白",
     );
     assert.equal(getFrameRequests(), 1, "A2: 初次只应加载一次验证 iframe");
+    assert.equal(
+      await page.getByTestId("turnstile-reload").isVisible(),
+      true,
+      "A2b: 重新加载验证按钮必须常显，给足用户逃生通道",
+    );
 
     const sendCode = page.getByTestId("send-register-code");
     assert.equal(await sendCode.isDisabled(), true, "A3: 未验证时发送验证码必须置灰");
@@ -331,7 +348,8 @@ try {
   }
 
   // =========================================================================
-  // C. 校验 origin / verify 解锁 / 发码消耗并刷新 / 再次 verify 后注册成功
+  // C. 真实 iframe postMessage 全流程：verify 解锁 / 发码消耗并刷新 /
+  //    已消费 token 重放拒绝 / expire 重锁 / 再次 verify 后注册成功
   // =========================================================================
   {
     const { context, page, pageErrors } = await openRegisterModal({
@@ -342,16 +360,18 @@ try {
     const sendCode = page.getByTestId("send-register-code");
     assert.equal(await sendCode.isDisabled(), true, "C1: 初始未验证不得发送验证码");
 
-    await postTurnstileMessage(page, "https://evil.example.com", "verify", "evil-token");
+    const frame0 = await waitForTurnstileFrame(page, 0);
+    assert.ok(
+      frame0.url().startsWith(BASE_ORIGIN),
+      "C1b: 验证 iframe 必须承载在配置的后端源上（真实跨源路径）",
+    );
+    await emitFromFrame(frame0, "verify", "token-one");
+    await page.getByTestId("turnstile-verified").waitFor({ state: "visible" });
     assert.equal(
       await sendCode.isDisabled(),
-      true,
-      "C2: 非生产后端 origin 的伪造消息必须被忽略",
+      false,
+      "C2: 真实验证 iframe 跨源 postMessage 必须解锁发送验证码",
     );
-
-    await postTurnstileMessage(page, BASE_ORIGIN, "verify", "token-one");
-    await page.getByTestId("turnstile-verified").waitFor({ state: "visible" });
-    assert.equal(await sendCode.isDisabled(), false, "C3: 正确 origin 的 verify 必须解锁发送验证码");
 
     await sendCode.click();
     await page.waitForFunction(
@@ -365,30 +385,38 @@ try {
       undefined,
       { timeout: 5000 },
     );
-    await page.getByTestId("turnstile-loading").waitFor({ state: "visible" });
     assert.equal(
       await sendCode.isDisabled(),
       true,
-      "C4: Turnstile token 单次消耗后必须重新加载并再次置灰",
+      "C3: Turnstile token 单次消耗后必须重新加载并再次置灰",
     );
 
-    await postTurnstileMessage(page, BASE_ORIGIN, "verify", "token-one");
+    // 消耗触发了重新加载（k=1 新一代 iframe）；在新一代合法 iframe 上重放
+    // 已消费的 token-one —— 即使来源窗口完全合法也必须被一次性语义拒绝。
+    const frame1 = await waitForTurnstileFrame(page, 1);
+    await emitFromFrame(frame1, "verify", "token-one");
+    await page.waitForTimeout(400);
     assert.equal(
       await sendCode.isDisabled(),
       true,
-      "C4b: 旧 iframe 迟到重放的已消费 token 必须被忽略",
+      "C4: 已消费 token 的重放必须被忽略，即便来自新一代合法 iframe",
+    );
+    assert.equal(
+      await page.getByTestId("turnstile-verified").count(),
+      0,
+      "C4b: 重放的已消费 token 不得把界面带入已通过状态",
     );
 
-    await postTurnstileMessage(page, BASE_ORIGIN, "verify", "token-two");
+    await emitFromFrame(frame1, "verify", "token-two");
     await page.getByTestId("turnstile-verified").waitFor({ state: "visible" });
-    await postTurnstileMessage(page, BASE_ORIGIN, "expire");
+    await emitFromFrame(frame1, "expire");
     assert.equal(
       await sendCode.isDisabled(),
       true,
       "C5: token 过期后必须立即重新锁定按钮",
     );
 
-    await postTurnstileMessage(page, BASE_ORIGIN, "verify", "token-three");
+    await emitFromFrame(frame1, "verify", "token-three");
     await page.getByTestId("turnstile-verified").waitFor({ state: "visible" });
     await page.locator('input[placeholder="用于登录 Tako"]').fill("newuser");
     await page.locator('input[placeholder="至少 8 位"]').fill("passw0rd123");
@@ -416,91 +444,52 @@ try {
   }
 
   // =========================================================================
-  // D. 生产 WebView 自报 origin 必须放行（macOS tauri://localhost /
-  //    Windows http(s)://tauri.localhost / Linux app://localhost），
-  //    伪造/前缀蹲守/opaque origin 一律拒绝
+  // D. ev.source 身份校验：同源诱骗 iframe / 异源诱骗 iframe /
+  //    synthetic dispatchEvent（伪造 origin 字符串）一律拒绝；
+  //    真实验证 iframe 的消息作为阳性对照必须放行。
   // =========================================================================
   {
     const { context, page, pageErrors } = await openRegisterModal({
       frameMode: "fixture",
     });
-    const sendCode = page.getByTestId("send-register-code");
-    // 发送验证码按钮同时要求邮箱非空，先填好以隔离出纯验证解锁语义
     await page.locator('input[placeholder="you@example.com"]').fill("d@example.com");
-    for (const webviewOrigin of [
-      "tauri://localhost",
-      "http://tauri.localhost",
-      "app://localhost",
-    ]) {
-      await postTurnstileMessage(page, webviewOrigin, "verify", `wv-${webviewOrigin}`);
-      await page.getByTestId("turnstile-verified").waitFor({ state: "visible" });
-      assert.equal(
-        await sendCode.isDisabled(),
-        false,
-        `D1: 生产 WebView 自报 origin ${webviewOrigin} 的 verify 必须被放行`,
-      );
-      await postTurnstileMessage(page, webviewOrigin, "expire");
-      await page.getByTestId("turnstile-required-hint").waitFor({ state: "visible" });
-    }
+    const sendCode = page.getByTestId("send-register-code");
 
-    for (const evilOrigin of [
-      "https://evil.example.com",
-      "https://tako.example.com.evil.com",
-      "https://tauri.localhost.evil.com",
-      "null",
-      "",
-    ]) {
-      await postTurnstileMessage(page, evilOrigin, "verify", `evil-${evilOrigin}`);
-      await page.waitForTimeout(200);
-      assert.equal(
-        await sendCode.isDisabled(),
-        true,
-        `D2: 伪造 origin ${JSON.stringify(evilOrigin)} 的 verify 必须被拒绝`,
-      );
-      assert.equal(
-        await page.getByTestId("turnstile-verified").count(),
-        0,
-        `D2b: 伪造 origin ${JSON.stringify(evilOrigin)} 不得显示已通过`,
-      );
-    }
-    assert.deepEqual(pageErrors, [], "D3: origin 放行/拒绝流程不得产生页面异常");
-    await context.close();
-  }
+    // 阳性对照先行：真实验证 iframe 的跨源消息必须解锁。
+    const frame0 = await waitForTurnstileFrame(page, 0);
+    await emitFromFrame(frame0, "verify", "d-valid-token");
+    await page.getByTestId("turnstile-verified").waitFor({ state: "visible" });
+    assert.equal(
+      await sendCode.isDisabled(),
+      false,
+      "D1: 真实验证 iframe 的消息必须放行（阳性对照）",
+    );
+    await emitFromFrame(frame0, "expire");
+    await page.getByTestId("turnstile-required-hint").waitFor({ state: "visible" });
 
-  // =========================================================================
-  // E. 真实 iframe postMessage 放行 + 同源不同窗口的诱骗 iframe 拒绝
-  //    （验证 ev.source 身份校验，而不只看 origin 字符串）
-  //    注入顺序刻意倒置：先让诱骗 iframe 持续发消息并证明其无法解锁，
-  //    再由真实验证 iframe 的消息解锁，规避任何发信时序竞态。
-  // =========================================================================
-  {
-    const { context, page, pageErrors } = await openRegisterModal({
-      frameMode: "posting",
-    });
-    // 发送验证码按钮同时要求邮箱非空，先填好以隔离出纯验证解锁语义
-    await page.locator('input[placeholder="you@example.com"]').fill("e@example.com");
+    // 诱骗页面：与后端同路径但位于 /desktop/decoy，持续向外 postMessage。
+    const decoyBody = `<!doctype html><html><body>decoy<script>
+      const post = () => {
+        try {
+          parent.postMessage(
+            { source: "tako-desktop-turnstile", event: "verify", token: "decoy-token" },
+            "*",
+          );
+        } catch (err) { /* ignore */ }
+      };
+      post();
+      for (const t of [150, 400, 800, 1300]) setTimeout(post, t);
+    </script></body></html>`;
     await page.route("**/desktop/decoy**", async (route) => {
       await route.fulfill({
         status: 200,
         contentType: "text/html; charset=utf-8",
-        body: `<!doctype html><html><body>decoy<script>
-          const post = () => {
-            try {
-              parent.postMessage(
-                { source: "tako-desktop-turnstile", event: "verify", token: "decoy-token" },
-                "*",
-              );
-            } catch (err) { /* ignore */ }
-          };
-          post();
-          setTimeout(post, 150);
-          setTimeout(post, 350);
-          setTimeout(post, 700);
-        </script></body></html>`,
+        body: decoyBody,
       });
     });
-    // 诱骗 iframe 与真实验证 iframe 同源（ev.origin 与真实验证消息完全相同），
-    // 唯一区别是发送窗口不是我们的验证 iframe。
+
+    // D2: 同源诱骗 iframe —— ev.origin 与真实验证消息完全相同（都是后端源），
+    // 唯一区别是发送窗口不是验证 iframe，必须被 ev.source 身份校验拒绝。
     await page.evaluate((base) => {
       const decoy = document.createElement("iframe");
       decoy.src = `${base}/desktop/decoy`;
@@ -508,30 +497,122 @@ try {
       decoy.style.height = "1px";
       document.body.appendChild(decoy);
     }, BASE_ORIGIN);
-    await page.waitForTimeout(1000);
-    const sendCode = page.getByTestId("send-register-code");
+    await page.waitForTimeout(1600);
     assert.equal(
       await sendCode.isDisabled(),
       true,
-      "E1: 同源但非验证 iframe 的诱骗消息必须被 ev.source 身份校验拒绝",
+      "D2: 同源但非验证 iframe 的诱骗消息必须被 ev.source 身份校验拒绝",
     );
     assert.equal(
       await page.getByTestId("turnstile-verified").count(),
       0,
-      "E1b: 诱骗 iframe 不得把界面带入已通过状态",
+      "D2b: 同源诱骗 iframe 不得把界面带入已通过状态",
     );
 
-    // 真实验证 iframe 自己 postMessage 出来的消息（ev.source 指向验证 iframe）
-    await page.getByTestId("turnstile-verified").waitFor({
-      state: "visible",
-      timeout: 8000,
-    });
+    // D3: 异源诱骗 iframe —— origin 是外部域，双重校验都必须拒绝。
+    await page.evaluate((evil) => {
+      const decoy = document.createElement("iframe");
+      decoy.src = `${evil}/desktop/decoy`;
+      decoy.style.width = "1px";
+      decoy.style.height = "1px";
+      document.body.appendChild(decoy);
+    }, EVIL_ORIGIN);
+    await page.waitForTimeout(1600);
+    assert.equal(
+      await sendCode.isDisabled(),
+      true,
+      "D3: 异源诱骗 iframe 的消息必须被拒绝",
+    );
+
+    // D4: synthetic dispatchEvent 伪造 origin 字符串（含精确后端源与
+    // 前缀蹲守域名）。真实 postMessage 的 WindowProxy 无法伪造，合成事件
+    // ev.source 恒为 null，无论 origin 字符串写什么都必须被拒绝。
+    for (const forgedOrigin of [
+      BASE_ORIGIN,
+      `${BASE_ORIGIN}.evil.com`,
+      "null",
+      "",
+    ]) {
+      await page.evaluate((originValue) => {
+        window.dispatchEvent(
+          new MessageEvent("message", {
+            data: {
+              source: "tako-desktop-turnstile",
+              event: "verify",
+              token: `forged-${originValue}`,
+            },
+            origin: originValue,
+          }),
+        );
+      }, forgedOrigin);
+      await page.waitForTimeout(150);
+      assert.equal(
+        await sendCode.isDisabled(),
+        true,
+        `D4: synthetic 伪造 origin ${JSON.stringify(forgedOrigin)} 的消息必须被拒绝`,
+      );
+      assert.equal(
+        await page.getByTestId("turnstile-verified").count(),
+        0,
+        `D4b: synthetic 伪造 origin ${JSON.stringify(forgedOrigin)} 不得显示已通过`,
+      );
+    }
+
+    // D5: 全部伪造攻击被拒绝后，真实验证 iframe 的消息仍然必须放行，
+    // 证明拒绝逻辑没有误伤生产路径。
+    await emitFromFrame(frame0, "verify", "d-final-token");
+    await page.getByTestId("turnstile-verified").waitFor({ state: "visible" });
     assert.equal(
       await sendCode.isDisabled(),
       false,
-      "E2: 真实验证 iframe 跨源 postMessage 必须解锁发送验证码",
+      "D5: 伪造攻击拦截后真实验证 iframe 的消息仍必须放行",
     );
-    assert.deepEqual(pageErrors, [], "E3: 真实/诱骗 iframe 流程不得产生页面异常");
+    assert.deepEqual(pageErrors, [], "D6: 身份校验流程不得产生页面异常");
+    await context.close();
+  }
+
+  // =========================================================================
+  // E. iframe 已 load 但迟迟未验证（如交互式挑战）—— 10s 超时不得用失败
+  //    遮罩盖住已画出的验证框，迟到/晚完成的 verify 仍必须放行。
+  // =========================================================================
+  {
+    const { context, page, pageErrors } = await openRegisterModal({
+      frameMode: "fixture",
+    });
+    await page.locator('input[placeholder="you@example.com"]').fill("e@example.com");
+    const sendCode = page.getByTestId("send-register-code");
+    const frame0 = await waitForTurnstileFrame(page, 0);
+
+    // iframe 已 load：加载骨架必须让位，不能在已画出的验证框上继续转圈。
+    await page.waitForFunction(
+      () => !document.querySelector('[data-testid="turnstile-loading"]'),
+      undefined,
+      { timeout: 5000 },
+    );
+
+    // 静默等待超过 10s 超时窗口：验证框绝不能被失败提示干扰，
+    // 且不得出现任何 error 提示（iframe 已 load，用户可能正在做交互验证）。
+    await page.waitForTimeout(11000);
+    assert.equal(
+      await page.getByTestId("turnstile-error").count(),
+      0,
+      "E1: iframe 已 load 后 10s 超时不得显示失败提示",
+    );
+    assert.equal(
+      await page.getByTestId("turnstile-reload").isVisible(),
+      true,
+      "E2: 等待期间重新加载验证按钮必须常显可用",
+    );
+
+    // 用户在第 11 秒才完成验证 —— 迟到的 verify 必须正常解锁。
+    await emitFromFrame(frame0, "verify", "late-token");
+    await page.getByTestId("turnstile-verified").waitFor({ state: "visible" });
+    assert.equal(
+      await sendCode.isDisabled(),
+      false,
+      "E3: iframe 加载完成后迟到的 verify 必须正常解锁发送验证码",
+    );
+    assert.deepEqual(pageErrors, [], "E4: 静默等待与迟到验证不得产生页面异常");
     await context.close();
   }
 

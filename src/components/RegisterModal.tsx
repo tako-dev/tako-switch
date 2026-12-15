@@ -25,8 +25,6 @@ function canonicalMessageOrigin(rawOrigin: string): string {
   const trimmed = rawOrigin.trim().replace(/\/+$/, "");
   try {
     const parsed = new URL(trimmed).origin;
-    // Non-special schemes (tauri:, app:) serialize to "null" per the URL spec;
-    // keep the raw scheme://host form so WebView self-origins stay comparable.
     if (parsed && parsed !== "null") return parsed;
   } catch {
     // fall through to the raw form
@@ -34,26 +32,18 @@ function canonicalMessageOrigin(rawOrigin: string): string {
   return trimmed;
 }
 
-// Production Tauri windows are not served from the backend origin: WebView2 uses
-// http(s)://tauri.localhost while WKWebView uses tauri://localhost (app:// on some
-// Linux builds). Verification postMessages arriving in those windows can carry
-// these WebView self-origins instead of the backend origin, so they must be
-// accepted alongside it — anything else (notably foreign https origins) is dropped.
-const TAURI_WEBVIEW_SELF_ORIGINS = new Set([
-  "tauri://localhost",
-  "http://tauri.localhost",
-  "https://tauri.localhost",
-  "app://localhost",
-]);
-
+// Real verification messages are posted by the backend-hosted turnstile iframe
+// itself, so per the HTML spec ev.origin is the iframe's own https origin — never
+// the WebView self-origin of the parent window (verified against WKWebView +
+// WKURLSchemeHandler with a tauri://localhost parent). Origin is therefore a
+// single canonical comparison against the backend origin; the unforgeable
+// identity check is ev.source === the verification iframe's contentWindow.
 export function isAcceptedTurnstileMessageOrigin(
   messageOrigin: string,
   backendOrigin: string,
 ): boolean {
   if (!messageOrigin) return false;
-  const canonical = canonicalMessageOrigin(messageOrigin);
-  if (canonical === backendOrigin) return true;
-  return TAURI_WEBVIEW_SELF_ORIGINS.has(canonical);
+  return canonicalMessageOrigin(messageOrigin) === backendOrigin;
 }
 
 export function RegisterModal({
@@ -75,6 +65,7 @@ export function RegisterModal({
   const [turnstileKey, setTurnstileKey] = useState(0);
   const [turnstileStatus, setTurnstileStatus] =
     useState<TurnstileFrameStatus>("loading");
+  const [turnstileFrameLoaded, setTurnstileFrameLoaded] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [sendingCode, setSendingCode] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -134,15 +125,16 @@ export function RegisterModal({
   useEffect(() => {
     if (!needsTurnstile) return;
     const onMessage = (ev: MessageEvent) => {
-      // Source identity is the unforgeable check: a real postMessage carries the
-      // sender's WindowProxy, so anything genuinely sent from a different frame
-      // (or window) is dropped here regardless of its origin string. Synthetic
-      // dispatchEvent messages have ev.source === null and fall through to the
-      // origin allowlist below.
+      // Source identity is the unforgeable primary check: a real postMessage
+      // carries the sender's WindowProxy, which cannot be faked. Anything not
+      // sent by our verification iframe itself — including synthetic
+      // dispatchEvent messages (ev.source === null), decoy frames, or foreign
+      // windows — is dropped regardless of what its origin string claims.
       const frameWindow = turnstileFrameRef.current?.contentWindow;
-      if (ev.source && frameWindow && ev.source !== frameWindow) return;
-      const canonical = canonicalMessageOrigin(ev.origin);
-      if (!isAcceptedTurnstileMessageOrigin(canonical, expectedMessageOrigin)) {
+      if (!frameWindow || ev.source !== frameWindow) return;
+      // Defense-in-depth secondary check: compare the canonicalized message
+      // origin against the canonicalized backend origin exactly once each.
+      if (!isAcceptedTurnstileMessageOrigin(ev.origin, expectedMessageOrigin)) {
         return;
       }
       const data = ev.data as
@@ -172,7 +164,13 @@ export function RegisterModal({
   }, [needsTurnstile, expectedMessageOrigin]);
 
   useEffect(() => {
-    if (!needsTurnstile || turnstileStatus !== "loading") return;
+    // The timeout only guards a frame that never finishes loading (offline /
+    // backend unreachable). Once the iframe has loaded, the user may be in the
+    // middle of an interactive challenge that legitimately takes minutes, so the
+    // failure overlay must never cover the widget after that point.
+    if (!needsTurnstile || turnstileStatus !== "loading" || turnstileFrameLoaded) {
+      return;
+    }
     const timer = window.setTimeout(() => {
       setTurnstileStatus((current) => {
         if (current !== "loading") return current;
@@ -181,12 +179,20 @@ export function RegisterModal({
       });
     }, TURNSTILE_LOAD_TIMEOUT_MS);
     return () => window.clearTimeout(timer);
-  }, [needsTurnstile, turnstileStatus]);
+  }, [needsTurnstile, turnstileStatus, turnstileFrameLoaded]);
+
+  const handleTurnstileFrameLoad = () => {
+    setTurnstileFrameLoaded(true);
+    // A frame that finally arrives after the load timeout must not stay hidden
+    // under the failure overlay: resume waiting for its verification message.
+    setTurnstileStatus((prev) => (prev === "error" ? "loading" : prev));
+  };
 
   const refreshTurnstile = () => {
     if (!needsTurnstile) return;
     setTurnstileToken("");
     setTurnstileStatus("loading");
+    setTurnstileFrameLoaded(false);
     setTurnstileKey((k) => k + 1);
   };
 
@@ -477,17 +483,14 @@ export function RegisterModal({
                     <label className="text-[11.5px] font-medium text-[var(--text-secondary)]">
                       安全人机验证
                     </label>
-                    {(turnstileStatus === "error" ||
-                      turnstileStatus === "verified") && (
-                      <button
-                        type="button"
-                        data-testid="turnstile-reload"
-                        onClick={refreshTurnstile}
-                        className="text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
-                      >
-                        重新加载验证
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      data-testid="turnstile-reload"
+                      onClick={refreshTurnstile}
+                      className="text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
+                    >
+                      重新加载验证
+                    </button>
                   </div>
                   <div
                     data-testid="turnstile-frame-shell"
@@ -498,9 +501,10 @@ export function RegisterModal({
                       key={turnstileKey}
                       title="Cloudflare Turnstile"
                       src={`${normalizedOrigin}/desktop/turnstile?k=${turnstileKey}`}
+                      onLoad={handleTurnstileFrameLoad}
                       className="w-full h-[70px] border-0 relative z-10"
                     />
-                    {turnstileStatus === "loading" && (
+                    {turnstileStatus === "loading" && !turnstileFrameLoaded && (
                       <div
                         data-testid="turnstile-loading"
                         className="absolute inset-0 z-0 flex items-center justify-center gap-2 px-3 text-[11.5px] text-[var(--text-muted)]"
@@ -509,24 +513,24 @@ export function RegisterModal({
                         <span>正在加载人机验证…</span>
                       </div>
                     )}
-                    {turnstileStatus === "error" && (
-                      <div
-                        data-testid="turnstile-error"
-                        className="absolute inset-0 z-20 flex items-center justify-between gap-2 px-3 bg-[var(--bg-card)]/95 text-[11.5px] text-[var(--danger)]"
-                      >
-                        <span className="min-w-0 break-words">
-                          人机验证加载失败，可能是网络无法访问验证服务
-                        </span>
-                        <button
-                          type="button"
-                          onClick={refreshTurnstile}
-                          className="shrink-0 font-medium text-[var(--accent)] hover:underline cursor-pointer"
-                        >
-                          重试
-                        </button>
-                      </div>
-                    )}
                   </div>
+                  {turnstileStatus === "error" && (
+                    <div
+                      data-testid="turnstile-error"
+                      className="flex items-center justify-between gap-2 text-[11.5px] text-[var(--danger)]"
+                    >
+                      <span className="min-w-0 break-words">
+                        人机验证加载失败，可能是网络无法访问验证服务
+                      </span>
+                      <button
+                        type="button"
+                        onClick={refreshTurnstile}
+                        className="shrink-0 font-medium text-[var(--accent)] hover:underline cursor-pointer"
+                      >
+                        重试
+                      </button>
+                    </div>
+                  )}
                   {turnstileStatus === "verified" && (
                     <span
                       data-testid="turnstile-verified"
