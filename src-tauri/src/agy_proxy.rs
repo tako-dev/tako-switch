@@ -5045,10 +5045,23 @@ const KNOWN_NON_1M_TAKO_CLAUDE_MODELS: &[&str] = &[
     "gpt-4o-mini",
 ];
 
-/// Returns `(wire_model_id, context_window)` pairs for non-Claude Tako wire models whose
-/// true context window is between 100K (Claude Code's minimum `autoCompactWindow`) and
-/// strictly below 1M (the ceiling inherited from `behavesAs: "claude-sonnet-5-5"`).
-/// Active models from `claude-catalog.json` come first so they always take priority.
+/// Safe key cap for `~/.claude/settings.json`'s `modelSettings` object, staying below
+/// Claude Code's 64-key Zod schema limit.
+pub(crate) const CLAUDE_MODEL_SETTINGS_KEY_CAP: usize = 60;
+
+/// Returns `(wire_model_id, context_window)` pairs for Claude Desktop / Claude Code models whose
+/// effective context window is between 100K (Claude Code's minimum `autoCompactWindow`) and
+/// strictly below 1M (the ceiling native Claude 5.5 models and `behavesAs: "claude-sonnet-5-5"`
+/// inherit by default).
+///
+/// - Non-Claude Tako wire models (`claude-tako-*`) use authoritative server catalog data first and
+///   fall back to local curated rules.
+/// - Native `claude-*` models (e.g. `claude-opus-5-5`, `claude-sonnet-5`) are included **only**
+///   when backed by an authoritative server context window (`context_window_from_server`), so
+///   server hot-reloads (e.g. 400K default cap or restoring back to 1M) propagate cleanly without
+///   inventing offline caps.
+///
+/// Active models from `claude-catalog.json` come first so they always take priority under the cap.
 pub fn load_claude_model_context_windows(
     paths: &AppPaths,
     filter: &ClientModelFilter,
@@ -5060,15 +5073,16 @@ pub fn load_claude_model_context_windows(
     let mut seen: HashSet<String> = HashSet::new();
     let mut server_authoritative: HashSet<String> = HashSet::new();
 
-    let mut push_model = |raw_id: &str, catalog_window: Option<u64>| {
+    let mut push_model = |raw_id: &str, catalog_window: Option<u64>, allow_native_claude: bool| {
         let wire_id = encode_claude_wire_model_id(raw_id);
-        if wire_id == raw_id {
-            // Native Claude model — Claude Code already knows its exact context window.
+        let is_native_claude = wire_id.eq_ignore_ascii_case(raw_id.trim());
+        if is_native_claude && !allow_native_claude {
+            // Without an authoritative server window, let Claude Code use its built-in native limit.
             return;
         }
         let ctx = catalog_window.unwrap_or_else(|| model_context_window(raw_id));
         if (CLAUDE_CODE_MIN_AUTO_COMPACT_WINDOW..CLAUDE_SONNET_5_5_WINDOW).contains(&ctx)
-            && seen.insert(wire_id.clone())
+            && seen.insert(wire_id.to_ascii_lowercase())
         {
             out.push((wire_id, ctx));
         }
@@ -5089,10 +5103,8 @@ pub fn load_claude_model_context_windows(
                             if from_server {
                                 if let Some(server_ctx) = cached {
                                     let wire_id = encode_claude_wire_model_id(raw_id);
-                                    if wire_id != raw_id {
-                                        server_authoritative.insert(wire_id);
-                                    }
-                                    push_model(raw_id, Some(server_ctx));
+                                    server_authoritative.insert(wire_id.to_ascii_lowercase());
+                                    push_model(raw_id, Some(server_ctx), true);
                                     continue;
                                 }
                             }
@@ -5104,7 +5116,7 @@ pub fn load_claude_model_context_windows(
                             } else {
                                 cached
                             };
-                            push_model(raw_id, ctx);
+                            push_model(raw_id, ctx, false);
                         }
                     }
                 }
@@ -5121,7 +5133,18 @@ pub fn load_claude_model_context_windows(
             .as_deref(),
     ) {
         let parsed = parse_pricing_metadata(&persisted_body);
-        for (lower_id, info) in &parsed.prices {
+        let mut persisted_entries: Vec<(&str, &ModelPricingInfo)> = parsed
+            .prices
+            .iter()
+            .map(|(k, v)| (k.as_str(), v))
+            .collect();
+        // Prioritize native `claude-*` models and keep deterministic ordering under the key cap.
+        persisted_entries.sort_by(|(a, _), (b, _)| {
+            let a_native = a.starts_with("claude-");
+            let b_native = b.starts_with("claude-");
+            b_native.cmp(&a_native).then_with(|| a.cmp(b))
+        });
+        for (lower_id, info) in persisted_entries {
             if let Some(pcap) = info.primary_capability.as_deref() {
                 if !matches!(pcap, "chat" | "router") {
                     continue;
@@ -5137,25 +5160,30 @@ pub fn load_claude_model_context_windows(
                 .and_then(|c| c.get("effective_context_window"))
                 .and_then(Value::as_u64)
                 .filter(|&n| n >= 1_000);
-            if let Some(srv_ctx) = override_ctx.or(info.effective_context_window).or(info.context_window) {
+            if let Some(srv_ctx) = override_ctx
+                .or(info.effective_context_window)
+                .or(info.context_window)
+            {
                 let wire_id = encode_claude_wire_model_id(lower_id);
-                if wire_id != *lower_id {
-                    server_authoritative.insert(wire_id);
-                    push_model(lower_id, Some(srv_ctx));
+                let wire_key = wire_id.to_ascii_lowercase();
+                if server_authoritative.contains(&wire_key) {
+                    continue;
                 }
+                server_authoritative.insert(wire_key);
+                push_model(lower_id, Some(srv_ctx), true);
             }
         }
     }
 
     for &raw_id in KNOWN_NON_1M_TAKO_CLAUDE_MODELS {
         let wire_id = encode_claude_wire_model_id(raw_id);
-        if server_authoritative.contains(&wire_id) {
+        if server_authoritative.contains(&wire_id.to_ascii_lowercase()) {
             continue;
         }
-        push_model(raw_id, Some(model_context_window(raw_id)));
+        push_model(raw_id, Some(model_context_window(raw_id)), false);
     }
 
-    out.truncate(60);
+    out.truncate(CLAUDE_MODEL_SETTINGS_KEY_CAP);
     out
 }
 
@@ -13467,6 +13495,144 @@ mod tests {
         assert!(read_persisted_catalog_bucket(&paths, &base, &agy_tag).is_some());
 
         server.abort();
+    }
+
+    #[test]
+    fn load_claude_model_context_windows_includes_server_authoritative_native_claude_models() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(paths.switch_dir()).unwrap();
+
+        // 1. Server-authoritative claude-catalog.json: native claude-* with 100K <= ctx < 1M
+        //    are included, while >= 1M, < 100K, and non-server-authoritative native models are skipped.
+        let catalog = json!({
+            "data": [
+                {
+                    "id": "claude-opus-5-5",
+                    "max_input_tokens": 400_000,
+                    "context_window_source": "server"
+                },
+                {
+                    "id": "claude-sonnet-5",
+                    "max_input_tokens": 400_000,
+                    "context_window_source": "server"
+                },
+                {
+                    "id": "claude-sonnet-5-5",
+                    "max_input_tokens": 1_000_000,
+                    "context_window_source": "server"
+                },
+                {
+                    "id": "claude-tiny-1",
+                    "max_input_tokens": 80_000,
+                    "context_window_source": "server"
+                },
+                {
+                    "id": "claude-haiku-4-5",
+                    "max_input_tokens": 200_000
+                }
+            ]
+        });
+        fs::write(
+            claude_catalog_cache_path(&paths),
+            serde_json::to_vec(&catalog).unwrap(),
+        )
+        .unwrap();
+
+        // Persisted server catalog also carries a stale 400K for claude-sonnet-5-5 (which must NOT
+        // override claude-catalog.json's authoritative 1M) plus a server-authoritative claude-fable-5-2.
+        let base_url = read_switch_state(&paths).normalized_base_url();
+        write_persisted_catalog_bucket(
+            &paths,
+            &base_url,
+            "anon",
+            Some("e-native".to_string()),
+            json!({
+                "data": [
+                    {
+                        "model_name": "claude-sonnet-5-5",
+                        "context_window": 400_000,
+                        "primary_capability": "chat"
+                    },
+                    {
+                        "model_name": "claude-fable-5-2",
+                        "context_window": 400_000,
+                        "primary_capability": "chat"
+                    },
+                    {
+                        "model_name": "claude-offline-guess",
+                        "tags": "Reasoning",
+                        "primary_capability": "chat"
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+
+        let windows = load_claude_model_context_windows(&paths, &ClientModelFilter::default_claude());
+        let map: HashMap<String, u64> = windows.iter().cloned().collect();
+
+        assert!(windows.len() <= CLAUDE_MODEL_SETTINGS_KEY_CAP);
+        assert_eq!(map.get("claude-opus-5-5"), Some(&400_000));
+        assert_eq!(map.get("claude-sonnet-5"), Some(&400_000));
+        assert_eq!(map.get("claude-fable-5-2"), Some(&400_000));
+        assert!(
+            !map.contains_key("claude-sonnet-5-5"),
+            "claude-catalog.json server-authoritative 1M must override stale persisted 400K"
+        );
+        assert!(
+            !map.contains_key("claude-tiny-1"),
+            "ctx < 100K must be excluded"
+        );
+        assert!(
+            !map.contains_key("claude-haiku-4-5"),
+            "non-server-authoritative native claude-* cache entries must be skipped"
+        );
+        assert!(
+            !map.contains_key("claude-offline-guess"),
+            "native claude-* without server context window must be skipped"
+        );
+    }
+
+    #[test]
+    fn load_claude_model_context_windows_caps_at_60_and_prioritizes_native_models() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(paths.switch_dir()).unwrap();
+
+        let mut persisted_data = Vec::new();
+        for idx in 0..70 {
+            persisted_data.push(json!({
+                "model_name": format!("aaa-custom-model-{idx:02}"),
+                "context_window": 300_000,
+                "primary_capability": "chat"
+            }));
+        }
+        persisted_data.push(json!({
+            "model_name": "claude-opus-5-5",
+            "context_window": 400_000,
+            "primary_capability": "chat"
+        }));
+        persisted_data.push(json!({
+            "model_name": "claude-sonnet-5",
+            "context_window": 400_000,
+            "primary_capability": "chat"
+        }));
+
+        let base_url = read_switch_state(&paths).normalized_base_url();
+        write_persisted_catalog_bucket(
+            &paths,
+            &base_url,
+            "anon",
+            Some("e-cap".to_string()),
+            json!({ "data": persisted_data }),
+        )
+        .unwrap();
+
+        let windows = load_claude_model_context_windows(&paths, &ClientModelFilter::default_claude());
+        assert_eq!(windows.len(), CLAUDE_MODEL_SETTINGS_KEY_CAP);
+        assert_eq!(windows[0], ("claude-opus-5-5".to_string(), 400_000));
+        assert_eq!(windows[1], ("claude-sonnet-5".to_string(), 400_000));
     }
 
 }

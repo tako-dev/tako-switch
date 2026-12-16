@@ -5,7 +5,8 @@ use crate::adapters::{
 };
 use crate::agy_proxy::{
     ensure_gateway_service, is_proxy_healthy, stop_gateway_service_if_unused,
-    CLAUDE_PROXY_BASE_URL, LOCAL_GATEWAY_PORT, LOCAL_GATEWAY_URL,
+    CLAUDE_MODEL_SETTINGS_KEY_CAP, CLAUDE_PROXY_BASE_URL, CLAUDE_TAKO_MODEL_WIRE_PREFIX,
+    LOCAL_GATEWAY_PORT, LOCAL_GATEWAY_URL,
 };
 use crate::config::{
     backup_file_once, read_backup, read_main_api_key, read_switch_state, write_atomic, AppPaths,
@@ -13,7 +14,9 @@ use crate::config::{
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use rand::Rng;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -28,6 +31,15 @@ use crate::adapters::{
 pub const TAKO_CLAUDE_3P_UUID: &str = "7a405017-c100-4a80-9000-7a4050170001";
 #[cfg(target_os = "macos")]
 const CLAUDE_MACOS_BUNDLE_ID: &str = "com.anthropic.claudefordesktop";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeManagedModelSettingsMeta {
+    /// Native `claude-*` model keys whose `autoCompactWindow` is currently managed by Tako,
+    /// mapped to any pre-existing user `autoCompactWindow` value captured before Tako took over.
+    #[serde(default)]
+    managed_native_keys: BTreeMap<String, Option<Value>>,
+}
 
 pub struct ClaudeAdapter;
 
@@ -292,22 +304,86 @@ impl ClaudeAdapter {
         write_atomic(&path, &bytes, false)
     }
 
-    /// Sync per-model `modelSettings.<claude-tako-*>.autoCompactWindow` into `~/.claude/settings.json`
-    /// so Claude Desktop / Claude Code uses each non-1M Tako model's true context window (e.g. 262K
-    /// for SWE-2.1, 500K for Grok 4.7) instead of inheriting the 1M ceiling from `behavesAs: "claude-sonnet-5-5"`.
-    /// Preserves all user-owned `modelSettings` keys and per-model fields (`effortLevel`, `maxEffortLevel`, etc.),
-    /// stays safely below Claude Code's 64-key Zod limit on `modelSettings`, and cleans up cleanly on Official mode.
+    fn claude_managed_model_settings_meta_path(paths: &AppPaths) -> PathBuf {
+        paths.switch_dir().join("claude-managed-model-settings.json")
+    }
+
+    fn read_claude_managed_model_settings_meta(paths: &AppPaths) -> ClaudeManagedModelSettingsMeta {
+        let path = Self::claude_managed_model_settings_meta_path(paths);
+        fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn write_claude_managed_model_settings_meta(
+        paths: &AppPaths,
+        meta: &ClaudeManagedModelSettingsMeta,
+    ) -> Result<(), String> {
+        let path = Self::claude_managed_model_settings_meta_path(paths);
+        if meta.managed_native_keys.is_empty() {
+            if path.exists() {
+                fs::remove_file(&path)
+                    .map_err(|e| format!("移除 {} 失败: {e}", path.display()))?;
+            }
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec_pretty(meta)
+            .map_err(|e| format!("序列化 {} 失败: {e}", path.display()))?;
+        write_atomic(&path, &bytes, false)
+    }
+
+    fn restore_or_strip_auto_compact_window(
+        ms_obj: &mut Map<String, Value>,
+        key: &str,
+        previous_value: Option<Value>,
+    ) {
+        let remove_whole = if let Some(entry_obj) = ms_obj.get_mut(key).and_then(Value::as_object_mut)
+        {
+            match previous_value {
+                Some(prev) => {
+                    entry_obj.insert("autoCompactWindow".to_string(), prev);
+                }
+                None => {
+                    entry_obj.remove("autoCompactWindow");
+                }
+            }
+            entry_obj.is_empty()
+        } else {
+            false
+        };
+        if remove_whole {
+            ms_obj.remove(key);
+        }
+    }
+
+    /// Sync per-model `modelSettings.<model>.autoCompactWindow` into `~/.claude/settings.json`
+    /// for both non-Claude Tako wire models (`claude-tako-*`) and server-authoritative native
+    /// `claude-*` models (e.g. `claude-opus-5-5`, `claude-sonnet-5` capped at 400K).
+    /// Tracks Tako-managed native `claude-*` keys in local metadata so all user-owned keys and
+    /// per-model fields (`effortLevel`, `maxEffortLevel`, etc.) are preserved, server hot-reloads
+    /// back to 1M clean up automatically, Official mode restores cleanly, and `modelSettings`
+    /// stays safely below Claude Code's 64-key Zod limit.
     fn sync_claude_code_model_settings(paths: &AppPaths, enable: bool) -> Result<(), String> {
-        const CLAUDE_MODEL_SETTINGS_KEY_CAP: usize = 60;
-        const TAKO_WIRE_PREFIX: &str = "claude-tako-";
         const DEFAULT_CLAUDE_TAKO_MODEL: &str = "claude-opus-5-5";
 
         let path = Self::claude_code_settings_path(paths);
         if !enable && !path.exists() {
+            Self::write_claude_managed_model_settings_meta(
+                paths,
+                &ClaudeManagedModelSettingsMeta::default(),
+            )?;
             return Ok(());
         }
         backup_file_once(paths, "claude", "claude_code_settings.json", &path)?;
         let mut root = read_json_object_or_empty(&path)?;
+        let mut meta = Self::read_claude_managed_model_settings_meta(paths);
+        let backup_obj = read_backup(paths, "claude", "claude_code_settings.json")
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|v| v.as_object().cloned());
+        let backup_had_model_settings = backup_obj
+            .as_ref()
+            .is_some_and(|o| o.contains_key("modelSettings"));
 
         if enable {
             // Default Claude Code / Desktop Code sessions to Opus 5.5 when user has not pinned a model.
@@ -325,12 +401,9 @@ impl ClaudeAdapter {
 
             let state = read_switch_state(paths);
             let claude_filter = state.effective_model_filter_for_paths(paths, AppId::Claude);
-            let windows = crate::agy_proxy::load_claude_model_context_windows(
-                paths,
-                &claude_filter,
-            );
-            let desired: std::collections::HashMap<String, u64> =
-                windows.iter().cloned().collect();
+            let windows =
+                crate::agy_proxy::load_claude_model_context_windows(paths, &claude_filter);
+            let desired: HashMap<String, u64> = windows.iter().cloned().collect();
 
             let ms_val = root
                 .entry("modelSettings".to_string())
@@ -339,32 +412,45 @@ impl ClaudeAdapter {
                 *ms_val = Value::Object(Map::new());
             }
             if let Some(ms_obj) = ms_val.as_object_mut() {
-                // Clear stale autoCompactWindow on `claude-tako-*` keys that are no longer < 1M
-                let stale_keys: Vec<String> = ms_obj
+                // 1. Clear stale autoCompactWindow on `claude-tako-*` keys no longer < 1M
+                let stale_wire_keys: Vec<String> = ms_obj
                     .keys()
-                    .filter(|k| k.starts_with(TAKO_WIRE_PREFIX) && !desired.contains_key(*k))
+                    .filter(|k| {
+                        k.starts_with(CLAUDE_TAKO_MODEL_WIRE_PREFIX) && !desired.contains_key(*k)
+                    })
                     .cloned()
                     .collect();
-                for key in stale_keys {
-                    let remove_whole = if let Some(entry_obj) =
-                        ms_obj.get_mut(&key).and_then(Value::as_object_mut)
-                    {
-                        entry_obj.remove("autoCompactWindow");
-                        entry_obj.is_empty()
-                    } else {
-                        false
-                    };
-                    if remove_whole {
-                        ms_obj.remove(&key);
-                    }
+                for key in stale_wire_keys {
+                    Self::restore_or_strip_auto_compact_window(ms_obj, &key, None);
                 }
 
-                // Write/update active non-1M `claude-tako-*` entries in priority order
+                // 2. Clear/restore stale Tako-managed native `claude-*` keys no longer < 1M
+                let stale_native_keys: Vec<String> = meta
+                    .managed_native_keys
+                    .keys()
+                    .filter(|k| !desired.contains_key(*k))
+                    .cloned()
+                    .collect();
+                for key in stale_native_keys {
+                    let prev = meta.managed_native_keys.remove(&key).flatten();
+                    Self::restore_or_strip_auto_compact_window(ms_obj, &key, prev);
+                }
+
+                // 3. Write/update active non-1M entries (native + wire) in priority order
                 for (wire_id, ctx_window) in windows {
-                    if !ms_obj.contains_key(&wire_id)
-                        && ms_obj.len() >= CLAUDE_MODEL_SETTINGS_KEY_CAP
+                    let already_present = ms_obj.contains_key(&wire_id);
+                    if !already_present && ms_obj.len() >= CLAUDE_MODEL_SETTINGS_KEY_CAP {
+                        continue;
+                    }
+                    if !wire_id.starts_with(CLAUDE_TAKO_MODEL_WIRE_PREFIX)
+                        && !meta.managed_native_keys.contains_key(&wire_id)
                     {
-                        break;
+                        let prev = ms_obj
+                            .get(&wire_id)
+                            .and_then(Value::as_object)
+                            .and_then(|o| o.get("autoCompactWindow"))
+                            .cloned();
+                        meta.managed_native_keys.insert(wire_id.clone(), prev);
                     }
                     let entry_val = ms_obj
                         .entry(wire_id)
@@ -376,14 +462,16 @@ impl ClaudeAdapter {
                         entry_obj.insert("autoCompactWindow".to_string(), Value::from(ctx_window));
                     }
                 }
+
+                // Prune any tracked native key that could not be written (e.g. cap reached after user deletion)
+                meta.managed_native_keys
+                    .retain(|k, _| ms_obj.contains_key(k));
+
+                if ms_obj.is_empty() && !backup_had_model_settings {
+                    root.remove("modelSettings");
+                }
             }
         } else {
-            let backup_obj = read_backup(paths, "claude", "claude_code_settings.json")
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                .and_then(|v| v.as_object().cloned());
-            let backup_had_model_settings = backup_obj
-                .as_ref()
-                .is_some_and(|o| o.contains_key("modelSettings"));
             let backup_had_model = backup_obj
                 .as_ref()
                 .is_some_and(|o| o.contains_key("model"));
@@ -394,24 +482,18 @@ impl ClaudeAdapter {
                 root.remove("model");
             }
 
+            let managed_native = std::mem::take(&mut meta.managed_native_keys);
             if let Some(ms_obj) = root.get_mut("modelSettings").and_then(Value::as_object_mut) {
                 let tako_keys: Vec<String> = ms_obj
                     .keys()
-                    .filter(|k| k.starts_with(TAKO_WIRE_PREFIX))
+                    .filter(|k| k.starts_with(CLAUDE_TAKO_MODEL_WIRE_PREFIX))
                     .cloned()
                     .collect();
                 for key in tako_keys {
-                    let remove_whole = if let Some(entry_obj) =
-                        ms_obj.get_mut(&key).and_then(Value::as_object_mut)
-                    {
-                        entry_obj.remove("autoCompactWindow");
-                        entry_obj.is_empty()
-                    } else {
-                        false
-                    };
-                    if remove_whole {
-                        ms_obj.remove(&key);
-                    }
+                    Self::restore_or_strip_auto_compact_window(ms_obj, &key, None);
+                }
+                for (key, prev) in managed_native {
+                    Self::restore_or_strip_auto_compact_window(ms_obj, &key, prev);
                 }
                 if ms_obj.is_empty() && !backup_had_model_settings {
                     root.remove("modelSettings");
@@ -426,30 +508,53 @@ impl ClaudeAdapter {
                     fs::remove_file(&path)
                         .map_err(|e| format!("移除临时 {} 失败: {e}", path.display()))?;
                 }
+                Self::write_claude_managed_model_settings_meta(paths, &meta)?;
                 return Ok(());
             }
         }
 
         let bytes = serde_json::to_vec_pretty(&Value::Object(root))
             .map_err(|e| format!("序列化 {} 失败: {e}", path.display()))?;
-        write_atomic(&path, &bytes, false)
+        write_atomic(&path, &bytes, false)?;
+        Self::write_claude_managed_model_settings_meta(paths, &meta)
     }
 
     fn are_claude_code_model_settings_synced(paths: &AppPaths) -> bool {
-        const CLAUDE_MODEL_SETTINGS_KEY_CAP: usize = 60;
         let state = read_switch_state(paths);
         let claude_filter = state.effective_model_filter_for_paths(paths, AppId::Claude);
-        let expected = crate::agy_proxy::load_claude_model_context_windows(
-            paths,
-            &claude_filter,
-        );
-        if expected.is_empty() {
-            return true;
+        let expected =
+            crate::agy_proxy::load_claude_model_context_windows(paths, &claude_filter);
+        let desired: HashMap<&str, u64> = expected
+            .iter()
+            .map(|(k, v)| (k.as_str(), *v))
+            .collect();
+        let meta = Self::read_claude_managed_model_settings_meta(paths);
+        if meta
+            .managed_native_keys
+            .keys()
+            .any(|k| !desired.contains_key(k.as_str()))
+        {
+            return false;
         }
         let Ok(root) = read_json_object_or_empty(&Self::claude_code_settings_path(paths)) else {
             return false;
         };
-        let Some(ms_obj) = root.get("modelSettings").and_then(Value::as_object) else {
+        let ms_obj = root.get("modelSettings").and_then(Value::as_object);
+        if let Some(ms) = ms_obj {
+            let has_stale_wire = ms.iter().any(|(k, v)| {
+                k.starts_with(CLAUDE_TAKO_MODEL_WIRE_PREFIX)
+                    && !desired.contains_key(k.as_str())
+                    && v.as_object()
+                        .is_some_and(|o| o.contains_key("autoCompactWindow"))
+            });
+            if has_stale_wire {
+                return false;
+            }
+        }
+        if expected.is_empty() {
+            return true;
+        }
+        let Some(ms_obj) = ms_obj else {
             return false;
         };
         for (wire_id, ctx) in &expected {
@@ -459,6 +564,11 @@ impl ClaudeAdapter {
                     .and_then(|o| o.get("autoCompactWindow"))
                     .and_then(Value::as_u64)
                     != Some(*ctx)
+                {
+                    return false;
+                }
+                if !wire_id.starts_with(CLAUDE_TAKO_MODEL_WIRE_PREFIX)
+                    && !meta.managed_native_keys.contains_key(wire_id)
                 {
                     return false;
                 }
@@ -2039,5 +2149,282 @@ mod tests {
         adapter.apply_mode(&paths, AppMode::Official).unwrap();
         let cc_off = read_json_object_or_empty(&cc_settings).unwrap();
         assert!(cc_off.get("model").is_none());
+    }
+
+    #[test]
+    fn claude_native_models_hot_reload_preserve_user_fields_and_restore_on_official() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_claude_native"), Some("2"), Some("oauth")).unwrap();
+        fs::create_dir_all(paths.switch_dir()).unwrap();
+
+        let catalog_path = paths.switch_dir().join("claude-catalog.json");
+        fs::write(
+            &catalog_path,
+            serde_json::to_vec(&serde_json::json!({
+                "data": [
+                    {
+                        "id": "claude-opus-5-5",
+                        "max_input_tokens": 400_000,
+                        "context_window_source": "server"
+                    },
+                    {
+                        "id": "claude-sonnet-5",
+                        "max_input_tokens": 400_000,
+                        "context_window_source": "server"
+                    },
+                    {
+                        "id": "claude-sonnet-5-5",
+                        "max_input_tokens": 400_000,
+                        "context_window_source": "server"
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Pre-seed user settings:
+        // - claude-opus-5-5 has user effortLevel & maxEffortLevel (no autoCompactWindow)
+        // - claude-sonnet-5-5 has user effortLevel AND a pre-existing user autoCompactWindow
+        // - claude-custom-user is not managed by Tako at all
+        let cc_settings = ClaudeAdapter::claude_code_settings_path(&paths);
+        fs::create_dir_all(cc_settings.parent().unwrap()).unwrap();
+        fs::write(
+            &cc_settings,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "modelSettings": {
+                    "claude-opus-5-5": {
+                        "effortLevel": "high",
+                        "maxEffortLevel": "max"
+                    },
+                    "claude-sonnet-5-5": {
+                        "effortLevel": "medium",
+                        "autoCompactWindow": 250_000
+                    },
+                    "claude-custom-user": {
+                        "effortLevel": "low",
+                        "autoCompactWindow": 180_000
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let adapter = ClaudeAdapter;
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+
+        let cc_tako = read_json_object_or_empty(&cc_settings).unwrap();
+        let ms = cc_tako
+            .get("modelSettings")
+            .and_then(Value::as_object)
+            .expect("modelSettings must exist in Tako mode");
+        assert!(ms.len() <= CLAUDE_MODEL_SETTINGS_KEY_CAP);
+
+        let opus = ms.get("claude-opus-5-5").and_then(Value::as_object).unwrap();
+        assert_eq!(opus.get("autoCompactWindow").and_then(Value::as_u64), Some(400_000));
+        assert_eq!(opus.get("effortLevel").and_then(Value::as_str), Some("high"));
+        assert_eq!(opus.get("maxEffortLevel").and_then(Value::as_str), Some("max"));
+
+        let sonnet5 = ms.get("claude-sonnet-5").and_then(Value::as_object).unwrap();
+        assert_eq!(sonnet5.get("autoCompactWindow").and_then(Value::as_u64), Some(400_000));
+
+        let sonnet55 = ms.get("claude-sonnet-5-5").and_then(Value::as_object).unwrap();
+        assert_eq!(sonnet55.get("autoCompactWindow").and_then(Value::as_u64), Some(400_000));
+        assert_eq!(sonnet55.get("effortLevel").and_then(Value::as_str), Some("medium"));
+
+        let custom = ms.get("claude-custom-user").and_then(Value::as_object).unwrap();
+        assert_eq!(custom.get("autoCompactWindow").and_then(Value::as_u64), Some(180_000));
+        assert_eq!(custom.get("effortLevel").and_then(Value::as_str), Some("low"));
+
+        let meta_path = ClaudeAdapter::claude_managed_model_settings_meta_path(&paths);
+        assert!(meta_path.exists());
+        assert!(ClaudeAdapter::are_claude_code_model_settings_synced(&paths));
+
+        // Server hot-reload:
+        // - claude-opus-5-5 tuned down to 300K
+        // - claude-sonnet-5 restored to 1M (should be removed cleanly)
+        // - claude-sonnet-5-5 restored to 1M (should restore user's original 250K)
+        fs::write(
+            &catalog_path,
+            serde_json::to_vec(&serde_json::json!({
+                "data": [
+                    {
+                        "id": "claude-opus-5-5",
+                        "max_input_tokens": 300_000,
+                        "context_window_source": "server"
+                    },
+                    {
+                        "id": "claude-sonnet-5",
+                        "max_input_tokens": 1_000_000,
+                        "context_window_source": "server"
+                    },
+                    {
+                        "id": "claude-sonnet-5-5",
+                        "max_input_tokens": 1_000_000,
+                        "context_window_source": "server"
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        assert!(
+            !ClaudeAdapter::are_claude_code_model_settings_synced(&paths),
+            "hot-reload changes and 1M restoration must be detected as out-of-sync"
+        );
+        assert!(ClaudeAdapter::ensure_tako_profile_up_to_date(&paths).unwrap());
+        assert!(ClaudeAdapter::are_claude_code_model_settings_synced(&paths));
+
+        let cc_hot = read_json_object_or_empty(&cc_settings).unwrap();
+        let ms_hot = cc_hot.get("modelSettings").and_then(Value::as_object).unwrap();
+        let opus_hot = ms_hot.get("claude-opus-5-5").and_then(Value::as_object).unwrap();
+        assert_eq!(opus_hot.get("autoCompactWindow").and_then(Value::as_u64), Some(300_000));
+        assert_eq!(opus_hot.get("effortLevel").and_then(Value::as_str), Some("high"));
+        assert_eq!(opus_hot.get("maxEffortLevel").and_then(Value::as_str), Some("max"));
+
+        assert!(
+            !ms_hot.contains_key("claude-sonnet-5"),
+            "native key with no user fields must be removed when hot-reloaded back to 1M"
+        );
+
+        let sonnet55_hot = ms_hot.get("claude-sonnet-5-5").and_then(Value::as_object).unwrap();
+        assert_eq!(
+            sonnet55_hot.get("autoCompactWindow").and_then(Value::as_u64),
+            Some(250_000),
+            "pre-existing user autoCompactWindow must be restored when hot-reloaded back to 1M"
+        );
+        assert_eq!(sonnet55_hot.get("effortLevel").and_then(Value::as_str), Some("medium"));
+
+        // Switch back to Official mode: strips remaining Tako-managed native autoCompactWindow,
+        // preserves user fields & unmanaged user keys, and deletes metadata file.
+        adapter.apply_mode(&paths, AppMode::Official).unwrap();
+        assert!(!meta_path.exists());
+
+        let cc_off = read_json_object_or_empty(&cc_settings).unwrap();
+        let ms_off = cc_off.get("modelSettings").and_then(Value::as_object).unwrap();
+        let opus_off = ms_off.get("claude-opus-5-5").and_then(Value::as_object).unwrap();
+        assert!(opus_off.get("autoCompactWindow").is_none());
+        assert_eq!(opus_off.get("effortLevel").and_then(Value::as_str), Some("high"));
+        assert_eq!(opus_off.get("maxEffortLevel").and_then(Value::as_str), Some("max"));
+
+        let sonnet55_off = ms_off.get("claude-sonnet-5-5").and_then(Value::as_object).unwrap();
+        assert_eq!(sonnet55_off.get("autoCompactWindow").and_then(Value::as_u64), Some(250_000));
+        assert_eq!(sonnet55_off.get("effortLevel").and_then(Value::as_str), Some("medium"));
+
+        let custom_off = ms_off.get("claude-custom-user").and_then(Value::as_object).unwrap();
+        assert_eq!(custom_off.get("autoCompactWindow").and_then(Value::as_u64), Some(180_000));
+        assert_eq!(custom_off.get("effortLevel").and_then(Value::as_str), Some("low"));
+    }
+
+    #[test]
+    fn claude_native_models_clean_up_absent_settings_file_on_official() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_claude_absent"), Some("1"), Some("oauth")).unwrap();
+        fs::create_dir_all(paths.switch_dir()).unwrap();
+        fs::write(
+            paths.switch_dir().join("claude-catalog.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "data": [
+                    {
+                        "id": "claude-opus-5-5",
+                        "max_input_tokens": 400_000,
+                        "context_window_source": "server"
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let cc_settings = ClaudeAdapter::claude_code_settings_path(&paths);
+        let meta_path = ClaudeAdapter::claude_managed_model_settings_meta_path(&paths);
+        assert!(!cc_settings.exists());
+
+        let adapter = ClaudeAdapter;
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        assert!(cc_settings.exists());
+        assert!(meta_path.exists());
+
+        adapter.apply_mode(&paths, AppMode::Official).unwrap();
+        assert!(!cc_settings.exists());
+        assert!(!meta_path.exists());
+    }
+
+    #[test]
+    fn claude_model_settings_respects_60_key_cap_while_updating_existing_native_key() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_claude_cap"), Some("1"), Some("oauth")).unwrap();
+        fs::create_dir_all(paths.switch_dir()).unwrap();
+        fs::write(
+            paths.switch_dir().join("claude-catalog.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "data": [
+                    {
+                        "id": "claude-sonnet-5",
+                        "max_input_tokens": 400_000,
+                        "context_window_source": "server"
+                    },
+                    {
+                        "id": "claude-opus-5-5",
+                        "max_input_tokens": 400_000,
+                        "context_window_source": "server"
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Fill modelSettings up to the 60-key cap with 59 custom keys + existing claude-opus-5-5.
+        let mut initial_ms = Map::new();
+        for idx in 0..(CLAUDE_MODEL_SETTINGS_KEY_CAP - 1) {
+            initial_ms.insert(
+                format!("user-model-{idx:02}"),
+                serde_json::json!({ "effortLevel": "medium" }),
+            );
+        }
+        initial_ms.insert(
+            "claude-opus-5-5".to_string(),
+            serde_json::json!({ "effortLevel": "high" }),
+        );
+        let cc_settings = ClaudeAdapter::claude_code_settings_path(&paths);
+        fs::create_dir_all(cc_settings.parent().unwrap()).unwrap();
+        fs::write(
+            &cc_settings,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "modelSettings": Value::Object(initial_ms)
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let adapter = ClaudeAdapter;
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+
+        let cc_tako = read_json_object_or_empty(&cc_settings).unwrap();
+        let ms = cc_tako.get("modelSettings").and_then(Value::as_object).unwrap();
+        assert_eq!(ms.len(), CLAUDE_MODEL_SETTINGS_KEY_CAP);
+        assert!(
+            !ms.contains_key("claude-sonnet-5"),
+            "new key must not exceed CLAUDE_MODEL_SETTINGS_KEY_CAP"
+        );
+        let opus = ms.get("claude-opus-5-5").and_then(Value::as_object).unwrap();
+        assert_eq!(opus.get("autoCompactWindow").and_then(Value::as_u64), Some(400_000));
+        assert_eq!(opus.get("effortLevel").and_then(Value::as_str), Some("high"));
+        assert!(ClaudeAdapter::are_claude_code_model_settings_synced(&paths));
+
+        adapter.apply_mode(&paths, AppMode::Official).unwrap();
+        let cc_off = read_json_object_or_empty(&cc_settings).unwrap();
+        let ms_off = cc_off.get("modelSettings").and_then(Value::as_object).unwrap();
+        assert_eq!(ms_off.len(), CLAUDE_MODEL_SETTINGS_KEY_CAP);
+        let opus_off = ms_off.get("claude-opus-5-5").and_then(Value::as_object).unwrap();
+        assert!(opus_off.get("autoCompactWindow").is_none());
+        assert_eq!(opus_off.get("effortLevel").and_then(Value::as_str), Some("high"));
+        assert!(!ClaudeAdapter::claude_managed_model_settings_meta_path(&paths).exists());
     }
 }
