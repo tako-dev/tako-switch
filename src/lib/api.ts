@@ -953,9 +953,9 @@ export interface RegisterRequirements {
 }
 
 export interface RegisterAccountInput {
-  username: string;
+  username?: string | null;
   password: string;
-  email?: string | null;
+  email: string;
   verificationCode?: string | null;
   affCode?: string | null;
   turnstileToken?: string | null;

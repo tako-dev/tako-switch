@@ -1733,7 +1733,7 @@ pub async fn detect_invite_hint_for_paths(paths: &AppPaths, inspect_clipboard: b
 
 pub async fn register_account(
     paths: &AppPaths,
-    username: &str,
+    username: Option<&str>,
     password: &str,
     email: Option<&str>,
     verification_code: Option<&str>,
@@ -1754,20 +1754,23 @@ pub async fn register_account(
             .query(&[("turnstile", tok)])
             .header("X-Turnstile-Token", tok);
     }
+    let mut body = serde_json::json!({
+        "password": password,
+        "email": email.unwrap_or_default(),
+        "verification_code": verification_code.unwrap_or_default(),
+        "aff_code": aff_code.unwrap_or_default(),
+        "turnstile": clean_turnstile.unwrap_or_default(),
+        "client_id": DESKTOP_OAUTH_CLIENT_ID,
+        "redirect_uri": DESKTOP_REGISTER_REDIRECT_URI,
+        "code_challenge": code_challenge,
+        "code_challenge_method": "S256",
+        "device_name": device_name,
+    });
+    if let Some(name) = username.map(str::trim).filter(|s| !s.is_empty()) {
+        body["username"] = serde_json::Value::String(name.to_string());
+    }
     let payload: serde_json::Value = req
-        .json(&serde_json::json!({
-            "username": username,
-            "password": password,
-            "email": email.unwrap_or_default(),
-            "verification_code": verification_code.unwrap_or_default(),
-            "aff_code": aff_code.unwrap_or_default(),
-            "turnstile": clean_turnstile.unwrap_or_default(),
-            "client_id": DESKTOP_OAUTH_CLIENT_ID,
-            "redirect_uri": DESKTOP_REGISTER_REDIRECT_URI,
-            "code_challenge": code_challenge,
-            "code_challenge_method": "S256",
-            "device_name": device_name,
-        }))
+        .json(&body)
         .send()
         .await
         .map_err(|e| format!("注册请求失败: {e}"))?
