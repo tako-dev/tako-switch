@@ -3112,18 +3112,12 @@ async fn ensure_default_tako_mode_before_launch(
     if !is_official {
         return Ok(false);
     }
-    // Codex three-mode dynamic default (read-only probe): officially logged-in
-    // users (or users whose official login is recoverable from the backup) get
-    // fusion; everyone else gets full Tako. Unknown/keyring postures keep the
-    // legacy Tako default but never overwrite a user-owned login.
+    // In Simple Mode, Codex defaults to full-managed (`AppMode::Tako`) so first
+    // launch works out of the box without hitting the OpenAI login page.
+    // In Developer Mode, keep the dynamic login probe (`Fusion` when an official
+    // login / recoverable backup / custom API key is detected, `Tako` otherwise).
     let codex_target = if app_id == AppId::Codex {
-        match adapters::codex::CodexAdapter::probe_login_state(paths)
-            .recommended_mode
-            .as_str()
-        {
-            "fusion" => AppMode::Fusion,
-            _ => AppMode::Tako,
-        }
+        adapters::codex::CodexAdapter::default_auto_mode(paths, state.ui_mode)
     } else {
         AppMode::Tako
     };
@@ -4618,5 +4612,70 @@ mod tests {
             assert!(guard.try_begin(AppId::WorkBuddy).is_err());
         }
         assert!(guard.try_begin(AppId::WorkBuddy).is_ok());
+    }
+
+    #[tokio::test]
+    async fn ensure_default_tako_mode_uses_full_managed_for_codex_in_simple_mode_without_breaking_existing_configs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        std::fs::create_dir_all(&paths.codex_dir).unwrap();
+        config::save_switch_auth(&paths, Some("cr_launch_default"), Some("1"), Some("oauth"))
+            .unwrap();
+
+        // 1. Simple Mode (default) + unconfigured Codex with official auth.json -> switches to full-managed Tako
+        // and backs up the official auth.json so nothing is lost.
+        std::fs::write(
+            paths.codex_dir.join("auth.json"),
+            r#"{"auth_mode":"chatgpt","tokens":{"access_token":"official_tok"}}"#,
+        )
+        .unwrap();
+        let switched = ensure_default_tako_mode_before_launch(&paths, AppId::Codex)
+            .await
+            .unwrap();
+        assert!(switched);
+        assert_eq!(get_adapter(AppId::Codex).read_mode(&paths), AppMode::Tako);
+        assert!(paths.backups_dir("codex").join("auth.json").exists());
+
+        // 2. Existing user already in Fusion -> Simple Mode launch never overwrites Fusion!
+        get_adapter(AppId::Codex)
+            .apply_mode(&paths, AppMode::Fusion)
+            .unwrap();
+        assert_eq!(get_adapter(AppId::Codex).read_mode(&paths), AppMode::Fusion);
+        let switched_again = ensure_default_tako_mode_before_launch(&paths, AppId::Codex)
+            .await
+            .unwrap();
+        assert!(!switched_again);
+        assert_eq!(get_adapter(AppId::Codex).read_mode(&paths), AppMode::Fusion);
+
+        // 3. Developer Mode + unconfigured Codex with official auth.json -> keeps dynamic Fusion default.
+        get_adapter(AppId::Codex)
+            .apply_mode(&paths, AppMode::Official)
+            .unwrap();
+        let mut st = read_switch_state(&paths);
+        st.ui_mode = config::UiMode::Developer;
+        st.set_explicit_official(AppId::Codex, false);
+        save_switch_state(&paths, &st).unwrap();
+        let switched_dev = ensure_default_tako_mode_before_launch(&paths, AppId::Codex)
+            .await
+            .unwrap();
+        assert!(switched_dev);
+        assert_eq!(get_adapter(AppId::Codex).read_mode(&paths), AppMode::Fusion);
+
+        // 4. Explicit Official opt-out -> untouched in Simple Mode too.
+        get_adapter(AppId::Codex)
+            .apply_mode(&paths, AppMode::Official)
+            .unwrap();
+        let mut st = read_switch_state(&paths);
+        st.ui_mode = config::UiMode::Simple;
+        st.set_explicit_official(AppId::Codex, true);
+        save_switch_state(&paths, &st).unwrap();
+        let switched_explicit = ensure_default_tako_mode_before_launch(&paths, AppId::Codex)
+            .await
+            .unwrap();
+        assert!(!switched_explicit);
+        assert_eq!(
+            get_adapter(AppId::Codex).read_mode(&paths),
+            AppMode::Official
+        );
     }
 }

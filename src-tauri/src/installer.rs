@@ -1,4 +1,4 @@
-use crate::adapters::{get_adapter, AppId, AppMode, AppSnapshot, snapshot_app};
+use crate::adapters::{get_adapter, AppId, AppMode, AppSnapshot, InstallInfo, snapshot_app};
 use crate::config::AppPaths;
 use crate::manifest::PlatformArtifact;
 use base64::engine::general_purpose::STANDARD;
@@ -628,10 +628,10 @@ fn resolve_post_install_target_mode(
     };
     if has_credentials {
         if app_id == AppId::Codex {
-            let probe = crate::adapters::codex::CodexAdapter::probe_login_state(paths);
-            if probe.recommended_mode == "fusion" {
-                return AppMode::Fusion;
-            }
+            return crate::adapters::codex::CodexAdapter::default_auto_mode(
+                paths,
+                switch_state.ui_mode,
+            );
         }
         AppMode::Tako
     } else {
@@ -770,42 +770,74 @@ fn format_msix_install_error(
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn build_msix_ps_script(package_path: &Path, log_path: &Path) -> String {
+fn is_msix_install_satisfied(
+    before: &InstallInfo,
+    current: &InstallInfo,
+    expected_version: Option<&str>,
+) -> bool {
+    if !current.installed {
+        return false;
+    }
+    if !before.installed {
+        return true;
+    }
+    let expected = expected_version.map(str::trim).filter(|s| !s.is_empty());
+    let before_ver = before.version.as_deref().map(str::trim);
+    let current_ver = current.version.as_deref().map(str::trim);
+    if let Some(exp) = expected {
+        if current_ver == Some(exp) {
+            return before_ver != Some(exp) || before.install_path != current.install_path;
+        }
+    }
+    before_ver != current_ver || before.install_path != current.install_path
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn build_msix_ps_script(package_path: &Path, log_path: &Path, done_path: &Path) -> String {
     let pkg_escaped = package_path.to_string_lossy().replace('\'', "''");
     let log_escaped = log_path.to_string_lossy().replace('\'', "''");
+    let done_escaped = done_path.to_string_lossy().replace('\'', "''");
     format!(
         "\u{FEFF}$ErrorActionPreference = 'Stop'\r\n\
+         $ProgressPreference = 'SilentlyContinue'\r\n\
          [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)\r\n\
          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\r\n\
          $OutputEncoding = [System.Text.UTF8Encoding]::new($false)\r\n\
          $logFile = '{log_escaped}'\r\n\
+         $doneFile = '{done_escaped}'\r\n\
          try {{\r\n\
              Add-AppxPackage -Path '{pkg_escaped}' -ForceApplicationShutdown\r\n\
+             [System.IO.File]::WriteAllText($doneFile, 'ok', [System.Text.UTF8Encoding]::new($false))\r\n\
              exit 0\r\n\
          }} catch {{\r\n\
              $msg = if ($_.ErrorDetails -and $_.ErrorDetails.Message) {{ $_.ErrorDetails.Message }} else {{ $_.Exception.Message }}\r\n\
+             [System.IO.File]::WriteAllText($logFile, $msg, [System.Text.UTF8Encoding]::new($false))\r\n\
              $detail = ''\r\n\
              try {{\r\n\
                  if ($msg -match 'ActivityId[^0-9a-fA-F]*([0-9a-fA-F-]{{36}})') {{\r\n\
                      $aid = $Matches[1]\r\n\
-                     $detail = (Get-AppxLog -ActivityID $aid | Out-String)\r\n\
+                     $detail = (Get-AppxLog -ActivityID $aid | Select-Object -First 30 | Out-String)\r\n\
                  }}\r\n\
              }} catch {{}}\r\n\
-             $full = if ($detail) {{ \"$msg`n$detail\" }} else {{ $msg }}\r\n\
-             [System.IO.File]::WriteAllText($logFile, $full, [System.Text.UTF8Encoding]::new($false))\r\n\
+             if ($detail) {{\r\n\
+                 [System.IO.File]::WriteAllText($logFile, \"$msg`n$detail\", [System.Text.UTF8Encoding]::new($false))\r\n\
+             }}\r\n\
              exit 1\r\n\
          }}\r\n"
     )
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn build_elevated_msix_wrapper(script_path: &Path) -> String {
+fn build_elevated_msix_wrapper(script_path: &Path, log_path: &Path) -> String {
     let script_escaped = script_path
         .to_string_lossy()
         .replace('"', "")
         .replace('\'', "''");
+    let log_escaped = log_path.to_string_lossy().replace('\'', "''");
     format!(
-        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+        "$ProgressPreference = 'SilentlyContinue'; \
+         [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+         $logFile = '{log_escaped}'; \
          try {{ \
            $p = Start-Process -FilePath 'powershell.exe' \
              -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File','\"{script_escaped}\"') \
@@ -813,7 +845,13 @@ fn build_elevated_msix_wrapper(script_path: &Path) -> String {
            if ($null -eq $p) {{ exit 1 }}; \
            exit $p.ExitCode \
          }} catch {{ \
-           [Console]::Error.WriteLine($_.Exception.Message); \
+           $errMsg = $_.Exception.Message; \
+           try {{ \
+             if (-not (Test-Path -LiteralPath $logFile)) {{ \
+               [System.IO.File]::WriteAllText($logFile, $errMsg, [System.Text.UTF8Encoding]::new($false)) \
+             }} \
+           }} catch {{}}; \
+           [Console]::Error.WriteLine($errMsg); \
            exit 1223 \
          }}"
     )
@@ -858,59 +896,154 @@ fn open_file_with_windows_shell(file_path: &Path) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn run_msix_ps_script(script_path: &Path, log_path: &Path, elevated: bool) -> Result<(), String> {
-    let _ = fs::remove_file(log_path);
+#[allow(clippy::too_many_arguments)]
+fn run_msix_ps_script(
+    paths: &AppPaths,
+    app_id: AppId,
+    script_path: &Path,
+    log_path: &Path,
+    done_path: &Path,
+    before_install: &InstallInfo,
+    expected_version: Option<&str>,
+    elevated: bool,
+) -> Result<(), String> {
+    use std::process::Stdio;
 
-    let out = if elevated {
-        let wrapper = build_elevated_msix_wrapper(script_path);
-        { let mut cmd = std::process::Command::new("powershell.exe"); cmd.args([
+    const POLL_INTERVAL: Duration = Duration::from_millis(500);
+    const DONE_GRACE_TIMEOUT: Duration = Duration::from_secs(5);
+    const DETECT_START_DELAY: Duration = Duration::from_secs(15);
+    const DETECT_POLL_INTERVAL: Duration = Duration::from_secs(4);
+    const SATISFIED_GRACE_TIMEOUT: Duration = Duration::from_secs(20);
+    const MAX_MSIX_WAIT: Duration = Duration::from_secs(600);
+
+    let wrapper_stderr_path = log_path.with_extension("stderr.log");
+    let _ = fs::remove_file(log_path);
+    let _ = fs::remove_file(done_path);
+    let _ = fs::remove_file(&wrapper_stderr_path);
+
+    let stderr_stdio = fs::File::create(&wrapper_stderr_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+
+    // Redirect stdin/stdout to null and stderr to a file instead of `.output()` pipes so
+    // background AppX / COM helpers inheriting handles can never deadlock completion.
+    let mut child = if elevated {
+        let wrapper = build_elevated_msix_wrapper(script_path, log_path);
+        {
+            let mut cmd = std::process::Command::new("powershell.exe");
+            cmd.args([
                 "-NoProfile",
                 "-NonInteractive",
                 "-WindowStyle",
                 "Hidden",
                 "-Command",
                 &wrapper,
-            ]); crate::win_quiet::quiet(cmd) }
-        .output()
+            ]);
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(stderr_stdio);
+            crate::win_quiet::quiet(cmd)
+        }
+        .spawn()
         .map_err(|e| format!("拉起管理员安装进程失败: {e}"))?
     } else {
-        { let mut cmd = std::process::Command::new("powershell.exe"); cmd.args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-File",
-                ])
-                .arg(script_path); crate::win_quiet::quiet(cmd) }
-        .output()
+        {
+            let mut cmd = std::process::Command::new("powershell.exe");
+            cmd.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(script_path);
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(stderr_stdio);
+            crate::win_quiet::quiet(cmd)
+        }
+        .spawn()
         .map_err(|e| format!("启动 PowerShell 安装进程失败: {e}"))?
     };
 
-    if out.status.success() {
-        return Ok(());
-    }
+    let started_at = Instant::now();
+    let mut done_seen_at: Option<Instant> = None;
+    let mut last_detect_probe = Instant::now();
+    let mut install_satisfied_at: Option<Instant> = None;
 
-    if let Ok(logged) = fs::read_to_string(log_path) {
-        let trimmed = logged.trim().to_string();
-        if !trimmed.is_empty() {
-            return Err(trimmed);
+    let result = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() || done_path.is_file() {
+                    break Ok(());
+                }
+                if let Ok(logged) = fs::read_to_string(log_path) {
+                    let trimmed = logged.trim().to_string();
+                    if !trimmed.is_empty() {
+                        break Err(trimmed);
+                    }
+                }
+                if let Ok(stderr) = fs::read_to_string(&wrapper_stderr_path) {
+                    let trimmed = stderr.trim().to_string();
+                    if !trimmed.is_empty() {
+                        break Err(trimmed);
+                    }
+                }
+                if status.code() == Some(1223) {
+                    break Err("1223: 管理员授权（UAC）已被用户取消或被安全软件拦截".to_string());
+                }
+                break Err(format!("exit {:?}", status.code()));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                if done_path.is_file() {
+                    break Ok(());
+                }
+                break Err(format!("轮询 MSIX 安装进程状态失败: {e}"));
+            }
         }
-    }
 
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    if !stderr.is_empty() {
-        return Err(stderr);
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if !stdout.is_empty() {
-        return Err(stdout);
-    }
-    if out.status.code() == Some(1223) {
-        return Err("1223: 管理员授权（UAC）已被用户取消或被安全软件拦截".to_string());
-    }
-    Err(format!("exit {:?}", out.status.code()))
+        if done_path.is_file() {
+            let first = *done_seen_at.get_or_insert_with(Instant::now);
+            if first.elapsed() >= DONE_GRACE_TIMEOUT {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Ok(());
+            }
+        } else if started_at.elapsed() >= DETECT_START_DELAY
+            && last_detect_probe.elapsed() >= DETECT_POLL_INTERVAL
+        {
+            last_detect_probe = Instant::now();
+            let current = get_adapter(app_id).detect_install(paths);
+            if is_msix_install_satisfied(before_install, &current, expected_version) {
+                let first = *install_satisfied_at.get_or_insert_with(Instant::now);
+                if first.elapsed() >= SATISFIED_GRACE_TIMEOUT {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Ok(());
+                }
+            }
+        }
+
+        if started_at.elapsed() >= MAX_MSIX_WAIT {
+            let _ = child.kill();
+            let _ = child.wait();
+            let current = get_adapter(app_id).detect_install(paths);
+            if done_path.is_file()
+                || is_msix_install_satisfied(before_install, &current, expected_version)
+            {
+                break Ok(());
+            }
+            break Err("MSIX 安装等待超时，系统部署进程未正常返回".to_string());
+        }
+
+        std::thread::sleep(POLL_INTERVAL);
+    };
+
+    let _ = fs::remove_file(&wrapper_stderr_path);
+    result
 }
 
 #[cfg(target_os = "windows")]
@@ -918,31 +1051,71 @@ fn ensure_msix_registered_for_current_user(
     paths: &AppPaths,
     app_id: AppId,
     artifact: &PlatformArtifact,
+    before_install: &InstallInfo,
 ) {
-    if get_adapter(app_id).detect_install(paths).installed {
+    use std::process::Stdio;
+
+    let expected_ver = artifact.version.as_deref();
+    let needs_version_change = before_install.installed
+        && expected_ver
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|exp| before_install.version.as_deref().map(str::trim) != Some(exp));
+    let is_visible = || {
+        let curr = get_adapter(app_id).detect_install(paths);
+        if !curr.installed {
+            return false;
+        }
+        if needs_version_change {
+            is_msix_install_satisfied(before_install, &curr, expected_ver)
+        } else {
+            true
+        }
+    };
+
+    if is_visible() {
         return;
     }
-    let Some(pfn) = artifact
+
+    if let Some(pfn) = artifact
         .package_family_name
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    else {
-        return;
-    };
-    let pfn_escaped = pfn.replace('\'', "''");
-    let script = format!(
-        "Add-AppxPackage -RegisterByFamilyName -MainPackage '{pfn_escaped}' -ErrorAction SilentlyContinue"
-    );
-    let _ = { let mut cmd = std::process::Command::new("powershell.exe"); cmd.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            &script,
-        ]); crate::win_quiet::quiet(cmd) }
-    .output();
+    {
+        if !get_adapter(app_id).detect_install(paths).installed {
+            let pfn_escaped = pfn.replace('\'', "''");
+            let script = format!(
+                "$ProgressPreference = 'SilentlyContinue'; \
+                 Add-AppxPackage -RegisterByFamilyName -MainPackage '{pfn_escaped}' -ErrorAction SilentlyContinue"
+            );
+            let _ = {
+                let mut cmd = std::process::Command::new("powershell.exe");
+                cmd.args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    &script,
+                ]);
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                crate::win_quiet::quiet(cmd)
+            }
+            .status();
+        }
+    }
+
+    // Give AppXSvc a brief settle window so the subsequent snapshot sees `installed = true`
+    // and the updated package version immediately without requiring a Tako Switch restart.
+    for _ in 0..10 {
+        if is_visible() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -953,31 +1126,60 @@ fn install_windows_msix(
     artifact: &PlatformArtifact,
     work_dir: &Path,
 ) -> Result<(), String> {
+    let before_install = get_adapter(app_id).detect_install(paths);
+    let expected_version = artifact.version.as_deref();
     let script_path = work_dir.join("install-msix.ps1");
     let log_path = work_dir.join("msix-error.log");
-    let ps_script = build_msix_ps_script(package_path, &log_path);
+    let done_path = work_dir.join("msix-done.ok");
+    let ps_script = build_msix_ps_script(package_path, &log_path, &done_path);
     fs::write(&script_path, ps_script.as_bytes())
         .map_err(|e| format!("写入 MSIX 安装脚本失败: {e}"))?;
 
     let prefer_elevated = msix_requires_elevation(app_id, artifact);
     let res = if prefer_elevated {
-        run_msix_ps_script(&script_path, &log_path, true)
+        run_msix_ps_script(
+            paths,
+            app_id,
+            &script_path,
+            &log_path,
+            &done_path,
+            &before_install,
+            expected_version,
+            true,
+        )
     } else {
-        match run_msix_ps_script(&script_path, &log_path, false) {
+        match run_msix_ps_script(
+            paths,
+            app_id,
+            &script_path,
+            &log_path,
+            &done_path,
+            &before_install,
+            expected_version,
+            false,
+        ) {
             Ok(()) => Ok(()),
-            Err(first_err) if is_msix_elevation_error(&first_err) => {
-                run_msix_ps_script(&script_path, &log_path, true)
-            }
+            Err(first_err) if is_msix_elevation_error(&first_err) => run_msix_ps_script(
+                paths,
+                app_id,
+                &script_path,
+                &log_path,
+                &done_path,
+                &before_install,
+                expected_version,
+                true,
+            ),
             Err(first_err) => Err(first_err),
         }
     };
 
     let _ = fs::remove_file(&script_path);
     let _ = fs::remove_file(&log_path);
+    let _ = fs::remove_file(&done_path);
 
     match res {
         Ok(()) => {
-            ensure_msix_registered_for_current_user(paths, app_id, artifact);
+            ensure_msix_registered_for_current_user(paths, app_id, artifact, &before_install);
             Ok(())
         }
         Err(err) => {
@@ -1219,10 +1421,15 @@ pub async fn install_or_upgrade_app_with_lock(
     );
 
     let app_hb = app.cloned();
+    let install_finished = Arc::new(AtomicBool::new(false));
+    let install_finished_hb = Arc::clone(&install_finished);
     let hb_handle = tokio::spawn(async move {
         let mut step: u8 = 0;
         loop {
             tokio::time::sleep(Duration::from_secs(8)).await;
+            if install_finished_hb.load(Ordering::SeqCst) {
+                break;
+            }
             step = step.saturating_add(1);
             let pct = 90u8.saturating_add(step.min(4));
             let msg = if is_msix {
@@ -1233,6 +1440,9 @@ pub async fn install_or_upgrade_app_with_lock(
             } else {
                 format!("正在执行静默安装/覆盖升级（已耗时约 {}s）...", u64::from(step) * 8)
             };
+            if install_finished_hb.load(Ordering::SeqCst) {
+                break;
+            }
             emit_progress(app_hb.as_ref(), app_id, "installing", pct, msg);
         }
     });
@@ -1253,7 +1463,9 @@ pub async fn install_or_upgrade_app_with_lock(
     .await
     .map_err(|e| format!("安装线程异常退出: {e}"))
     .and_then(|res| res);
+    install_finished.store(true, Ordering::SeqCst);
     hb_handle.abort();
+    let _ = hb_handle.await;
 
     if let Err(err) = install_res {
         // Keep verified package cached on failure so retries (or App Installer handoff) never re-download.
@@ -1296,6 +1508,16 @@ pub async fn install_or_upgrade_app_with_lock(
             let _ = crate::agy_proxy::refresh_claude_catalog_cache(paths).await;
         } else if app_id == AppId::WorkBuddy {
             let _ = crate::agy_proxy::refresh_workbuddy_catalog_cache(paths).await;
+        } else if app_id == AppId::Codex {
+            match target_mode {
+                AppMode::Fusion => {
+                    let _ = crate::agy_proxy::refresh_codex_fusion_catalog(paths).await;
+                }
+                AppMode::Tako => {
+                    let _ = crate::agy_proxy::refresh_codex_managed_catalog(paths).await;
+                }
+                AppMode::Official => {}
+            }
         }
         let adapter = get_adapter(app_id);
         if let Err(err) = adapter.apply_mode(paths, target_mode) {
@@ -1500,7 +1722,9 @@ mod tests {
             resolve_post_install_target_mode(&paths, AppId::Codex, AppMode::Official, false),
             AppMode::Tako
         );
-        // Official ChatGPT login present -> fresh install defaults to Fusion
+        // Simple Mode (default): Codex fresh install ALWAYS defaults to full-managed Tako
+        // so first launch works out of the box without an OpenAI login wall, even when an
+        // official auth.json already exists on disk (apply_mode safely backs it up).
         fs::create_dir_all(&paths.codex_dir).unwrap();
         fs::write(
             paths.codex_dir.join("auth.json"),
@@ -1509,9 +1733,30 @@ mod tests {
         .unwrap();
         assert_eq!(
             resolve_post_install_target_mode(&paths, AppId::Codex, AppMode::Official, false),
+            AppMode::Tako
+        );
+        // Existing user already configured in Fusion stays in Fusion on upgrade, even in Simple Mode.
+        assert_eq!(
+            resolve_post_install_target_mode(&paths, AppId::Codex, AppMode::Fusion, false),
+            AppMode::Fusion
+        );
+        // Developer Mode preserves dynamic login probe: official ChatGPT login -> Fusion,
+        // no official login -> Tako.
+        let mut dev_st = crate::config::read_switch_state(&paths);
+        dev_st.ui_mode = crate::config::UiMode::Developer;
+        crate::config::save_switch_state(&paths, &dev_st).unwrap();
+        assert_eq!(
+            resolve_post_install_target_mode(&paths, AppId::Codex, AppMode::Official, false),
             AppMode::Fusion
         );
         fs::remove_file(paths.codex_dir.join("auth.json")).unwrap();
+        assert_eq!(
+            resolve_post_install_target_mode(&paths, AppId::Codex, AppMode::Official, false),
+            AppMode::Tako
+        );
+        // Reset back to Simple Mode for remaining assertions.
+        dev_st.ui_mode = crate::config::UiMode::Simple;
+        crate::config::save_switch_state(&paths, &dev_st).unwrap();
         assert_eq!(
             resolve_post_install_target_mode(&paths, AppId::Claude, AppMode::Official, false),
             AppMode::Tako
@@ -1572,14 +1817,44 @@ mod tests {
         assert!(msg_gui.contains("Windows 原生安装窗口"));
         assert!(msg_gui.contains("MpsSvc"));
 
-        let ps = build_msix_ps_script(&msix, &tmp.path().join("msix-error.log"));
+        let log_path = tmp.path().join("msix-error.log");
+        let done_path = tmp.path().join("msix-done.ok");
+        let ps = build_msix_ps_script(&msix, &log_path, &done_path);
         assert!(ps.starts_with('\u{FEFF}'));
+        assert!(ps.contains("$ProgressPreference = 'SilentlyContinue'"));
         assert!(ps.contains("Get-AppxLog -ActivityID"));
         assert!(ps.contains("Add-AppxPackage -Path"));
+        assert!(ps.contains("$doneFile"));
 
         let spaced_script = PathBuf::from(r"C:\Users\张 三\.tako\switch\downloads\codex\install-msix.ps1");
-        let wrapper = build_elevated_msix_wrapper(&spaced_script);
+        let wrapper = build_elevated_msix_wrapper(&spaced_script, &log_path);
+        assert!(wrapper.contains("$ProgressPreference = 'SilentlyContinue'"));
         assert!(wrapper.contains(r#"'-File','"C:\Users\张 三\.tako\switch\downloads\codex\install-msix.ps1"'"#));
+
+        // Completion detection helper: fresh install, upgrade, and same-version reinstall.
+        let uninstalled = InstallInfo {
+            installed: false,
+            version: None,
+            install_path: None,
+            install_kind: None,
+        };
+        let old_ver = InstallInfo {
+            installed: true,
+            version: Some("26.1120.6357.0".into()),
+            install_path: Some(r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1120.6357.0".into()),
+            install_kind: Some("appx".into()),
+        };
+        let new_ver = InstallInfo {
+            installed: true,
+            version: Some("26.1212.4238.0".into()),
+            install_path: Some(r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1212.4238.0".into()),
+            install_kind: Some("appx".into()),
+        };
+        assert!(!is_msix_install_satisfied(&uninstalled, &uninstalled, Some("26.1212.4238.0")));
+        assert!(is_msix_install_satisfied(&uninstalled, &new_ver, Some("26.1212.4238.0")));
+        assert!(!is_msix_install_satisfied(&old_ver, &old_ver, Some("26.1212.4238.0")));
+        assert!(is_msix_install_satisfied(&old_ver, &new_ver, Some("26.1212.4238.0")));
+        assert!(!is_msix_install_satisfied(&new_ver, &new_ver, Some("26.1212.4238.0")));
     }
 
     #[tokio::test]

@@ -35,6 +35,12 @@ import {
   type UiPatchProgressEvent,
 } from "./lib/api";
 import { CHANGELOG_RELEASES, parseReleaseNotesLines } from "./lib/changelog";
+import {
+  isExternalInstallerHandoffError,
+  isTerminalInstallStage,
+  resolveSimpleLaunchTargetMode,
+  shouldApplyInstallProgressEvent,
+} from "./lib/install-progress";
 import { ClientSettingsPanel } from "./components/ClientSettingsPanel";
 import { CliToolDetailPanel } from "./components/CliToolDetailPanel";
 import { FeedbackModal } from "./components/FeedbackModal";
@@ -272,8 +278,47 @@ export default function App() {
   const [busyApps, setBusyApps] = useState<Partial<Record<AppId, boolean>>>({});
   const busyAppsRef = useRef<Partial<Record<AppId, boolean>>>({});
   const [cancellingApps, setCancellingApps] = useState<Partial<Record<AppId, boolean>>>({});
+  const installProgressRef = useRef<Partial<Record<AppId, InstallProgressEvent>>>({});
   const installClearTimersRef = useRef<Partial<Record<AppId, number>>>({});
+  const pendingExternalInstallRef = useRef<Set<AppId>>(new Set());
   const anyAppBusy = useMemo(() => Object.values(busyApps).some(Boolean), [busyApps]);
+
+  const setInstallProgressForApp = useCallback(
+    (appId: AppId, next: InstallProgressEvent | null) => {
+      if (next === null) {
+        delete installProgressRef.current[appId];
+        setInstallProgress((prev) => {
+          if (!(appId in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[appId];
+          return copy;
+        });
+      } else {
+        installProgressRef.current[appId] = next;
+        setInstallProgress((prev) => ({ ...prev, [appId]: next }));
+      }
+    },
+    [],
+  );
+
+  const clearInstallProgress = useCallback(
+    (appId: AppId, delayMs = 0) => {
+      const existingTimer = installClearTimersRef.current[appId];
+      if (existingTimer !== undefined) {
+        window.clearTimeout(existingTimer);
+        delete installClearTimersRef.current[appId];
+      }
+      if (delayMs <= 0) {
+        setInstallProgressForApp(appId, null);
+        return;
+      }
+      installClearTimersRef.current[appId] = window.setTimeout(() => {
+        delete installClearTimersRef.current[appId];
+        setInstallProgressForApp(appId, null);
+      }, delayMs);
+    },
+    [setInstallProgressForApp],
+  );
 
   const setAppBusy = useCallback((appId: AppId, busy: boolean) => {
     if (busy) {
@@ -830,25 +875,26 @@ export default function App() {
 
     const unlistenProgressPromise = listen<InstallProgressEvent>("install-progress", (event) => {
       const payload = event.payload;
+      if (
+        !shouldApplyInstallProgressEvent(
+          installProgressRef.current[payload.appId],
+          payload,
+          Boolean(busyAppsRef.current[payload.appId]),
+        )
+      ) {
+        return;
+      }
       const existingTimer = installClearTimersRef.current[payload.appId];
       if (existingTimer !== undefined) {
         window.clearTimeout(existingTimer);
         delete installClearTimersRef.current[payload.appId];
       }
-      setInstallProgress((prev) => ({ ...prev, [payload.appId]: payload }));
-      if (
-        payload.stage === "done" ||
-        payload.stage === "error" ||
-        payload.stage === "cancelled"
-      ) {
-        installClearTimersRef.current[payload.appId] = window.setTimeout(() => {
-          delete installClearTimersRef.current[payload.appId];
-          setInstallProgress((prev) => {
-            const copy = { ...prev };
-            delete copy[payload.appId];
-            return copy;
-          });
-        }, payload.stage === "cancelled" ? 500 : 1200);
+      setInstallProgressForApp(payload.appId, payload);
+      if (isTerminalInstallStage(payload.stage)) {
+        clearInstallProgress(
+          payload.appId,
+          payload.stage === "cancelled" ? 500 : 1200,
+        );
         void loadDashboard(false);
       }
     });
@@ -952,6 +998,12 @@ export default function App() {
 
     return () => {
       disposed = true;
+      for (const timerId of Object.values(installClearTimersRef.current)) {
+        if (timerId !== undefined) {
+          window.clearTimeout(timerId);
+        }
+      }
+      installClearTimersRef.current = {};
       if (uiPatchClearTimerRef.current !== null) {
         window.clearTimeout(uiPatchClearTimerRef.current);
         uiPatchClearTimerRef.current = null;
@@ -967,9 +1019,11 @@ export default function App() {
     };
   }, [
     applySelfUpdateCheckResult,
+    clearInstallProgress,
     loadDashboard,
     loadIdePlugins,
     runUpdateChecks,
+    setInstallProgressForApp,
     showTransientNote,
   ]);
 
@@ -1042,6 +1096,16 @@ export default function App() {
       if (document.visibilityState === "visible") {
         void syncRunningStates();
         maybeRecheckOnFocus();
+        if (pendingExternalInstallRef.current.size > 0) {
+          void loadDashboard(false).then((data) => {
+            if (!data) return;
+            for (const app of data.apps) {
+              if (app.install.installed) {
+                pendingExternalInstallRef.current.delete(app.id);
+              }
+            }
+          });
+        }
       }
     };
     const timer = window.setInterval(() => {
@@ -1064,7 +1128,7 @@ export default function App() {
       window.removeEventListener("focus", onFocusOrVisible);
       document.removeEventListener("visibilitychange", onFocusOrVisible);
     };
-  }, [dashboard?.state.autoCheckUpdates, runUpdateChecks, syncRunningStates]);
+  }, [dashboard?.state.autoCheckUpdates, loadDashboard, runUpdateChecks, syncRunningStates]);
 
   const growthAccountIdentity = dashboard?.account.loggedIn
     ? `${dashboard.account.activeKeyId ?? ""}|${dashboard.account.maskedKey ?? ""}|${dashboard.account.growthSupported === false ? "0" : "1"}|${dashboard.account.accountMode ?? ""}`
@@ -1334,6 +1398,9 @@ export default function App() {
       const message = String(err);
       if (app.id === "codex") {
         setCodexSwitchError(message);
+        if (activeRoute !== "codex") {
+          setErrorMsg(message);
+        }
       } else {
         setErrorMsg(message);
       }
@@ -1449,10 +1516,12 @@ export default function App() {
     options?: { quiet?: boolean },
   ): Promise<boolean> => {
     if (busyAppsRef.current[appId]) return false;
+    clearInstallProgress(appId, 0);
     setAppBusy(appId, true);
     setErrorMsg(null);
     try {
       const outcome = await api.installOrUpgradeApp(appId);
+      pendingExternalInstallRef.current.delete(appId);
       setNeedsRestart((prev) => ({ ...prev, [appId]: false }));
       setDashboard((prev) =>
         prev
@@ -1462,6 +1531,21 @@ export default function App() {
             }
           : prev,
       );
+      if (installProgressRef.current[appId]) {
+        setInstallProgressForApp(appId, {
+          appId,
+          stage: "done",
+          percent: 100,
+          message:
+            installProgressRef.current[appId]?.stage === "done"
+              ? installProgressRef.current[appId]!.message
+              : "安装升级完成",
+        });
+        clearInstallProgress(appId, 1200);
+      }
+      if (!outcome.snapshot.install.installed) {
+        void loadDashboard(false);
+      }
       await runUpdateChecks(true);
       if (!options?.quiet) {
         showTransientNote(`${APP_DISPLAY_NAMES[appId]} 安装更新完成`);
@@ -1470,10 +1554,26 @@ export default function App() {
     } catch (err) {
       const msg = String(err);
       if (msg.includes("已取消下载")) {
+        clearInstallProgress(appId, 500);
         if (!options?.quiet) {
           showTransientNote(`已取消 ${APP_DISPLAY_NAMES[appId]} 下载`);
         }
       } else {
+        if (
+          installProgressRef.current[appId] &&
+          !isTerminalInstallStage(installProgressRef.current[appId]!.stage)
+        ) {
+          setInstallProgressForApp(appId, {
+            appId,
+            stage: "error",
+            percent: 0,
+            message: msg,
+          });
+        }
+        clearInstallProgress(appId, 1200);
+        if (isExternalInstallerHandoffError(msg)) {
+          pendingExternalInstallRef.current.add(appId);
+        }
         setErrorMsg(msg);
       }
       return false;
@@ -2126,8 +2226,8 @@ export default function App() {
         await handleInstallOrUpgrade(appId);
         return;
       }
-      if (appId !== "dsh-tako" && app.mode === "official") {
-        const targetMode: AppMode = appId === "codex" ? "fusion" : "tako";
+      const targetMode = resolveSimpleLaunchTargetMode(appId, app.mode);
+      if (targetMode && !app.running) {
         const ok = await handleSetMode(app, targetMode);
         if (!ok) return;
       }

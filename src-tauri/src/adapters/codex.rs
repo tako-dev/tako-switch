@@ -156,6 +156,26 @@ impl CodexAdapter {
         }
     }
 
+    /// Pick the default non-Official mode for Codex when auto-configuring an
+    /// unconfigured (`Official`) installation.
+    ///
+    /// - In Simple Mode (`UiMode::Simple`), always prefer full-managed (`AppMode::Tako`)
+    ///   so first launch works out of the box without hitting the OpenAI login page
+    ///   (any existing official `auth.json` is still safely backed up by `apply_mode`).
+    /// - In Developer Mode (`UiMode::Developer`), keep the dynamic login probe:
+    ///   `AppMode::Fusion` when an official ChatGPT login / recoverable backup /
+    ///   custom API key is detected, and `AppMode::Tako` otherwise.
+    pub fn default_auto_mode(paths: &AppPaths, ui_mode: crate::config::UiMode) -> AppMode {
+        if ui_mode == crate::config::UiMode::Simple {
+            return AppMode::Tako;
+        }
+        if Self::probe_login_state(paths).recommended_mode == "fusion" {
+            AppMode::Fusion
+        } else {
+            AppMode::Tako
+        }
+    }
+
     pub fn fusion_catalog_path(paths: &AppPaths) -> PathBuf {
         paths.codex_dir.join(FUSION_CATALOG_FILE_NAME)
     }
@@ -1200,18 +1220,45 @@ fn ps_hidden(script: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_windows_codex_detection(raw: &str) -> Option<(Option<String>, Option<String>)> {
+    let line = raw
+        .lines()
+        .map(|l| l.trim().trim_start_matches('\u{FEFF}'))
+        .find(|l| l.contains('|'))?;
+    let (ver_raw, loc_raw) = line.split_once('|')?;
+    let ver = {
+        let trimmed = ver_raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    };
+    let loc = {
+        let trimmed = loc_raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    };
+    if ver.is_none() && loc.is_none() {
+        return None;
+    }
+    Some((ver, loc))
+}
+
 #[cfg(target_os = "windows")]
 fn detect_windows_codex() -> Option<(Option<String>, Option<String>)> {
     let raw = ps_hidden(
-        "$p = Get-AppxPackage -Name 'OpenAI.Codex' | Select-Object -First 1; if ($p) { Write-Output ($p.Version + '|' + $p.InstallLocation) }",
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+         $ProgressPreference = 'SilentlyContinue'; \
+         $p = Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue | Select-Object -First 1; \
+         if (-not $p) { $p = Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { $_.PackageFamilyName -like 'OpenAI.Codex_*' } | Select-Object -First 1 }; \
+         if ($p) { Write-Output ($p.Version + '|' + $p.InstallLocation) }",
     )?;
-    if raw.is_empty() {
-        return None;
-    }
-    let mut parts = raw.splitn(2, '|');
-    let ver = parts.next().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    let loc = parts.next().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    Some((ver, loc))
+    parse_windows_codex_detection(&raw)
 }
 
 #[cfg(target_os = "windows")]
@@ -1992,5 +2039,78 @@ model_provider = "openai"
         let off_raw = fs::read_to_string(paths.codex_dir.join("config.toml")).unwrap();
         assert!(off_raw.contains("model = \"gpt-5.4\""));
         assert!(!off_raw.contains("tako-gpt-6.2-sol"));
+    }
+
+    #[test]
+    fn default_auto_mode_prefers_full_managed_in_simple_mode_and_keeps_probe_in_developer_mode() {
+        use crate::config::UiMode;
+
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        save_switch_auth(&paths, Some("cr_auto_mode_test"), Some("1"), Some("oauth")).unwrap();
+
+        // No official login -> both Simple and Developer choose full-managed Tako.
+        assert_eq!(
+            CodexAdapter::default_auto_mode(&paths, UiMode::Simple),
+            AppMode::Tako
+        );
+        assert_eq!(
+            CodexAdapter::default_auto_mode(&paths, UiMode::Developer),
+            AppMode::Tako
+        );
+
+        // Official ChatGPT login present -> Simple Mode still defaults to full-managed Tako
+        // (so first launch never blocks on OpenAI login), while Developer Mode picks Fusion.
+        fs::write(
+            paths.codex_dir.join("auth.json"),
+            r#"{"auth_mode":"chatgpt","tokens":{"access_token":"tok"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            CodexAdapter::default_auto_mode(&paths, UiMode::Simple),
+            AppMode::Tako
+        );
+        assert_eq!(
+            CodexAdapter::default_auto_mode(&paths, UiMode::Developer),
+            AppMode::Fusion
+        );
+
+        // Custom third-party API key -> Simple Mode picks Tako, Developer Mode picks Fusion.
+        fs::write(
+            paths.codex_dir.join("auth.json"),
+            r#"{"OPENAI_API_KEY":"sk-user-owned-key"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            CodexAdapter::default_auto_mode(&paths, UiMode::Simple),
+            AppMode::Tako
+        );
+        assert_eq!(
+            CodexAdapter::default_auto_mode(&paths, UiMode::Developer),
+            AppMode::Fusion
+        );
+    }
+
+    #[test]
+    fn parse_windows_codex_detection_handles_normal_and_noisy_output() {
+        assert_eq!(
+            parse_windows_codex_detection(
+                "26.1212.4238.0|C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1212.4238.0_x64__2p2nqsd0c76g0"
+            ),
+            Some((
+                Some("26.1212.4238.0".to_string()),
+                Some(
+                    "C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1212.4238.0_x64__2p2nqsd0c76g0"
+                        .to_string()
+                )
+            ))
+        );
+        assert_eq!(
+            parse_windows_codex_detection("\u{FEFF}\r\nWARNING: banner\r\n26.1212.4238.0|\r\n"),
+            Some((Some("26.1212.4238.0".to_string()), None))
+        );
+        assert_eq!(parse_windows_codex_detection(""), None);
+        assert_eq!(parse_windows_codex_detection("   |   "), None);
     }
 }
