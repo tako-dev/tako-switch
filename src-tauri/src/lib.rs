@@ -936,7 +936,7 @@ async fn send_register_verification_code(
 #[tauri::command]
 async fn register_account(
     app: AppHandle,
-    username: String,
+    username: Option<String>,
     password: String,
     email: Option<String>,
     verification_code: Option<String>,
@@ -946,7 +946,7 @@ async fn register_account(
     let paths = AppPaths::detect()?;
     let status = auth_register_account(
         &paths,
-        username.trim(),
+        username.as_deref().map(str::trim).filter(|v| !v.is_empty()),
         &password,
         email.as_deref().map(str::trim).filter(|v| !v.is_empty()),
         verification_code

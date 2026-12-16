@@ -418,7 +418,11 @@ try {
 
     await emitFromFrame(frame1, "verify", "token-three");
     await page.getByTestId("turnstile-verified").waitFor({ state: "visible" });
-    await page.locator('input[placeholder="用于登录 Tako"]').fill("newuser");
+    assert.equal(
+      await page.locator('input[placeholder="用于登录 Tako"]').count(),
+      0,
+      "C5b: 注册弹窗不应再展示用户名输入框",
+    );
     await page.locator('input[placeholder="至少 8 位"]').fill("passw0rd123");
     await page.locator('input[placeholder="6 位验证码"]').fill("123456");
     await page.getByTestId("register-submit").click();
@@ -427,7 +431,8 @@ try {
         window.__REGISTER_CALLS__.some(
           (c) =>
             c.command === "register_account" &&
-            c.args.username === "newuser" &&
+            !("username" in c.args) &&
+            c.args.email === "new@example.com" &&
             c.args.verificationCode === "123456" &&
             c.args.affCode === "FRIEND42" &&
             c.args.turnstileToken === "token-three",

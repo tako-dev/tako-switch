@@ -55,7 +55,6 @@ export function RegisterModal({
   const [requirements, setRequirements] = useState<RegisterRequirements | null>(
     null,
   );
-  const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [email, setEmail] = useState("");
   const [verificationCode, setVerificationCode] = useState("");
@@ -283,9 +282,8 @@ export function RegisterModal({
     setError(null);
     try {
       await api.registerAccount({
-        username: username.trim(),
         password,
-        email: email.trim() || null,
+        email: email.trim(),
         verificationCode: verificationCode.trim() || null,
         affCode: extractReferralCode(inviteCode) || null,
         turnstileToken: tokenToConsume,
@@ -359,19 +357,54 @@ export function RegisterModal({
             <div className="flex flex-col gap-2.5">
               <div className="flex flex-col gap-1">
                 <label className="text-[11.5px] font-medium text-[var(--text-secondary)]">
-                  用户名
+                  邮箱
                 </label>
                 <input
-                  type="text"
+                  type="email"
                   autoFocus
                   required
-                  maxLength={20}
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  placeholder="用于登录 Tako"
+                  maxLength={50}
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="you@example.com"
                   className={inputClass}
                 />
               </div>
+
+              {needsEmailCode && (
+                <div className="flex flex-col gap-1">
+                  <label className="text-[11.5px] font-medium text-[var(--text-secondary)]">
+                    邮箱验证码
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      required
+                      value={verificationCode}
+                      onChange={(e) => setVerificationCode(e.target.value)}
+                      placeholder="6 位验证码"
+                      className={`${inputClass} flex-1 min-w-0`}
+                    />
+                    <button
+                      type="button"
+                      data-testid="send-register-code"
+                      onClick={() => void handleSendCode()}
+                      disabled={sendingCode || !email.trim() || !turnstileReady}
+                      title={
+                        needsTurnstile && !turnstileToken
+                          ? "请先完成下方人机验证"
+                          : undefined
+                      }
+                      className="h-9 px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1.5 shrink-0 transition cursor-pointer disabled:opacity-50"
+                    >
+                      {sendingCode && (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      )}
+                      <span>发送验证码</span>
+                    </button>
+                  </div>
+                </div>
+              )}
 
               <div className="flex flex-col gap-1">
                 <label className="text-[11.5px] font-medium text-[var(--text-secondary)]">
@@ -388,57 +421,6 @@ export function RegisterModal({
                   className={inputClass}
                 />
               </div>
-
-              {needsEmailCode && (
-                <>
-                  <div className="flex flex-col gap-1">
-                    <label className="text-[11.5px] font-medium text-[var(--text-secondary)]">
-                      邮箱
-                    </label>
-                    <input
-                      type="email"
-                      required
-                      maxLength={50}
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                      placeholder="you@example.com"
-                      className={inputClass}
-                    />
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    <label className="text-[11.5px] font-medium text-[var(--text-secondary)]">
-                      邮箱验证码
-                    </label>
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="text"
-                        required
-                        value={verificationCode}
-                        onChange={(e) => setVerificationCode(e.target.value)}
-                        placeholder="6 位验证码"
-                        className={`${inputClass} flex-1 min-w-0`}
-                      />
-                      <button
-                        type="button"
-                        data-testid="send-register-code"
-                        onClick={() => void handleSendCode()}
-                        disabled={sendingCode || !email.trim() || !turnstileReady}
-                        title={
-                          needsTurnstile && !turnstileToken
-                            ? "请先完成下方人机验证"
-                            : undefined
-                        }
-                        className="h-9 px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1.5 shrink-0 transition cursor-pointer disabled:opacity-50"
-                      >
-                        {sendingCode && (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        )}
-                        <span>发送验证码</span>
-                      </button>
-                    </div>
-                  </div>
-                </>
-              )}
 
               <div className="flex flex-col gap-1">
                 <div className="flex items-center justify-between gap-2">
