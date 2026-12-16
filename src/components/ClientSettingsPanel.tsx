@@ -225,13 +225,17 @@ export function ClientSettingsPanel({
     app.mode === "official" &&
     !isCodex &&
     !(dashboard.state.explicitOfficialApps ?? []).includes(app.id);
-  const codexPendingFusion =
+  const codexPendingAutoMode: AppMode | null =
     isCodex &&
     Boolean(dashboard.account.loggedIn) &&
     app.mode === "official" &&
-    !(dashboard.state.explicitOfficialApps ?? []).includes(app.id);
+    !(dashboard.state.explicitOfficialApps ?? []).includes(app.id)
+      ? dashboard.state.uiMode === "simple"
+        ? "tako"
+        : "fusion"
+      : null;
   const displayMode: AppMode = pendingAutoTako ? "tako" : app.mode;
-  const codexDisplayMode: AppMode = codexPendingFusion ? "fusion" : app.mode;
+  const codexDisplayMode: AppMode = codexPendingAutoMode ?? app.mode;
   const modelFilter =
     app.id === "claude"
       ? dashboard.state.modelFilters?.claude
