@@ -4352,6 +4352,12 @@ pub fn build_codex_models_catalog(
                 .and_then(|c| c.get("effective_context_window"))
                 .and_then(Value::as_u64)
                 .filter(|&n| n >= 1_000);
+            let codex_auto_compact_limit = p_info
+                .and_then(|p| p.client_overrides.as_ref())
+                .and_then(|co| co.get("codex"))
+                .and_then(|c| c.get("auto_compact_token_limit"))
+                .and_then(Value::as_u64)
+                .filter(|&n| n >= 1_000);
             let codex_eff_pct = p_info
                 .and_then(|p| p.client_overrides.as_ref())
                 .and_then(|co| co.get("codex"))
@@ -4431,6 +4437,18 @@ pub fn build_codex_models_catalog(
                 Value::String("text_and_image".to_string()),
             );
             obj.insert("context_window".to_string(), json!(ctx_window));
+            // Server-controlled auto-compaction cap: Codex's catalog schema
+            // (verified against codex-cli 0.159.2's `ModelInfo` deserializer)
+            // supports a per-row `auto_compact_token_limit`. We never hardcode
+            // one — the cap ships only when the server prices it in via
+            // `client_overrides.codex.auto_compact_token_limit`, so the service
+            // can tune or drop it per model without a client release. The cap
+            // is clamped to the row's context window so a misconfigured value
+            // cannot lie outside the model's declared window.
+            if let Some(limit) = codex_auto_compact_limit {
+                let clamped = limit.min(ctx_window);
+                obj.insert("auto_compact_token_limit".to_string(), json!(clamped));
+            }
             obj.insert(
                 "effective_context_window_percent".to_string(),
                 json!(codex_eff_pct),
@@ -7853,8 +7871,19 @@ async fn handle_codex_models(
     if status == StatusCode::OK {
         if let Ok(json_body) = serde_json::from_slice::<Value>(&bytes) {
             if json_body.get("data").and_then(Value::as_array).is_some() {
-                let full_catalog =
+                let mut full_catalog =
                     build_codex_models_catalog(&json_body, &pricing, cached_mm.as_ref());
+                // rows served live feed the same client catalog cache as the
+                // file-based catalogs — give gpt rows the official
+                // instructions here too, so Harness behavior does not depend
+                // on which path populated the cache
+                if let Some(rows) = full_catalog
+                    .get_mut("models")
+                    .and_then(Value::as_array_mut)
+                {
+                    let table = load_official_codex_instructions(&state.paths);
+                    apply_official_base_instructions(rows, &table);
+                }
                 let codex_roster = simple_mode_roster_for_app(AppId::Codex, &pricing);
                 let codex_filter = switch_state.effective_model_filter_with_catalog(
                     AppId::Codex,
@@ -8085,22 +8114,231 @@ fn is_tako_price_tier_description(desc: &str) -> bool {
     TIER_SUFFIXES.iter().any(|suffix| trimmed.ends_with(suffix))
 }
 
+fn contains_cjk(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(c, '\u{4e00}'..='\u{9fff}' | '\u{3000}'..='\u{303f}' | '\u{ff00}'..='\u{ffef}')
+    })
+}
+
 fn is_tako_template_row(row: &Value) -> bool {
     if row.get("base_instructions").and_then(Value::as_str) == Some(DEFAULT_CODEX_BASE_INSTRUCTIONS)
     {
         return true;
     }
-    row.get("description")
-        .and_then(Value::as_str)
-        .is_some_and(is_tako_price_tier_description)
+    let Some(desc) = row.get("description").and_then(Value::as_str) else {
+        return false;
+    };
+    // The Codex client may strip `base_instructions` when writing
+    // `models_cache.json`, so the description is the only surviving signal.
+    // Our synthesized descriptions always carry localized Chinese copy (the
+    // curated roster text and/or the ` · <tier>` price suffix), while genuine
+    // official catalog descriptions are written in English — treat any CJK
+    // description as a ghost fingerprint in addition to the tier suffix.
+    is_tako_price_tier_description(desc) || contains_cjk(desc)
+}
+
+/// Version series of a native Codex slug: `gpt-5.1-codex-max` → `[5,1]`,
+/// `gpt-5` → `[5]`. Only leading dotted digits count; codenames suffixes
+/// (`-codex`, `-max`, `-sol`, ...) never contribute. Non-gpt slugs and slugs
+/// without a digit series return `None`.
+fn codex_gpt_series(slug: &str) -> Option<Vec<u64>> {
+    let rest = slug.trim().to_ascii_lowercase();
+    let rest = rest.strip_prefix("gpt-")?;
+    let mut series = Vec::new();
+    let mut num: Option<u64> = None;
+    for ch in rest.chars() {
+        match ch {
+            '0'..='9' => {
+                num = Some(num.unwrap_or(0) * 10 + (ch as u64 - '0' as u64));
+            }
+            '.' => {
+                if let Some(n) = num.take() {
+                    series.push(n);
+                }
+            }
+            _ => break,
+        }
+    }
+    if let Some(n) = num {
+        series.push(n);
+    }
+    if series.is_empty() {
+        None
+    } else {
+        Some(series)
+    }
+}
+
+#[derive(Default)]
+struct OfficialInstructionsTable {
+    /// series key (e.g. `[5,1]`) → official instructions
+    by_series: std::collections::HashMap<Vec<u64>, String>,
+    /// instructions of the newest official gpt-* row (any series)
+    newest: Option<(Vec<u64>, String)>,
+}
+
+/// Harvest official `base_instructions` for native `gpt-*` rows from the
+/// client-owned `models_cache.json` (captured while logged in officially).
+/// Rows bearing our synthesized template or already merged `tako-` artifacts
+/// are skipped so a fusion-mode cache round-trip never re-imports our own
+/// instructions as "official". Missing/invalid files yield an empty table —
+/// callers fall back to the static default.
+fn load_official_codex_instructions(paths: &AppPaths) -> OfficialInstructionsTable {
+    let mut table = OfficialInstructionsTable::default();
+    let cache_path = paths.codex_dir.join("models_cache.json");
+    let Ok(bytes) = fs::read(&cache_path) else {
+        return table;
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return table;
+    };
+    let Some(models) = val.get("models").and_then(Value::as_array) else {
+        return table;
+    };
+    for row in models {
+        let Some(slug) = row.get("slug").and_then(Value::as_str) else {
+            continue;
+        };
+        if slug.trim().to_ascii_lowercase().starts_with(TAKO_MODEL_PREFIX)
+            || is_tako_template_row(row)
+        {
+            continue;
+        }
+        let Some(instr) = row
+            .get("base_instructions")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != DEFAULT_CODEX_BASE_INSTRUCTIONS)
+        else {
+            continue;
+        };
+        let Some(series) = codex_gpt_series(slug) else {
+            continue;
+        };
+        harvest_official_instructions_row(&mut table, series, instr);
+    }
+    // Fallback donor: the genuine official rows inside the merged catalog file
+    // we previously wrote. The Codex client sometimes strips
+    // `base_instructions` when re-writing `models_cache.json`, which would
+    // silently drain the donor table on the next refresh; the merged file
+    // preserves the verbatim official rows across rounds, and its artifact
+    // rows are either `tako-` prefixed or fingerprinted out above.
+    if table.newest.is_none() {
+        for catalog_path in [
+            crate::adapters::codex::CodexAdapter::fusion_catalog_path(paths),
+            crate::adapters::codex::CodexAdapter::managed_catalog_path(paths),
+        ] {
+            let Ok(bytes) = fs::read(&catalog_path) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            let Some(models) = val.get("models").and_then(Value::as_array) else {
+                continue;
+            };
+            for row in models {
+                let Some(slug) = row.get("slug").and_then(Value::as_str) else {
+                    continue;
+                };
+                if slug.trim().to_ascii_lowercase().starts_with(TAKO_MODEL_PREFIX)
+                    || is_tako_template_row(row)
+                {
+                    continue;
+                }
+                let Some(instr) = row
+                    .get("base_instructions")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != DEFAULT_CODEX_BASE_INSTRUCTIONS)
+                else {
+                    continue;
+                };
+                let Some(series) = codex_gpt_series(slug) else {
+                    continue;
+                };
+                harvest_official_instructions_row(&mut table, series, instr);
+            }
+        }
+    }
+    table
+}
+
+fn harvest_official_instructions_row(
+    table: &mut OfficialInstructionsTable,
+    series: Vec<u64>,
+    instr: &str,
+) {
+    if !table.by_series.contains_key(&series) {
+        table.by_series.insert(series.clone(), instr.to_string());
+    }
+    let is_newer = match &table.newest {
+        None => true,
+        Some((best, _)) => series > *best,
+    };
+    if is_newer {
+        table.newest = Some((series, instr.to_string()));
+    }
+}
+
+/// Pick official base instructions for a Tako proxy row: exact series match
+/// first (`gpt-5.1-*` rows inherit the `gpt-5.1` official instructions), then
+/// the newest official series as a close cousin. Rows without an official
+/// donor (non-gpt models, or an absent cache) keep the static default.
+fn official_or_default_instructions(table: &OfficialInstructionsTable, slug: &str) -> String {
+    if let Some(series) = codex_gpt_series(slug) {
+        if let Some(instr) = table.by_series.get(&series) {
+            return instr.clone();
+        }
+        if let Some((_, instr)) = &table.newest {
+            return instr.clone();
+        }
+    }
+    DEFAULT_CODEX_BASE_INSTRUCTIONS.to_string()
+}
+
+/// Rewrite synthesized catalog rows so `gpt-*` models inherit the official
+/// instructions captured in the local `models_cache.json` instead of the
+/// frozen one-line template. Only rows still carrying the template (i.e. rows
+/// built by `build_codex_models_catalog`) are touched; genuine official rows
+/// merged in fusion mode keep their own instructions verbatim.
+fn apply_official_base_instructions(rows: &mut [Value], table: &OfficialInstructionsTable) {
+    if table.newest.is_none() && table.by_series.is_empty() {
+        return;
+    }
+    for row in rows.iter_mut() {
+        let Some(obj) = row.as_object_mut() else {
+            continue;
+        };
+        let still_template = obj
+            .get("base_instructions")
+            .and_then(Value::as_str)
+            .map(|s| s == DEFAULT_CODEX_BASE_INSTRUCTIONS)
+            .unwrap_or(false);
+        if !still_template {
+            continue;
+        }
+        let slug = obj
+            .get("slug")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let slug = slug.trim_start_matches(TAKO_MODEL_PREFIX);
+        let picked = official_or_default_instructions(table, slug);
+        if picked != DEFAULT_CODEX_BASE_INSTRUCTIONS {
+            obj.insert("base_instructions".to_string(), Value::String(picked));
+        }
+    }
 }
 
 /// Merge the official catalog rows (from Codex's own `models_cache.json`,
 /// captured while logged in officially) with the Tako catalog rows produced
 /// by `build_codex_models_catalog`. Official rows come first; Tako rows are
 /// re-slugged with the `tako-` prefix and their `display_name` is stamped
-/// with `[Tako] `. Every row is pinned to the classic v1 sub-agent protocol
-/// so cross-provider tasks never hit the encrypted v2 path.
+/// with `[Tako] `. Proxy-routed (`tako-` prefixed) rows are pinned to the
+/// classic v1 sub-agent protocol so cross-provider tasks never hit the
+/// encrypted v2 path; genuine official rows keep the upstream-declared v2
+/// protocol since their traffic passes through to the official backend.
 ///
 /// Dedup invariants: `models_cache.json` is written by the Codex client and
 /// — in fusion mode — caches a copy of our own merged catalog, so feeding it
@@ -8253,6 +8491,8 @@ pub fn build_fusion_merged_catalog_with_official(
         }
     }
 
+    let official_instructions = load_official_codex_instructions(paths);
+    apply_official_base_instructions(&mut rows, &official_instructions);
     finalize_local_catalog_rows(&mut rows);
     json!({ "models": rows })
 }
@@ -8429,16 +8669,35 @@ fn migrate_codex_fusion_active_model(paths: &AppPaths, merged_catalog: &Value) {
     }
 }
 
-/// Post-process codex catalog rows for local-file consumption: pin the
-/// classic v1 sub-agent protocol, disable websocket preference (the local
-/// proxy only serves HTTP SSE) and renumber priorities. Shared by the fusion
-/// merged catalog and the full-managed catalog.
+/// Post-process codex catalog rows for local-file consumption: pin proxy-routed
+/// rows to the classic v1 sub-agent protocol, disable websocket preference
+/// (the local proxy only serves HTTP SSE) and renumber priorities. Shared by
+/// the fusion merged catalog and the full-managed catalog.
+///
+/// Rows served by the local proxy (`tako-` prefixed fusion rows and every row
+/// of the managed catalog) must stay on v1: the v2 sub-agent protocol encrypts
+/// cross-thread traffic through the upstream account and cannot be decrypted
+/// when the traffic actually goes to a third-party provider, which is exactly
+/// what broke in production. Genuine official rows in fusion mode keep the
+/// upstream-declared v2 protocol: their traffic passes through to the official
+/// backend unchanged, so v2 keeps working as if Tako Switch were not there.
 fn finalize_local_catalog_rows(rows: &mut [Value]) {
+    finalize_local_catalog_rows_impl(rows, false);
+}
+
+fn finalize_local_catalog_rows_impl(rows: &mut [Value], all_proxied: bool) {
     for (idx, row) in rows.iter_mut().enumerate() {
         if let Some(obj) = row.as_object_mut() {
+            let proxied = all_proxied
+                || obj
+                    .get("slug")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase().starts_with(TAKO_MODEL_PREFIX))
+                    .unwrap_or(true);
+            let multi_agent = if proxied { "v1" } else { "v2" };
             obj.insert(
                 "multi_agent_version".to_string(),
-                Value::String("v1".to_string()),
+                Value::String(multi_agent.to_string()),
             );
             obj.insert("prefer_websockets".to_string(), Value::Bool(false));
             obj.insert("priority".to_string(), json!(idx as i64 + 1));
@@ -8493,7 +8752,10 @@ pub fn build_codex_managed_catalog(paths: &AppPaths, tako_catalog: Option<&Value
         }
     }
 
-    finalize_local_catalog_rows(&mut rows);
+    let official_instructions = load_official_codex_instructions(paths);
+    apply_official_base_instructions(&mut rows, &official_instructions);
+    // every managed row is proxy-routed (unprefixed), so all rows pin v1
+    finalize_local_catalog_rows_impl(&mut rows, true);
     json!({ "models": rows })
 }
 
@@ -11689,7 +11951,169 @@ mod tests {
     }
 
     #[test]
-    fn fusion_merged_catalog_official_rows_first_prefixed_tako_rows_v1_agents() {
+    fn codex_gpt_series_parses_dotted_versions_and_ignores_codenames() {
+        assert_eq!(codex_gpt_series("gpt-5.4"), Some(vec![5, 4]));
+        assert_eq!(codex_gpt_series("gpt-5.1-codex-max"), Some(vec![5, 1]));
+        assert_eq!(codex_gpt_series("gpt-6.2-sol"), Some(vec![6, 2]));
+        assert_eq!(codex_gpt_series("gpt-5"), Some(vec![5]));
+        assert_eq!(codex_gpt_series("gpt-4o-mini"), Some(vec![4]));
+        assert_eq!(codex_gpt_series("claude-opus-5-5"), None);
+        assert_eq!(codex_gpt_series("swe-2-1"), None);
+        // ordering used for the newest-series fallback
+        assert!(vec![6, 2] > vec![5, 4]);
+        assert!(vec![5, 10] > vec![5, 4]);
+        assert!(vec![5, 4, 1] > vec![5, 4]);
+    }
+
+    #[test]
+    fn fusion_rows_inherit_official_base_instructions_from_cache() {
+        // rows synthesized for proxy models must stop carrying the frozen
+        // one-line template when the local official cache offers instructions:
+        // exact series wins first, then the newest official series; rows with
+        // no gpt donor keep the default template.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        fs::write(
+            paths.codex_dir.join("models_cache.json"),
+            r#"{"models":[
+                {"slug":"gpt-5.4","display_name":"GPT-5.4","base_instructions":"OFFICIAL-54-INSTRUCTIONS"},
+                {"slug":"gpt-6.2-sol","display_name":"GPT-6.2 Sol","base_instructions":"OFFICIAL-NEWEST-INSTRUCTIONS"}
+            ]}"#,
+        )
+        .unwrap();
+        let tako_catalog = json!({"models":[
+            {"slug":"gpt-5.4-mini","display_name":"x","base_instructions":DEFAULT_CODEX_BASE_INSTRUCTIONS},
+            {"slug":"gpt-6.3-sol","display_name":"x","base_instructions":DEFAULT_CODEX_BASE_INSTRUCTIONS},
+            {"slug":"claude-opus-5-5","display_name":"x","base_instructions":DEFAULT_CODEX_BASE_INSTRUCTIONS}
+        ]});
+        let merged = build_fusion_merged_catalog(&paths, Some(&tako_catalog));
+        let rows = merged["models"].as_array().unwrap();
+        let get = |slug: &str| {
+            rows.iter()
+                .find(|r| r["slug"].as_str() == Some(slug))
+                .and_then(|r| r["base_instructions"].as_str().map(str::to_string))
+        };
+        // exact-series inheritance for the 5.4 family
+        assert_eq!(get("tako-gpt-5.4-mini").as_deref(), Some("OFFICIAL-54-INSTRUCTIONS"));
+        // newest-series fallback for a series with no exact donor
+        assert_eq!(get("tako-gpt-6.3-sol").as_deref(), Some("OFFICIAL-NEWEST-INSTRUCTIONS"));
+        // non-gpt proxy rows never inherit foreign instructions
+        assert_eq!(get("tako-claude-opus-5-5").as_deref(), Some(DEFAULT_CODEX_BASE_INSTRUCTIONS));
+
+        // no cache at all -> template stays, nothing crashes
+        let tmp2 = tempfile::TempDir::new().unwrap();
+        let paths2 = AppPaths::for_test(tmp2.path());
+        fs::create_dir_all(&paths2.codex_dir).unwrap();
+        let merged2 = build_fusion_merged_catalog(&paths2, Some(&tako_catalog));
+        let rows2 = merged2["models"].as_array().unwrap();
+        assert_eq!(
+            rows2[0]["base_instructions"].as_str(),
+            Some(DEFAULT_CODEX_BASE_INSTRUCTIONS)
+        );
+    }
+
+    #[test]
+    fn official_instructions_harvest_skips_artifact_rows() {
+        // fused client caches contain our own tako- rows and unprefixed ghost
+        // rows with localized descriptions; none of them may feed back into
+        // the official instructions table.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        fs::write(
+            paths.codex_dir.join("models_cache.json"),
+            r#"{"models":[
+                {"slug":"tako-gpt-9","display_name":"[Tako] x","base_instructions":"ARTIFACT-INSTR"},
+                {"slug":"gpt-8.1","display_name":"x","base_instructions":"ARTIFACT-INSTR2","description":"1M · 编程主力"},
+                {"slug":"gpt-5.4","display_name":"GPT-5.4","base_instructions":"GENUINE-INSTR"}
+            ]}"#,
+        )
+        .unwrap();
+        let table = load_official_codex_instructions(&paths);
+        assert!(table.newest.is_some());
+        let merged = table
+            .by_series
+            .values()
+            .cloned()
+            .collect::<Vec<String>>()
+            .join("|");
+        assert_eq!(merged, "GENUINE-INSTR");
+    }
+
+    #[test]
+    fn managed_catalog_pins_all_rows_to_v1_and_inherits_official_instructions() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        fs::write(
+            paths.codex_dir.join("models_cache.json"),
+            r#"{"models":[
+                {"slug":"gpt-5.4","display_name":"GPT-5.4","base_instructions":"OFFICIAL-INSTR"}
+            ]}"#,
+        )
+        .unwrap();
+        let catalog = json!({"models":[
+            {"slug":"gpt-6.2-sol","display_name":"[Tako] GPT-6.2 Sol","base_instructions":DEFAULT_CODEX_BASE_INSTRUCTIONS},
+            {"slug":"swe-2","display_name":"SWE-2","base_instructions":DEFAULT_CODEX_BASE_INSTRUCTIONS}
+        ]});
+        let merged = build_codex_managed_catalog(&paths, Some(&catalog));
+        let rows = merged["models"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        // managed rows are unprefixed but still proxy-routed: v1 for all
+        for row in rows {
+            assert_eq!(row["multi_agent_version"], "v1");
+        }
+        // gpt rows inherit the official instructions (newest-series fallback),
+        // even though the slug prefix was stripped in managed mode
+        assert_eq!(rows[0]["base_instructions"].as_str(), Some("OFFICIAL-INSTR"));
+        assert_eq!(
+            rows[1]["base_instructions"].as_str(),
+            Some(DEFAULT_CODEX_BASE_INSTRUCTIONS)
+        );
+    }
+
+    #[test]
+    fn codex_catalog_auto_compact_token_limit_is_server_controlled_and_clamped() {
+        let pricing = parse_pricing_metadata(&json!({
+            "data": [
+                {"model_name": "swe-2"},
+                {"model_name": "gpt-6.2-sol", "client_overrides": {"codex": {"auto_compact_token_limit": 800000}}},
+                {"model_name": "kimi-k3", "client_overrides": {"codex": {"auto_compact_token_limit": 99000000}}}
+            ]
+        }));
+        let upstream = json!({
+            "data": [
+                {"id": "swe-2", "supported_endpoint_types": ["openai", "openai-response"]},
+                {"id": "gpt-6.2-sol", "supported_endpoint_types": ["openai", "openai-response"]},
+                {"id": "kimi-k3", "supported_endpoint_types": ["openai", "openai-response"]}
+            ]
+        });
+        let catalog = build_codex_models_catalog(&upstream, &pricing, None);
+        let models = catalog["models"].as_array().unwrap();
+        let row = |slug: &str| {
+            models
+                .iter()
+                .find(|m| m["slug"].as_str() == Some(slug))
+                .cloned()
+                .unwrap()
+        };
+        // without a server override no limit is emitted — no hardcoded cap
+        assert!(row("swe-2").get("auto_compact_token_limit").is_none());
+        // server override passes through
+        assert_eq!(
+            row("gpt-6.2-sol")["auto_compact_token_limit"].as_u64(),
+            Some(800000)
+        );
+        // oversized values clamp to the row's context window
+        let dp = row("kimi-k3");
+        let ctx = dp["context_window"].as_u64().unwrap();
+        assert_eq!(dp["auto_compact_token_limit"].as_u64(), Some(ctx));
+    }
+
+
+    #[test]
+    fn fusion_merged_catalog_official_rows_keep_v2_tako_rows_pin_v1() {
         let tmp = tempfile::TempDir::new().unwrap();
         let paths = AppPaths::for_test(tmp.path());
         fs::create_dir_all(&paths.codex_dir).unwrap();
@@ -11721,8 +12145,14 @@ mod tests {
         assert_eq!(rows[0]["display_name"], "GPT-5.4");
         assert_eq!(rows[2]["display_name"], "[Tako] Claude Opus 5.5");
         assert_eq!(rows[3]["display_name"], "[Tako] Review");
-        // every row is pinned to the classic v1 sub-agent protocol
-        for row in rows {
+        // proxy-routed rows are pinned to the classic v1 sub-agent protocol,
+        // while genuine official rows keep the upstream v2 protocol: their
+        // traffic passes through to the official backend unchanged, so v2
+        // sub-agents can still be decrypted there.
+        for row in &rows[..2] {
+            assert_eq!(row["multi_agent_version"], "v2");
+        }
+        for row in &rows[2..] {
             assert_eq!(row["multi_agent_version"], "v1");
         }
         // priorities are re-numbered contiguously from 1
@@ -12381,8 +12811,12 @@ mod tests {
         assert_eq!(rows[3]["display_name"], "[Tako] DeepSeek V4.1 Flash");
         for row in rows {
             assert_eq!(row["prefer_websockets"], false);
-            assert_eq!(row["multi_agent_version"], "v1");
         }
+        // official rows keep upstream v2; proxy-routed tako rows pin v1
+        assert_eq!(rows[0]["multi_agent_version"], "v2");
+        assert_eq!(rows[1]["multi_agent_version"], "v2");
+        assert_eq!(rows[2]["multi_agent_version"], "v1");
+        assert_eq!(rows[3]["multi_agent_version"], "v1");
     }
 
     #[test]
