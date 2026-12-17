@@ -1317,6 +1317,10 @@ pub struct SwitchState {
     pub auto_check_updates: bool,
     #[serde(default)]
     pub codex_preserve_official_auth: bool,
+    /// Open Codex Desktop directly into the pure Codex home view (`[desktop].conversationDetailMode = "STEPS_COMMANDS"`).
+    /// Defaults to false so existing desktop startup behavior is unchanged unless opted in.
+    #[serde(default)]
+    pub codex_default_pure_view: bool,
     #[serde(default = "default_gateway_display_name")]
     pub gateway_display_name: String,
     #[serde(default = "default_gateway_display_subtitle")]
@@ -1421,6 +1425,7 @@ impl SwitchState {
             release_channel: ReleaseChannel::Stable,
             auto_check_updates: true,
             codex_preserve_official_auth: false,
+            codex_default_pure_view: false,
             gateway_display_name: DEFAULT_GATEWAY_DISPLAY_NAME.to_string(),
             gateway_display_subtitle: DEFAULT_GATEWAY_DISPLAY_SUBTITLE.to_string(),
             prefer_chinese_ui: true,
@@ -2419,6 +2424,7 @@ pub fn read_switch_state(paths: &AppPaths) -> SwitchState {
         state.ui_mode = UiMode::Simple;
         state.ui_mode_selected = true;
     }
+    state.codex_preserve_official_auth = false;
     state.mcp.normalize();
     state.normalize_hidden_apps();
     state.normalize_layout_preferences();
@@ -2427,6 +2433,7 @@ pub fn read_switch_state(paths: &AppPaths) -> SwitchState {
 
 pub fn save_switch_state(paths: &AppPaths, state: &SwitchState) -> Result<(), String> {
     let mut normalized = state.clone();
+    normalized.codex_preserve_official_auth = false;
     normalized.mcp.normalize();
     normalized.normalize_hidden_apps();
     normalized.normalize_layout_preferences();

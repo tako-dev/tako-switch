@@ -33,6 +33,7 @@ import {
   InfoTooltip,
   SegmentedControl,
   StatusPill,
+  ToggleSwitch,
   clientModeLabel,
   formatBytes,
   formatModelFilterLabel,
@@ -282,9 +283,9 @@ export function ClientSettingsPanel({
       ? "Tako 接管时免 Claude 官方登录，官方对话与个人数据保持隔离。"
       : app.id === "codex"
         ? codexDisplayMode === "fusion"
-          ? "官方账号保留，官方模型和 [Tako] 前缀模型在同一个列表里同时可用。"
+          ? "保留官方账号，官方模型与 [Tako] 模型在 Codex 列表同屏可用（如需在 Work 中使用 Tako 模型，可随时切至「Tako 全托管」）。"
           : codexDisplayMode === "tako"
-            ? "开箱即用，不需要官方账号。会临时收起官方登录，切回融合时自动还原。"
+            ? "无需官方账号，所有模型与本机 Work 全部走 Tako；原官方登录自动备份收起，切回融合无损还原。"
             : "已切回官方。只用 ChatGPT 账号，Codex 里不再出现 Tako 模型。"
         : app.id === "antigravity"
           ? "模型按你的选择过滤后映射到 32 个自定义槽位，自动同步本地网关。"
@@ -701,6 +702,36 @@ export function ClientSettingsPanel({
             </div>
           )}
 
+          {/* Codex-only: Default Pure Codex View Toggle */}
+          {isCodex && (
+            <div className="tako-setting-row flex items-center justify-between gap-4">
+              <div className="min-w-0 flex-1">
+                <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                  默认打开纯 Codex 视图
+                </div>
+                <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5 leading-snug">
+                  启动桌面端时默认进入 Codex 首页（保留左上角切换入口）
+                </p>
+              </div>
+              <ToggleSwitch
+                checked={Boolean(dashboard.state.codexDefaultPureView)}
+                disabled={savingInlineSetting}
+                ariaLabel="默认打开纯 Codex 视图"
+                testId="codex-default-pure-view-toggle"
+                onChange={(next) => {
+                  const msg = next
+                    ? app.running
+                      ? "已开启默认打开纯 Codex 视图（重启桌面端后生效）"
+                      : "已开启默认打开纯 Codex 视图（下次启动生效）"
+                    : app.running
+                      ? "已恢复桌面端默认启动视图（重启桌面端后生效）"
+                      : "已恢复桌面端默认启动视图";
+                  void onSaveInlineSettings({ codexDefaultPureView: next }, msg);
+                }}
+              />
+            </div>
+          )}
+
           {/* Model Selection Row (non-DSH clients) */}
           {!isDsh && (
             <div className="tako-setting-row flex flex-wrap items-center justify-between gap-4">
@@ -711,7 +742,7 @@ export function ClientSettingsPanel({
                 <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5 leading-snug">
                   {isCodex
                     ? codexDisplayMode === "tako"
-                      ? "Codex 里只显示 Tako 模型。选 tako- 模型走 Tako 余额。"
+                      ? "当前仅展示 Tako 模型，Codex 与本机 Work 对话均使用 Tako 余额。"
                       : codexCatalogEmpty
                         ? "还没有选中任何 Tako 模型，Codex 里只会看到官方模型。"
                         : "官方模型和 [Tako] 前缀模型会出现在同一个选择器。选官方模型走 ChatGPT 账号，选 [Tako] 模型走 Tako 余额。"
@@ -1173,21 +1204,21 @@ function CodexModeCards({
     {
       id: "fusion",
       title: "融合",
-      body: "官方账号保留，官方模型和 [Tako] 前缀模型在 Codex 的同一个模型列表里同时可用。",
+      body: "保留官方账号，官方模型与 [Tako] 模型在 Codex 列表同屏可用（如需在 Work 中使用 Tako 模型，可随时切至「Tako 全托管」）。",
       hint: official
-        ? "官方 5 小时额度用完时，可以切到 Tako 全托管继续用。"
-        : "登录官方后，官方模型会自动出现在同一个列表里。",
+        ? "官方 5 小时额度用完时，也可切至「Tako 全托管」继续使用。"
+        : "登录官方后，官方模型会自动出现在同一个列表中。",
       tooltip:
-        "保留 OpenAI 官方登录与原生模型，额外把 [Tako] 前缀的第三方模型挂到同一个下拉菜单，按前缀自动分流：选官方模型扣官方额度，选 [Tako] 模型扣 Tako 余额。官方 5 小时额度耗尽后可切到 Tako 接管继续用。",
+        "保留 OpenAI 官方登录与原生模型，额外把 [Tako] 前缀模型挂到同一个 Codex 下拉菜单，按前缀自动分流：选官方模型扣官方额度，选 [Tako] 模型扣 Tako 余额。如需在 Work 中使用 Tako 模型或官方额度耗尽时，可随时切至「Tako 全托管」。",
       recommended: official,
     },
     {
       id: "tako",
       title: "Tako 全托管",
-      body: "开箱即用，不需要官方账号，模型全部走 Tako。",
-      hint: "会临时收起官方登录（不删除）；切回融合时自动还原。",
+      body: "无需官方账号，所有模型与本机 Work 全部走 Tako；原官方登录自动备份收起，切回融合无损还原。",
+      hint: "不依赖官方账号与额度，官方额度用尽时仍可正常使用。",
       tooltip:
-        "所有模型统一走 Tako 通道，不依赖 OpenAI 官方登录态与额度：官方额度用尽时仍可正常使用。官方登录会被临时收起（不删除），切回融合时自动还原。",
+        "无需官方账号，所有模型与本机 Work 全部走 Tako 通道，不依赖官方额度。原官方登录自动备份收起（不删除），切回融合无损还原。",
       recommended: !official,
     },
   ];
