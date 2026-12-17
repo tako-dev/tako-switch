@@ -1357,6 +1357,26 @@ async fn sync_tako_cli_auth(app: AppHandle) -> Result<cli_tools::CliActionOutcom
 }
 
 #[tauri::command]
+async fn check_cli_updates() -> Result<cli_tools::CliUpdatesCheckResult, String> {
+    let paths = tokio::task::spawn_blocking(AppPaths::detect)
+        .await
+        .map_err(|e| format!("检测 CLI 更新失败: {e}"))??;
+    Ok(cli_tools::check_cli_updates_for_paths(&paths).await)
+}
+
+#[tauri::command]
+async fn update_all_cli_tools(app: AppHandle) -> Result<cli_tools::CliToolsUpdateAllResult, String> {
+    let res = tokio::task::spawn_blocking(move || {
+        let paths = AppPaths::detect()?;
+        Ok::<_, String>(cli_tools::update_all_cli_tools_for_paths(&paths))
+    })
+    .await
+    .map_err(|e| format!("一键更新 CLI 工具失败: {e}"))??;
+    let _ = app.emit("state-changed", ());
+    Ok(res)
+}
+
+#[tauri::command]
 async fn launch_cli_in_terminal(
     tool_id: cli_tools::CliToolId,
     terminal_id: Option<String>,
@@ -4357,6 +4377,8 @@ pub fn run() {
             update_cli_tool_config,
             install_or_update_tako_cli,
             install_or_update_cli_tool,
+            check_cli_updates,
+            update_all_cli_tools,
             sync_tako_cli_auth,
             launch_cli_in_terminal,
             session_mesh::get_tako_mesh_status,

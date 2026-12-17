@@ -27,6 +27,7 @@ import {
   type CliToolId,
   type CliToolSnapshot,
   type CliToolsSnapshot,
+  type CliUpdateInfo,
   type ClientModelOption,
   type ClientModelsResponse,
 } from "../lib/api";
@@ -63,6 +64,7 @@ interface CliToolDetailPanelProps {
   ) => void;
   onInstallTakoCli: () => void;
   onInstallCliTool: (toolId: CliToolId) => void;
+  cliUpdates?: Record<string, CliUpdateInfo> | null;
   onSyncTakoCliAuth: () => void;
   onLaunchInTerminal: (
     toolId: CliToolId,
@@ -134,6 +136,7 @@ export function CliToolDetailPanel({
   onUpdateConfig,
   onInstallTakoCli,
   onInstallCliTool,
+  cliUpdates = null,
   onSyncTakoCliAuth,
   onLaunchInTerminal,
   onSelectTerminal,
@@ -145,6 +148,7 @@ export function CliToolDetailPanel({
   const tool: CliToolSnapshot | null =
     tools.find((t) => t.id === toolId) ?? tools[0] ?? null;
   const takoCli = snapshot?.takoCli;
+  const updateInfo = cliUpdates?.[tool?.id ?? ""] ?? null;
   const terminals = snapshot?.terminals ?? [];
   const installedTerms = terminals.filter((t) => t.installed);
 
@@ -388,6 +392,27 @@ export function CliToolDetailPanel({
                     尚未安装
                   </span>
                 )}
+                {tool.installed && updateInfo?.hasUpdate && (
+                  <span
+                    data-testid="cli-detail-update-badge"
+                    className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[var(--warning-soft)] text-[var(--warning)] tabular-nums"
+                  >
+                    可更新到{updateInfo.latestVersion ? ` ${formatVersion(updateInfo.latestVersion)}` : "最新版"}
+                  </span>
+                )}
+                {tool.installed && updateInfo && !updateInfo.hasUpdate && updateInfo.latestVersion && (
+                  <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)] tabular-nums">
+                    已是最新
+                  </span>
+                )}
+                {updateInfo?.error && (
+                  <span
+                    title={updateInfo.error}
+                    className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[var(--text-muted)] cursor-help"
+                  >
+                    远端版本检测失败
+                  </span>
+                )}
               </div>
               <p className="text-[12px] text-[var(--text-secondary)] mt-0.5">
                 {tool.subtitle}
@@ -436,15 +461,29 @@ export function CliToolDetailPanel({
                     data-testid="cli-detail-update-btn"
                     disabled={anyToolBusy}
                     onClick={() => onInstallCliTool(tool.id)}
-                    title={`运行 ${tool.installCommand}`}
-                    className="h-8 px-3 rounded-[9px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+                    title={
+                      updateInfo?.hasUpdate && updateInfo.latestVersion
+                        ? `升级到 ${formatVersion(updateInfo.latestVersion)}（运行 ${tool.installCommand}）`
+                        : `运行 ${tool.installCommand}`
+                    }
+                    className={`h-8 px-3 rounded-[9px] border text-[12px] font-medium inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 ${
+                      updateInfo?.hasUpdate
+                        ? "border-[var(--warning)]/50 bg-[var(--warning-soft)] text-[var(--warning)] hover:brightness-95"
+                        : "border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)]"
+                    }`}
                   >
                     {installBusy ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     ) : (
-                      <Download className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+                      <Download className="h-3.5 w-3.5 text-current opacity-70" />
                     )}
-                    <span>{installBusy ? "更新中..." : "更新版本"}</span>
+                    <span>
+                      {installBusy
+                        ? "更新中..."
+                        : updateInfo?.hasUpdate && updateInfo.latestVersion
+                          ? `更新到 ${formatVersion(updateInfo.latestVersion)}`
+                          : "更新版本"}
+                    </span>
                   </button>
                 )}
               </>
@@ -615,6 +654,52 @@ export function CliToolDetailPanel({
                   )}
                   <span>{takoCli.installed ? "更新 Tako CLI" : "安装 Tako CLI"}</span>
                 </button>
+              </div>
+            </div>
+          )}
+
+          {/* Version Update Row */}
+          {tool.installed && (
+            <div className="tako-setting-row flex flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="text-[13px] font-medium text-[var(--text-primary)] flex items-center gap-1.5">
+                  <Download className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  <span>版本更新</span>
+                </div>
+                <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5">
+                  {!tool.canOneClickInstall
+                    ? "该工具由官方渠道分发，重新执行安装命令即可覆盖升级到最新版。"
+                    : updateInfo?.hasUpdate && updateInfo.latestVersion
+                      ? `检测到新版本 ${formatVersion(updateInfo.latestVersion)}（当前 ${tool.version ? formatVersion(tool.version) : "未知"}），点击右侧一键升级。`
+                      : updateInfo?.latestVersion
+                        ? "当前已是最新版本，点击右侧仍可强制重装最新版。"
+                        : updateInfo?.error
+                          ? "远端最新版本检测失败，点击「检查更新」重试；仍可直接执行更新命令。"
+                          : "点击「检查更新」查询远端最新版本；更新执行后会显示升级前后版本对比。"}
+                </p>
+                {tool.installed && !tool.canOneClickInstall && (
+                  <p className="text-[11px] text-[var(--text-secondary)] mt-1">
+                    更新指引：复制下方安装命令在终端重新执行即可覆盖安装最新版。
+                  </p>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {!tool.canOneClickInstall && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleCopy("update-cmd", tool.installCommand, "更新命令")
+                    }
+                    className="h-8 px-2.5 rounded-[8px] border border-[var(--accent-border)] bg-[var(--accent-soft)] hover:bg-[var(--accent)] hover:text-white text-[var(--accent)] text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {copiedKey === "update-cmd" ? (
+                      <Check className="h-3.5 w-3.5" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                    <span>复制更新命令</span>
+                  </button>
+                )}
               </div>
             </div>
           )}
