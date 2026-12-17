@@ -147,6 +147,7 @@ pub struct ModelPricingInfo {
     pub vendor_name: Option<String>,
     pub context_window: Option<u64>,
     pub effective_context_window: Option<u64>,
+    pub max_context_window: Option<u64>,
     pub max_output_tokens: Option<u64>,
     pub default_reasoning_level: Option<String>,
     pub media_spec: Option<Value>,
@@ -192,6 +193,8 @@ pub struct ClientModelOption {
     pub family: String,
     pub description: String,
     pub context_window: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_context_window: Option<u64>,
     pub recommended: bool,
     pub visible: bool,
     pub effort_levels: Vec<String>,
@@ -409,7 +412,7 @@ fn shared_catalog_cache() -> &'static SharedCatalogCache {
     SHARED_CATALOG_CACHE.get_or_init(SharedCatalogCache::new)
 }
 
-fn credential_fingerprint(secret: &str) -> String {
+pub(crate) fn credential_fingerprint(secret: &str) -> String {
     catalog_credential_tag(secret)
 }
 
@@ -2525,6 +2528,10 @@ pub fn parse_pricing_metadata(body: &Value) -> PricingCache {
             .get("context_window")
             .and_then(Value::as_u64)
             .filter(|&n| n >= 1_000);
+        let explicit_max_ctx = item
+            .get("max_context_window")
+            .and_then(Value::as_u64)
+            .filter(|&n| n >= 1_000);
         let server_context_window = explicit_eff_ctx.or(explicit_raw_ctx).or_else(|| {
             extract_server_pricing_context_window(Some(item), &tags, raw_desc, &capabilities)
         });
@@ -2617,6 +2624,7 @@ pub fn parse_pricing_metadata(body: &Value) -> PricingCache {
                 vendor_name,
                 context_window,
                 effective_context_window: explicit_eff_ctx.or(server_context_window),
+                max_context_window: explicit_max_ctx,
                 max_output_tokens,
                 default_reasoning_level,
                 media_spec,
@@ -3683,6 +3691,40 @@ pub fn model_context_window(id: &str) -> u64 {
     }
 }
 
+const GEMINI_4_SAFE_CONTEXT_CAP: u64 = 400_000;
+
+/// Returns the client-side safety ceiling for a model family.
+pub fn model_safety_context_cap(id: &str) -> u64 {
+    let lower = id.trim().to_ascii_lowercase();
+    let bare = lower
+        .strip_prefix("models/")
+        .or_else(|| lower.strip_prefix("anthropic/"))
+        .unwrap_or(&lower);
+    if bare.starts_with("gemini-4") {
+        GEMINI_4_SAFE_CONTEXT_CAP
+    } else {
+        crate::config::MAX_USER_MAX_CONTEXT_WINDOW
+    }
+}
+
+/// Applies the user's optional maximum context preference with safe clamping:
+/// `min(user_pref, server_max_ctx.unwrap_or(base_ctx), model_safety_context_cap(id))`.
+/// When `user_pref` is `None` (Auto), returns `base_ctx` unchanged.
+/// Compatible with older servers that omit `max_context_window` by falling back to `base_ctx`.
+pub fn apply_user_max_context_window(
+    id: &str,
+    base_ctx: u64,
+    server_max_ctx: Option<u64>,
+    user_pref: Option<u64>,
+) -> u64 {
+    let Some(pref) = user_pref else {
+        return base_ctx;
+    };
+    let physical_cap = server_max_ctx.filter(|&n| n >= 1_000).unwrap_or(base_ctx);
+    let safe_cap = model_safety_context_cap(id);
+    pref.min(physical_cap).min(safe_cap)
+}
+
 fn resolve_catalog_context_window_with_upstream(
     id: &str,
     pricing: &PricingCache,
@@ -4275,6 +4317,17 @@ pub fn build_codex_models_catalog(
     pricing: &PricingCache,
     cached_model_messages: Option<&Value>,
 ) -> Value {
+    build_codex_models_catalog_with_user_pref(upstream_models, pricing, cached_model_messages, None)
+}
+
+/// Converts upstream OpenAI `/v1/models` + `/api/pricing` metadata into Codex's `ModelsResponse`
+/// schema while applying the user's optional maximum context preference with safe clamping.
+pub fn build_codex_models_catalog_with_user_pref(
+    upstream_models: &Value,
+    pricing: &PricingCache,
+    cached_model_messages: Option<&Value>,
+    user_max_context_window: Option<u64>,
+) -> Value {
     let raw_items = upstream_models
         .get("data")
         .and_then(Value::as_array)
@@ -4370,8 +4423,15 @@ pub fn build_codex_models_catalog(
                 pricing,
                 upstream_ctx_by_id.get(&id.to_ascii_lowercase()).copied(),
             );
-            let ctx_window = codex_override_ctx.unwrap_or(base_ctx);
-            let ctx_from_server = ctx_from_server || codex_override_ctx.is_some();
+            let base_effective_ctx = codex_override_ctx.unwrap_or(base_ctx);
+            let ctx_window = apply_user_max_context_window(
+                &id,
+                base_effective_ctx,
+                p_info.and_then(|p| p.max_context_window),
+                user_max_context_window,
+            );
+            let ctx_from_server =
+                ctx_from_server || codex_override_ctx.is_some() || user_max_context_window.is_some();
             let codex_input_modalities: Value = match p_info.map(|p| p.input_modalities.as_slice()) {
                 Some(mods) if !mods.is_empty() => {
                     let mut out = vec!["text"];
@@ -4852,6 +4912,16 @@ fn format_model_picker_description(
 /// Includes both native Claude models (ordered first) and all Anthropic-compatible multi-vendor
 /// Tako models (GPT, SWE, DeepSeek, GLM, Kimi, Grok, MiniMax, MiMo, etc.).
 pub fn build_claude_models_catalog(upstream_models: &Value, pricing: &PricingCache) -> Value {
+    build_claude_models_catalog_with_user_pref(upstream_models, pricing, None)
+}
+
+/// Converts upstream `/v1/models` + `/api/pricing` into Claude Desktop's Anthropic `/v1/models`
+/// format while applying the user's optional maximum context preference with safe clamping.
+pub fn build_claude_models_catalog_with_user_pref(
+    upstream_models: &Value,
+    pricing: &PricingCache,
+    user_max_context_window: Option<u64>,
+) -> Value {
     let raw_items = upstream_models
         .get("data")
         .and_then(Value::as_array)
@@ -4953,8 +5023,15 @@ pub fn build_claude_models_catalog(upstream_models: &Value, pricing: &PricingCac
                 .and_then(|c| c.get("effective_context_window"))
                 .and_then(Value::as_u64)
                 .filter(|&n| n >= 1_000);
-            let max_input_tokens = claude_override_ctx.unwrap_or(base_max_in);
-            let context_window_from_server = base_from_server || claude_override_ctx.is_some();
+            let base_max_with_override = claude_override_ctx.unwrap_or(base_max_in);
+            let max_input_tokens = apply_user_max_context_window(
+                &item.id,
+                base_max_with_override,
+                price_info.and_then(|p| p.max_context_window),
+                user_max_context_window,
+            );
+            let context_window_from_server =
+                base_from_server || claude_override_ctx.is_some() || user_max_context_window.is_some();
             let display_name = pretty_model_display_name(&item.id);
             let description = format_model_picker_description_with_context(
                 &item.id,
@@ -4985,6 +5062,11 @@ pub fn build_claude_models_catalog(upstream_models: &Value, pricing: &PricingCac
             // Always set supports_1m = false so Claude Desktop does not duplicate every 1M model row.
             obj.insert("supports_1m".to_string(), Value::Bool(false));
             obj.insert("max_input_tokens".to_string(), json!(max_input_tokens));
+            if user_max_context_window.is_none() {
+                if let Some(max_ctx) = price_info.and_then(|p| p.max_context_window) {
+                    obj.insert("max_context_window".to_string(), json!(max_ctx));
+                }
+            }
             if let Some(max_out) = price_info.and_then(|p| p.max_output_tokens) {
                 obj.insert("max_tokens".to_string(), json!(max_out));
             }
@@ -5209,18 +5291,47 @@ pub fn load_claude_model_context_windows(
     const CLAUDE_CODE_MIN_AUTO_COMPACT_WINDOW: u64 = 100_000;
     const CLAUDE_SONNET_5_5_WINDOW: u64 = 1_000_000;
 
+    let switch_state = read_switch_state(paths);
+    let user_pref = switch_state.max_context_window;
+    let persisted_pricing = read_any_persisted_catalog_body(
+        paths,
+        &switch_state.normalized_base_url(),
+        read_main_api_key(paths)
+            .as_deref()
+            .map(credential_fingerprint)
+            .as_deref(),
+    )
+    .map(|body| parse_pricing_metadata(&body));
+
     let mut out: Vec<(String, u64)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut server_authoritative: HashSet<String> = HashSet::new();
 
-    let mut push_model = |raw_id: &str, catalog_window: Option<u64>, allow_native_claude: bool| {
+    let mut push_model = |raw_id: &str,
+                          catalog_window: Option<u64>,
+                          cached_max_window: Option<u64>,
+                          allow_native_claude: bool| {
         let wire_id = encode_claude_wire_model_id(raw_id);
         let is_native_claude = wire_id.eq_ignore_ascii_case(raw_id.trim());
-        if is_native_claude && !allow_native_claude {
-            // Without an authoritative server window, let Claude Code use its built-in native limit.
+        if is_native_claude && !allow_native_claude && user_pref.is_none() {
+            // Without an authoritative server window or explicit user preference,
+            // let Claude Code use its built-in native limit.
             return;
         }
-        let ctx = catalog_window.unwrap_or_else(|| model_context_window(raw_id));
+        let lower = raw_id.trim().to_ascii_lowercase();
+        let base_ctx = catalog_window.unwrap_or_else(|| model_context_window(raw_id));
+        let physical_max = cached_max_window.or_else(|| {
+            persisted_pricing
+                .as_ref()
+                .and_then(|p| p.prices.get(&lower))
+                .and_then(|info| info.max_context_window)
+        });
+        let ctx = if user_pref.is_some() {
+            apply_user_max_context_window(raw_id, base_ctx, physical_max, user_pref)
+                .max(CLAUDE_CODE_MIN_AUTO_COMPACT_WINDOW)
+        } else {
+            base_ctx
+        };
         if (CLAUDE_CODE_MIN_AUTO_COMPACT_WINDOW..CLAUDE_SONNET_5_5_WINDOW).contains(&ctx)
             && seen.insert(wire_id.to_ascii_lowercase())
         {
@@ -5236,6 +5347,10 @@ pub fn load_claude_model_context_windows(
                     for m in arr {
                         if let Some(raw_id) = m.get("id").and_then(Value::as_str) {
                             let cached = m.get("max_input_tokens").and_then(Value::as_u64);
+                            let cached_max = m
+                                .get("max_context_window")
+                                .and_then(Value::as_u64)
+                                .filter(|&n| n >= 1_000);
                             let from_server = m
                                 .get("context_window_source")
                                 .and_then(Value::as_str)
@@ -5244,7 +5359,7 @@ pub fn load_claude_model_context_windows(
                                 if let Some(server_ctx) = cached {
                                     let wire_id = encode_claude_wire_model_id(raw_id);
                                     server_authoritative.insert(wire_id.to_ascii_lowercase());
-                                    push_model(raw_id, Some(server_ctx), true);
+                                    push_model(raw_id, Some(server_ctx), cached_max, true);
                                     continue;
                                 }
                             }
@@ -5256,7 +5371,7 @@ pub fn load_claude_model_context_windows(
                             } else {
                                 cached
                             };
-                            push_model(raw_id, ctx, false);
+                            push_model(raw_id, ctx, cached_max, false);
                         }
                     }
                 }
@@ -5264,15 +5379,7 @@ pub fn load_claude_model_context_windows(
         }
     }
 
-    if let Some(persisted_body) = read_any_persisted_catalog_body(
-        paths,
-        &read_switch_state(paths).normalized_base_url(),
-        read_main_api_key(paths)
-            .as_deref()
-            .map(credential_fingerprint)
-            .as_deref(),
-    ) {
-        let parsed = parse_pricing_metadata(&persisted_body);
+    if let Some(ref parsed) = persisted_pricing {
         let mut persisted_entries: Vec<(&str, &ModelPricingInfo)> = parsed
             .prices
             .iter()
@@ -5310,7 +5417,7 @@ pub fn load_claude_model_context_windows(
                     continue;
                 }
                 server_authoritative.insert(wire_key);
-                push_model(lower_id, Some(srv_ctx), true);
+                push_model(lower_id, Some(srv_ctx), info.max_context_window, true);
             }
         }
     }
@@ -5320,7 +5427,7 @@ pub fn load_claude_model_context_windows(
         if server_authoritative.contains(&wire_id.to_ascii_lowercase()) {
             continue;
         }
-        push_model(raw_id, Some(model_context_window(raw_id)), false);
+        push_model(raw_id, Some(model_context_window(raw_id)), None, false);
     }
 
     out.truncate(CLAUDE_MODEL_SETTINGS_KEY_CAP);
@@ -5337,6 +5444,8 @@ struct CachedWorkBuddyModel {
     id: String,
     display_name: String,
     context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_context_window: Option<u64>,
     supports_images: bool,
     supports_reasoning: bool,
     effort_levels: Vec<String>,
@@ -5559,6 +5668,7 @@ pub fn build_workbuddy_model_options(
                 display_name,
                 description,
                 context_window: resolved_ctx,
+                max_context_window: price_info.max_context_window,
                 visible,
                 effort_levels,
                 is_free: price_info.is_free,
@@ -5636,6 +5746,7 @@ fn write_workbuddy_catalog_cache(paths: &AppPaths, resp: &ClientModelsResponse) 
             id: m.id.clone(),
             display_name: m.display_name.clone(),
             context_window: m.context_window,
+            max_context_window: m.max_context_window,
             supports_images: if !m.input_modalities.is_empty() {
                 m.input_modalities.iter().any(|im| im == "image")
             } else {
@@ -5697,6 +5808,12 @@ pub fn load_workbuddy_model_catalog(
         &state.normalized_base_url(),
         cred_tag.as_deref(),
     );
+    let persisted_pricing = if state.max_context_window.is_some() {
+        read_any_persisted_catalog_body(paths, &state.normalized_base_url(), cred_tag.as_deref())
+            .map(|body| parse_pricing_metadata(&body))
+    } else {
+        None
+    };
     let allowed = normalized_filter_set(AppId::WorkBuddy, filter);
     let mut selected: Vec<crate::adapters::workbuddy::WorkBuddyModelEntrySpec> = cached
         .into_iter()
@@ -5704,13 +5821,34 @@ pub fn load_workbuddy_model_catalog(
             None => true,
             Some(set) => set.contains(&catalog_filter_key(AppId::WorkBuddy, &m.id)),
         })
-        .map(|m| crate::adapters::workbuddy::WorkBuddyModelEntrySpec {
-            id: m.id,
-            display_name: m.display_name,
-            context_window: m.context_window,
-            supports_images: m.supports_images,
-            supports_reasoning: m.supports_reasoning,
-            effort_levels: m.effort_levels,
+        .map(|m| {
+            let effective_ctx = if state.max_context_window.is_some() {
+                let base_ctx = m
+                    .context_window
+                    .unwrap_or_else(|| model_context_window(&m.id));
+                let physical_max = m.max_context_window.or_else(|| {
+                    persisted_pricing
+                        .as_ref()
+                        .and_then(|p| p.prices.get(&m.id.to_ascii_lowercase()))
+                        .and_then(|info| info.max_context_window)
+                });
+                Some(apply_user_max_context_window(
+                    &m.id,
+                    base_ctx,
+                    physical_max,
+                    state.max_context_window,
+                ))
+            } else {
+                m.context_window
+            };
+            crate::adapters::workbuddy::WorkBuddyModelEntrySpec {
+                id: m.id,
+                display_name: m.display_name,
+                context_window: effective_ctx,
+                supports_images: m.supports_images,
+                supports_reasoning: m.supports_reasoning,
+                effort_levels: m.effort_levels,
+            }
         })
         .collect();
     if selected.is_empty() {
@@ -6683,6 +6821,7 @@ pub fn build_claude_model_options(
                         display_name,
                         description,
                         context_window: resolved_ctx,
+                        max_context_window: price_info.max_context_window,
                         visible,
                         effort_levels: Vec::new(),
                         is_free: price_info.is_free,
@@ -6843,6 +6982,7 @@ pub fn build_codex_model_options(
                         display_name,
                         description,
                         context_window: resolved_ctx,
+                        max_context_window: price_info.max_context_window,
                         visible,
                         effort_levels,
                         is_free: price_info.is_free,
@@ -6975,6 +7115,7 @@ pub fn build_antigravity_model_options(
                 display_name: cand.display_name,
                 description,
                 context_window: resolved_ctx,
+                max_context_window: price_info.max_context_window,
                 recommended,
                 visible,
                 effort_levels: cand.effort_levels,
@@ -7152,6 +7293,7 @@ pub fn build_plaza_model_options(
             family,
             description,
             context_window: price_info.context_window,
+            max_context_window: price_info.max_context_window,
             recommended,
             visible: true,
             effort_levels,
@@ -7425,6 +7567,13 @@ fn synthesize_v1_models_from_unified_catalog(catalog_body: &Value) -> Value {
                 .or_else(|| m.get("context_window").and_then(Value::as_u64).filter(|&n| n >= 1_000))
             {
                 obj.insert("context_window".to_string(), json!(win));
+            }
+            if let Some(max_win) = m
+                .get("max_context_window")
+                .and_then(Value::as_u64)
+                .filter(|&n| n >= 1_000)
+            {
+                obj.insert("max_context_window".to_string(), json!(max_win));
             }
             data.push(Value::Object(obj));
         }
@@ -7871,8 +8020,12 @@ async fn handle_codex_models(
     if status == StatusCode::OK {
         if let Ok(json_body) = serde_json::from_slice::<Value>(&bytes) {
             if json_body.get("data").and_then(Value::as_array).is_some() {
-                let mut full_catalog =
-                    build_codex_models_catalog(&json_body, &pricing, cached_mm.as_ref());
+                let mut full_catalog = build_codex_models_catalog_with_user_pref(
+                    &json_body,
+                    &pricing,
+                    cached_mm.as_ref(),
+                    switch_state.max_context_window,
+                );
                 // rows served live feed the same client catalog cache as the
                 // file-based catalogs — give gpt rows the official
                 // instructions here too, so Harness behavior does not depend
@@ -7953,7 +8106,11 @@ async fn handle_claude_models(
     if status == StatusCode::OK {
         if let Ok(json_body) = serde_json::from_slice::<Value>(&bytes) {
             if json_body.get("data").and_then(Value::as_array).is_some() {
-                let full_catalog = build_claude_models_catalog(&json_body, &pricing);
+                let full_catalog = build_claude_models_catalog_with_user_pref(
+                    &json_body,
+                    &pricing,
+                    switch_state.max_context_window,
+                );
                 let claude_roster = simple_mode_roster_for_app(AppId::Claude, &pricing);
                 let claude_filter = switch_state.effective_model_filter_with_catalog(
                     AppId::Claude,
@@ -8759,6 +8916,60 @@ pub fn build_codex_managed_catalog(paths: &AppPaths, tako_catalog: Option<&Value
     json!({ "models": rows })
 }
 
+/// Synchronously reapplies the user's max_context_window preference to the active
+/// local Codex catalog (managed or fusion) using the persisted catalog snapshot.
+pub fn sync_codex_catalog_context_window_from_cache(paths: &AppPaths) {
+    let codex_mode = crate::adapters::get_adapter(AppId::Codex).read_mode(paths);
+    if !matches!(codex_mode, crate::adapters::AppMode::Tako | crate::adapters::AppMode::Fusion) {
+        return;
+    }
+    let state = read_switch_state(paths);
+    let cred_tag = catalog_cred_tag_for_main_key(paths);
+    let Some(body) =
+        read_any_persisted_catalog_body(paths, &state.normalized_base_url(), cred_tag.as_deref())
+    else {
+        return;
+    };
+    let json_body = synthesize_v1_models_from_unified_catalog(&body);
+    let pricing = parse_pricing_metadata(&body);
+    let full = build_codex_models_catalog_with_user_pref(
+        &json_body,
+        &pricing,
+        None,
+        state.max_context_window,
+    );
+    let codex_roster = simple_mode_roster_for_app(AppId::Codex, &pricing);
+    let codex_filter = state.effective_model_filter_with_catalog(
+        AppId::Codex,
+        pricing.client_presets.as_ref(),
+        Some(&codex_roster),
+    );
+    let filtered = filter_codex_models_catalog(&full, &codex_filter);
+    match codex_mode {
+        crate::adapters::AppMode::Tako => {
+            let merged = build_codex_managed_catalog(paths, Some(&filtered));
+            if let Ok(bytes) = serde_json::to_vec_pretty(&merged) {
+                let _ = write_atomic(
+                    &crate::adapters::codex::CodexAdapter::managed_catalog_path(paths),
+                    &bytes,
+                    false,
+                );
+            }
+        }
+        crate::adapters::AppMode::Fusion => {
+            let merged = build_fusion_merged_catalog_with_official(paths, None, Some(&filtered));
+            if let Ok(bytes) = serde_json::to_vec_pretty(&merged) {
+                let _ = write_atomic(
+                    &crate::adapters::codex::CodexAdapter::fusion_catalog_path(paths),
+                    &bytes,
+                    false,
+                );
+            }
+        }
+        crate::adapters::AppMode::Official => {}
+    }
+}
+
 /// Fetch the Tako model list and rewrite the full-managed catalog file
 /// (unprefixed rows). Codex reads the file only at startup; callers surface
 /// the restart hint themselves. Row count is returned for diagnostics.
@@ -8775,7 +8986,12 @@ pub async fn refresh_codex_managed_catalog(paths: &AppPaths) -> Result<usize, St
         &api_key,
     )
     .await?;
-    let full = build_codex_models_catalog(&json_body, &pricing, None);
+    let full = build_codex_models_catalog_with_user_pref(
+        &json_body,
+        &pricing,
+        None,
+        state.max_context_window,
+    );
     let codex_roster = simple_mode_roster_for_app(AppId::Codex, &pricing);
     let codex_filter = state.effective_model_filter_with_catalog(
         AppId::Codex,
@@ -8819,7 +9035,12 @@ pub async fn refresh_codex_fusion_catalog(paths: &AppPaths) -> Result<usize, Str
     );
 
     let (json_body, pricing) = catalog_res?;
-    let full = build_codex_models_catalog(&json_body, &pricing, None);
+    let full = build_codex_models_catalog_with_user_pref(
+        &json_body,
+        &pricing,
+        None,
+        state.max_context_window,
+    );
     let codex_roster = simple_mode_roster_for_app(AppId::Codex, &pricing);
     let codex_filter = state.effective_model_filter_with_catalog(
         AppId::Codex,
@@ -14596,6 +14817,148 @@ mod tests {
         assert_eq!(windows.len(), CLAUDE_MODEL_SETTINGS_KEY_CAP);
         assert_eq!(windows[0], ("claude-opus-5-5".to_string(), 400_000));
         assert_eq!(windows[1], ("claude-sonnet-5".to_string(), 400_000));
+    }
+
+    #[test]
+    fn user_max_context_window_clamps_safely_and_handles_legacy_server_fallback() {
+        // Auto (None) preserves server recommended default untouched.
+        assert_eq!(
+            apply_user_max_context_window("claude-opus-5-5", 400_000, Some(1_000_000), None),
+            400_000
+        );
+        assert_eq!(
+            apply_user_max_context_window("claude-haiku-4-5", 200_000, Some(200_000), None),
+            200_000
+        );
+
+        // New server exposing max_context_window: min(user_pref, physical_max, safety_cap).
+        assert_eq!(
+            apply_user_max_context_window("claude-opus-5-5", 400_000, Some(1_000_000), Some(600_000)),
+            600_000
+        );
+        assert_eq!(
+            apply_user_max_context_window("claude-opus-5-5", 400_000, Some(1_000_000), Some(1_000_000)),
+            1_000_000
+        );
+        assert_eq!(
+            apply_user_max_context_window("gpt-6.2-sol", 400_000, Some(1_050_000), Some(1_000_000)),
+            1_000_000
+        );
+        assert_eq!(
+            apply_user_max_context_window("claude-haiku-4-5", 200_000, Some(200_000), Some(600_000)),
+            200_000
+        );
+        assert_eq!(
+            apply_user_max_context_window("claude-haiku-4-5", 200_000, Some(200_000), Some(128_000)),
+            128_000
+        );
+
+        // Gemini 4 family is hard-capped at 400K even if server max or user asks higher.
+        assert_eq!(
+            apply_user_max_context_window("gemini-4-neon", 400_000, Some(1_048_576), Some(1_000_000)),
+            400_000
+        );
+        assert_eq!(
+            apply_user_max_context_window("models/gemini-4-hydrogen", 400_000, Some(400_000), Some(600_000)),
+            400_000
+        );
+        assert_eq!(
+            apply_user_max_context_window("gemini-4-neon", 400_000, Some(400_000), Some(200_000)),
+            200_000
+        );
+
+        // Legacy server omitting max_context_window falls back safely to base context_window.
+        assert_eq!(
+            apply_user_max_context_window("claude-opus-5-5", 400_000, None, Some(1_000_000)),
+            400_000
+        );
+        assert_eq!(
+            apply_user_max_context_window("claude-opus-5-5", 400_000, None, Some(200_000)),
+            200_000
+        );
+    }
+
+    #[test]
+    fn codex_and_claude_catalog_builders_respect_max_context_window_and_legacy_fallback() {
+        let catalog_v2 = json!({
+            "schema_version": 2,
+            "models": [
+                {
+                    "id": "claude-opus-5-5",
+                    "capability": "chat",
+                    "context_window": 400_000,
+                    "effective_context_window": 400_000,
+                    "max_context_window": 1_000_000,
+                    "endpoints": ["openai", "openai-response", "anthropic"]
+                },
+                {
+                    "id": "claude-haiku-4-5",
+                    "capability": "chat",
+                    "context_window": 200_000,
+                    "effective_context_window": 200_000,
+                    "max_context_window": 200_000,
+                    "endpoints": ["openai", "openai-response", "anthropic"]
+                },
+                {
+                    "id": "gpt-6.2-sol",
+                    "capability": "chat",
+                    "context_window": 400_000,
+                    "effective_context_window": 400_000,
+                    "max_context_window": 1_050_000,
+                    "endpoints": ["openai", "openai-response", "anthropic"]
+                },
+                {
+                    "id": "gemini-4-neon",
+                    "capability": "chat",
+                    "context_window": 400_000,
+                    "effective_context_window": 400_000,
+                    "max_context_window": 400_000,
+                    "endpoints": ["openai", "openai-response", "anthropic"]
+                },
+                {
+                    "id": "legacy-model-400k",
+                    "capability": "chat",
+                    "context_window": 400_000,
+                    "effective_context_window": 400_000,
+                    "endpoints": ["openai", "openai-response", "anthropic"]
+                }
+            ]
+        });
+        let pricing = parse_pricing_metadata(&catalog_v2);
+        let upstream = synthesize_v1_models_from_unified_catalog(&catalog_v2);
+
+        assert_eq!(pricing.prices["claude-opus-5-5"].max_context_window, Some(1_000_000));
+        assert_eq!(pricing.prices["gpt-6.2-sol"].max_context_window, Some(1_050_000));
+        assert_eq!(pricing.prices["gemini-4-neon"].max_context_window, Some(400_000));
+        assert_eq!(pricing.prices["legacy-model-400k"].max_context_window, None);
+
+        // Codex catalog with 600K user preference
+        let codex_600k = build_codex_models_catalog_with_user_pref(&upstream, &pricing, None, Some(600_000));
+        let by_slug: HashMap<&str, u64> = codex_600k["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| Some((m["slug"].as_str()?, m["context_window"].as_u64()?)))
+            .collect();
+        assert_eq!(by_slug.get("claude-opus-5-5"), Some(&600_000));
+        assert_eq!(by_slug.get("gpt-6.2-sol"), Some(&600_000));
+        assert_eq!(by_slug.get("claude-haiku-4-5"), Some(&200_000));
+        assert_eq!(by_slug.get("gemini-4-neon"), Some(&400_000));
+        assert_eq!(by_slug.get("legacy-model-400k"), Some(&400_000));
+
+        // Claude catalog with 1M user preference
+        let claude_1m = build_claude_models_catalog_with_user_pref(&upstream, &pricing, Some(1_000_000));
+        let claude_by_id: HashMap<&str, u64> = claude_1m["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| Some((m["id"].as_str()?, m["max_input_tokens"].as_u64()?)))
+            .collect();
+        assert_eq!(claude_by_id.get("claude-opus-5-5"), Some(&1_000_000));
+        assert_eq!(claude_by_id.get("gpt-6.2-sol"), Some(&1_000_000));
+        assert_eq!(claude_by_id.get("claude-haiku-4-5"), Some(&200_000));
+        assert_eq!(claude_by_id.get("gemini-4-neon"), Some(&400_000));
+        assert_eq!(claude_by_id.get("legacy-model-400k"), Some(&400_000));
     }
 
 }

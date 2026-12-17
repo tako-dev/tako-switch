@@ -229,6 +229,20 @@ impl WorkBuddyAdapter {
             }
         }
         Self::default_fallback_specs(&filter)
+            .into_iter()
+            .map(|mut spec| {
+                let base_ctx = spec
+                    .context_window
+                    .unwrap_or_else(|| crate::agy_proxy::model_context_window(&spec.id));
+                spec.context_window = Some(crate::agy_proxy::apply_user_max_context_window(
+                    &spec.id,
+                    base_ctx,
+                    None,
+                    state.max_context_window,
+                ));
+                spec
+            })
+            .collect()
     }
 
     fn build_workbuddy_model_value(
