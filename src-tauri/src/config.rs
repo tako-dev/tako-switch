@@ -24,6 +24,9 @@ pub const DEFAULT_FALLBACK_CANARY_MANIFEST_URL: &str =
     "https://raw.githubusercontent.com/tako-dev/tako-switch/main/manifest/manifest-canary.json";
 pub const DEFAULT_TELEMETRY_URL: &str = "https://telemetry.lven.asia";
 
+pub const MIN_USER_MAX_CONTEXT_WINDOW: u64 = 32_000;
+pub const MAX_USER_MAX_CONTEXT_WINDOW: u64 = 1_000_000;
+
 pub const DEFAULT_CLAUDE_RECOMMENDED_MODELS: &[&str] = &[
     "claude-opus-5-5",
     "claude-sonnet-5-5",
@@ -1402,6 +1405,10 @@ pub struct SwitchState {
     /// startup popup, the top banner, and the header unread badge.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_announcement_ids: Vec<String>,
+    /// Optional user-configured maximum context window (in tokens, range 32K–1M).
+    /// `None` means automatic (follow server recommended default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_context_window: Option<u64>,
 }
 
 impl SwitchState {
@@ -1443,6 +1450,7 @@ impl SwitchState {
             cli_tool_prefs: BTreeMap::new(),
             dismissed_pinned_models: BTreeMap::new(),
             read_announcement_ids: Vec::new(),
+            max_context_window: None,
         }
     }
 

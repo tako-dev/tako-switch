@@ -195,6 +195,13 @@ pub struct DashboardPayload {
     pub ui_patch_prompts: Vec<adapters::UiPatchPermissionPrompt>,
 }
 
+fn deserialize_nullable_u64<'de, D>(deserializer: D) -> Result<Option<Option<u64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<u64>::deserialize(deserializer)?))
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsPatch {
@@ -230,6 +237,8 @@ pub struct SettingsPatch {
     pub preferred_terminal: Option<String>,
     pub cli_work_dir: Option<String>,
     pub read_announcement_ids: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_u64")]
+    pub max_context_window: Option<Option<u64>>,
 }
 
 fn current_cached_account(app: &AppHandle, paths: &AppPaths) -> Option<AccountStatus> {
@@ -1409,6 +1418,7 @@ pub fn apply_settings_patch_for_paths(
     let prev_codex_preserve = state.codex_preserve_official_auth;
     let prev_workbuddy_default_model = state.workbuddy_default_model.clone();
     let prev_claude_workspace_mode = state.claude_workspace_mode;
+    let prev_max_context_window = state.max_context_window;
     let prev_name = state.normalized_gateway_name();
     let prev_subtitle = state.normalized_gateway_subtitle();
     let prev_zh = state.prefer_chinese_ui;
@@ -1566,6 +1576,23 @@ pub fn apply_settings_patch_for_paths(
         }
         state.read_announcement_ids = deduped;
     }
+    if let Some(next_ctx_opt) = input.max_context_window {
+        match next_ctx_opt {
+            None => {
+                state.max_context_window = None;
+            }
+            Some(tokens) => {
+                if !(config::MIN_USER_MAX_CONTEXT_WINDOW..=config::MAX_USER_MAX_CONTEXT_WINDOW)
+                    .contains(&tokens)
+                {
+                    return Err(
+                        "最大上下文长度须在 32,000 至 1,000,000 tokens 之间".to_string(),
+                    );
+                }
+                state.max_context_window = Some(tokens);
+            }
+        }
+    }
 
     save_switch_state(paths, &state)?;
 
@@ -1613,13 +1640,20 @@ pub fn apply_settings_patch_for_paths(
     let codex_auth_mode_changed = prev_codex_preserve != state.codex_preserve_official_auth;
     let workbuddy_default_changed = prev_workbuddy_default_model != state.workbuddy_default_model;
     let claude_workspace_changed = prev_claude_workspace_mode != state.claude_workspace_mode;
-    if endpoint_or_profile_changed || codex_auth_mode_changed || claude_workspace_changed {
+    let max_context_changed = prev_max_context_window != state.max_context_window;
+    if endpoint_or_profile_changed
+        || codex_auth_mode_changed
+        || claude_workspace_changed
+        || max_context_changed
+    {
         for &app_id in AppId::all() {
             if !app_id.requires_local_gateway() {
                 continue;
             }
             let targeted_change = (codex_auth_mode_changed && app_id == AppId::Codex)
-                || (claude_workspace_changed && app_id == AppId::Claude);
+                || (claude_workspace_changed && app_id == AppId::Claude)
+                || (max_context_changed
+                    && matches!(app_id, AppId::Claude | AppId::WorkBuddy));
             if !endpoint_or_profile_changed && !targeted_change {
                 continue;
             }
@@ -1628,6 +1662,9 @@ pub fn apply_settings_patch_for_paths(
                 let _ = adapter.apply_mode(paths, AppMode::Tako);
             }
         }
+    }
+    if max_context_changed {
+        crate::agy_proxy::sync_codex_catalog_context_window_from_cache(paths);
     }
     if workbuddy_default_changed
         && get_adapter(AppId::WorkBuddy).read_mode(paths) == AppMode::Tako
@@ -1655,7 +1692,9 @@ fn apply_auto_launch_registration(app: &AppHandle, enabled: bool) -> Result<(), 
 #[tauri::command]
 async fn save_settings(app: AppHandle, input: SettingsPatch) -> Result<SwitchState, String> {
     let paths = AppPaths::detect()?;
-    let prev_ui_mode = read_switch_state(&paths).ui_mode;
+    let prev_state = read_switch_state(&paths);
+    let prev_ui_mode = prev_state.ui_mode;
+    let prev_max_context_window = prev_state.max_context_window;
     let theme_changed = input.theme_pref.is_some();
     // Apply the OS-level autostart registration first so a failing platform
     // operation aborts the whole save without persisting a divergent preference.
@@ -1663,9 +1702,9 @@ async fn save_settings(app: AppHandle, input: SettingsPatch) -> Result<SwitchSta
         apply_auto_launch_registration(&app, desired)?;
     }
     let state = apply_settings_patch_for_paths(&paths, input)?;
-    if prev_ui_mode != state.ui_mode {
-        // Re-sync active desktop clients immediately so switching Simple <-> Developer
-        // seamlessly applies curated Simple defaults or restores saved Developer filters.
+    if prev_ui_mode != state.ui_mode || prev_max_context_window != state.max_context_window {
+        // Re-sync active desktop clients immediately so mode or context-limit updates
+        // propagate across Claude, WorkBuddy, and Codex catalogs without manual steps.
         let paths_bg = paths.clone();
         tauri::async_runtime::spawn(async move {
             let claude_tako = get_adapter(AppId::Claude).read_mode(&paths_bg) == AppMode::Tako;
@@ -4766,6 +4805,253 @@ mod tests {
         assert_eq!(
             get_adapter(AppId::Codex).read_mode(&paths),
             AppMode::Official
+        );
+    }
+
+    #[test]
+    fn max_context_window_settings_patch_persists_validates_and_syncs_three_clients() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        std::fs::create_dir_all(&paths.codex_dir).unwrap();
+        std::fs::create_dir_all(&paths.workbuddy_dir).unwrap();
+        config::save_switch_auth(&paths, Some("cr_ctx_sync_key"), Some("1"), Some("oauth"))
+            .unwrap();
+
+        // Seed persisted catalog v2 snapshot with real max_context_window fields.
+        let base_url = read_switch_state(&paths).normalized_base_url();
+        let cred_tag = agy_proxy::credential_fingerprint("cr_ctx_sync_key");
+        let catalog_v2 = serde_json::json!({
+            "schema_version": 2,
+            "models": [
+                {
+                    "id": "claude-opus-5-5",
+                    "capability": "chat",
+                    "context_window": 400_000,
+                    "effective_context_window": 400_000,
+                    "max_context_window": 1_000_000,
+                    "endpoints": ["openai", "openai-response", "anthropic"]
+                },
+                {
+                    "id": "claude-haiku-4-5",
+                    "capability": "chat",
+                    "context_window": 200_000,
+                    "effective_context_window": 200_000,
+                    "max_context_window": 200_000,
+                    "endpoints": ["openai", "openai-response", "anthropic"]
+                },
+                {
+                    "id": "gpt-6.2-sol",
+                    "capability": "chat",
+                    "context_window": 400_000,
+                    "effective_context_window": 400_000,
+                    "max_context_window": 1_050_000,
+                    "endpoints": ["openai", "openai-response", "anthropic"]
+                },
+                {
+                    "id": "gemini-4-neon",
+                    "capability": "chat",
+                    "context_window": 400_000,
+                    "effective_context_window": 400_000,
+                    "max_context_window": 400_000,
+                    "endpoints": ["openai", "openai-response", "anthropic"]
+                }
+            ]
+        });
+        config::write_persisted_catalog_bucket(
+            &paths,
+            &base_url,
+            &cred_tag,
+            Some("etag-v2".to_string()),
+            catalog_v2.clone(),
+        )
+        .unwrap();
+
+        // Seed workbuddy catalog cache and enable Tako mode on Claude, Codex, WorkBuddy.
+        let wb_cache = serde_json::json!([
+            {
+                "id": "claude-opus-5-5",
+                "displayName": "Claude Opus 5.5",
+                "contextWindow": 400_000,
+                "maxContextWindow": 1_000_000,
+                "supportsImages": true,
+                "supportsReasoning": true,
+                "effortLevels": ["high"]
+            },
+            {
+                "id": "claude-haiku-4-5",
+                "displayName": "Claude Haiku 4.5",
+                "contextWindow": 200_000,
+                "maxContextWindow": 200_000,
+                "supportsImages": true,
+                "supportsReasoning": false,
+                "effortLevels": []
+            },
+            {
+                "id": "gemini-4-neon",
+                "displayName": "Gemini 4 Neon",
+                "contextWindow": 400_000,
+                "maxContextWindow": 400_000,
+                "supportsImages": true,
+                "supportsReasoning": true,
+                "effortLevels": ["high"]
+            }
+        ]);
+        std::fs::write(
+            paths.switch_dir().join("workbuddy-catalog.json"),
+            serde_json::to_vec(&wb_cache).unwrap(),
+        )
+        .unwrap();
+
+        // Use All filter so all test models are synced across all 3 clients.
+        let mut st = read_switch_state(&paths);
+        st.ui_mode = config::UiMode::Developer;
+        st.model_filters.claude.mode = config::ModelFilterMode::All;
+        st.model_filters.codex.mode = config::ModelFilterMode::All;
+        st.model_filters.workbuddy.mode = config::ModelFilterMode::All;
+        save_switch_state(&paths, &st).unwrap();
+
+        get_adapter(AppId::Claude)
+            .apply_mode(&paths, AppMode::Tako)
+            .unwrap();
+        get_adapter(AppId::Codex)
+            .apply_mode(&paths, AppMode::Tako)
+            .unwrap();
+        get_adapter(AppId::WorkBuddy)
+            .apply_mode(&paths, AppMode::Tako)
+            .unwrap();
+
+        // 1. Out-of-range values are rejected without mutating state.
+        let err_low = apply_settings_patch_for_paths(
+            &paths,
+            SettingsPatch {
+                max_context_window: Some(Some(16_000)),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err_low.contains("32,000"));
+        assert!(apply_settings_patch_for_paths(
+            &paths,
+            SettingsPatch {
+                max_context_window: Some(Some(1_500_000)),
+                ..Default::default()
+            },
+        )
+        .is_err());
+        assert_eq!(read_switch_state(&paths).max_context_window, None);
+
+        // 2. Apply 600K via JSON SettingsPatch deserialization -> persists & syncs all 3 clients.
+        let patch_600k: SettingsPatch =
+            serde_json::from_str(r#"{"maxContextWindow":600000}"#).unwrap();
+        let saved_600k = apply_settings_patch_for_paths(&paths, patch_600k).unwrap();
+        assert_eq!(saved_600k.max_context_window, Some(600_000));
+
+        // Partial patch omitting maxContextWindow leaves it intact.
+        let partial: SettingsPatch = serde_json::from_str(r#"{"telemetryEnabled":false}"#).unwrap();
+        let saved_partial = apply_settings_patch_for_paths(&paths, partial).unwrap();
+        assert_eq!(saved_partial.max_context_window, Some(600_000));
+
+        // Verify Claude settings.json modelSettings.autoCompactWindow
+        let claude_json: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(paths.home.join(".claude").join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        let ms = claude_json["modelSettings"].as_object().unwrap();
+        assert!(ms.len() <= agy_proxy::CLAUDE_MODEL_SETTINGS_KEY_CAP);
+        let sol_wire = agy_proxy::encode_claude_wire_model_id("gpt-6.2-sol");
+        let neon_wire = agy_proxy::encode_claude_wire_model_id("gemini-4-neon");
+        assert_eq!(ms["claude-opus-5-5"]["autoCompactWindow"].as_u64(), Some(600_000));
+        assert_eq!(ms["claude-haiku-4-5"]["autoCompactWindow"].as_u64(), Some(200_000));
+        assert_eq!(ms[&sol_wire]["autoCompactWindow"].as_u64(), Some(600_000));
+        assert_eq!(ms[&neon_wire]["autoCompactWindow"].as_u64(), Some(400_000));
+
+        // Verify Codex managed catalog context_window
+        let codex_managed: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(adapters::codex::CodexAdapter::managed_catalog_path(&paths)).unwrap(),
+        )
+        .unwrap();
+        let codex_map: std::collections::HashMap<&str, u64> = codex_managed["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| Some((m["slug"].as_str()?, m["context_window"].as_u64()?)))
+            .collect();
+        assert_eq!(codex_map.get("claude-opus-5-5"), Some(&600_000));
+        assert_eq!(codex_map.get("gpt-6.2-sol"), Some(&600_000));
+        assert_eq!(codex_map.get("claude-haiku-4-5"), Some(&200_000));
+        assert_eq!(codex_map.get("gemini-4-neon"), Some(&400_000));
+
+        // Verify WorkBuddy models.json maxInputTokens
+        let wb_models: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(paths.workbuddy_dir.join("models.json")).unwrap(),
+        )
+        .unwrap();
+        let wb_map: std::collections::HashMap<&str, u64> = wb_models["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| Some((m["id"].as_str()?, m["maxInputTokens"].as_u64()?)))
+            .collect();
+        assert_eq!(wb_map.get("claude-opus-5-5"), Some(&600_000));
+        assert_eq!(wb_map.get("claude-haiku-4-5"), Some(&200_000));
+        assert_eq!(wb_map.get("gemini-4-neon"), Some(&400_000));
+
+        // 3. Apply 1M -> unlocks 1M on 1M models (Claude strips autoCompactWindow cap) while keeping Gemini 4 at 400K and Haiku at 200K.
+        let patch_1m: SettingsPatch =
+            serde_json::from_str(r#"{"maxContextWindow":1000000}"#).unwrap();
+        apply_settings_patch_for_paths(&paths, patch_1m).unwrap();
+        let claude_1m: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(paths.home.join(".claude").join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        let ms_1m = claude_1m["modelSettings"].as_object().unwrap();
+        assert!(ms_1m.get("claude-opus-5-5").is_none());
+        assert!(ms_1m.get(&sol_wire).is_none());
+        assert_eq!(ms_1m["claude-haiku-4-5"]["autoCompactWindow"].as_u64(), Some(200_000));
+        assert_eq!(ms_1m[&neon_wire]["autoCompactWindow"].as_u64(), Some(400_000));
+
+        // Also test Codex Fusion catalog sync when in Fusion mode.
+        get_adapter(AppId::Codex)
+            .apply_mode(&paths, AppMode::Fusion)
+            .unwrap();
+        let patch_64k: SettingsPatch =
+            serde_json::from_str(r#"{"maxContextWindow":64000}"#).unwrap();
+        apply_settings_patch_for_paths(&paths, patch_64k).unwrap();
+
+        // Claude clamps <100K to Claude Code's safe 100K floor instead of dropping the cap.
+        let claude_64k: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(paths.home.join(".claude").join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            claude_64k["modelSettings"]["claude-opus-5-5"]["autoCompactWindow"].as_u64(),
+            Some(100_000)
+        );
+        // Codex Fusion catalog gets 64_000 on tako-* rows.
+        let codex_fusion: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(adapters::codex::CodexAdapter::fusion_catalog_path(&paths)).unwrap(),
+        )
+        .unwrap();
+        let fusion_sol = codex_fusion["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["slug"].as_str() == Some("tako-gpt-6.2-sol"))
+            .unwrap();
+        assert_eq!(fusion_sol["context_window"].as_u64(), Some(64_000));
+
+        // 4. Reset to Auto (null) via JSON -> reverts back to 400K defaults cleanly.
+        let patch_auto: SettingsPatch =
+            serde_json::from_str(r#"{"maxContextWindow":null}"#).unwrap();
+        let saved_auto = apply_settings_patch_for_paths(&paths, patch_auto).unwrap();
+        assert_eq!(saved_auto.max_context_window, None);
+        let claude_auto: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(paths.home.join(".claude").join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            claude_auto["modelSettings"]["claude-opus-5-5"]["autoCompactWindow"].as_u64(),
+            Some(400_000)
         );
     }
 }

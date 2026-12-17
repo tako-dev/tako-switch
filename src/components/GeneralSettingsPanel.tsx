@@ -38,6 +38,7 @@ import {
   resolveEnterpriseUsedUsd,
 } from "../lib/growth";
 import { AppBrandIcon } from "./BrandIcons";
+import { MaxContextLengthCard } from "./MaxContextLengthCard";
 import {
   APP_DISPLAY_NAMES,
   CLIENT_ORDER,
@@ -271,9 +272,16 @@ export function GeneralSettingsPanel({
           通用设置
         </h1>
         <p className="text-[12.5px] text-[var(--text-secondary)] mt-1">
-          管理所有桌面客户端共享的账号、网关、更新策略与外观偏好。
+          管理所有桌面客户端共享的账号、上下文长度、网关、更新策略与外观偏好。
         </p>
       </div>
+
+      {/* Max Context Length Card (top card) */}
+      <MaxContextLengthCard
+        savedMaxContextWindow={dashboard?.state.maxContextWindow}
+        disabled={savingSettings || !dashboard}
+        onSavePatch={onSavePatch}
+      />
 
       {/* Account, Active Key & Local Keys Switcher Card */}
       <section

@@ -513,6 +513,7 @@ export interface ClientModelOption {
   family: string;
   description: string;
   contextWindow: number | null;
+  maxContextWindow?: number | null;
   recommended: boolean;
   visible: boolean;
   effortLevels: string[];
@@ -597,6 +598,7 @@ export interface SwitchState {
   preferredTerminal?: string | null;
   cliWorkDir?: string | null;
   readAnnouncementIds?: string[];
+  maxContextWindow?: number | null;
 }
 
 export type AnnouncementType =
@@ -894,6 +896,7 @@ export interface SettingsPatch {
   preferredTerminal?: string | null;
   cliWorkDir?: string | null;
   readAnnouncementIds?: string[];
+  maxContextWindow?: number | null;
 }
 
 export interface UsageAccount {
