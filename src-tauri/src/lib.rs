@@ -14,6 +14,7 @@ pub mod installer;
 pub mod manifest;
 pub mod mcp_bridge;
 pub mod mcp_server;
+pub mod session_mesh;
 pub mod telemetry;
 pub mod win_quiet;
 
@@ -4358,6 +4359,10 @@ pub fn run() {
             install_or_update_cli_tool,
             sync_tako_cli_auth,
             launch_cli_in_terminal,
+            session_mesh::get_tako_mesh_status,
+            session_mesh::list_tako_mesh_sessions,
+            session_mesh::set_tako_mesh_enabled,
+            session_mesh::configure_tako_mesh_hub,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Tako Switch");
