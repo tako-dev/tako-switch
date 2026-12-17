@@ -1037,6 +1037,16 @@ pub async fn execute_cloud_tool(
                 Value::String(state.mcp.consult_model.trim().to_string()),
             );
         }
+        // The remote MCP accepts https:// and data: URLs but cannot read the
+        // caller's disk. Encode local paths here, before the cloud call.
+        if let Some(images) = prepared_obj.get("images").cloned() {
+            match crate::mcp_server::prepare_consult_images_for_cloud(paths, &images) {
+                Ok(encoded) => {
+                    prepared_obj.insert("images".to_string(), encoded);
+                }
+                Err(e) => return handled_error(e),
+            }
+        }
     }
 
     if let Some(tool_def) = catalog.find_tool(tool_name) {
