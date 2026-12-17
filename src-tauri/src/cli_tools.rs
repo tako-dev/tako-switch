@@ -6,14 +6,16 @@ use crate::agy_proxy::{
     LOCAL_GATEWAY_URL,
 };
 use crate::config::{
-    backup_file_once, read_backup, read_main_api_id, read_main_api_key, read_switch_state,
-    save_switch_state, write_atomic, AppPaths,
+    apply_proxy_policy, backup_file_once, read_backup, read_main_api_id, read_main_api_key,
+    read_switch_state, save_switch_state, write_atomic, AppPaths,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 use toml_edit::{DocumentMut, Item, Table};
 
 const DEFAULT_CLAUDE_CLI_MODEL: &str = "claude-opus-5-5";
@@ -249,6 +251,59 @@ pub struct CliToolsSnapshot {
 #[serde(rename_all = "camelCase")]
 pub struct CliActionOutcome {
     pub tool_id: Option<CliToolId>,
+    pub message: String,
+    pub snapshot: CliToolsSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_switch_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliUpdateInfo {
+    /// `tako-cli` 表示 Tako CLI 引擎本身，其余为受管 CLI 工具 ID
+    pub target: String,
+    pub tool_id: Option<CliToolId>,
+    pub display_name: String,
+    pub installed: bool,
+    pub current_version: Option<String>,
+    pub latest_version: Option<String>,
+    pub has_update: bool,
+    /// remote 拉取失败等软性错误，不阻断其他项
+    pub error: Option<String>,
+    /// 无法自动检测远端版本时的升级指引（如 grok-cli / traex）
+    pub guidance: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliUpdatesCheckResult {
+    pub items: Vec<CliUpdateInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliToolUpdateEntry {
+    pub tool_id: CliToolId,
+    pub display_name: String,
+    pub skipped: bool,
+    pub ok: bool,
+    pub before_version: Option<String>,
+    pub after_version: Option<String>,
+    pub source_switch_hint: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliToolsUpdateAllResult {
+    pub entries: Vec<CliToolUpdateEntry>,
+    pub updated_count: u32,
+    pub failed_count: u32,
+    pub skipped_count: u32,
     pub message: String,
     pub snapshot: CliToolsSnapshot,
 }
@@ -714,6 +769,9 @@ pub fn sync_tako_cli_auth_for_paths(paths: &AppPaths) -> Result<CliActionOutcome
         tool_id: None,
         message: "已将当前 Tako 账号密钥安全同步至 Tako CLI（~/.tako/config.json）".to_string(),
         snapshot: get_cli_tools_snapshot_for_paths(paths),
+        before_version: None,
+        after_version: None,
+        source_switch_hint: None,
     })
 }
 
@@ -1398,6 +1456,9 @@ pub fn set_cli_tool_mode_for_paths(
                 tool_id: Some(tool_id),
                 message: format!("TraeX CLI 已切换为 {label}"),
                 snapshot: get_cli_tools_snapshot_for_paths(paths),
+                before_version: None,
+                after_version: None,
+                source_switch_hint: None,
             })
         }
         CliToolId::ClaudeCli => {
@@ -1488,6 +1549,9 @@ pub fn set_cli_tool_mode_for_paths(
                 tool_id: Some(tool_id),
                 message: format!("Claude Code CLI 已切换为 {label}"),
                 snapshot: get_cli_tools_snapshot_for_paths(paths),
+                before_version: None,
+                after_version: None,
+                source_switch_hint: None,
             })
         }
         CliToolId::CodexCli | CliToolId::AgyCli | CliToolId::PiCli | CliToolId::GrokCli => {
@@ -1518,6 +1582,9 @@ pub fn set_cli_tool_mode_for_paths(
                 tool_id: Some(tool_id),
                 message: format!("{} 已切换为 {label}", tool_id.display_name()),
                 snapshot: get_cli_tools_snapshot_for_paths(paths),
+                before_version: None,
+                after_version: None,
+                source_switch_hint: None,
             })
         }
     }
@@ -1573,6 +1640,9 @@ pub fn update_cli_tool_config_for_paths(
                 tool_id: Some(tool_id),
                 message: format!("TraeX CLI 配置已更新（{next_model} · {next_effort}）"),
                 snapshot: get_cli_tools_snapshot_for_paths(paths),
+                before_version: None,
+                after_version: None,
+                source_switch_hint: None,
             })
         }
         CliToolId::ClaudeCli => {
@@ -1615,6 +1685,9 @@ pub fn update_cli_tool_config_for_paths(
                 tool_id: Some(tool_id),
                 message: format!("Claude Code CLI 默认模型已更新为 {next_model}"),
                 snapshot: get_cli_tools_snapshot_for_paths(paths),
+                before_version: None,
+                after_version: None,
+                source_switch_hint: None,
             })
         }
         CliToolId::CodexCli | CliToolId::AgyCli | CliToolId::PiCli | CliToolId::GrokCli => {
@@ -1642,6 +1715,9 @@ pub fn update_cli_tool_config_for_paths(
                 tool_id: Some(tool_id),
                 message: format!("{} 配置已更新（{}）", tool_id.display_name(), effective_model),
                 snapshot: get_cli_tools_snapshot_for_paths(paths),
+                before_version: None,
+                after_version: None,
+                source_switch_hint: None,
             })
         }
     }
@@ -1653,6 +1729,9 @@ pub fn install_or_update_tako_cli_for_paths(paths: &AppPaths) -> Result<CliActio
             tool_id: None,
             message: "Tako CLI 已就绪（测试模式）".to_string(),
             snapshot: get_cli_tools_snapshot_for_paths(paths),
+            before_version: None,
+            after_version: None,
+            source_switch_hint: None,
         });
     }
 
@@ -1715,6 +1794,9 @@ pub fn install_or_update_tako_cli_for_paths(paths: &AppPaths) -> Result<CliActio
         tool_id: None,
         message: format!("Tako CLI 已就绪{ver_suffix}"),
         snapshot: snap,
+        before_version: None,
+        after_version: None,
+        source_switch_hint: None,
     })
 }
 
@@ -1734,6 +1816,9 @@ pub fn install_or_update_cli_tool_for_paths(
             tool_id: Some(tool_id),
             message: format!("{} 已就绪（测试模式）", tool_id.display_name()),
             snapshot: get_cli_tools_snapshot_for_paths(paths),
+            before_version: None,
+            after_version: detect_tako_managed_client(paths, tool_id).3,
+            source_switch_hint: None,
         });
     }
 
@@ -1749,7 +1834,8 @@ pub fn install_or_update_cli_tool_for_paths(
         let _ = sync_tako_cli_auth_for_paths(paths);
     }
 
-    let was_installed = detect_tako_managed_client(paths, tool_id).0;
+    let (was_installed, install_source_before, _, before_version) =
+        detect_tako_managed_client(paths, tool_id);
     let output = if tool_id == CliToolId::AgyCli && was_installed {
         let upd = crate::win_quiet::quiet(Command::new(&tako_bin))
             .args(["update", "agy"])
@@ -1796,21 +1882,33 @@ pub fn install_or_update_cli_tool_for_paths(
     }
 
     let snap = get_cli_tools_snapshot_for_paths(paths);
-    let ver = snap
-        .tools
-        .iter()
-        .find(|t| t.id == tool_id)
-        .and_then(|t| t.version.as_deref())
+    let tool_after = snap.tools.iter().find(|t| t.id == tool_id);
+    let after_version = tool_after.and_then(|t| t.version.clone());
+    let ver = after_version
+        .as_deref()
         .map(|v| format!("（v{v}）"))
         .unwrap_or_default();
+    let source_switch_hint = if was_installed
+        && install_source_before == "system"
+        && tool_after.map(|t| t.install_source.as_str()) == Some("tako-cli")
+    {
+        Some(format!(
+            "{} 已从系统全局安装切换为 Tako CLI 托管目录（~/.tako/tools/{}）接管，原系统安装不会被卸载，可按需手动清理",
+            tool_id.display_name(),
+            tako_client_id,
+        ))
+    } else {
+        None
+    };
+    let before_version = before_version.filter(|_| was_installed);
+    let verb = if was_installed { "更新" } else { "安装" };
     Ok(CliActionOutcome {
         tool_id: Some(tool_id),
-        message: format!(
-            "{} 已{}完成{ver}",
-            tool_id.display_name(),
-            if was_installed { "更新" } else { "安装" }
-        ),
+        message: format!("{} 已{}完成{ver}", tool_id.display_name(), verb),
         snapshot: snap,
+        before_version,
+        after_version,
+        source_switch_hint,
     })
 }
 
@@ -2027,7 +2125,310 @@ pub fn launch_cli_in_terminal_for_paths(
         tool_id: Some(tool_id),
         message: msg,
         snapshot: get_cli_tools_snapshot_for_paths(paths),
+        before_version: None,
+        after_version: None,
+        source_switch_hint: None,
     })
+}
+
+// ============ CLI 远端版本检测与一键更新 ============
+
+const NPM_REGISTRY_PRIMARY: &str = "https://registry.npmjs.org";
+const NPM_REGISTRY_MIRROR: &str = "https://registry.npmmirror.com";
+const AGY_CLI_MANIFEST_URL: &str = "https://dl.lven.asia/tako-switch/agy-cli/manifests/index.json";
+
+const GROK_CLI_UPDATE_GUIDANCE: &str =
+    "Grok Build 官方未提供公开版本查询接口，请在终端执行 curl -fsSL https://x.ai/cli/install.sh | bash 升级到最新版";
+const TRAEX_UPDATE_GUIDANCE: &str =
+    "TraeX CLI 由 TRAE 官方分发，请复制安装命令重新执行即可覆盖升级到最新版";
+
+fn npm_package_name_for_tool(tool_id: CliToolId) -> Option<&'static str> {
+    match tool_id {
+        CliToolId::ClaudeCli => Some("@anthropic-ai/claude-code"),
+        CliToolId::CodexCli => Some("@openai/codex"),
+        CliToolId::PiCli => Some("@earendil-works/pi-coding-agent"),
+        CliToolId::AgyCli | CliToolId::Traex | CliToolId::GrokCli => None,
+    }
+}
+
+fn update_guidance_for_tool(tool_id: CliToolId) -> Option<&'static str> {
+    match tool_id {
+        CliToolId::Traex => Some(TRAEX_UPDATE_GUIDANCE),
+        CliToolId::GrokCli => Some(GROK_CLI_UPDATE_GUIDANCE),
+        _ => None,
+    }
+}
+
+/// Pure computation of `hasUpdate` given local/remote versions.
+pub fn compute_cli_has_update(
+    installed: bool,
+    current: Option<&str>,
+    latest: Option<&str>,
+) -> bool {
+    match (installed, current, latest) {
+        (true, Some(cur), Some(lat)) => {
+            crate::manifest::compare_versions(lat, cur) == Ordering::Greater
+        }
+        _ => false,
+    }
+}
+
+fn build_cli_update_info(
+    target: CliLocalTarget,
+    latest_version: Option<String>,
+    error: Option<String>,
+) -> CliUpdateInfo {
+    let guidance = target
+        .tool_id
+        .and_then(update_guidance_for_tool)
+        .map(str::to_string);
+    let has_update = compute_cli_has_update(
+        target.installed,
+        target.current_version.as_deref(),
+        latest_version.as_deref(),
+    );
+    CliUpdateInfo {
+        target: target.target,
+        tool_id: target.tool_id,
+        display_name: target.display_name,
+        installed: target.installed,
+        current_version: target.current_version,
+        latest_version,
+        has_update,
+        error,
+        guidance,
+    }
+}
+
+fn cli_http_client(paths: &AppPaths) -> Result<reqwest::Client, String> {
+    let state = read_switch_state(paths);
+    apply_proxy_policy(
+        reqwest::Client::builder().timeout(Duration::from_secs(10)),
+        state.bypass_system_proxy,
+    )
+    .build()
+    .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
+}
+
+/// Query npm registry `dist-tags.latest` for a package, trying the primary
+/// registry first then the npmmirror fallback. Returns Err when both fail.
+async fn fetch_npm_latest_version(
+    client: &reqwest::Client,
+    package: &str,
+) -> Result<String, String> {
+    let encoded = package.replace('/', "%2F");
+    let mut last_err = String::new();
+    for registry in [NPM_REGISTRY_PRIMARY, NPM_REGISTRY_MIRROR] {
+        let url = format!("{registry}/{encoded}");
+        match client.get(&url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                match resp.json::<Value>().await {
+                    Ok(body) => {
+                        let ver = body
+                            .get("dist-tags")
+                            .and_then(|t| t.get("latest"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.trim_start_matches('v').to_string());
+                        if let Some(v) = ver {
+                            return Ok(v);
+                        }
+                        last_err = format!("{registry} 响应中缺少 dist-tags.latest");
+                    }
+                    Err(e) => last_err = format!("{registry} 响应解析失败: {e}"),
+                }
+            }
+            Ok(resp) => last_err = format!("{registry} HTTP {}", resp.status().as_u16()),
+            Err(e) => last_err = format!("{registry}: {e}"),
+        }
+    }
+    Err(last_err)
+}
+
+async fn fetch_agy_cli_latest_version(client: &reqwest::Client) -> Result<String, String> {
+    let resp = client
+        .get(AGY_CLI_MANIFEST_URL)
+        .send()
+        .await
+        .map_err(|e| format!("拉取受管清单失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("受管清单 HTTP {}", resp.status().as_u16()));
+    }
+    let body = resp
+        .json::<Value>()
+        .await
+        .map_err(|e| format!("受管清单解析失败: {e}"))?;
+    body.get("version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_start_matches('v').to_string())
+        .ok_or_else(|| "受管清单缺少 version 字段".to_string())
+}
+
+/// Resolve remote latest version for one CLI target.
+/// - `target == "tako-cli"`：Tako CLI 引擎本身（npm 包 tako-cli）
+/// - 其余为受管 CLI 工具 ID（kebab-case）
+async fn detect_remote_latest_version(
+    client: &reqwest::Client,
+    tool_id: Option<CliToolId>,
+) -> (Option<String>, Option<String>) {
+    let result = match tool_id {
+        None => fetch_npm_latest_version(client, "tako-cli").await,
+        Some(CliToolId::AgyCli) => fetch_agy_cli_latest_version(client).await,
+        Some(id) => match npm_package_name_for_tool(id) {
+            Some(pkg) => fetch_npm_latest_version(client, pkg).await,
+            None => return (None, None),
+        },
+    };
+    match result {
+        Ok(ver) => (Some(ver), None),
+        Err(e) => (None, Some(e)),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CliLocalTarget {
+    target: String,
+    tool_id: Option<CliToolId>,
+    display_name: String,
+    installed: bool,
+    current_version: Option<String>,
+}
+
+fn local_cli_targets(paths: &AppPaths) -> Vec<CliLocalTarget> {
+    let snap = get_cli_tools_snapshot_for_paths(paths);
+    let mut out = vec![CliLocalTarget {
+        target: "tako-cli".to_string(),
+        tool_id: None,
+        display_name: "Tako CLI 引擎".to_string(),
+        installed: snap.tako_cli.installed,
+        current_version: snap.tako_cli.version.clone(),
+    }];
+    for tool in snap.tools.iter().filter(|t| t.id != CliToolId::Traex) {
+        out.push(CliLocalTarget {
+            target: tool.id.as_str().to_string(),
+            tool_id: Some(tool.id),
+            display_name: tool.name.clone(),
+            installed: tool.installed,
+            current_version: tool.version.clone(),
+        });
+    }
+    out
+}
+
+/// 按需检测 Tako CLI 与全部受管 CLI 的远端最新版本。
+/// - 单条失败不阻断其他条目（写入 item.error）
+/// - `paths.is_test == true` 时完全离线，不发起任何网络请求（latestVersion 恒为 None）
+pub async fn check_cli_updates_for_paths(paths: &AppPaths) -> CliUpdatesCheckResult {
+    let locals = local_cli_targets(paths);
+
+    let remote: Vec<(Option<String>, Option<String>)> = if paths.is_test {
+        locals.iter().map(|_| (None, None)).collect()
+    } else {
+        match cli_http_client(paths) {
+            Ok(client) => {
+                let futs: Vec<_> = locals
+                    .iter()
+                    .map(|t| {
+                        let client = client.clone();
+                        let tid = t.tool_id;
+                        async move { detect_remote_latest_version(&client, tid).await }
+                    })
+                    .collect();
+                futures_util::future::join_all(futs).await
+            }
+            Err(e) => locals
+                .iter()
+                .map(|_| (None, Some(e.clone())))
+                .collect(),
+        }
+    };
+
+    let items = locals
+        .into_iter()
+        .zip(remote)
+        .map(|(target, (latest, error))| build_cli_update_info(target, latest, error))
+        .collect();
+    CliUpdatesCheckResult { items }
+}
+
+/// 一键更新全部已安装且支持托管更新的 CLI 工具（TraeX 除外），单项失败不影响后续项。
+pub fn update_all_cli_tools_for_paths(paths: &AppPaths) -> CliToolsUpdateAllResult {
+    let initial = get_cli_tools_snapshot_for_paths(paths);
+    let updatable: Vec<&CliToolSnapshot> = initial
+        .tools
+        .iter()
+        .filter(|t| t.id != CliToolId::Traex)
+        .collect();
+
+    let mut entries = Vec::new();
+    for tool in updatable {
+        if !tool.installed || !tool.can_one_click_install {
+            entries.push(CliToolUpdateEntry {
+                tool_id: tool.id,
+                display_name: tool.name.clone(),
+                skipped: true,
+                ok: true,
+                before_version: tool.version.clone(),
+                after_version: tool.version.clone(),
+                source_switch_hint: None,
+                message: if tool.installed {
+                    "当前安装方式不支持一键更新，已跳过".to_string()
+                } else {
+                    "未安装，已跳过".to_string()
+                },
+            });
+            continue;
+        }
+        match install_or_update_cli_tool_for_paths(paths, tool.id) {
+            Ok(outcome) => {
+                let switched = outcome.source_switch_hint.clone();
+                entries.push(CliToolUpdateEntry {
+                    tool_id: tool.id,
+                    display_name: tool.name.clone(),
+                    skipped: false,
+                    ok: true,
+                    before_version: outcome.before_version.clone(),
+                    after_version: outcome.after_version.clone(),
+                    source_switch_hint: switched,
+                    message: outcome.message.clone(),
+                });
+            }
+            Err(e) => {
+                entries.push(CliToolUpdateEntry {
+                    tool_id: tool.id,
+                    display_name: tool.name.clone(),
+                    skipped: false,
+                    ok: false,
+                    before_version: tool.version.clone(),
+                    after_version: None,
+                    source_switch_hint: None,
+                    message: e,
+                });
+            }
+        }
+    }
+
+    let updated_count = entries.iter().filter(|e| e.ok && !e.skipped).count() as u32;
+    let failed_count = entries.iter().filter(|e| !e.ok).count() as u32;
+    let skipped_count = entries.iter().filter(|e| e.skipped).count() as u32;
+    let message = if entries.is_empty() {
+        "没有可更新的 CLI 工具".to_string()
+    } else {
+        format!(
+            "一键更新完成：成功 {updated_count} 项，失败 {failed_count} 项，跳过 {skipped_count} 项"
+        )
+    };
+    CliToolsUpdateAllResult {
+        entries,
+        updated_count,
+        failed_count,
+        skipped_count,
+        message,
+        snapshot: get_cli_tools_snapshot_for_paths(paths),
+    }
 }
 
 #[cfg(test)]
@@ -2242,6 +2643,162 @@ trust_level = "trusted"
         assert_eq!(
             CliToolId::ClaudeCli.default_model_for_paths(&paths),
             DEFAULT_CLAUDE_CLI_MODEL
+        );
+    }
+
+    #[test]
+    fn compute_cli_has_update_follows_semver_ordering() {
+        assert!(compute_cli_has_update(true, Some("0.3.69"), Some("0.3.70")));
+        assert!(compute_cli_has_update(true, Some("1.5.16"), Some("1.5.17")));
+        assert!(!compute_cli_has_update(true, Some("1.5.17"), Some("1.5.17")));
+        assert!(!compute_cli_has_update(true, Some("1.5.18"), Some("1.5.17")));
+        // 未安装 / 缺版本 / 远端未知 一律不提示更新
+        assert!(!compute_cli_has_update(false, Some("0.1.0"), Some("9.9.9")));
+        assert!(!compute_cli_has_update(true, None, Some("9.9.9")));
+        assert!(!compute_cli_has_update(true, Some("0.1.0"), None));
+        // 预发布后缀视为落后于同版本正式版
+        assert!(compute_cli_has_update(true, Some("2.0.0-beta.1"), Some("2.0.0")));
+    }
+
+    #[test]
+    fn build_cli_update_info_flags_update_only_for_installed_outdated_tools() {
+        let make = |tool_id: CliToolId,
+                    display_name: &str,
+                    installed: bool,
+                    current: Option<&str>,
+                    latest: Option<&str>| {
+            build_cli_update_info(
+                CliLocalTarget {
+                    target: tool_id.as_str().to_string(),
+                    tool_id: Some(tool_id),
+                    display_name: display_name.to_string(),
+                    installed,
+                    current_version: current.map(str::to_string),
+                },
+                latest.map(str::to_string),
+                None,
+            )
+        };
+
+        let outdated = make(
+            CliToolId::CodexCli,
+            "Codex CLI",
+            true,
+            Some("0.170.0"),
+            Some("0.171.0"),
+        );
+        assert!(outdated.has_update);
+
+        let fresh = make(
+            CliToolId::CodexCli,
+            "Codex CLI",
+            true,
+            Some("0.171.0"),
+            Some("0.171.0"),
+        );
+        assert!(!fresh.has_update);
+
+        let not_installed = make(CliToolId::PiCli, "Pi CLI", false, None, Some("9.9.9"));
+        assert!(!not_installed.has_update);
+    }
+
+    #[tokio::test]
+    async fn check_cli_updates_in_test_mode_is_fully_offline_and_covers_all_targets() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+
+        // 模拟 Tako CLI 引擎与 Codex CLI 已安装
+        write_atomic(
+            &paths.tako_dir.join("bin").join(if cfg!(windows) { "tako.cmd" } else { "tako" }),
+            b"#!/bin/bash\n",
+            false,
+        )
+        .unwrap();
+        write_atomic(
+            &paths
+                .tako_dir
+                .join("cli/node_modules/tako-cli/package.json"),
+            br#"{"name":"tako-cli","version":"0.3.69"}"#,
+            false,
+        )
+        .unwrap();
+        write_atomic(
+            &paths
+                .tako_dir
+                .join("tools/codex/node_modules/@openai/codex/package.json"),
+            br#"{"name":"@openai/codex","version":"0.170.0"}"#,
+            false,
+        )
+        .unwrap();
+
+        let result = check_cli_updates_for_paths(&paths).await;
+
+        // tako-cli 引擎 + 5 个受管 CLI（traex 不在一键更新范围内）
+        assert_eq!(result.items.len(), 6);
+        assert_eq!(result.items[0].target, "tako-cli");
+        assert!(result.items[0].installed);
+        assert_eq!(result.items[0].current_version.as_deref(), Some("0.3.69"));
+
+        let codex = result
+            .items
+            .iter()
+            .find(|i| i.tool_id == Some(CliToolId::CodexCli))
+            .unwrap();
+        assert!(codex.installed);
+        assert_eq!(codex.current_version.as_deref(), Some("0.170.0"));
+
+        // 测试模式完全离线：任何条目都没有 latestVersion / error / hasUpdate
+        for item in &result.items {
+            assert!(item.latest_version.is_none(), "{} 不应有远端版本", item.target);
+            assert!(item.error.is_none(), "{} 不应有错误", item.target);
+            assert!(!item.has_update);
+        }
+
+        // grok-cli 无远端版本接口时给出升级指引
+        let grok = result
+            .items
+            .iter()
+            .find(|i| i.tool_id == Some(CliToolId::GrokCli))
+            .unwrap();
+        assert!(grok.guidance.is_some());
+        // traex 不属于检测目标
+        assert!(!result.items.iter().any(|i| i.tool_id == Some(CliToolId::Traex)));
+    }
+
+    #[test]
+    fn update_all_cli_tools_in_test_mode_skips_uninstalled_and_reports_counts() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+
+        // 模拟 Codex CLI 已安装（tako-cli 托管目录），测试模式下 install 走就绪短路
+        write_atomic(
+            &paths
+                .tako_dir
+                .join("tools/codex/node_modules/@openai/codex/package.json"),
+            br#"{"name":"@openai/codex","version":"0.170.0"}"#,
+            false,
+        )
+        .unwrap();
+
+        let result = update_all_cli_tools_for_paths(&paths);
+        // 5 个受管工具（traex 不参与）；断言不依赖宿主机真实安装情况
+        assert_eq!(result.entries.len(), 5);
+        let codex = result
+            .entries
+            .iter()
+            .find(|e| e.tool_id == CliToolId::CodexCli)
+            .unwrap();
+        assert!(codex.ok);
+        assert!(!codex.skipped);
+        assert_eq!(codex.after_version.as_deref(), Some("0.170.0"));
+
+        // traex 永远不参与批量更新
+        assert!(!result.entries.iter().any(|e| e.tool_id == CliToolId::Traex));
+        // 测试模式走「就绪短路」，不应有任何失败项
+        assert_eq!(result.failed_count, 0);
+        assert_eq!(
+            result.updated_count + result.skipped_count,
+            result.entries.len() as u32
         );
     }
 }

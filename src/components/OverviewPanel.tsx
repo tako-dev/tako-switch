@@ -35,6 +35,8 @@ import {
   type AppUpdateStatus,
   type CliToolId,
   type CliToolsSnapshot,
+  type CliToolUpdateEntry,
+  type CliUpdateInfo,
   type DashboardPayload,
   type EdgeOneSiteRecord,
   type EdgeOneStatus,
@@ -138,6 +140,11 @@ interface OverviewPanelProps {
   cliSnapshot?: CliToolsSnapshot | null;
   cliLoading?: boolean;
   busyCliKey?: string | null;
+  cliUpdates?: Record<string, CliUpdateInfo> | null;
+  cliUpdatesCheckedAt?: number | null;
+  updateAllEntries?: CliToolUpdateEntry[] | null;
+  onCheckCliUpdates?: () => void;
+  onUpdateAllCliTools?: () => void;
   onOpenCliDetail?: (toolId: CliToolId) => void;
   onSetCliToolMode?: (toolId: CliToolId, mode: AppMode) => void;
   onInstallTakoCli?: () => void;
@@ -340,6 +347,11 @@ export function OverviewPanel({
   cliSnapshot = null,
   cliLoading = false,
   busyCliKey = null,
+  cliUpdates = null,
+  cliUpdatesCheckedAt = null,
+  updateAllEntries = null,
+  onCheckCliUpdates,
+  onUpdateAllCliTools,
   onOpenCliDetail,
   onSetCliToolMode,
   onInstallTakoCli,
@@ -1108,6 +1120,11 @@ export function OverviewPanel({
               loading={cliLoading}
               loggedIn={Boolean(dashboard?.account.loggedIn)}
               busyCliKey={busyCliKey}
+              cliUpdates={cliUpdates}
+              cliUpdatesCheckedAt={cliUpdatesCheckedAt}
+              updateAllEntries={updateAllEntries}
+              onCheckCliUpdates={() => onCheckCliUpdates?.()}
+              onUpdateAllCliTools={() => onUpdateAllCliTools?.()}
               preferredTerminal={dashboard?.state.preferredTerminal}
               cliWorkDir={dashboard?.state.cliWorkDir}
               onOpenCliDetail={(toolId) => onOpenCliDetail?.(toolId)}

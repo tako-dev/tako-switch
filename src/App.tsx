@@ -16,6 +16,8 @@ import {
   type AppUpdateStatus,
   type CliToolId,
   type CliToolsSnapshot,
+  type CliToolUpdateEntry,
+  type CliUpdateInfo,
   type CodexLoginProbe,
   type DashboardPayload,
   type EdgeOneSiteRecord,
@@ -459,6 +461,9 @@ export default function App() {
   const [needsIdeRestart, setNeedsIdeRestart] = useState<Partial<Record<IdeEditorId, boolean>>>({});
   const [ideFocusPluginId, setIdeFocusPluginId] = useState<IdePluginId | null>(null);
   const [cliSnapshot, setCliSnapshot] = useState<CliToolsSnapshot | null>(null);
+  const [cliUpdates, setCliUpdates] = useState<Record<string, CliUpdateInfo> | null>(null);
+  const [cliUpdatesCheckedAt, setCliUpdatesCheckedAt] = useState<number | null>(null);
+  const [updateAllEntries, setUpdateAllEntries] = useState<CliToolUpdateEntry[] | null>(null);
   const [cliLoading, setCliLoading] = useState(false);
   const [busyCliKey, setBusyCliKey] = useState<string | null>(null);
   const [showModeGuide, setShowModeGuide] = useState(false);
@@ -2346,7 +2351,14 @@ export default function App() {
     try {
       const outcome = await api.installOrUpdateCliTool(toolId);
       setCliSnapshot(outcome.snapshot);
-      showTransientNote(outcome.message);
+      setUpdateAllEntries(null);
+      const cmp =
+        outcome.beforeVersion && outcome.afterVersion && outcome.beforeVersion !== outcome.afterVersion
+          ? `（${outcome.beforeVersion} → ${outcome.afterVersion}）`
+          : "";
+      showTransientNote(
+        `${outcome.message}${cmp}${outcome.sourceSwitchHint ? `；${outcome.sourceSwitchHint}` : ""}`,
+      );
     } catch (err) {
       setErrorMsg(`安装 CLI 工具失败：${String(err)}`);
     } finally {
@@ -2364,6 +2376,67 @@ export default function App() {
       showTransientNote(outcome.message);
     } catch (err) {
       setErrorMsg(`同步 Tako CLI 密钥失败：${String(err)}`);
+    } finally {
+      setBusyCliKey(null);
+    }
+  };
+
+  const handleCheckCliUpdates = async () => {
+    if (busyCliKey) return;
+    setBusyCliKey("cli-updates:check");
+    setErrorMsg(null);
+    try {
+      const result = await api.checkCliUpdates();
+      const map: Record<string, CliUpdateInfo> = {};
+      for (const item of result.items) {
+        map[item.target] = item;
+      }
+      setCliUpdates(map);
+      setCliUpdatesCheckedAt(Date.now());
+      const updatable = result.items.filter((i) => i.hasUpdate);
+      if (updatable.length > 0) {
+        showTransientNote(
+          `检测完成：${updatable.length} 个 CLI 有新版本（${updatable.map((i) => i.displayName).join("、")}）`,
+        );
+      } else {
+        const failed = result.items.filter((i) => i.error).length;
+        showTransientNote(
+          failed > 0
+            ? `检测完成：已装 CLI 均为最新（${failed} 项远端检测失败可重试）`
+            : "检测完成：已安装 CLI 均已是最新版本",
+        );
+      }
+    } catch (err) {
+      setErrorMsg(`检测 CLI 更新失败：${String(err)}`);
+    } finally {
+      setBusyCliKey(null);
+    }
+  };
+
+  const handleUpdateAllCliTools = async () => {
+    if (busyCliKey) return;
+    setBusyCliKey("cli-updates:update-all");
+    setErrorMsg(null);
+    try {
+      const result = await api.updateAllCliTools();
+      setCliSnapshot(result.snapshot);
+      setUpdateAllEntries(result.entries);
+      void loadDashboard(false);
+      showTransientNote(result.message);
+      // 更新完成后重新检测远端版本，刷新角标状态
+      void api
+        .checkCliUpdates()
+        .then((check) => {
+          const map: Record<string, CliUpdateInfo> = {};
+          for (const item of check.items) {
+            map[item.target] = item;
+          }
+          setCliUpdates(map);
+          setCliUpdatesCheckedAt(Date.now());
+        })
+        .catch(() => undefined);
+    } catch (err) {
+      setErrorMsg(`一键更新 CLI 失败：${String(err)}`);
     } finally {
       setBusyCliKey(null);
     }
@@ -3096,6 +3169,11 @@ export default function App() {
             busyCliKey={busyCliKey}
             onOpenCliDetail={(toolId) => navigate(`cli:${toolId}`)}
             onSetCliToolMode={(toolId, mode) => void handleSetCliToolMode(toolId, mode)}
+            cliUpdates={cliUpdates}
+            cliUpdatesCheckedAt={cliUpdatesCheckedAt}
+            updateAllEntries={updateAllEntries}
+            onCheckCliUpdates={() => void handleCheckCliUpdates()}
+            onUpdateAllCliTools={() => void handleUpdateAllCliTools()}
             onInstallTakoCli={() => void handleInstallTakoCli()}
             onInstallCliTool={(toolId) => void handleInstallCliTool(toolId)}
             onSyncTakoCliAuth={() => void handleSyncTakoCliAuth()}
@@ -3357,6 +3435,7 @@ export default function App() {
               onInstallTakoCli={() => void handleInstallTakoCli()}
               onInstallCliTool={(toolId) => void handleInstallCliTool(toolId)}
               onSyncTakoCliAuth={() => void handleSyncTakoCliAuth()}
+              cliUpdates={cliUpdates}
               onLaunchInTerminal={(toolId, terminalId, workDir, overrideModel, useSecondary) =>
                 void handleLaunchCliInTerminal(
                   toolId,

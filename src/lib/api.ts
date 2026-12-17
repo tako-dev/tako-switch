@@ -80,6 +80,45 @@ export interface CliActionOutcome {
   toolId: CliToolId | null;
   message: string;
   snapshot: CliToolsSnapshot;
+  beforeVersion?: string | null;
+  afterVersion?: string | null;
+  sourceSwitchHint?: string | null;
+}
+
+export interface CliUpdateInfo {
+  target: string;
+  toolId: CliToolId | null;
+  displayName: string;
+  installed: boolean;
+  currentVersion: string | null;
+  latestVersion: string | null;
+  hasUpdate: boolean;
+  error: string | null;
+  guidance: string | null;
+}
+
+export interface CliUpdatesCheckResult {
+  items: CliUpdateInfo[];
+}
+
+export interface CliToolUpdateEntry {
+  toolId: CliToolId;
+  displayName: string;
+  skipped: boolean;
+  ok: boolean;
+  beforeVersion: string | null;
+  afterVersion: string | null;
+  sourceSwitchHint: string | null;
+  message: string;
+}
+
+export interface CliToolsUpdateAllResult {
+  entries: CliToolUpdateEntry[];
+  updatedCount: number;
+  failedCount: number;
+  skippedCount: number;
+  message: string;
+  snapshot: CliToolsSnapshot;
 }
 
 export interface IdeDiagnosticResult {
@@ -1712,6 +1751,8 @@ export const api = {
     invoke<CliActionOutcome>("install_or_update_tako_cli"),
   installOrUpdateCliTool: (toolId: CliToolId) =>
     invoke<CliActionOutcome>("install_or_update_cli_tool", { toolId }),
+  checkCliUpdates: () => invoke<CliUpdatesCheckResult>("check_cli_updates"),
+  updateAllCliTools: () => invoke<CliToolsUpdateAllResult>("update_all_cli_tools"),
   syncTakoCliAuth: () => invoke<CliActionOutcome>("sync_tako_cli_auth"),
   launchCliInTerminal: (
     toolId: CliToolId,
