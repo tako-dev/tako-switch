@@ -3448,7 +3448,7 @@ pub fn is_model_compatible_with_app(
     }
 }
 
-fn is_non_chat_or_noise_model(id: &str, eps: &[String]) -> bool {
+pub(crate) fn is_non_chat_or_noise_model(id: &str, eps: &[String]) -> bool {
     let lower = id.trim().to_ascii_lowercase();
     if lower.is_empty()
         || lower == "hy4flash-free"
@@ -3457,12 +3457,20 @@ fn is_non_chat_or_noise_model(id: &str, eps: &[String]) -> bool {
         || lower.contains("video")
         || lower.contains("audio")
         || lower.contains("tts")
-        || lower.contains("whisper")
-        || lower.contains("embedding")
-        || lower.contains("speech")
         || lower.contains("asr")
-        || lower.contains("rerank")
+        || lower.contains("transcribe")
+        || lower.contains("diarize")
+        || lower.contains("whisper")
+        || lower.contains("speech")
+        || lower.contains("music")
+        || lower.contains("suno")
+        || lower.contains("lyria")
+        || lower.contains("sora")
+        || lower.contains("veo")
+        || lower.contains("flux")
+        || lower.contains("embedding")
         || lower.contains("moderation")
+        || lower.contains("rerank")
         || lower.contains("systemone")
     {
         return true;
@@ -3479,6 +3487,53 @@ fn is_non_chat_or_noise_model(id: &str, eps: &[String]) -> bool {
         }
     }
     false
+}
+
+/// Builds the Simple Mode roster from the live cloud catalog + server
+/// `client_presets.desktop.<app>.recommended_models`.
+///
+/// Follows server-curated `recommended_models` first (so flagship + cost-effective
+/// daily models like `deepseek-v4.1-flash`, `glm-5.4`, `minimax-m4`,
+/// `kimi-k3.1-pro`, `gemini-3.8-flash` can be adjusted server-side without a
+/// client release), while strictly filtering non-chat/noise models, preserving
+/// native-family-first ordering, and folding older Codex GPT series. Falls back
+/// to the deterministic family rule (`derive_latest_simple_roster`, including
+/// Gemini Flash & DeepSeek latest Flash) when server presets are absent.
+pub fn simple_mode_roster_for_app(app_id: AppId, pricing: &PricingCache) -> Vec<String> {
+    if app_id == AppId::DshTako {
+        return Vec::new();
+    }
+    let mut available: HashSet<String> = HashSet::new();
+    for (id, info) in &pricing.prices {
+        let lower = id.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            continue;
+        }
+        if let Some(pcap) = info.primary_capability.as_deref() {
+            if !matches!(pcap, "chat" | "router") {
+                continue;
+            }
+        }
+        if is_non_chat_or_noise_model(&lower, &info.endpoints) {
+            continue;
+        }
+        if !is_model_compatible_with_app(app_id, &lower, &info.endpoints, pricing) {
+            continue;
+        }
+        available.insert(lower);
+    }
+    crate::config::derive_simple_roster_with_presets(
+        app_id,
+        &available,
+        pricing.client_presets.as_ref(),
+    )
+}
+
+/// Convenience wrapper for callers that only hold a persisted catalog body
+/// (e.g. adapters applying a mode without network I/O).
+pub fn simple_mode_roster_from_catalog_body(app_id: AppId, body: &Value) -> Vec<String> {
+    let pricing = parse_pricing_metadata(body);
+    simple_mode_roster_for_app(app_id, &pricing)
 }
 
 fn strip_dated_snapshot_suffix(id: &str) -> Option<&str> {
@@ -3853,6 +3908,16 @@ fn third_party_family_order(id: &str) -> (i64, String) {
         return (10, format!("{sub:02}_{lower}"));
     }
     if lower.starts_with("gpt-") {
+        if let Some((major, minor, tier_rank)) = gpt_series_sort_parts(&lower) {
+            return (
+                20,
+                format!(
+                    "00_{:04}_{:04}_{tier_rank}_{lower}",
+                    9999u32.saturating_sub(major),
+                    9999u32.saturating_sub(minor)
+                ),
+            );
+        }
         let prio = gpt_model_sub_priority(&lower);
         return (20, format!("{prio:03}_{lower}"));
     }
@@ -3946,22 +4011,53 @@ fn gpt_model_sub_priority(id: &str) -> i64 {
     }
 }
 
+fn gpt_series_sort_parts(lower: &str) -> Option<(u32, u32, u8)> {
+    let parsed = parse_codex_series_version(lower)?;
+    let major = *parsed.version.first()?;
+    let minor = parsed.version.get(1).copied().unwrap_or(0);
+    let tier_rank = match parsed.series {
+        "astra" => 0,
+        "sol" => 1,
+        "terra" => 2,
+        "luna" => 3,
+        _ => 9,
+    };
+    Some((major, minor, tier_rank))
+}
+
+fn custom_filter_priority_map(
+    app_id: AppId,
+    filter: &ClientModelFilter,
+) -> Option<HashMap<String, usize>> {
+    if filter.mode != ModelFilterMode::Custom || filter.enabled_ids.is_empty() {
+        return None;
+    }
+    let mut map = HashMap::with_capacity(filter.enabled_ids.len());
+    for (idx, raw) in filter.enabled_ids.iter().enumerate() {
+        let key = catalog_filter_key(app_id, raw);
+        if !key.is_empty() {
+            map.entry(key).or_insert(idx);
+        }
+    }
+    (!map.is_empty()).then_some(map)
+}
+
 fn codex_model_sort_key(id: &str) -> (i64, u8, Reverse<u32>, Reverse<u32>, String) {
     let lower = id.trim().to_ascii_lowercase();
+    if let Some((major, minor, tier_rank)) = gpt_series_sort_parts(&lower) {
+        let prio = if major >= 6 { 1 } else { 10 };
+        return (
+            prio,
+            0,
+            Reverse(major),
+            Reverse(minor),
+            format!("{tier_rank}_{lower}"),
+        );
+    }
     let prio = match lower.as_str() {
-        "gpt-6.2-sol" => 1,
-        "gpt-6.2-astra" => 2,
-        "gpt-6.1-sol" => 3,
-        "gpt-6-astra" => 4,
-        "gpt-6.1-terra" => 5,
-        "gpt-6-sol" => 6,
         "swe-2-1" => 7,
         "swe-2" => 8,
         "swe-2-flash" => 8,
-        "gpt-6-luna" => 9,
-        "gpt-5.6-sol" => 10,
-        "gpt-5.6-terra" => 11,
-        "gpt-5.6-luna" => 12,
         "gpt-5.6" => 13,
         "gpt-5.5" => 14,
         "gpt-4o-mini" => 17,
@@ -3978,7 +4074,19 @@ fn codex_model_sort_key(id: &str) -> (i64, u8, Reverse<u32>, Reverse<u32>, Strin
             );
         }
         _ if lower.starts_with("deepseek-") => 25,
-        _ if lower.starts_with("gemini-") || lower.starts_with("gemma-") => 28,
+        _ if lower.starts_with("gemini-") => {
+            if let Some((major, minor, tier_rank)) = crate::config::parse_simple_gemini_id(&lower) {
+                return (
+                    28,
+                    0,
+                    Reverse(major),
+                    Reverse(minor),
+                    format!("{tier_rank}_{lower}"),
+                );
+            }
+            28
+        }
+        _ if lower.starts_with("gemma-") => 28,
         _ if lower.starts_with("glm-") => 30,
         _ if lower.starts_with("kimi-") => 32,
         _ if lower.starts_with("grok-") => 34,
@@ -4443,6 +4551,16 @@ pub fn filter_codex_models_catalog(full_catalog: &Value, filter: &ClientModelFil
             }
         }
     };
+
+    if let Some(prio_map) = custom_filter_priority_map(AppId::Codex, filter) {
+        kept_selectable.sort_by_key(|item| {
+            item.get("slug")
+                .and_then(Value::as_str)
+                .map(|slug| catalog_filter_key(AppId::Codex, slug))
+                .and_then(|key| prio_map.get(&key).copied())
+                .unwrap_or(usize::MAX)
+        });
+    }
 
     kept_selectable.extend(hidden);
     json!({ "models": kept_selectable })
@@ -4999,8 +5117,12 @@ pub async fn refresh_claude_catalog_cache(paths: &AppPaths) -> Result<(), String
     .await?;
 
     let full = build_claude_models_catalog(&json_body, &pricing);
-    let claude_filter =
-        state.effective_model_filter_with_presets(AppId::Claude, pricing.client_presets.as_ref());
+    let claude_roster = simple_mode_roster_for_app(AppId::Claude, &pricing);
+    let claude_filter = state.effective_model_filter_with_catalog(
+        AppId::Claude,
+        pricing.client_presets.as_ref(),
+        Some(&claude_roster),
+    );
     let filtered = filter_claude_models_catalog(&full, &claude_filter);
     let bytes = serde_json::to_vec(&filtered).map_err(|e| e.to_string())?;
     fs::write(claude_catalog_cache_path(paths), bytes)
@@ -5461,6 +5583,14 @@ pub fn build_workbuddy_model_options(
             m.visible = true;
         }
     }
+    if let Some(prio_map) = custom_filter_priority_map(AppId::WorkBuddy, filter) {
+        models.sort_by_key(|m| {
+            prio_map
+                .get(&catalog_filter_key(AppId::WorkBuddy, &m.id))
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+    }
 
     let visible_count = models.iter().filter(|m| m.visible).count();
     let total_count = models.len();
@@ -5517,8 +5647,12 @@ pub async fn refresh_workbuddy_catalog_cache(paths: &AppPaths) -> Result<(), Str
     )
     .await?;
     let empty_perf = HashMap::new();
-    let wb_filter = state
-        .effective_model_filter_with_presets(AppId::WorkBuddy, pricing.client_presets.as_ref());
+    let wb_roster = simple_mode_roster_for_app(AppId::WorkBuddy, &pricing);
+    let wb_filter = state.effective_model_filter_with_catalog(
+        AppId::WorkBuddy,
+        pricing.client_presets.as_ref(),
+        Some(&wb_roster),
+    );
     let resp = build_workbuddy_model_options(
         &json_body,
         &pricing,
@@ -5653,6 +5787,16 @@ pub fn filter_claude_models_catalog(full_catalog: &Value, filter: &ClientModelFi
         if kept.is_empty() {
             kept.push(raw_data[0].clone());
         }
+    }
+
+    if let Some(prio_map) = custom_filter_priority_map(AppId::Claude, filter) {
+        kept.sort_by_key(|item| {
+            item.get("id")
+                .and_then(Value::as_str)
+                .map(|id| catalog_filter_key(AppId::Claude, id))
+                .and_then(|key| prio_map.get(&key).copied())
+                .unwrap_or(usize::MAX)
+        });
     }
 
     let mut seen_tiers: HashSet<&'static str> = HashSet::new();
@@ -6463,7 +6607,7 @@ pub fn build_claude_model_options(
         })
         .unwrap_or_default();
 
-    let models: Vec<ClientModelOption> = full
+    let mut models: Vec<ClientModelOption> = full
         .get("data")
         .and_then(Value::as_array)
         .map(|arr| {
@@ -6559,6 +6703,15 @@ pub fn build_claude_model_options(
         })
         .unwrap_or_default();
 
+    if let Some(prio_map) = custom_filter_priority_map(AppId::Claude, filter) {
+        models.sort_by_key(|m| {
+            prio_map
+                .get(&catalog_filter_key(AppId::Claude, &m.id))
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+    }
+
     let visible_count = models.iter().filter(|m| m.visible).count();
     let total_count = models.len();
     ClientModelsResponse {
@@ -6601,7 +6754,7 @@ pub fn build_codex_model_options(
         .unwrap_or_default();
 
     let upstream_ctx_by_id = collect_upstream_context_windows(upstream_models);
-    let models: Vec<ClientModelOption> = full
+    let mut models: Vec<ClientModelOption> = full
         .get("models")
         .and_then(Value::as_array)
         .map(|arr| {
@@ -6709,6 +6862,15 @@ pub fn build_codex_model_options(
                 .collect()
         })
         .unwrap_or_default();
+
+    if let Some(prio_map) = custom_filter_priority_map(AppId::Codex, filter) {
+        models.sort_by_key(|m| {
+            prio_map
+                .get(&catalog_filter_key(AppId::Codex, &m.id))
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+    }
 
     let visible_count = models.iter().filter(|m| m.visible).count();
     let total_count = models.len();
@@ -7530,8 +7692,12 @@ pub async fn fetch_client_models_for_ui_with_refresh(
         }
     };
 
-    let effective_filter =
-        switch_state.effective_model_filter_with_presets(app_id, pricing.client_presets.as_ref());
+    let simple_roster = simple_mode_roster_for_app(app_id, &pricing);
+    let effective_filter = switch_state.effective_model_filter_with_catalog(
+        app_id,
+        pricing.client_presets.as_ref(),
+        Some(&simple_roster),
+    );
 
     if app_id == AppId::Claude {
         let full = build_claude_models_catalog(&json_body, &pricing);
@@ -7608,9 +7774,11 @@ async fn handle_models_list(
     if status == StatusCode::OK {
         if let Ok(json_body) = serde_json::from_slice::<Value>(&bytes) {
             if json_body.get("models").and_then(Value::as_array).is_some() {
-                let agy_filter = switch_state.effective_model_filter_with_presets(
+                let agy_roster = simple_mode_roster_for_app(AppId::Antigravity, &pricing);
+                let agy_filter = switch_state.effective_model_filter_with_catalog(
                     AppId::Antigravity,
                     pricing.client_presets.as_ref(),
+                    Some(&agy_roster),
                 );
                 let (expanded_body, routes) = expand_models_catalog_with_filter(
                     json_body,
@@ -7687,9 +7855,11 @@ async fn handle_codex_models(
             if json_body.get("data").and_then(Value::as_array).is_some() {
                 let full_catalog =
                     build_codex_models_catalog(&json_body, &pricing, cached_mm.as_ref());
-                let codex_filter = switch_state.effective_model_filter_with_presets(
+                let codex_roster = simple_mode_roster_for_app(AppId::Codex, &pricing);
+                let codex_filter = switch_state.effective_model_filter_with_catalog(
                     AppId::Codex,
                     pricing.client_presets.as_ref(),
+                    Some(&codex_roster),
                 );
                 let catalog = filter_codex_models_catalog(&full_catalog, &codex_filter);
                 if let Ok(out_bytes) = serde_json::to_vec(&catalog) {
@@ -7755,9 +7925,11 @@ async fn handle_claude_models(
         if let Ok(json_body) = serde_json::from_slice::<Value>(&bytes) {
             if json_body.get("data").and_then(Value::as_array).is_some() {
                 let full_catalog = build_claude_models_catalog(&json_body, &pricing);
-                let claude_filter = switch_state.effective_model_filter_with_presets(
+                let claude_roster = simple_mode_roster_for_app(AppId::Claude, &pricing);
+                let claude_filter = switch_state.effective_model_filter_with_catalog(
                     AppId::Claude,
                     pricing.client_presets.as_ref(),
+                    Some(&claude_roster),
                 );
                 let filtered = filter_claude_models_catalog(&full_catalog, &claude_filter);
                 let catalog = encode_claude_models_response_wire_ids(filtered);
@@ -8342,8 +8514,12 @@ pub async fn refresh_codex_managed_catalog(paths: &AppPaths) -> Result<usize, St
     )
     .await?;
     let full = build_codex_models_catalog(&json_body, &pricing, None);
-    let codex_filter =
-        state.effective_model_filter_with_presets(AppId::Codex, pricing.client_presets.as_ref());
+    let codex_roster = simple_mode_roster_for_app(AppId::Codex, &pricing);
+    let codex_filter = state.effective_model_filter_with_catalog(
+        AppId::Codex,
+        pricing.client_presets.as_ref(),
+        Some(&codex_roster),
+    );
     let filtered = filter_codex_models_catalog(&full, &codex_filter);
 
     let merged = build_codex_managed_catalog(paths, Some(&filtered));
@@ -8382,8 +8558,12 @@ pub async fn refresh_codex_fusion_catalog(paths: &AppPaths) -> Result<usize, Str
 
     let (json_body, pricing) = catalog_res?;
     let full = build_codex_models_catalog(&json_body, &pricing, None);
-    let codex_filter =
-        state.effective_model_filter_with_presets(AppId::Codex, pricing.client_presets.as_ref());
+    let codex_roster = simple_mode_roster_for_app(AppId::Codex, &pricing);
+    let codex_filter = state.effective_model_filter_with_catalog(
+        AppId::Codex,
+        pricing.client_presets.as_ref(),
+        Some(&codex_roster),
+    );
     let filtered = filter_codex_models_catalog(&full, &codex_filter);
 
     let merged = build_fusion_merged_catalog_with_official(
@@ -12911,6 +13091,355 @@ mod tests {
         let hw = plaza.models.iter().find(|m| m.id == "happywan-pro").unwrap();
         assert_eq!(hw.primary_capability.as_deref(), Some("video"));
         assert!(hw.media_spec.is_some());
+    }
+
+    #[test]
+    fn simple_mode_roster_filters_noise_and_follows_recommended_or_family_fallback() {
+        let chat_endpoints = json!(["openai", "openai-response", "anthropic", "gemini"]);
+        let mut models = Vec::new();
+        let mut push = |id: &str, capability: &str, endpoints: Value| {
+            models.push(json!({
+                "id": id,
+                "capability": capability,
+                "endpoints": endpoints,
+                "context_window": 1_000_000,
+                "quota_type": 0,
+                "model_ratio": 1.0,
+                "completion_ratio": 3.0
+            }));
+        };
+        for id in [
+            "gpt-6.3-astra",
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-6.1-sol",
+            "gpt-6.1-terra",
+            "gpt-6-sol",
+            "gpt-6-astra",
+            "gpt-6-luna",
+            "gpt-5.6",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+            "claude-opus-4-8",
+            "claude-haiku-4-5",
+            "claude-haiku-4-5-20251001",
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash",
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash-1214",
+            "deepseek-v4-flash",
+            "glm-5.4",
+            "minimax-m4",
+            "kimi-k3.1-pro",
+            "swe-2-1",
+        ] {
+            push(id, "chat", chat_endpoints.clone());
+        }
+        for (id, capability) in [
+            ("gpt-4o-mini-tts", "tts"),
+            ("whisper-1", "asr"),
+            ("gpt-image-2.6-sunburst", "image"),
+            ("lyria-3.5", "music"),
+            ("grok-imagine-video-1.5", "video"),
+        ] {
+            push(
+                id,
+                capability,
+                json!(["speech-tts", "image-generation", "openai-video"]),
+            );
+        }
+
+        // Part A: Without server client_presets, deterministic fallback includes
+        // latest flagship tiers + Gemini Flash + DeepSeek latest Flash, and filters noise.
+        let body_no_presets = json!({ "schema_version": 2, "models": models });
+        let pricing_no_presets = parse_pricing_metadata(&body_no_presets);
+
+        let claude = simple_mode_roster_for_app(AppId::Claude, &pricing_no_presets);
+        assert_eq!(
+            claude,
+            vec![
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+                "claude-haiku-5-5",
+                "gpt-6.3-astra",
+                "gpt-6.2-sol",
+                "gpt-6.1-terra",
+                "gpt-6-luna",
+                "gemini-4-neon",
+                "gemini-4-carbon",
+                "gemini-4-hydrogen",
+                "gemini-3.8-flash",
+                "deepseek-v4.1-flash",
+            ]
+        );
+
+        let codex = simple_mode_roster_for_app(AppId::Codex, &pricing_no_presets);
+        assert_eq!(
+            &codex[..4],
+            ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"]
+        );
+        assert!(codex.contains(&"claude-opus-5-5".to_string()));
+        assert!(codex.contains(&"gemini-4-neon".to_string()));
+        assert!(codex.contains(&"deepseek-v4.1-flash".to_string()));
+        assert!(!codex.iter().any(|id| id.contains("tts")
+            || id.contains("image")
+            || id.contains("video")
+            || id.contains("music")
+            || id.contains("whisper")));
+        assert!(!codex.iter().any(|id| id == "gpt-6.2-astra"));
+        assert!(!codex.iter().any(|id| id == "claude-fable-5-2"));
+
+        let workbuddy = simple_mode_roster_for_app(AppId::WorkBuddy, &pricing_no_presets);
+        assert_eq!(
+            &workbuddy[..4],
+            [
+                "gemini-4-neon",
+                "gemini-4-carbon",
+                "gemini-4-hydrogen",
+                "gemini-3.8-flash"
+            ]
+        );
+        assert!(workbuddy.contains(&"gpt-6.3-astra".to_string()));
+        assert!(workbuddy.contains(&"deepseek-v4.1-flash".to_string()));
+
+        let agy_fallback = simple_mode_roster_for_app(AppId::Antigravity, &pricing_no_presets);
+        assert!(agy_fallback.contains(&"gemini-4-neon".to_string()));
+        assert!(agy_fallback.contains(&"gemini-3.8-flash".to_string()));
+        assert!(agy_fallback.contains(&"claude-opus-5-5".to_string()));
+        assert!(!agy_fallback.iter().any(|id| id.starts_with("gpt-")));
+
+        // Part B: With server client_presets.desktop.<app>.recommended_models,
+        // Simple Mode follows server recommendations directly (filtering non-chat noise,
+        // preserving family order, and folding older Codex GPT series).
+        let body_with_presets = json!({
+            "schema_version": 2,
+            "models": models,
+            "client_presets": {
+                "desktop": {
+                    "antigravity": {
+                        "featured_models": ["gemini-4-neon"],
+                        "recommended_models": [
+                            "gemini-4-neon",
+                            "gemini-4-hydrogen",
+                            "gemini-4-carbon",
+                            "gemini-3.8-flash",
+                            "claude-opus-5-5",
+                            "claude-sonnet-5-5",
+                            "gpt-4o-mini-tts"
+                        ]
+                    },
+                    "claude": {
+                        "featured_models": ["claude-opus-5-5"],
+                        "recommended_models": [
+                            "claude-opus-5-5",
+                            "claude-sonnet-5-5",
+                            "claude-fable-5-2",
+                            "gpt-6.3-astra",
+                            "gemini-4-neon",
+                            "gpt-6.2-sol",
+                            "swe-2-1",
+                            "deepseek-v4.1-flash",
+                            "glm-5.4",
+                            "minimax-m4",
+                            "kimi-k3.1-pro",
+                            "whisper-1"
+                        ]
+                    },
+                    "codex": {
+                        "recommended_models": [
+                            "gpt-6.3-astra",
+                            "gpt-6.2-sol",
+                            "gpt-6.2-astra",
+                            "claude-opus-5-5",
+                            "gemini-4-neon",
+                            "swe-2-1",
+                            "deepseek-v4.1-flash",
+                            "glm-5.4",
+                            "minimax-m4",
+                            "lyria-3.5"
+                        ]
+                    },
+                    "workbuddy": {
+                        "recommended_models": [
+                            "gemini-4-neon",
+                            "claude-opus-5-5",
+                            "gpt-6.3-astra",
+                            "glm-5.4",
+                            "minimax-m4",
+                            "deepseek-v4.1-flash",
+                            "swe-2-1",
+                            "grok-imagine-video-1.5"
+                        ]
+                    }
+                }
+            }
+        });
+        let pricing_with_presets = parse_pricing_metadata(&body_with_presets);
+
+        assert_eq!(
+            simple_mode_roster_for_app(AppId::Antigravity, &pricing_with_presets),
+            vec![
+                "gemini-4-neon",
+                "gemini-4-hydrogen",
+                "gemini-4-carbon",
+                "gemini-3.8-flash",
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+            ]
+        );
+        assert_eq!(
+            simple_mode_roster_for_app(AppId::Claude, &pricing_with_presets),
+            vec![
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+                "claude-fable-5-2",
+                "gpt-6.3-astra",
+                "gpt-6.2-sol",
+                "gemini-4-neon",
+                "swe-2-1",
+                "deepseek-v4.1-flash",
+                "glm-5.4",
+                "minimax-m4",
+                "kimi-k3.1-pro",
+            ]
+        );
+        assert_eq!(
+            simple_mode_roster_for_app(AppId::Codex, &pricing_with_presets),
+            vec![
+                "gpt-6.3-astra",
+                "gpt-6.2-sol",
+                "claude-opus-5-5",
+                "gemini-4-neon",
+                "swe-2-1",
+                "deepseek-v4.1-flash",
+                "glm-5.4",
+                "minimax-m4",
+            ]
+        );
+        assert_eq!(
+            simple_mode_roster_for_app(AppId::WorkBuddy, &pricing_with_presets),
+            vec![
+                "gemini-4-neon",
+                "gpt-6.3-astra",
+                "claude-opus-5-5",
+                "glm-5.4",
+                "minimax-m4",
+                "deepseek-v4.1-flash",
+                "swe-2-1",
+            ]
+        );
+        assert!(simple_mode_roster_for_app(AppId::DshTako, &pricing_with_presets).is_empty());
+    }
+
+    #[test]
+    fn codex_sort_and_custom_filters_rank_latest_gpt_first_and_preserve_enabled_order() {
+        let mut ids = vec![
+            "gpt-4o-mini",
+            "gpt-5.6-sol",
+            "gpt-6-luna",
+            "gpt-6.1-terra",
+            "gpt-6.2-sol",
+            "gpt-6.3-astra",
+            "gpt-6.4-sol",
+            "gpt-7.0-astra",
+        ];
+        ids.sort_by_key(|id| codex_model_sort_key(id));
+        assert_eq!(
+            ids,
+            vec![
+                "gpt-7.0-astra",
+                "gpt-6.4-sol",
+                "gpt-6.3-astra",
+                "gpt-6.2-sol",
+                "gpt-6.1-terra",
+                "gpt-6-luna",
+                "gpt-5.6-sol",
+                "gpt-4o-mini",
+            ]
+        );
+
+        let pricing = PricingCache::default();
+        let upstream = json!({
+            "data": [
+                {"id": "gpt-6.2-sol", "supported_endpoint_types": ["openai", "openai-response", "anthropic"]},
+                {"id": "gpt-6.2-astra", "supported_endpoint_types": ["openai", "openai-response", "anthropic"]},
+                {"id": "gpt-6.3-astra", "supported_endpoint_types": ["openai", "openai-response", "anthropic"]},
+                {"id": "gpt-6.1-terra", "supported_endpoint_types": ["openai", "openai-response", "anthropic"]},
+                {"id": "gpt-6-luna", "supported_endpoint_types": ["openai", "openai-response", "anthropic"]},
+                {"id": "claude-opus-5-5", "supported_endpoint_types": ["anthropic", "openai"]},
+                {"id": "gemini-4-neon", "supported_endpoint_types": ["gemini", "openai", "anthropic"]}
+            ]
+        });
+
+        let codex_filter = ClientModelFilter {
+            mode: ModelFilterMode::Custom,
+            enabled_ids: vec![
+                "gpt-6.3-astra".to_string(),
+                "gpt-6.2-sol".to_string(),
+                "claude-opus-5-5".to_string(),
+                "gemini-4-neon".to_string(),
+            ],
+        };
+        let full_codex = build_codex_models_catalog(&upstream, &pricing, None);
+        let filtered_codex = filter_codex_models_catalog(&full_codex, &codex_filter);
+        let listed_codex: Vec<&str> = filtered_codex["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["visibility"].as_str() != Some("hide"))
+            .map(|m| m["slug"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            listed_codex,
+            vec!["gpt-6.3-astra", "gpt-6.2-sol", "claude-opus-5-5", "gemini-4-neon"]
+        );
+        // #84 folding stays intact: unselected older astra is kept hidden in the catalog.
+        let hidden_codex: Vec<&str> = filtered_codex["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["visibility"].as_str() == Some("hide"))
+            .map(|m| m["slug"].as_str().unwrap())
+            .collect();
+        assert!(hidden_codex.contains(&"gpt-6.2-astra"));
+
+        let empty_perf = HashMap::new();
+        let codex_ui = build_codex_model_options(&upstream, &pricing, &empty_perf, &codex_filter);
+        let codex_visible: Vec<&str> = codex_ui
+            .models
+            .iter()
+            .filter(|m| m.visible)
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(
+            codex_visible,
+            vec!["gpt-6.3-astra", "gpt-6.2-sol", "claude-opus-5-5", "gemini-4-neon"]
+        );
+
+        let claude_filter = ClientModelFilter {
+            mode: ModelFilterMode::Custom,
+            enabled_ids: vec![
+                "claude-opus-5-5".to_string(),
+                "gpt-6.3-astra".to_string(),
+                "gemini-4-neon".to_string(),
+            ],
+        };
+        let full_claude = build_claude_models_catalog(&upstream, &pricing);
+        let filtered_claude = filter_claude_models_catalog(&full_claude, &claude_filter);
+        let claude_ids: Vec<&str> = filtered_claude["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            claude_ids,
+            vec!["claude-opus-5-5", "gpt-6.3-astra", "gemini-4-neon"]
+        );
     }
 
     #[test]

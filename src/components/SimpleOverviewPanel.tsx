@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   ArrowUpCircle,
@@ -40,13 +40,19 @@ import {
 import { AppBrandIcon } from "./BrandIcons";
 import type { McpToolKey } from "./McpInlineTheater";
 import {
+  buildSimpleDynamicSubtitles,
+  buildSimpleModelGuideItems,
+  type SimpleModelLabelMap,
+  type SimpleModelTier,
+} from "../lib/simple-roster";
+import {
   APP_DISPLAY_NAMES,
   ToggleSwitch,
   formatVersion,
   installStageLabel,
 } from "./UiPrimitives";
 
-export type SimpleModelTier = "gemini" | "claude" | "gpt";
+export type { SimpleModelTier };
 
 interface SelfUpdateSummary {
   status:
@@ -114,7 +120,7 @@ const SIMPLE_CLIENT_ROWS: SimpleClientRowMeta[] = [
   {
     appId: "antigravity",
     badge: { text: "主力推荐", tone: "accent" },
-    subtitle: "日常聊天、读长文档与写代码首选 · 内置 Gemini 4 / Claude 5.5",
+    subtitle: "日常聊天、读长文档与写代码首选 · 内置 Gemini / Claude 最新主力",
     tier: "gemini",
     cardTestId: "simple-hero-gemini",
     launchTestId: "simple-launch-gemini",
@@ -124,7 +130,7 @@ const SIMPLE_CLIENT_ROWS: SimpleClientRowMeta[] = [
   {
     appId: "workbuddy",
     badge: { text: "全能办公", tone: "muted" },
-    subtitle: "三家顶尖模型一站切换 · 默认 Gemini 4 / Claude 5.5 / GPT 6.2",
+    subtitle: "旗舰与高性价比一站切换 · 默认 Gemini / Claude / GPT 与 DeepSeek 主力",
     cardTestId: "simple-workbuddy-bar",
     launchTestId: "simple-launch-workbuddy",
   },
@@ -137,7 +143,7 @@ const SIMPLE_CLIENT_ROWS: SimpleClientRowMeta[] = [
   },
   {
     appId: "claude",
-    subtitle: "Anthropic 原生桌面端 · 细腻写作与长文分析 · 默认 Claude 5.5",
+    subtitle: "Anthropic 原生桌面端 · 细腻写作与长文分析 · 默认 Claude 最新主力",
     tier: "claude",
     cardTestId: "simple-secondary-claude",
     launchTestId: "simple-launch-claude",
@@ -146,7 +152,7 @@ const SIMPLE_CLIENT_ROWS: SimpleClientRowMeta[] = [
   {
     appId: "codex",
     badge: { text: "仅科研", tone: "muted" },
-    subtitle: "硬核数学推导与论文复现 · 默认 GPT 6.2 Sol",
+    subtitle: "硬核数学推导与论文复现 · 默认 GPT 最新主力",
     tier: "gpt",
     cardTestId: "simple-tertiary-gpt",
     launchTestId: "simple-launch-gpt",
@@ -154,69 +160,65 @@ const SIMPLE_CLIENT_ROWS: SimpleClientRowMeta[] = [
   },
 ];
 
-const MODEL_GUIDE_ITEMS: {
-  id: SimpleModelTier | "workbuddy" | "deepseek";
-  appId: AppId;
-  title: string;
-  models: string[];
-  desc: string;
-  price: string;
-  recommended?: boolean;
-}[] = [
-  {
-    id: "gemini",
-    appId: "antigravity",
-    title: "主力首选 · Google Antigravity",
-    models: [
-      "Gemini 4 Neon（默认）",
-      "4 Hydrogen",
-      "4 Carbon",
-      "Claude Opus 5.5",
-      "Sonnet 5.5",
-      "3.1 Flash Image",
-    ],
-    desc: "已同时内置 Gemini 4 全系与 Claude 5.5 主力模型；日常办公、读 PDF 长文档、看图与常规编程直接用它就够了。",
-    price: "约 ¥0.02 / 次",
-    recommended: true,
-  },
-  {
-    id: "workbuddy",
-    appId: "workbuddy",
-    title: "三家全能 · WorkBuddy",
-    models: [
-      "Gemini 4 Neon（默认）",
-      "Claude Opus 5.5",
-      "Sonnet 5.5",
-      "GPT 6.2 Sol",
-    ],
-    desc: "同一工作台无缝切换 Gemini / Claude / GPT 主力模型，适合文档处理、多任务办公与对比模型效果。",
-    price: "按所选模型计费",
-  },
-  {
-    id: "deepseek",
-    appId: "dsh-tako",
-    title: "轻量原生 · DeepSeek（原 DSH Tako）",
-    models: ["DeepSeek V4.1", "全量 Tako 模型", "内置联网"],
-    desc: "原生集成 Tako 账号与多模型对话能力，无需本地代理网关，安装后自动同步账号即可使用。",
-    price: "按所选模型计费",
-  },
-  {
-    id: "claude",
-    appId: "claude",
-    title: "独立桌面端 · Claude Desktop",
-    models: ["Claude Opus 5.5（默认）", "Sonnet 5.5", "Fable 5.2"],
-    desc: "Antigravity 已可直接调用 Claude 5.5；仅在习惯 Anthropic 原生桌面端或独立工作流时按需开启。",
-    price: "约 ¥0.08 / 次",
-  },
-  {
-    id: "gpt",
-    appId: "codex",
-    title: "仅科研考虑 · Codex（GPT）",
-    models: ["GPT 6.2 Sol（默认）", "GPT 6.2 Astra", "GPT 6 / 5.6 全系"],
-    desc: "硬核数学推导、理论验证与论文复现等特定科研场景；其余日常与开发场景不推荐。",
-    price: "约 ¥0.10 / 次",
-  },
-];
+const PREVIEW_MODEL_LABELS: SimpleModelLabelMap = {
+  antigravity: [
+    "Gemini 4 Neon",
+    "Gemini 4 Carbon",
+    "Gemini 4 Hydrogen",
+    "Gemini 3.8 Flash",
+    "Claude Opus 5.5",
+    "Claude Sonnet 5.5",
+  ],
+  claude: [
+    "Claude Opus 5.5",
+    "Claude Sonnet 5.5",
+    "Claude Fable 5.2",
+    "GPT-6.3 Astra",
+    "GPT-6.2 Sol",
+    "Gemini 4 Neon",
+    "Gemini 4 Hydrogen",
+    "Gemini 4 Carbon",
+    "SWE-2.1",
+    "DeepSeek V4.1 Flash",
+    "GLM 5.4",
+    "MiniMax M4",
+    "Kimi K3.1 Pro",
+  ],
+  codex: [
+    "GPT-6.3 Astra",
+    "GPT-6.2 Sol",
+    "Claude Opus 5.5",
+    "Claude Sonnet 5.5",
+    "Gemini 4 Neon",
+    "Gemini 4 Hydrogen",
+    "Gemini 4 Carbon",
+    "SWE-2.1",
+    "DeepSeek V4.1 Flash",
+    "GLM 5.4",
+    "MiniMax M4",
+  ],
+  workbuddy: [
+    "Gemini 4 Neon",
+    "Gemini 4 Hydrogen",
+    "Gemini 4 Carbon",
+    "GPT-6.3 Astra",
+    "GPT-6.2 Sol",
+    "Claude Opus 5.5",
+    "Claude Sonnet 5.5",
+    "GLM 5.4",
+    "MiniMax M4",
+    "DeepSeek V4.1 Flash",
+    "SWE-2.1",
+  ],
+};
+
+function isPreviewMode(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    !("__TAURI_INTERNALS__" in window) &&
+    new URLSearchParams(window.location.search).has("preview")
+  );
+}
 
 export function SimpleOverviewPanel({
   dashboard,
@@ -251,6 +253,56 @@ export function SimpleOverviewPanel({
   onNotify,
 }: SimpleOverviewPanelProps) {
   const [showGuide, setShowGuide] = useState(false);
+  const [modelLabels, setModelLabels] = useState<SimpleModelLabelMap>({});
+
+  // Subtitles and the model guide follow the live cloud catalog so Simple Mode
+  // never advertises a stale version after the server ships a new flagship.
+  useEffect(() => {
+    if (!dashboard?.account.loggedIn) {
+      setModelLabels(isPreviewMode() ? PREVIEW_MODEL_LABELS : {});
+      return;
+    }
+    let cancelled = false;
+    const targets: AppId[] = ["antigravity", "workbuddy", "claude", "codex"];
+    void Promise.all(
+      targets.map(async (appId) => {
+        try {
+          const response = await api.listClientModels(appId);
+          const labels = response.models
+            .filter((model) => model.visible)
+            .map((model) => model.displayName)
+            .filter(Boolean);
+          return [appId, labels] as const;
+        } catch {
+          return [appId, [] as string[]] as const;
+        }
+      }),
+    ).then((entries) => {
+      if (cancelled) return;
+      const next: SimpleModelLabelMap = {};
+      for (const [appId, labels] of entries) {
+        next[appId] = labels;
+      }
+      const allEmpty = entries.every(([, labels]) => labels.length === 0);
+      setModelLabels(allEmpty && isPreviewMode() ? PREVIEW_MODEL_LABELS : next);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    dashboard?.account.loggedIn,
+    dashboard?.account.activeKeyId,
+    dashboard?.state.uiMode,
+  ]);
+
+  const dynamicSubtitles = useMemo(
+    () => buildSimpleDynamicSubtitles(modelLabels),
+    [modelLabels],
+  );
+  const guideItems = useMemo(
+    () => buildSimpleModelGuideItems(modelLabels),
+    [modelLabels],
+  );
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -295,7 +347,7 @@ export function SimpleOverviewPanel({
       Boolean(entry.app),
     );
 
-  const visibleGuideItems = MODEL_GUIDE_ITEMS.filter(
+  const visibleGuideItems = guideItems.filter(
     (item) => item.id !== "workbuddy" || wbInstalled,
   );
 
@@ -660,7 +712,7 @@ export function SimpleOverviewPanel({
                         )}
                       </div>
                       <p className="text-[11.5px] text-[var(--text-secondary)] truncate mt-0.5">
-                        {meta.subtitle}
+                        {dynamicSubtitles[app.id] ?? meta.subtitle}
                       </p>
                     </div>
                   </div>

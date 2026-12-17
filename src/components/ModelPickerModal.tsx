@@ -71,7 +71,13 @@ import {
   type PlazaQuickFilterId,
   type TokenUnit,
 } from "../lib/plaza-pricing";
-import { collapseCodexSimpleIds, foldCodexSeries } from "../lib/codex-series";
+import { foldCodexSeries } from "../lib/codex-series";
+import {
+  SIMPLE_MODE_MODELS_BY_APP,
+  extractServerSimpleIdsByApp,
+  isSimpleNoiseModelId,
+  resolveSimpleModeUnionIds,
+} from "../lib/simple-roster";
 
 export type ModelSquareTarget = AppId | CliDetailRoute | "pareto";
 
@@ -340,46 +346,6 @@ function getEffectiveSortPrice(
   if (m.requestUsd != null && m.requestUsd > 0) return m.requestUsd;
   return null;
 }
-
-// Mirrors SIMPLE_MODE_* in src-tauri/src/config.rs
-const SIMPLE_MODE_MODELS_BY_APP: Partial<Record<AppId, string[]>> = {
-  antigravity: [
-    "gemini-4-neon",
-    "gemini-4-hydrogen",
-    "gemini-4-carbon",
-    "claude-opus-5-5",
-    "claude-sonnet-5-5",
-    "gemini-3.1-flash-image",
-  ],
-  claude: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"],
-  codex: collapseCodexSimpleIds([
-    "gpt-6.2-sol",
-    "gpt-6.2-astra",
-    "gpt-6.1-sol",
-    "gpt-6.1-terra",
-    "gpt-6-sol",
-    "gpt-6-astra",
-    "gpt-6-luna",
-    "gpt-5.6-sol",
-    "gpt-5.6-terra",
-    "gpt-5.6-luna",
-  ]),
-  workbuddy: [
-    "gemini-4-neon",
-    "gemini-4-hydrogen",
-    "gemini-4-carbon",
-    "claude-opus-5-5",
-    "claude-sonnet-5-5",
-    "gpt-6.2-sol",
-    "gpt-6.2-astra",
-  ],
-};
-
-const SIMPLE_MODE_ALL_DEFAULT_IDS = new Set(
-  Object.values(SIMPLE_MODE_MODELS_BY_APP)
-    .flat()
-    .map((id) => id.toLowerCase()),
-);
 
 function isGeminiModel(m: ClientModelOption): boolean {
   const f = m.family.toLowerCase();
@@ -1314,22 +1280,15 @@ export function ModelPickerModal({
     return false;
   }, [customIds, data, isDesktopTarget, mode]);
 
-  const serverSimpleIdsByApp = useMemo(() => {
-    const desktopPresets = data?.clientPresets?.desktop;
-    if (!desktopPresets || typeof desktopPresets !== "object") return null;
-    const map: Partial<Record<AppId, string[]>> = {};
-    for (const appKey of ["antigravity", "claude", "codex", "workbuddy"] as AppId[]) {
-      const slot = desktopPresets[appKey] as Record<string, unknown> | undefined;
-      const raw = (slot?.featured_models ?? slot?.featuredModels) as unknown;
-      if (Array.isArray(raw)) {
-        const list = raw
-          .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
-          .map((x) => x.trim());
-        if (list.length > 0) map[appKey] = list;
-      }
-    }
-    return Object.keys(map).length > 0 ? map : null;
-  }, [data?.clientPresets]);
+  const serverSimpleIdsByApp = useMemo(
+    () => extractServerSimpleIdsByApp(data?.clientPresets),
+    [data?.clientPresets],
+  );
+
+  const simpleUnionIds = useMemo(
+    () => resolveSimpleModeUnionIds(serverSimpleIdsByApp),
+    [serverSimpleIdsByApp],
+  );
 
   const codexSeriesFold = useMemo(() => {
     if (activeFetchAppId !== "codex" || !data) return null;
@@ -1346,9 +1305,22 @@ export function ModelPickerModal({
 
     const activePresetMap = serverSimpleIdsByApp ?? SIMPLE_MODE_MODELS_BY_APP;
     if (isDesktopTarget) {
-      const targetIds = activePresetMap[activeFetchAppId] ?? SIMPLE_MODE_MODELS_BY_APP[activeFetchAppId] ?? [];
+      // Prefer the backend's authoritative Simple Mode filter when populated
+      // (already resolved from server recommended_models + noise filtering + Codex series folding).
+      const backendSimpleIds =
+        data.filter.mode === "custom" && data.filter.enabledIds.length > 0
+          ? data.filter.enabledIds
+          : null;
+      const targetIds =
+        backendSimpleIds ??
+        activePresetMap[activeFetchAppId] ??
+        SIMPLE_MODE_MODELS_BY_APP[activeFetchAppId] ??
+        [];
       if (targetIds.length > 0) {
         const allow = new Set(targetIds.map((id) => id.toLowerCase()));
+        if (activeFetchAppId === "codex" && showOlderCodex && codexSeriesFold) {
+          for (const id of codexSeriesFold.foldedIds) allow.add(id.toLowerCase());
+        }
         const exact = pool.filter((m) => allow.has(m.id.toLowerCase()));
         if (exact.length > 0) return exact;
       }
@@ -1380,15 +1352,12 @@ export function ModelPickerModal({
       return byFamily.length > 0 ? byFamily : pool;
     }
 
-    const unionSet = serverSimpleIdsByApp
-      ? new Set(
-          Object.values(serverSimpleIdsByApp)
-            .flat()
-            .filter((x): x is string => Boolean(x))
-            .map((id) => id.toLowerCase()),
-        )
-      : SIMPLE_MODE_ALL_DEFAULT_IDS;
-    const exactUnion = pool.filter((m) => unionSet.has(m.id.toLowerCase()));
+    const exactUnion = pool.filter(
+      (m) =>
+        simpleUnionIds.has(m.id.toLowerCase()) &&
+        isChatOrRouterModel(m) &&
+        !isSimpleNoiseModelId(m.id),
+    );
     if (exactUnion.length > 0) return exactUnion;
     const familyUnion = pool.filter(
       (m) => isGeminiModel(m) || isClaudeModel(m) || isGptModel(m),
@@ -1406,6 +1375,7 @@ export function ModelPickerModal({
     serverSimpleIdsByApp,
     showOlderCodex,
     simpleShowAll,
+    simpleUnionIds,
   ]);
 
   const plazaCapabilityTabs = useMemo(() => {
@@ -2205,7 +2175,7 @@ export function ModelPickerModal({
           currency={currency}
           tokenUnit={tokenUnit}
           isSimpleMode={isSimpleMode}
-          simpleDefaultIds={SIMPLE_MODE_ALL_DEFAULT_IDS}
+          simpleDefaultIds={simpleUnionIds}
           cliTools={isSimpleMode ? [] : cliTools}
           copiedId={copiedId}
           onChangeCurrency={handleSelectCurrency}
@@ -2630,8 +2600,8 @@ export function ModelPickerModal({
             >
               <span className="text-[var(--text-primary)] truncate">
                 {isDesktopTarget
-                  ? `简洁模式已为 ${activeDesktopLabel} 自动精简默认主力模型，打开客户端即可直接使用`
-                  : "简洁模式仅展示各客户端默认主力模型（自动精简客户端下拉列表）"}
+                  ? `简洁模式已为 ${activeDesktopLabel} 自动精选旗舰与高性价比主力模型，打开客户端即可直接使用`
+                  : "简洁模式仅展示各客户端默认旗舰与高性价比主力模型（自动精简客户端下拉列表）"}
               </span>
               {onSwitchToDeveloperMode && (
                 <button
