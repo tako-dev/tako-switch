@@ -3448,7 +3448,7 @@ pub fn is_model_compatible_with_app(
     }
 }
 
-fn is_non_chat_or_noise_model(id: &str, eps: &[String]) -> bool {
+pub(crate) fn is_non_chat_or_noise_model(id: &str, eps: &[String]) -> bool {
     let lower = id.trim().to_ascii_lowercase();
     if lower.is_empty()
         || lower == "hy4flash-free"
@@ -3489,12 +3489,18 @@ fn is_non_chat_or_noise_model(id: &str, eps: &[String]) -> bool {
     false
 }
 
-/// Builds the deterministic Simple Mode roster from the live cloud catalog:
-/// latest GPT / Claude / Gemini flagship per tier, native family first.
-/// The catalog drives availability, so future model releases appear without
-/// shipping a new client build.
+/// Builds the Simple Mode roster from the live cloud catalog + server
+/// `client_presets.desktop.<app>.recommended_models`.
+///
+/// Follows server-curated `recommended_models` first (so flagship + cost-effective
+/// daily models like `deepseek-v4.1-flash`, `glm-5.4`, `minimax-m4`,
+/// `kimi-k3.1-pro`, `gemini-3.8-flash` can be adjusted server-side without a
+/// client release), while strictly filtering non-chat/noise models, preserving
+/// native-family-first ordering, and folding older Codex GPT series. Falls back
+/// to the deterministic family rule (`derive_latest_simple_roster`, including
+/// Gemini Flash & DeepSeek latest Flash) when server presets are absent.
 pub fn simple_mode_roster_for_app(app_id: AppId, pricing: &PricingCache) -> Vec<String> {
-    if matches!(app_id, AppId::Antigravity | AppId::DshTako) {
+    if app_id == AppId::DshTako {
         return Vec::new();
     }
     let mut available: HashSet<String> = HashSet::new();
@@ -3516,7 +3522,11 @@ pub fn simple_mode_roster_for_app(app_id: AppId, pricing: &PricingCache) -> Vec<
         }
         available.insert(lower);
     }
-    crate::config::derive_latest_simple_roster(app_id, &available)
+    crate::config::derive_simple_roster_with_presets(
+        app_id,
+        &available,
+        pricing.client_presets.as_ref(),
+    )
 }
 
 /// Convenience wrapper for callers that only hold a persisted catalog body
@@ -7764,9 +7774,11 @@ async fn handle_models_list(
     if status == StatusCode::OK {
         if let Ok(json_body) = serde_json::from_slice::<Value>(&bytes) {
             if json_body.get("models").and_then(Value::as_array).is_some() {
-                let agy_filter = switch_state.effective_model_filter_with_presets(
+                let agy_roster = simple_mode_roster_for_app(AppId::Antigravity, &pricing);
+                let agy_filter = switch_state.effective_model_filter_with_catalog(
                     AppId::Antigravity,
                     pricing.client_presets.as_ref(),
+                    Some(&agy_roster),
                 );
                 let (expanded_body, routes) = expand_models_catalog_with_filter(
                     json_body,
@@ -13082,7 +13094,7 @@ mod tests {
     }
 
     #[test]
-    fn simple_mode_roster_filters_noise_and_keeps_latest_three_families() {
+    fn simple_mode_roster_filters_noise_and_follows_recommended_or_family_fallback() {
         let chat_endpoints = json!(["openai", "openai-response", "anthropic", "gemini"]);
         let mut models = Vec::new();
         let mut push = |id: &str, capability: &str, endpoints: Value| {
@@ -13117,6 +13129,12 @@ mod tests {
             "gemini-4-carbon",
             "gemini-4-hydrogen",
             "gemini-3.8-flash",
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash-1214",
+            "deepseek-v4-flash",
+            "glm-5.4",
+            "minimax-m4",
+            "kimi-k3.1-pro",
             "swe-2-1",
         ] {
             push(id, "chat", chat_endpoints.clone());
@@ -13134,10 +13152,13 @@ mod tests {
                 json!(["speech-tts", "image-generation", "openai-video"]),
             );
         }
-        let body = json!({ "schema_version": 2, "models": models });
-        let pricing = parse_pricing_metadata(&body);
 
-        let claude = simple_mode_roster_for_app(AppId::Claude, &pricing);
+        // Part A: Without server client_presets, deterministic fallback includes
+        // latest flagship tiers + Gemini Flash + DeepSeek latest Flash, and filters noise.
+        let body_no_presets = json!({ "schema_version": 2, "models": models });
+        let pricing_no_presets = parse_pricing_metadata(&body_no_presets);
+
+        let claude = simple_mode_roster_for_app(AppId::Claude, &pricing_no_presets);
         assert_eq!(
             claude,
             vec![
@@ -13151,16 +13172,19 @@ mod tests {
                 "gemini-4-neon",
                 "gemini-4-carbon",
                 "gemini-4-hydrogen",
+                "gemini-3.8-flash",
+                "deepseek-v4.1-flash",
             ]
         );
 
-        let codex = simple_mode_roster_for_app(AppId::Codex, &pricing);
+        let codex = simple_mode_roster_for_app(AppId::Codex, &pricing_no_presets);
         assert_eq!(
             &codex[..4],
             ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"]
         );
         assert!(codex.contains(&"claude-opus-5-5".to_string()));
         assert!(codex.contains(&"gemini-4-neon".to_string()));
+        assert!(codex.contains(&"deepseek-v4.1-flash".to_string()));
         assert!(!codex.iter().any(|id| id.contains("tts")
             || id.contains("image")
             || id.contains("video")
@@ -13169,14 +13193,146 @@ mod tests {
         assert!(!codex.iter().any(|id| id == "gpt-6.2-astra"));
         assert!(!codex.iter().any(|id| id == "claude-fable-5-2"));
 
-        let workbuddy = simple_mode_roster_for_app(AppId::WorkBuddy, &pricing);
+        let workbuddy = simple_mode_roster_for_app(AppId::WorkBuddy, &pricing_no_presets);
         assert_eq!(
-            &workbuddy[..3],
-            ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"]
+            &workbuddy[..4],
+            [
+                "gemini-4-neon",
+                "gemini-4-carbon",
+                "gemini-4-hydrogen",
+                "gemini-3.8-flash"
+            ]
         );
         assert!(workbuddy.contains(&"gpt-6.3-astra".to_string()));
+        assert!(workbuddy.contains(&"deepseek-v4.1-flash".to_string()));
 
-        assert!(simple_mode_roster_for_app(AppId::Antigravity, &pricing).is_empty());
+        let agy_fallback = simple_mode_roster_for_app(AppId::Antigravity, &pricing_no_presets);
+        assert!(agy_fallback.contains(&"gemini-4-neon".to_string()));
+        assert!(agy_fallback.contains(&"gemini-3.8-flash".to_string()));
+        assert!(agy_fallback.contains(&"claude-opus-5-5".to_string()));
+        assert!(!agy_fallback.iter().any(|id| id.starts_with("gpt-")));
+
+        // Part B: With server client_presets.desktop.<app>.recommended_models,
+        // Simple Mode follows server recommendations directly (filtering non-chat noise,
+        // preserving family order, and folding older Codex GPT series).
+        let body_with_presets = json!({
+            "schema_version": 2,
+            "models": models,
+            "client_presets": {
+                "desktop": {
+                    "antigravity": {
+                        "featured_models": ["gemini-4-neon"],
+                        "recommended_models": [
+                            "gemini-4-neon",
+                            "gemini-4-hydrogen",
+                            "gemini-4-carbon",
+                            "gemini-3.8-flash",
+                            "claude-opus-5-5",
+                            "claude-sonnet-5-5",
+                            "gpt-4o-mini-tts"
+                        ]
+                    },
+                    "claude": {
+                        "featured_models": ["claude-opus-5-5"],
+                        "recommended_models": [
+                            "claude-opus-5-5",
+                            "claude-sonnet-5-5",
+                            "claude-fable-5-2",
+                            "gpt-6.3-astra",
+                            "gemini-4-neon",
+                            "gpt-6.2-sol",
+                            "swe-2-1",
+                            "deepseek-v4.1-flash",
+                            "glm-5.4",
+                            "minimax-m4",
+                            "kimi-k3.1-pro",
+                            "whisper-1"
+                        ]
+                    },
+                    "codex": {
+                        "recommended_models": [
+                            "gpt-6.3-astra",
+                            "gpt-6.2-sol",
+                            "gpt-6.2-astra",
+                            "claude-opus-5-5",
+                            "gemini-4-neon",
+                            "swe-2-1",
+                            "deepseek-v4.1-flash",
+                            "glm-5.4",
+                            "minimax-m4",
+                            "lyria-3.5"
+                        ]
+                    },
+                    "workbuddy": {
+                        "recommended_models": [
+                            "gemini-4-neon",
+                            "claude-opus-5-5",
+                            "gpt-6.3-astra",
+                            "glm-5.4",
+                            "minimax-m4",
+                            "deepseek-v4.1-flash",
+                            "swe-2-1",
+                            "grok-imagine-video-1.5"
+                        ]
+                    }
+                }
+            }
+        });
+        let pricing_with_presets = parse_pricing_metadata(&body_with_presets);
+
+        assert_eq!(
+            simple_mode_roster_for_app(AppId::Antigravity, &pricing_with_presets),
+            vec![
+                "gemini-4-neon",
+                "gemini-4-hydrogen",
+                "gemini-4-carbon",
+                "gemini-3.8-flash",
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+            ]
+        );
+        assert_eq!(
+            simple_mode_roster_for_app(AppId::Claude, &pricing_with_presets),
+            vec![
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+                "claude-fable-5-2",
+                "gpt-6.3-astra",
+                "gpt-6.2-sol",
+                "gemini-4-neon",
+                "swe-2-1",
+                "deepseek-v4.1-flash",
+                "glm-5.4",
+                "minimax-m4",
+                "kimi-k3.1-pro",
+            ]
+        );
+        assert_eq!(
+            simple_mode_roster_for_app(AppId::Codex, &pricing_with_presets),
+            vec![
+                "gpt-6.3-astra",
+                "gpt-6.2-sol",
+                "claude-opus-5-5",
+                "gemini-4-neon",
+                "swe-2-1",
+                "deepseek-v4.1-flash",
+                "glm-5.4",
+                "minimax-m4",
+            ]
+        );
+        assert_eq!(
+            simple_mode_roster_for_app(AppId::WorkBuddy, &pricing_with_presets),
+            vec![
+                "gemini-4-neon",
+                "gpt-6.3-astra",
+                "claude-opus-5-5",
+                "glm-5.4",
+                "minimax-m4",
+                "deepseek-v4.1-flash",
+                "swe-2-1",
+            ]
+        );
+        assert!(simple_mode_roster_for_app(AppId::DshTako, &pricing_with_presets).is_empty());
     }
 
     #[test]
