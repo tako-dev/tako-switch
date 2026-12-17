@@ -230,7 +230,7 @@ pub async fn configure_tako_mesh_hub(
         });
     }
     save_mesh_config_to(&tako_home, &cfg)?;
-    Ok(serde_json::to_value(&cfg).map_err(|e| e.to_string())?)
+    serde_json::to_value(&cfg).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
