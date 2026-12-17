@@ -9,7 +9,7 @@ use crate::agy_proxy::{
 use crate::config::{
     backup_file_once, read_backup, read_main_api_key, read_switch_state, write_atomic, AppPaths,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::fs;
 use std::path::PathBuf;
@@ -28,6 +28,18 @@ pub const MANAGED_CATALOG_FILE_NAME: &str = "tako-switch-managed-catalog.json";
 pub const TAKO_MODEL_PREFIX: &str = "tako-";
 pub const DEFAULT_CODEX_TAKO_MODEL: &str = "gpt-6.2-sol";
 pub const DEFAULT_CODEX_FUSION_MODEL: &str = "tako-gpt-6.2-sol";
+pub const CODEX_PURE_VIEW_DETAIL_MODE: &str = "STEPS_COMMANDS";
+const CREDENTIALS_STORE_SNAPSHOT_FILE: &str = "cli_auth_credentials_store.snapshot.json";
+const CONVERSATION_DETAIL_MODE_SNAPSHOT_FILE: &str =
+    "desktop_conversation_detail_mode.snapshot.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StashedTomlString {
+    had_key: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_value: Option<String>,
+}
 
 /// Read-only probe of the Codex login posture used to pick the default mode
 /// and to drive the affected-user recovery flow. Never writes any file.
@@ -131,8 +143,12 @@ impl CodexAdapter {
             .ok()
             .and_then(|doc| read_cli_auth_credentials_store(&doc))
             .unwrap_or_default();
-        let uncertain_keyring = live_kind == "missing_or_empty"
-            && matches!(store.as_str(), "keyring" | "auto");
+        let stashed_store = Self::read_stashed_credentials_store(paths).unwrap_or_default();
+        let uncertain_keyring = (live_kind == "missing_or_empty"
+            && matches!(store.as_str(), "keyring" | "auto"))
+            || (live_kind == "tako_key_only"
+                && backup_kind == "missing_or_empty"
+                && matches!(stashed_store.as_str(), "keyring" | "auto"));
 
         let recommended_mode = if uncertain_keyring {
             // Files cannot prove the login state; keep the legacy Tako-first
@@ -303,6 +319,242 @@ impl CodexAdapter {
             })
             .unwrap_or(false);
         has_locale && crate::adapters::has_managed_chinese_block(&Self::agents_md_path(paths))
+    }
+
+    fn credentials_store_snapshot_path(paths: &AppPaths) -> PathBuf {
+        paths.backups_dir("codex").join(CREDENTIALS_STORE_SNAPSHOT_FILE)
+    }
+
+    fn conversation_detail_mode_snapshot_path(paths: &AppPaths) -> PathBuf {
+        paths
+            .backups_dir("codex")
+            .join(CONVERSATION_DETAIL_MODE_SNAPSHOT_FILE)
+    }
+
+    fn read_stashed_toml_string(path: &std::path::Path) -> Option<StashedTomlString> {
+        let bytes = fs::read(path).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    fn read_stashed_credentials_store(paths: &AppPaths) -> Option<String> {
+        Self::read_stashed_toml_string(&Self::credentials_store_snapshot_path(paths))
+            .and_then(|snap| snap.previous_value)
+    }
+
+    /// Lock `cli_auth_credentials_store = "file"` in full-managed mode so Codex
+    /// ignores any official ChatGPT OAuth token stored in the OS keyring and
+    /// reads only `~/.codex/auth.json` (`OPENAI_API_KEY`, enabling Local Work).
+    /// The original value (or its absence) is snapshotted once so switching back
+    /// to Fusion or Official restores the user's keyring preference losslessly.
+    fn lock_credentials_store_to_file(
+        doc: &mut DocumentMut,
+        paths: &AppPaths,
+    ) -> Result<(), String> {
+        let snap_path = Self::credentials_store_snapshot_path(paths);
+        if !snap_path.exists() {
+            let current = read_cli_auth_credentials_store(doc);
+            let snap = StashedTomlString {
+                had_key: current.is_some(),
+                previous_value: current,
+            };
+            let bytes = serde_json::to_vec_pretty(&snap)
+                .map_err(|e| format!("序列化凭证存储快照失败: {e}"))?;
+            write_atomic(&snap_path, &bytes, false)?;
+        }
+        doc["cli_auth_credentials_store"] = toml_edit::value("file");
+        Ok(())
+    }
+
+    /// Restore `cli_auth_credentials_store` from the full-managed snapshot if one
+    /// exists. Returns `true` when the snapshot was applied and should be removed
+    /// after `config.toml` is persisted.
+    fn restore_credentials_store_in_doc(doc: &mut DocumentMut, paths: &AppPaths) -> bool {
+        let snap_path = Self::credentials_store_snapshot_path(paths);
+        let Some(snap) = Self::read_stashed_toml_string(&snap_path) else {
+            return false;
+        };
+        if snap.had_key {
+            if let Some(prev) = snap.previous_value {
+                doc["cli_auth_credentials_store"] = toml_edit::value(prev);
+            } else {
+                doc.remove("cli_auth_credentials_store");
+            }
+        } else {
+            doc.remove("cli_auth_credentials_store");
+        }
+        true
+    }
+
+    fn remove_credentials_store_snapshot(paths: &AppPaths) {
+        let snap_path = Self::credentials_store_snapshot_path(paths);
+        if snap_path.exists() {
+            let _ = fs::remove_file(snap_path);
+        }
+    }
+
+    fn read_desktop_conversation_detail_mode(doc: &DocumentMut) -> Option<String> {
+        doc.get("desktop")
+            .and_then(|i| i.as_table_like())
+            .and_then(|t| t.get("conversationDetailMode"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+    }
+
+    fn apply_default_pure_view_in_doc(
+        doc: &mut DocumentMut,
+        paths: &AppPaths,
+    ) -> Result<(), String> {
+        let snap_path = Self::conversation_detail_mode_snapshot_path(paths);
+        if !snap_path.exists() {
+            let current = Self::read_desktop_conversation_detail_mode(doc);
+            let snap = match current {
+                Some(ref val) if val != CODEX_PURE_VIEW_DETAIL_MODE => StashedTomlString {
+                    had_key: true,
+                    previous_value: Some(val.clone()),
+                },
+                _ => {
+                    let backup_orig = read_backup(paths, "codex", "config.toml")
+                        .and_then(|bytes| String::from_utf8(bytes).ok())
+                        .and_then(|s| s.parse::<DocumentMut>().ok())
+                        .and_then(|bdoc| Self::read_desktop_conversation_detail_mode(&bdoc))
+                        .filter(|val| val != CODEX_PURE_VIEW_DETAIL_MODE);
+                    StashedTomlString {
+                        had_key: backup_orig.is_some(),
+                        previous_value: backup_orig,
+                    }
+                }
+            };
+            let bytes = serde_json::to_vec_pretty(&snap)
+                .map_err(|e| format!("序列化默认视图快照失败: {e}"))?;
+            write_atomic(&snap_path, &bytes, false)?;
+        }
+        if doc
+            .get("desktop")
+            .and_then(|i| i.as_table_like())
+            .is_none()
+        {
+            doc["desktop"] = Item::Table(Table::new());
+        }
+        if let Some(desktop) = doc.get_mut("desktop").and_then(|i| i.as_table_like_mut()) {
+            desktop.insert(
+                "conversationDetailMode",
+                toml_edit::value(CODEX_PURE_VIEW_DETAIL_MODE),
+            );
+        }
+        Ok(())
+    }
+
+    fn restore_default_pure_view_in_doc(doc: &mut DocumentMut, paths: &AppPaths) -> bool {
+        let backup_doc = read_backup(paths, "codex", "config.toml")
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .and_then(|s| s.parse::<DocumentMut>().ok());
+        let had_nonempty_backup_desktop = backup_doc
+            .as_ref()
+            .and_then(|b| b.get("desktop"))
+            .and_then(|i| i.as_table_like())
+            .map(|t| !t.is_empty())
+            .unwrap_or(false);
+
+        let snap_path = Self::conversation_detail_mode_snapshot_path(paths);
+        let (target_value, consumed_snapshot) =
+            if let Some(snap) = Self::read_stashed_toml_string(&snap_path) {
+                let prev = if snap.had_key {
+                    snap.previous_value
+                        .filter(|v| v != CODEX_PURE_VIEW_DETAIL_MODE)
+                } else {
+                    None
+                };
+                (prev, true)
+            } else {
+                let backup_orig = backup_doc
+                    .as_ref()
+                    .and_then(Self::read_desktop_conversation_detail_mode)
+                    .filter(|v| v != CODEX_PURE_VIEW_DETAIL_MODE);
+                (backup_orig, false)
+            };
+
+        if let Some(orig_mode) = target_value {
+            if doc
+                .get("desktop")
+                .and_then(|i| i.as_table_like())
+                .is_none()
+            {
+                doc["desktop"] = Item::Table(Table::new());
+            }
+            if let Some(desktop) = doc.get_mut("desktop").and_then(|i| i.as_table_like_mut()) {
+                desktop.insert("conversationDetailMode", toml_edit::value(orig_mode));
+            }
+        } else if consumed_snapshot
+            || Self::read_desktop_conversation_detail_mode(doc).as_deref()
+                == Some(CODEX_PURE_VIEW_DETAIL_MODE)
+        {
+            if let Some(desktop) = doc.get_mut("desktop").and_then(|i| i.as_table_like_mut()) {
+                desktop.remove("conversationDetailMode");
+                if desktop.is_empty() && !had_nonempty_backup_desktop {
+                    doc.remove("desktop");
+                }
+            }
+        }
+        consumed_snapshot
+    }
+
+    fn remove_conversation_detail_mode_snapshot(paths: &AppPaths) {
+        let snap_path = Self::conversation_detail_mode_snapshot_path(paths);
+        if snap_path.exists() {
+            let _ = fs::remove_file(snap_path);
+        }
+    }
+
+    pub fn sync_default_pure_view(paths: &AppPaths, enable: bool) -> Result<(), String> {
+        let config_path = Self::config_path(paths);
+        if enable || config_path.exists() {
+            backup_file_once(paths, "codex", "config.toml", &config_path)?;
+            let mut doc = Self::read_doc(paths)?;
+            if enable {
+                Self::apply_default_pure_view_in_doc(&mut doc, paths)?;
+                write_atomic(&config_path, doc.to_string().as_bytes(), false)?;
+            } else {
+                let remove_snap = Self::restore_default_pure_view_in_doc(&mut doc, paths);
+                let absent_marker = paths.backups_dir("codex").join("config.toml.absent");
+                if doc.as_table().is_empty() && absent_marker.exists() && config_path.exists() {
+                    fs::remove_file(&config_path)
+                        .map_err(|e| format!("移除临时 config.toml 失败: {e}"))?;
+                } else {
+                    write_atomic(&config_path, doc.to_string().as_bytes(), false)?;
+                }
+                if remove_snap {
+                    Self::remove_conversation_detail_mode_snapshot(paths);
+                }
+            }
+        } else {
+            Self::remove_conversation_detail_mode_snapshot(paths);
+        }
+        Ok(())
+    }
+
+    /// True when an existing full-managed config predates Local Work hardening:
+    /// either `cli_auth_credentials_store` is not locked to `"file"` or live
+    /// `auth.json` still carries an official OAuth login / lacks `OPENAI_API_KEY`.
+    pub(crate) fn needs_managed_work_hardening(paths: &AppPaths, doc: &DocumentMut) -> bool {
+        if read_cli_auth_credentials_store(doc).as_deref() != Some("file") {
+            return true;
+        }
+        match fs::read(Self::auth_path(paths)) {
+            Ok(bytes) if !bytes.is_empty() => {
+                if Self::is_oauth_auth_json(&bytes) {
+                    return true;
+                }
+                serde_json::from_slice::<JsonValue>(&bytes)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("OPENAI_API_KEY")
+                            .and_then(JsonValue::as_str)
+                            .map(|s| s.trim().is_empty())
+                    })
+                    .unwrap_or(true)
+            }
+            _ => true,
+        }
     }
 
     pub fn sync_standalone_chinese_locale(paths: &AppPaths, enable: bool) -> Result<(), String> {
@@ -884,6 +1136,15 @@ impl DesktopAppAdapter for CodexAdapter {
         match mode {
             AppMode::Official => {
                 Self::restore_official_auth(paths)?;
+                let remove_cred_snap = Self::restore_credentials_store_in_doc(&mut doc, paths);
+                let remove_view_snap = if Self::conversation_detail_mode_snapshot_path(paths)
+                    .exists()
+                    || read_switch_state(paths).codex_default_pure_view
+                {
+                    Self::restore_default_pure_view_in_doc(&mut doc, paths)
+                } else {
+                    false
+                };
                 Self::remove_local_proxy_keys(&mut doc, paths);
                 Self::restore_backup_provider(&mut doc, paths);
                 Self::restore_backup_model(&mut doc, paths);
@@ -896,6 +1157,12 @@ impl DesktopAppAdapter for CodexAdapter {
                         .map_err(|e| format!("移除临时 config.toml 失败: {e}"))?;
                 } else {
                     write_atomic(&config_path, doc.to_string().as_bytes(), false)?;
+                }
+                if remove_cred_snap {
+                    Self::remove_credentials_store_snapshot(paths);
+                }
+                if remove_view_snap {
+                    Self::remove_conversation_detail_mode_snapshot(paths);
                 }
                 sync_managed_chinese_markdown(
                     paths,
@@ -944,19 +1211,24 @@ impl DesktopAppAdapter for CodexAdapter {
 
                 Self::ensure_default_tako_model(&mut doc);
                 Self::apply_chinese_ui_state(paths, &mut doc, state.prefer_chinese_ui)?;
+                if state.codex_default_pure_view {
+                    Self::apply_default_pure_view_in_doc(&mut doc, paths)?;
+                }
                 Self::remove_features_multi_agent_v2(&mut doc);
 
-                if state.codex_preserve_official_auth {
-                    Self::restore_official_auth(paths)?;
-                } else {
-                    Self::stash_official_auth(paths)?;
-                    let auth_payload = serde_json::json!({
-                        "OPENAI_API_KEY": api_key,
-                    });
-                    let auth_bytes = serde_json::to_vec_pretty(&auth_payload)
-                        .map_err(|e| format!("序列化 Codex auth.json 失败: {e}"))?;
-                    write_atomic(&Self::auth_path(paths), &auth_bytes, true)?;
-                }
+                // Always lock credential lookup to `file` and stash any live
+                // official OAuth login before writing the Tako API key so
+                // neither OS keyring OAuth tokens nor legacy
+                // `codex_preserve_official_auth` state can silently keep
+                // Codex/Work on official cloud auth.
+                Self::lock_credentials_store_to_file(&mut doc, paths)?;
+                Self::stash_official_auth(paths)?;
+                let auth_payload = serde_json::json!({
+                    "OPENAI_API_KEY": api_key,
+                });
+                let auth_bytes = serde_json::to_vec_pretty(&auth_payload)
+                    .map_err(|e| format!("序列化 Codex auth.json 失败: {e}"))?;
+                write_atomic(&Self::auth_path(paths), &auth_bytes, true)?;
 
                 Self::set_mcp_server(&mut doc, paths, true);
                 Self::remove_legacy_edgeone_mcp_server(&mut doc);
@@ -974,14 +1246,16 @@ impl DesktopAppAdapter for CodexAdapter {
 
                 // Fusion keeps the official login in place. The only allowed
                 // overwrite is of our own hijacked artifact: when live auth is
-                // just the Tako key and the backup still holds the official
-                // OAuth login, restore it so official models route correctly.
-                // A user-owned login (OAuth or their own API key) is never touched.
-                if Self::live_auth_is_hijacked_tako_key(paths)
-                    && read_backup(paths, "codex", "auth.json").is_some()
-                {
+                // just the Tako key and either a backup exists or an absent
+                // marker records that auth.json was created by full-managed
+                // (e.g. keyring OAuth users), restore or remove it so official
+                // login works cleanly again. A user-owned login is never touched.
+                let has_backup_or_absent = read_backup(paths, "codex", "auth.json").is_some()
+                    || paths.backups_dir("codex").join("auth.json.absent").exists();
+                if Self::live_auth_is_hijacked_tako_key(paths) && has_backup_or_absent {
                     Self::restore_official_auth(paths)?;
                 }
+                let remove_cred_snap = Self::restore_credentials_store_in_doc(&mut doc, paths);
 
                 // Built-in OpenAI Official stays the default provider; requests
                 // are detoured through the local fusion proxy via the top-level
@@ -1020,9 +1294,16 @@ impl DesktopAppAdapter for CodexAdapter {
                 Self::remove_features_multi_agent_v2(&mut doc);
 
                 Self::apply_chinese_ui_state(paths, &mut doc, state.prefer_chinese_ui)?;
+                if state.codex_default_pure_view {
+                    Self::apply_default_pure_view_in_doc(&mut doc, paths)?;
+                }
                 Self::set_mcp_server(&mut doc, paths, true);
                 Self::remove_legacy_edgeone_mcp_server(&mut doc);
-                write_atomic(&config_path, doc.to_string().as_bytes(), false)
+                write_atomic(&config_path, doc.to_string().as_bytes(), false)?;
+                if remove_cred_snap {
+                    Self::remove_credentials_store_snapshot(paths);
+                }
+                Ok(())
             }
         }
     }
@@ -1131,12 +1412,28 @@ impl DesktopAppAdapter for CodexAdapter {
                                     .get("OPENAI_API_KEY")
                                     .and_then(JsonValue::as_str)
                                     .unwrap_or("");
-                                if key.trim().is_empty()
-                                    && !read_switch_state(paths).codex_preserve_official_auth
-                                {
-                                    issues.push("Codex auth.json 缺少 OPENAI_API_KEY".to_string());
+                                let has_oauth = auth_obj
+                                    .get("auth_mode")
+                                    .and_then(JsonValue::as_str)
+                                    == Some("chatgpt")
+                                    || auth_obj
+                                        .get("tokens")
+                                        .and_then(JsonValue::as_object)
+                                        .map(|t| !t.is_empty())
+                                        .unwrap_or(false);
+                                if key.trim().is_empty() || has_oauth {
+                                    issues.push(
+                                        "Codex auth.json 未切换到全托管 API Key（请重新切换一次全托管）"
+                                            .to_string(),
+                                    );
                                 }
                             }
+                        }
+                        if read_cli_auth_credentials_store(&doc).as_deref() != Some("file") {
+                            issues.push(
+                                "全托管模式未锁定本地凭证文件（系统钥匙串内的官方登录可能优先生效），请重新切换一次全托管"
+                                    .to_string(),
+                            );
                         }
                         if !paths.is_test {
                             if is_proxy_healthy(LOCAL_GATEWAY_PORT) {
@@ -1165,6 +1462,11 @@ impl DesktopAppAdapter for CodexAdapter {
                     }
                 } else if Self::is_chinese_configured(paths) {
                     notes.push("中文增强: 已启用 (localeOverride=zh-CN / AGENTS.md 简体中文规则)".to_string());
+                }
+                if Self::read_desktop_conversation_detail_mode(&doc).as_deref()
+                    == Some(CODEX_PURE_VIEW_DETAIL_MODE)
+                {
+                    notes.push("默认视图: 纯 Codex 首页".to_string());
                 }
                 if Self::has_edgeone_mcp(&doc) {
                     notes.push(
@@ -1327,6 +1629,7 @@ trust_level = "trusted"
         assert_eq!(adapter.read_mode(&paths), AppMode::Tako);
         let tako_raw = fs::read_to_string(paths.codex_dir.join("config.toml")).unwrap();
         assert!(tako_raw.contains("model_provider = \"openai\""));
+        assert!(tako_raw.contains("cli_auth_credentials_store = \"file\""));
         assert!(tako_raw.contains(crate::agy_proxy::CODEX_MANAGED_PROXY_BASE_URL));
         assert!(tako_raw.contains("model_catalog_json"));
         assert!(tako_raw.contains(MANAGED_CATALOG_FILE_NAME));
@@ -1360,6 +1663,7 @@ trust_level = "trusted"
         assert!(!adapter.read_mcp_enabled(&paths, AppMode::Official));
         let off_raw = fs::read_to_string(paths.codex_dir.join("config.toml")).unwrap();
         assert!(off_raw.contains("model_provider = \"openai\""));
+        assert!(!off_raw.contains("cli_auth_credentials_store"));
         assert!(!off_raw.contains("openai_base_url"));
         assert!(!off_raw.contains("model_catalog_json"));
         assert_eq!(
@@ -1367,22 +1671,44 @@ trust_level = "trusted"
             r#"{"tokens":{"access":"untouched"}}"#
         );
 
-        // Route B: codex_preserve_official_auth keeps auth.json untouched.
-        // Routing never depends on the key content because the managed proxy
-        // force-routes everything to Tako and re-injects the upstream token.
-        let mut st = read_switch_state(&paths);
-        st.codex_preserve_official_auth = true;
-        save_switch_state(&paths, &st).unwrap();
+        // Legacy residual `codexPreserveOfficialAuth: true` in state.json must
+        // never bypass stashing official auth in full-managed mode.
+        let mut legacy_state: serde_json::Value =
+            serde_json::from_slice(&fs::read(paths.state_path()).unwrap_or_else(|_| {
+                let st = read_switch_state(&paths);
+                save_switch_state(&paths, &st).unwrap();
+                fs::read(paths.state_path()).unwrap()
+            }))
+            .unwrap();
+        legacy_state["codexPreserveOfficialAuth"] = serde_json::json!(true);
+        fs::write(
+            paths.state_path(),
+            serde_json::to_vec_pretty(&legacy_state).unwrap(),
+        )
+        .unwrap();
+        assert!(!read_switch_state(&paths).codex_preserve_official_auth);
+
         adapter.apply_mode(&paths, AppMode::Tako).unwrap();
         let tako_b_raw = fs::read_to_string(paths.codex_dir.join("config.toml")).unwrap();
         assert!(!tako_b_raw.contains("requires_openai_auth"));
         assert!(!tako_b_raw.contains("experimental_bearer_token"));
+        assert!(tako_b_raw.contains("cli_auth_credentials_store = \"file\""));
         assert!(tako_b_raw.contains(crate::agy_proxy::CODEX_MANAGED_PROXY_BASE_URL));
+        let tako_b_auth = fs::read_to_string(paths.codex_dir.join("auth.json")).unwrap();
+        assert!(
+            tako_b_auth.contains("cr_codex_secret"),
+            "full-managed must always stash official auth and write Tako API key even with legacy state"
+        );
+        assert!(adapter.diagnose(&paths).ok);
+
+        // Switching to Fusion restores the stashed official auth losslessly.
+        adapter.apply_mode(&paths, AppMode::Fusion).unwrap();
         assert_eq!(
             fs::read_to_string(paths.codex_dir.join("auth.json")).unwrap(),
             r#"{"tokens":{"access":"untouched"}}"#
         );
-        assert!(adapter.diagnose(&paths).ok);
+        let fusion_raw = fs::read_to_string(paths.codex_dir.join("config.toml")).unwrap();
+        assert!(!fusion_raw.contains("cli_auth_credentials_store"));
     }
 
     /// Regression for the 401 defect: legacy full-managed configs used a custom
@@ -2112,5 +2438,287 @@ model_provider = "openai"
         );
         assert_eq!(parse_windows_codex_detection(""), None);
         assert_eq!(parse_windows_codex_detection("   |   "), None);
+    }
+
+    #[test]
+    fn codex_default_pure_view_preserves_comments_and_restores_losslessly() {
+        // Case A: existing [desktop] with conversationDetailMode = "STEPS_PROSE" + comments + other keys
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        fs::write(
+            CodexAdapter::config_path(&paths),
+            r#"# top user comment
+model = "gpt-5.4"
+
+# desktop preferences
+[desktop]
+reviewDelivery = "inline"
+conversationDetailMode = "STEPS_PROSE"
+"#,
+        )
+        .unwrap();
+
+        CodexAdapter::sync_default_pure_view(&paths, true).unwrap();
+        // Idempotent second enable must not clobber the original snapshot
+        CodexAdapter::sync_default_pure_view(&paths, true).unwrap();
+
+        let on_raw = fs::read_to_string(CodexAdapter::config_path(&paths)).unwrap();
+        assert!(on_raw.contains("# top user comment"));
+        assert!(on_raw.contains("# desktop preferences"));
+        let on_doc = on_raw.parse::<DocumentMut>().unwrap();
+        let on_desktop = on_doc["desktop"].as_table_like().unwrap();
+        assert_eq!(
+            on_desktop
+                .get("conversationDetailMode")
+                .and_then(|v| v.as_str()),
+            Some(CODEX_PURE_VIEW_DETAIL_MODE)
+        );
+        assert_eq!(
+            on_desktop.get("reviewDelivery").and_then(|v| v.as_str()),
+            Some("inline")
+        );
+
+        // Turning off restores "STEPS_PROSE" and keeps all other keys/comments intact
+        CodexAdapter::sync_default_pure_view(&paths, false).unwrap();
+        let off_raw = fs::read_to_string(CodexAdapter::config_path(&paths)).unwrap();
+        assert!(off_raw.contains("# top user comment"));
+        assert!(off_raw.contains("# desktop preferences"));
+        let off_doc = off_raw.parse::<DocumentMut>().unwrap();
+        let off_desktop = off_doc["desktop"].as_table_like().unwrap();
+        assert_eq!(
+            off_desktop
+                .get("conversationDetailMode")
+                .and_then(|v| v.as_str()),
+            Some("STEPS_PROSE")
+        );
+        assert_eq!(
+            off_desktop.get("reviewDelivery").and_then(|v| v.as_str()),
+            Some("inline")
+        );
+
+        // Case B: existing [desktop] without conversationDetailMode
+        let tmp_b = TempDir::new().unwrap();
+        let paths_b = AppPaths::for_test(tmp_b.path());
+        fs::create_dir_all(&paths_b.codex_dir).unwrap();
+        fs::write(
+            CodexAdapter::config_path(&paths_b),
+            "[desktop]\nreviewDelivery = \"inline\"\n",
+        )
+        .unwrap();
+
+        CodexAdapter::sync_default_pure_view(&paths_b, true).unwrap();
+        let b_on = CodexAdapter::read_doc(&paths_b).unwrap();
+        assert_eq!(
+            CodexAdapter::read_desktop_conversation_detail_mode(&b_on).as_deref(),
+            Some(CODEX_PURE_VIEW_DETAIL_MODE)
+        );
+        CodexAdapter::sync_default_pure_view(&paths_b, false).unwrap();
+        let b_off = CodexAdapter::read_doc(&paths_b).unwrap();
+        assert_eq!(
+            CodexAdapter::read_desktop_conversation_detail_mode(&b_off),
+            None
+        );
+        assert_eq!(
+            b_off["desktop"]
+                .as_table_like()
+                .unwrap()
+                .get("reviewDelivery")
+                .and_then(|v| v.as_str()),
+            Some("inline")
+        );
+
+        // Case C: no config.toml initially -> cleaned up on disable
+        let tmp_c = TempDir::new().unwrap();
+        let paths_c = AppPaths::for_test(tmp_c.path());
+        CodexAdapter::sync_default_pure_view(&paths_c, true).unwrap();
+        assert!(CodexAdapter::config_path(&paths_c).exists());
+        let c_on = CodexAdapter::read_doc(&paths_c).unwrap();
+        assert_eq!(
+            CodexAdapter::read_desktop_conversation_detail_mode(&c_on).as_deref(),
+            Some(CODEX_PURE_VIEW_DETAIL_MODE)
+        );
+        CodexAdapter::sync_default_pure_view(&paths_c, false).unwrap();
+        assert!(!CodexAdapter::config_path(&paths_c).exists());
+
+        // Case D: persisted preference re-applies across Fusion/Tako and cleans up on Official
+        let tmp_d = TempDir::new().unwrap();
+        let paths_d = AppPaths::for_test(tmp_d.path());
+        save_switch_auth(&paths_d, Some("cr_pure_view"), Some("1"), Some("oauth")).unwrap();
+        let mut st = read_switch_state(&paths_d);
+        st.codex_default_pure_view = true;
+        save_switch_state(&paths_d, &st).unwrap();
+        CodexAdapter.apply_mode(&paths_d, AppMode::Fusion).unwrap();
+        assert_eq!(
+            CodexAdapter::read_desktop_conversation_detail_mode(
+                &CodexAdapter::read_doc(&paths_d).unwrap()
+            )
+            .as_deref(),
+            Some(CODEX_PURE_VIEW_DETAIL_MODE)
+        );
+        CodexAdapter.apply_mode(&paths_d, AppMode::Tako).unwrap();
+        assert_eq!(
+            CodexAdapter::read_desktop_conversation_detail_mode(
+                &CodexAdapter::read_doc(&paths_d).unwrap()
+            )
+            .as_deref(),
+            Some(CODEX_PURE_VIEW_DETAIL_MODE)
+        );
+        CodexAdapter.apply_mode(&paths_d, AppMode::Official).unwrap();
+        assert!(!CodexAdapter::config_path(&paths_d).exists());
+    }
+
+    #[test]
+    fn codex_managed_locks_keyring_and_auto_store_and_restores_losslessly() {
+        // Case A: keyring user with NO auth.json file (OAuth lives in OS keyring)
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        fs::write(
+            CodexAdapter::config_path(&paths),
+            "# keyring user\ncli_auth_credentials_store = \"keyring\"\nmodel = \"gpt-5.4\"\n",
+        )
+        .unwrap();
+        save_switch_auth(&paths, Some("cr_keyring_test"), Some("1"), Some("oauth")).unwrap();
+        let adapter = CodexAdapter;
+
+        assert!(CodexAdapter::probe_login_state(&paths).uncertain_keyring);
+
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        // Second apply must keep the original "keyring" snapshot intact
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+
+        let tako_raw = fs::read_to_string(CodexAdapter::config_path(&paths)).unwrap();
+        assert!(tako_raw.contains("# keyring user"));
+        assert!(tako_raw.contains("cli_auth_credentials_store = \"file\""));
+        assert!(tako_raw.contains("model_provider = \"openai\""));
+        assert!(!tako_raw.contains("requires_openai_auth"));
+        assert!(fs::read_to_string(paths.codex_dir.join("auth.json"))
+            .unwrap()
+            .contains("cr_keyring_test"));
+        assert!(adapter.diagnose(&paths).ok);
+        assert!(
+            CodexAdapter::probe_login_state(&paths).uncertain_keyring,
+            "stashed keyring store must stay surfaced while in full-managed mode"
+        );
+
+        // Switching back to Fusion restores keyring and removes temporary injected auth.json
+        adapter.apply_mode(&paths, AppMode::Fusion).unwrap();
+        let fusion_doc = CodexAdapter::read_doc(&paths).unwrap();
+        assert_eq!(
+            read_cli_auth_credentials_store(&fusion_doc).as_deref(),
+            Some("keyring")
+        );
+        assert!(
+            !paths.codex_dir.join("auth.json").exists(),
+            "temporary injected auth.json must be removed when returning to Fusion for keyring users"
+        );
+
+        // Fusion -> Tako -> Official also restores keyring cleanly
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        adapter.apply_mode(&paths, AppMode::Official).unwrap();
+        let off_doc = CodexAdapter::read_doc(&paths).unwrap();
+        assert_eq!(
+            read_cli_auth_credentials_store(&off_doc).as_deref(),
+            Some("keyring")
+        );
+        assert!(!paths.codex_dir.join("auth.json").exists());
+
+        // Case B: "auto" credentials store + OAuth auth.json
+        let tmp_b = TempDir::new().unwrap();
+        let paths_b = AppPaths::for_test(tmp_b.path());
+        fs::create_dir_all(&paths_b.codex_dir).unwrap();
+        fs::write(
+            CodexAdapter::config_path(&paths_b),
+            "cli_auth_credentials_store = \"auto\"\n",
+        )
+        .unwrap();
+        let official_oauth = r#"{"auth_mode":"chatgpt","tokens":{"access_token":"tok-auto"}}"#;
+        write_auth(&paths_b, official_oauth);
+        save_switch_auth(&paths_b, Some("cr_auto_test"), Some("1"), Some("oauth")).unwrap();
+
+        adapter.apply_mode(&paths_b, AppMode::Tako).unwrap();
+        assert_eq!(
+            read_cli_auth_credentials_store(&CodexAdapter::read_doc(&paths_b).unwrap()).as_deref(),
+            Some("file")
+        );
+        assert!(fs::read_to_string(paths_b.codex_dir.join("auth.json"))
+            .unwrap()
+            .contains("cr_auto_test"));
+
+        adapter.apply_mode(&paths_b, AppMode::Fusion).unwrap();
+        assert_eq!(
+            read_cli_auth_credentials_store(&CodexAdapter::read_doc(&paths_b).unwrap()).as_deref(),
+            Some("auto")
+        );
+        assert_eq!(
+            fs::read_to_string(paths_b.codex_dir.join("auth.json")).unwrap(),
+            official_oauth
+        );
+
+        // Case C: user explicitly set "file" originally -> preserved after returning to Official
+        let tmp_c = TempDir::new().unwrap();
+        let paths_c = AppPaths::for_test(tmp_c.path());
+        fs::create_dir_all(&paths_c.codex_dir).unwrap();
+        fs::write(
+            CodexAdapter::config_path(&paths_c),
+            "cli_auth_credentials_store = \"file\"\n",
+        )
+        .unwrap();
+        save_switch_auth(&paths_c, Some("cr_file_test"), Some("1"), Some("oauth")).unwrap();
+        adapter.apply_mode(&paths_c, AppMode::Tako).unwrap();
+        adapter.apply_mode(&paths_c, AppMode::Official).unwrap();
+        assert_eq!(
+            read_cli_auth_credentials_store(&CodexAdapter::read_doc(&paths_c).unwrap()).as_deref(),
+            Some("file")
+        );
+    }
+
+    #[test]
+    fn codex_managed_hardening_detects_and_repairs_legacy_keyring_or_oauth_auth() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        save_switch_auth(&paths, Some("cr_harden"), Some("1"), Some("oauth")).unwrap();
+        let adapter = CodexAdapter;
+
+        // Seed a valid managed config, then simulate pre-upgrade drift (keyring + OAuth auth.json)
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        let mut drifted = CodexAdapter::read_doc(&paths).unwrap();
+        drifted["cli_auth_credentials_store"] = toml_edit::value("auto");
+        fs::write(CodexAdapter::config_path(&paths), drifted.to_string()).unwrap();
+        CodexAdapter::remove_credentials_store_snapshot(&paths);
+        write_auth(
+            &paths,
+            r#"{"auth_mode":"chatgpt","tokens":{"access_token":"legacy-preserved"}}"#,
+        );
+
+        let drifted_doc = CodexAdapter::read_doc(&paths).unwrap();
+        assert!(CodexAdapter::needs_managed_work_hardening(
+            &paths,
+            &drifted_doc
+        ));
+        let diag = adapter.diagnose(&paths);
+        assert!(!diag.ok);
+        assert!(diag.issues.len() >= 2);
+
+        // Re-applying Tako repairs both boundaries and keeps original "auto" & OAuth recoverable
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        let fixed_doc = CodexAdapter::read_doc(&paths).unwrap();
+        assert!(!CodexAdapter::needs_managed_work_hardening(
+            &paths,
+            &fixed_doc
+        ));
+        assert!(adapter.diagnose(&paths).ok);
+
+        adapter.apply_mode(&paths, AppMode::Fusion).unwrap();
+        assert_eq!(
+            read_cli_auth_credentials_store(&CodexAdapter::read_doc(&paths).unwrap()).as_deref(),
+            Some("auto")
+        );
+        assert_eq!(
+            fs::read_to_string(paths.codex_dir.join("auth.json")).unwrap(),
+            r#"{"auth_mode":"chatgpt","tokens":{"access_token":"legacy-preserved"}}"#
+        );
     }
 }

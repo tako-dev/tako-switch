@@ -211,7 +211,7 @@ pub struct SettingsPatch {
     pub fallback_manifest_url: Option<String>,
     pub release_channel: Option<config::ReleaseChannel>,
     pub auto_check_updates: Option<bool>,
-    pub codex_preserve_official_auth: Option<bool>,
+    pub codex_default_pure_view: Option<bool>,
     pub gateway_display_name: Option<String>,
     pub gateway_display_subtitle: Option<String>,
     pub prefer_chinese_ui: Option<bool>,
@@ -1415,7 +1415,7 @@ pub fn apply_settings_patch_for_paths(
     let mut state = read_switch_state(paths);
     let prev_base = state.normalized_base_url();
     let prev_agy_key = state.agy_api_key.clone();
-    let prev_codex_preserve = state.codex_preserve_official_auth;
+    let prev_codex_default_pure_view = state.codex_default_pure_view;
     let prev_workbuddy_default_model = state.workbuddy_default_model.clone();
     let prev_claude_workspace_mode = state.claude_workspace_mode;
     let prev_max_context_window = state.max_context_window;
@@ -1466,8 +1466,8 @@ pub fn apply_settings_patch_for_paths(
     if let Some(auto_chk) = input.auto_check_updates {
         state.auto_check_updates = auto_chk;
     }
-    if let Some(preserve) = input.codex_preserve_official_auth {
-        state.codex_preserve_official_auth = preserve;
+    if let Some(pure_view) = input.codex_default_pure_view {
+        state.codex_default_pure_view = pure_view;
     }
     if let Some(name) = input.gateway_display_name {
         let trimmed = name.trim();
@@ -1594,6 +1594,13 @@ pub fn apply_settings_patch_for_paths(
         }
     }
 
+    if prev_codex_default_pure_view != state.codex_default_pure_view {
+        adapters::codex::CodexAdapter::sync_default_pure_view(
+            paths,
+            state.codex_default_pure_view,
+        )?;
+    }
+
     save_switch_state(paths, &state)?;
 
     let next_mcp_flags = (
@@ -1637,21 +1644,15 @@ pub fn apply_settings_patch_for_paths(
         || prev_zh != state.prefer_chinese_ui
         || prev_agy_feedback != state.agy_feedback_preset
         || edgeone_mcp_changed;
-    let codex_auth_mode_changed = prev_codex_preserve != state.codex_preserve_official_auth;
     let workbuddy_default_changed = prev_workbuddy_default_model != state.workbuddy_default_model;
     let claude_workspace_changed = prev_claude_workspace_mode != state.claude_workspace_mode;
     let max_context_changed = prev_max_context_window != state.max_context_window;
-    if endpoint_or_profile_changed
-        || codex_auth_mode_changed
-        || claude_workspace_changed
-        || max_context_changed
-    {
+    if endpoint_or_profile_changed || claude_workspace_changed || max_context_changed {
         for &app_id in AppId::all() {
             if !app_id.requires_local_gateway() {
                 continue;
             }
-            let targeted_change = (codex_auth_mode_changed && app_id == AppId::Codex)
-                || (claude_workspace_changed && app_id == AppId::Claude)
+            let targeted_change = (claude_workspace_changed && app_id == AppId::Claude)
                 || (max_context_changed
                     && matches!(app_id, AppId::Claude | AppId::WorkBuddy));
             if !endpoint_or_profile_changed && !targeted_change {
@@ -1981,7 +1982,10 @@ fn sync_legacy_edgeone_mcp_for_tako_clients(paths: &AppPaths) {
         let codex = adapters::codex::CodexAdapter;
         let legacy_managed = codex.read_mode(paths) == AppMode::Tako
             && adapters::codex::CodexAdapter::read_doc(paths)
-                .map(|doc| !adapters::codex::CodexAdapter::is_managed_config_doc(&doc))
+                .map(|doc| {
+                    !adapters::codex::CodexAdapter::is_managed_config_doc(&doc)
+                        || adapters::codex::CodexAdapter::needs_managed_work_hardening(paths, &doc)
+                })
                 .unwrap_or(false);
         if codex.read_mode(paths) == AppMode::Tako
             && (adapters::codex::CodexAdapter::needs_mcp_refresh(paths) || legacy_managed)
@@ -5053,5 +5057,49 @@ mod tests {
             claude_auto["modelSettings"]["claude-opus-5-5"]["autoCompactWindow"].as_u64(),
             Some(400_000)
         );
+    }
+
+    #[test]
+    fn save_settings_persists_codex_default_pure_view_and_syncs_config() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        std::fs::create_dir_all(&paths.codex_dir).unwrap();
+        std::fs::write(
+            paths.codex_dir.join("config.toml"),
+            "# keep comment\n[desktop]\nreviewDelivery = \"inline\"\nconversationDetailMode = \"STEPS_PROSE\"\n",
+        )
+        .unwrap();
+
+        assert!(!read_switch_state(&paths).codex_default_pure_view);
+
+        // Toggle ON via camelCase JSON SettingsPatch
+        let patch_on: SettingsPatch =
+            serde_json::from_str(r#"{"codexDefaultPureView":true}"#).unwrap();
+        let saved_on = apply_settings_patch_for_paths(&paths, patch_on).unwrap();
+        assert!(saved_on.codex_default_pure_view);
+        assert!(read_switch_state(&paths).codex_default_pure_view);
+
+        let raw_on = std::fs::read_to_string(paths.codex_dir.join("config.toml")).unwrap();
+        assert!(raw_on.contains("# keep comment"));
+        assert!(raw_on.contains("conversationDetailMode = \"STEPS_COMMANDS\""));
+        assert!(raw_on.contains("reviewDelivery = \"inline\""));
+
+        // Partial patch omitting codexDefaultPureView must not clobber it
+        let partial: SettingsPatch =
+            serde_json::from_str(r#"{"telemetryEnabled":false}"#).unwrap();
+        let saved_partial = apply_settings_patch_for_paths(&paths, partial).unwrap();
+        assert!(saved_partial.codex_default_pure_view);
+
+        // Toggle OFF restores previous conversationDetailMode losslessly
+        let patch_off: SettingsPatch =
+            serde_json::from_str(r#"{"codexDefaultPureView":false}"#).unwrap();
+        let saved_off = apply_settings_patch_for_paths(&paths, patch_off).unwrap();
+        assert!(!saved_off.codex_default_pure_view);
+        assert!(!read_switch_state(&paths).codex_default_pure_view);
+
+        let raw_off = std::fs::read_to_string(paths.codex_dir.join("config.toml")).unwrap();
+        assert!(raw_off.contains("# keep comment"));
+        assert!(raw_off.contains("conversationDetailMode = \"STEPS_PROSE\""));
+        assert!(raw_off.contains("reviewDelivery = \"inline\""));
     }
 }

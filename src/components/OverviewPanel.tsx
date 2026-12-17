@@ -280,8 +280,8 @@ function idePluginModeTooltip(pluginId: IdePluginId, mode: AppMode): string {
 function modeOptionTooltip(appId: AppId, mode: AppMode): string {
   if (appId === "codex") {
     return mode === "fusion"
-      ? "保留 OpenAI 官方账号与原版模型，同时在列表里挂载 [Tako] 模型，按所选模型自动分流计费。"
-      : "免官方账号，所有模型统一走 Tako 通道。会临时收起官方登录（不删除），切回融合自动还原。";
+      ? "保留官方账号，官方模型与 [Tako] 模型在 Codex 列表同屏可用（如需在 Work 中使用 Tako 模型，可随时切至「Tako 全托管」）。"
+      : "无需官方账号，所有模型与本机 Work 全部走 Tako；原官方登录自动备份收起，切回融合无损还原。";
   }
   if (appId === "dsh-tako") {
     return mode === "tako"

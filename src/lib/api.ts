@@ -571,6 +571,7 @@ export interface SwitchState {
   fallbackManifestUrl: string;
   releaseChannel?: ReleaseChannel;
   autoCheckUpdates: boolean;
+  codexDefaultPureView?: boolean;
   gatewayDisplayName?: string;
   gatewayDisplaySubtitle?: string;
   preferChineseUi?: boolean;
@@ -871,6 +872,7 @@ export interface SettingsPatch {
   fallbackManifestUrl?: string;
   releaseChannel?: ReleaseChannel;
   autoCheckUpdates?: boolean;
+  codexDefaultPureView?: boolean;
   gatewayDisplayName?: string;
   gatewayDisplaySubtitle?: string;
   preferChineseUi?: boolean;
