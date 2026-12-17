@@ -1026,6 +1026,10 @@ pub async fn execute_cloud_tool(
     // Prepare arguments: inject user's configured default consult_model when omitted,
     // and upload declared local_inputs to POST /v1/mcp/uploads.
     let mut prepared_obj = original_args.as_object().cloned().unwrap_or_default();
+    let tool_tako_meta = catalog
+        .find_tool(tool_name)
+        .and_then(extract_tool_tako_meta);
+    let mut consult_images_prepared = false;
     if tool_name == "tako_consult" {
         let has_model = prepared_obj
             .get("model")
@@ -1038,68 +1042,143 @@ pub async fn execute_cloud_tool(
             );
         }
         // The remote MCP accepts https:// and data: URLs but cannot read the
-        // caller's disk. Encode local paths here, before the cloud call.
-        if let Some(images) = prepared_obj.get("images").cloned() {
-            match crate::mcp_server::prepare_consult_images_for_cloud(paths, &images) {
-                Ok(encoded) => {
-                    prepared_obj.insert("images".to_string(), encoded);
+        // caller's disk. Encode local paths here unless the cloud catalog
+        // explicitly disallows data URIs on `images` (preferring /v1/mcp/uploads).
+        let cloud_disallows_image_data_uri = tool_tako_meta.as_ref().is_some_and(|meta| {
+            meta.local_inputs
+                .iter()
+                .any(|spec| spec.field == "images" && spec.accept_data_uri == Some(false))
+        });
+        if !cloud_disallows_image_data_uri {
+            if let Some(images) = prepared_obj.get("images").cloned() {
+                if !images.is_null() {
+                    match crate::mcp_server::prepare_consult_images_for_cloud(paths, &images) {
+                        Ok(encoded) => {
+                            prepared_obj.insert("images".to_string(), encoded);
+                            consult_images_prepared = true;
+                        }
+                        Err(e) => return handled_error(e),
+                    }
                 }
-                Err(e) => return handled_error(e),
             }
         }
     }
 
-    if let Some(tool_def) = catalog.find_tool(tool_name) {
-        if let Some(meta) = extract_tool_tako_meta(tool_def) {
-            for spec in &meta.local_inputs {
-                let Some(val) = prepared_obj.get(&spec.field).cloned() else {
-                    continue;
-                };
-                if val.is_null() || val.as_str().is_some_and(|s| s.trim().is_empty()) {
-                    continue;
-                }
-                if spec.kind == "path" {
-                    let Some(s) = val.as_str() else {
-                        return handled_error(format!("参数 `{}` 必须是字符串路径", spec.field));
-                    };
-                    match upload_local_input(&api_client, paths, &base_url, &api_key, s, spec).await
-                    {
-                        UploadOutcome::Ref(r) => {
-                            prepared_obj.insert(spec.field.clone(), Value::String(r));
-                        }
-                        UploadOutcome::Unsupported => return CloudBridgeOutcome::Unsupported,
-                        UploadOutcome::Err(e) => return handled_error(e),
-                    }
-                } else if spec.kind == "path_array" {
-                    let Some(arr) = val.as_array() else {
+    if let Some(meta) = tool_tako_meta.as_ref() {
+        for spec in &meta.local_inputs {
+            let Some(val) = prepared_obj.get(&spec.field).cloned() else {
+                continue;
+            };
+            if val.is_null() || val.as_str().is_some_and(|s| s.trim().is_empty()) {
+                continue;
+            }
+            if consult_images_prepared && tool_name == "tako_consult" && spec.field == "images" {
+                if let (Some(max_items), Some(arr)) = (spec.max_items, val.as_array()) {
+                    if arr.len() > max_items {
                         return handled_error(format!(
-                            "参数 `{}` 必须是路径字符串数组",
+                            "参数 `{}` 最多支持 {max_items} 个文件",
                             spec.field
                         ));
-                    };
-                    if let Some(max_items) = spec.max_items {
-                        if arr.len() > max_items {
-                            return handled_error(format!(
-                                "参数 `{}` 最多支持 {max_items} 个文件",
-                                spec.field
-                            ));
-                        }
                     }
-                    let mut replaced = Vec::with_capacity(arr.len());
-                    for item in arr {
-                        let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                            continue;
-                        };
-                        match upload_local_input(&api_client, paths, &base_url, &api_key, s, spec)
-                            .await
-                        {
-                            UploadOutcome::Ref(r) => replaced.push(Value::String(r)),
-                            UploadOutcome::Unsupported => return CloudBridgeOutcome::Unsupported,
-                            UploadOutcome::Err(e) => return handled_error(e),
-                        }
-                    }
-                    prepared_obj.insert(spec.field.clone(), Value::Array(replaced));
                 }
+                continue;
+            }
+            if spec.kind == "path" {
+                let Some(s) = val.as_str() else {
+                    return handled_error(format!("参数 `{}` 必须是字符串路径", spec.field));
+                };
+                match upload_local_input(&api_client, paths, &base_url, &api_key, s, spec).await {
+                    UploadOutcome::Ref(r) => {
+                        prepared_obj.insert(spec.field.clone(), Value::String(r));
+                    }
+                    UploadOutcome::Unsupported => return CloudBridgeOutcome::Unsupported,
+                    UploadOutcome::Err(e) => return handled_error(e),
+                }
+            } else if spec.kind == "path_array" {
+                let Some(arr) = val.as_array() else {
+                    return handled_error(format!("参数 `{}` 必须是路径字符串数组", spec.field));
+                };
+                if let Some(max_items) = spec.max_items {
+                    if arr.len() > max_items {
+                        return handled_error(format!(
+                            "参数 `{}` 最多支持 {max_items} 个文件",
+                            spec.field
+                        ));
+                    }
+                }
+                let mut replaced = Vec::with_capacity(arr.len());
+                for item in arr {
+                    match item {
+                        Value::String(raw) => {
+                            let trimmed = raw.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            match upload_local_input(
+                                &api_client,
+                                paths,
+                                &base_url,
+                                &api_key,
+                                trimmed,
+                                spec,
+                            )
+                            .await
+                            {
+                                UploadOutcome::Ref(r) => replaced.push(Value::String(r)),
+                                UploadOutcome::Unsupported => {
+                                    return CloudBridgeOutcome::Unsupported;
+                                }
+                                UploadOutcome::Err(e) => return handled_error(e),
+                            }
+                        }
+                        Value::Object(map) => {
+                            // Preserve structured objects such as `{url, detail}` / `{path, detail}`
+                            // instead of silently dropping non-string items.
+                            let mut obj = map.clone();
+                            let source_key = ["path", "data_url", "url"].into_iter().find(|k| {
+                                obj.get(*k)
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|s| !s.trim().is_empty())
+                            });
+                            if let Some(key) = source_key {
+                                let raw = obj
+                                    .get(key)
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string();
+                                match upload_local_input(
+                                    &api_client,
+                                    paths,
+                                    &base_url,
+                                    &api_key,
+                                    &raw,
+                                    spec,
+                                )
+                                .await
+                                {
+                                    UploadOutcome::Ref(r) => {
+                                        if tool_name == "tako_consult" && key == "path" {
+                                            obj.remove("path");
+                                            obj.insert("url".to_string(), Value::String(r));
+                                        } else {
+                                            obj.insert(key.to_string(), Value::String(r));
+                                        }
+                                        replaced.push(Value::Object(obj));
+                                    }
+                                    UploadOutcome::Unsupported => {
+                                        return CloudBridgeOutcome::Unsupported;
+                                    }
+                                    UploadOutcome::Err(e) => return handled_error(e),
+                                }
+                            } else {
+                                replaced.push(Value::Object(obj));
+                            }
+                        }
+                        other => replaced.push(other.clone()),
+                    }
+                }
+                prepared_obj.insert(spec.field.clone(), Value::Array(replaced));
             }
         }
     }
@@ -2026,5 +2105,547 @@ mod tests {
         assert!(fallback_names.contains(&"tako_generate_music"));
         assert!(fallback_names.contains(&"tako_account_status"));
         server_b.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn consult_cloud_tools_list_merges_missing_images_and_preserves_declared_schema() {
+        // Case A: Cloud catalog `tako_consult` lacks `inputSchema.properties.images` -> merge local schema & note
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let server_a = tokio::spawn(async move {
+            let catalog = json!({
+                "schema_version": 1,
+                "protocol_version": "2024-11-05",
+                "etag": "consult-no-images",
+                "instructions": "cloud instructions",
+                "tools": [{
+                    "name": "tako_consult",
+                    "description": "Cloud consult text-only description.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "question": { "type": "string" },
+                            "model": { "type": "string" }
+                        },
+                        "required": ["question"]
+                    },
+                    "_meta": { "tako": { "category": "consult" } }
+                }]
+            });
+            let body = serde_json::to_vec(&catalog).unwrap();
+            let (mut sock, _) = listener_a.accept().await.unwrap();
+            let (first_line, _, _) = read_http_request(&mut sock).await;
+            assert!(first_line.starts_with("GET /v1/mcp/capabilities "));
+            write_http_response(
+                &mut sock,
+                "200 OK",
+                &[("Content-Type", "application/json")],
+                &body,
+            )
+            .await;
+        });
+
+        let tmp_a = TempDir::new().unwrap();
+        let paths_a = AppPaths::for_test(tmp_a.path());
+        save_switch_auth(&paths_a, Some("cr_consult_b1a"), None, None).unwrap();
+        let mut st_a = read_switch_state(&paths_a);
+        st_a.base_url = format!("http://{addr_a}");
+        save_switch_state(&paths_a, &st_a).unwrap();
+
+        let resp_a = handle_jsonrpc_message(
+            &paths_a,
+            json!({"jsonrpc": "2.0", "id": 101, "method": "tools/list"}),
+        )
+        .await
+        .unwrap();
+        let consult_a = resp_a["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "tako_consult")
+            .unwrap();
+        assert!(consult_a["inputSchema"]["properties"].get("question").is_some());
+        assert_eq!(
+            consult_a["inputSchema"]["properties"]["images"]["type"],
+            json!("array")
+        );
+        assert_eq!(
+            consult_a["inputSchema"]["properties"]["images"]["maxItems"],
+            json!(8)
+        );
+        assert!(consult_a["description"]
+            .as_str()
+            .unwrap()
+            .contains("Cloud consult text-only description."));
+        assert!(consult_a["description"]
+            .as_str()
+            .unwrap()
+            .contains("pass images:"));
+        server_a.await.unwrap();
+
+        // Case B: Cloud catalog `tako_consult` already declares `inputSchema.properties.images` -> preserve verbatim
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let server_b = tokio::spawn(async move {
+            let catalog = json!({
+                "schema_version": 1,
+                "protocol_version": "2024-11-05",
+                "etag": "consult-with-images",
+                "instructions": "cloud instructions",
+                "tools": [{
+                    "name": "tako_consult",
+                    "description": "Cloud native vision consult.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "question": { "type": "string" },
+                            "images": {
+                                "type": "array",
+                                "maxItems": 6,
+                                "description": "Cloud custom images schema."
+                            }
+                        },
+                        "required": ["question"]
+                    },
+                    "_meta": { "tako": { "category": "consult" } }
+                }]
+            });
+            let body = serde_json::to_vec(&catalog).unwrap();
+            let (mut sock, _) = listener_b.accept().await.unwrap();
+            let (first_line, _, _) = read_http_request(&mut sock).await;
+            assert!(first_line.starts_with("GET /v1/mcp/capabilities "));
+            write_http_response(
+                &mut sock,
+                "200 OK",
+                &[("Content-Type", "application/json")],
+                &body,
+            )
+            .await;
+        });
+
+        let tmp_b = TempDir::new().unwrap();
+        let paths_b = AppPaths::for_test(tmp_b.path());
+        save_switch_auth(&paths_b, Some("cr_consult_b1b"), None, None).unwrap();
+        let mut st_b = read_switch_state(&paths_b);
+        st_b.base_url = format!("http://{addr_b}");
+        save_switch_state(&paths_b, &st_b).unwrap();
+
+        let resp_b = handle_jsonrpc_message(
+            &paths_b,
+            json!({"jsonrpc": "2.0", "id": 102, "method": "tools/list"}),
+        )
+        .await
+        .unwrap();
+        let consult_b = resp_b["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "tako_consult")
+            .unwrap();
+        assert_eq!(consult_b["description"], json!("Cloud native vision consult."));
+        assert_eq!(
+            consult_b["inputSchema"]["properties"]["images"]["maxItems"],
+            json!(6)
+        );
+        assert_eq!(
+            consult_b["inputSchema"]["properties"]["images"]["description"],
+            json!("Cloud custom images schema.")
+        );
+        server_b.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn consult_images_route_local_when_cloud_lacks_images_and_bridge_when_supported() {
+        let png_bytes: Vec<u8> = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02];
+        let jpg_bytes: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+
+        // Case 1: Cloud catalog `tako_consult` lacks `images` -> image call falls back locally to
+        // /v1/chat/completions, while text-only call still goes to cloud /v1/mcp.
+        let listener_1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_1 = listener_1.local_addr().unwrap();
+        let saw_local_chat = Arc::new(AtomicBool::new(false));
+        let saw_cloud_text = Arc::new(AtomicBool::new(false));
+        let saw_local_chat_srv = saw_local_chat.clone();
+        let saw_cloud_text_srv = saw_cloud_text.clone();
+        let server_1 = tokio::spawn(async move {
+            let catalog = serde_json::to_vec(&json!({
+                "schema_version": 1,
+                "protocol_version": "2024-11-05",
+                "etag": "consult-legacy",
+                "tools": [{
+                    "name": "tako_consult",
+                    "description": "Legacy text consult.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": { "question": { "type": "string" } },
+                        "required": ["question"]
+                    },
+                    "_meta": { "tako": { "category": "consult" } }
+                }]
+            }))
+            .unwrap();
+            for _ in 0..3 {
+                let (mut sock, _) = listener_1.accept().await.unwrap();
+                let (first_line, _, req_body) = read_http_request(&mut sock).await;
+                if first_line.starts_with("GET /v1/mcp/capabilities ") {
+                    write_http_response(
+                        &mut sock,
+                        "200 OK",
+                        &[("Content-Type", "application/json")],
+                        &catalog,
+                    )
+                    .await;
+                } else if first_line.starts_with("POST /v1/chat/completions ") {
+                    let parsed: Value = serde_json::from_slice(&req_body).unwrap();
+                    let parts = parsed["messages"][1]["content"].as_array().unwrap();
+                    assert_eq!(parts[1]["type"], json!("image_url"));
+                    assert!(parts[1]["image_url"]["url"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("data:image/png;base64,"));
+                    saw_local_chat_srv.store(true, Ordering::SeqCst);
+                    write_http_response(
+                        &mut sock,
+                        "200 OK",
+                        &[("Content-Type", "application/json")],
+                        br#"{"choices":[{"message":{"content":"local vision ok"}}]}"#,
+                    )
+                    .await;
+                } else if first_line.starts_with("POST /v1/mcp ") {
+                    let rpc: Value = serde_json::from_slice(&req_body).unwrap();
+                    assert_eq!(rpc["params"]["name"], json!("tako_consult"));
+                    assert!(rpc["params"]["arguments"].get("images").is_none());
+                    saw_cloud_text_srv.store(true, Ordering::SeqCst);
+                    let resp = serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": { "content": [{"type": "text", "text": "cloud text ok"}] }
+                    }))
+                    .unwrap();
+                    write_http_response(
+                        &mut sock,
+                        "200 OK",
+                        &[("Content-Type", "application/json")],
+                        &resp,
+                    )
+                    .await;
+                } else {
+                    panic!("unexpected request in case 1: {first_line}");
+                }
+            }
+        });
+
+        let tmp_1 = TempDir::new().unwrap();
+        let paths_1 = AppPaths::for_test(tmp_1.path());
+        save_switch_auth(&paths_1, Some("cr_consult_b2_1"), None, None).unwrap();
+        let mut st_1 = read_switch_state(&paths_1);
+        st_1.base_url = format!("http://{addr_1}");
+        save_switch_state(&paths_1, &st_1).unwrap();
+        let png_1 = tmp_1.path().join("shot.png");
+        std::fs::write(&png_1, &png_bytes).unwrap();
+
+        let img_resp = handle_jsonrpc_message(
+            &paths_1,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 201,
+                "method": "tools/call",
+                "params": {
+                    "name": "tako_consult",
+                    "arguments": {
+                        "question": "review this",
+                        "images": [png_1.to_string_lossy()]
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(img_resp["result"]["isError"], json!(false));
+        assert!(img_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("local vision ok"));
+
+        let text_resp = handle_jsonrpc_message(
+            &paths_1,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 202,
+                "method": "tools/call",
+                "params": {
+                    "name": "tako_consult",
+                    "arguments": { "question": "text only" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(text_resp["result"]["isError"], json!(false));
+        assert_eq!(
+            text_resp["result"]["content"][0]["text"],
+            json!("cloud text ok")
+        );
+        assert!(saw_local_chat.load(Ordering::SeqCst));
+        assert!(saw_cloud_text.load(Ordering::SeqCst));
+        server_1.await.unwrap();
+
+        // Case 2: Cloud catalog declares `images` AND `local_inputs(field=images, kind=path_array)`
+        // -> must bridge to /v1/mcp with encoded local paths and preserve `{url, detail}` objects.
+        let listener_2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_2 = listener_2.local_addr().unwrap();
+        let captured_images_2: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let captured_images_2_srv = captured_images_2.clone();
+        let server_2 = tokio::spawn(async move {
+            let catalog = serde_json::to_vec(&json!({
+                "schema_version": 1,
+                "protocol_version": "2024-11-05",
+                "etag": "consult-cloud-images",
+                "tools": [{
+                    "name": "tako_consult",
+                    "description": "Cloud vision consult.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "question": { "type": "string" },
+                            "images": { "type": "array", "maxItems": 8 }
+                        },
+                        "required": ["question"]
+                    },
+                    "_meta": {
+                        "tako": {
+                            "category": "consult",
+                            "local_inputs": [{
+                                "field": "images",
+                                "kind": "path_array",
+                                "max_items": 8,
+                                "max_bytes": 10485760,
+                                "mime_prefix": "image/"
+                            }]
+                        }
+                    }
+                }]
+            }))
+            .unwrap();
+            for _ in 0..2 {
+                let (mut sock, _) = listener_2.accept().await.unwrap();
+                let (first_line, _, req_body) = read_http_request(&mut sock).await;
+                if first_line.starts_with("GET /v1/mcp/capabilities ") {
+                    write_http_response(
+                        &mut sock,
+                        "200 OK",
+                        &[("Content-Type", "application/json")],
+                        &catalog,
+                    )
+                    .await;
+                } else if first_line.starts_with("POST /v1/mcp ") {
+                    let rpc: Value = serde_json::from_slice(&req_body).unwrap();
+                    *captured_images_2_srv.lock().unwrap() =
+                        rpc["params"]["arguments"].get("images").cloned();
+                    let resp = serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": { "content": [{"type": "text", "text": "cloud vision bridged"}] }
+                    }))
+                    .unwrap();
+                    write_http_response(
+                        &mut sock,
+                        "200 OK",
+                        &[("Content-Type", "application/json")],
+                        &resp,
+                    )
+                    .await;
+                } else {
+                    panic!("unexpected request in case 2: {first_line}");
+                }
+            }
+        });
+
+        let tmp_2 = TempDir::new().unwrap();
+        let paths_2 = AppPaths::for_test(tmp_2.path());
+        save_switch_auth(&paths_2, Some("cr_consult_b2_2"), None, None).unwrap();
+        let mut st_2 = read_switch_state(&paths_2);
+        st_2.base_url = format!("http://{addr_2}");
+        save_switch_state(&paths_2, &st_2).unwrap();
+        let png_2 = tmp_2.path().join("shot.png");
+        let jpg_2 = tmp_2.path().join("detail.jpeg");
+        std::fs::write(&png_2, &png_bytes).unwrap();
+        std::fs::write(&jpg_2, &jpg_bytes).unwrap();
+
+        let bridge_resp = handle_jsonrpc_message(
+            &paths_2,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 203,
+                "method": "tools/call",
+                "params": {
+                    "name": "tako_consult",
+                    "arguments": {
+                        "question": "check layout",
+                        "images": [
+                            png_2.to_string_lossy(),
+                            {"path": jpg_2.to_string_lossy(), "detail": "high"},
+                            "https://cdn.example.com/ui.png"
+                        ]
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bridge_resp["result"]["isError"], json!(false));
+        assert_eq!(
+            bridge_resp["result"]["content"][0]["text"],
+            json!("cloud vision bridged")
+        );
+        server_2.await.unwrap();
+
+        let sent_2 = captured_images_2.lock().unwrap().clone().unwrap();
+        let arr_2 = sent_2.as_array().unwrap();
+        assert_eq!(arr_2.len(), 3, "object item {{url, detail}} must not be dropped");
+        assert!(arr_2[0].as_str().unwrap().starts_with("data:image/png;base64,"));
+        assert!(arr_2[1]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/jpeg;base64,"));
+        assert_eq!(arr_2[1]["detail"], json!("high"));
+        assert_eq!(arr_2[2], json!("https://cdn.example.com/ui.png"));
+
+        // Case 3: Cloud catalog declares `local_inputs(field=images, kind=path_array, accept_data_uri=false, accept_urls=true)`
+        // -> path_array uploads both string paths and `{path, detail}` objects via /v1/mcp/uploads without dropping objects.
+        let listener_3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_3 = listener_3.local_addr().unwrap();
+        let captured_images_3: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let captured_images_3_srv = captured_images_3.clone();
+        let upload_seq = Arc::new(AtomicUsize::new(0));
+        let upload_seq_srv = upload_seq.clone();
+        let server_3 = tokio::spawn(async move {
+            let catalog = serde_json::to_vec(&json!({
+                "schema_version": 1,
+                "protocol_version": "2024-11-05",
+                "etag": "consult-upload-images",
+                "tools": [{
+                    "name": "tako_consult",
+                    "description": "Cloud upload vision consult.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "question": { "type": "string" },
+                            "images": { "type": "array", "maxItems": 8 }
+                        },
+                        "required": ["question"]
+                    },
+                    "_meta": {
+                        "tako": {
+                            "category": "consult",
+                            "local_inputs": [{
+                                "field": "images",
+                                "kind": "path_array",
+                                "max_items": 8,
+                                "max_bytes": 10485760,
+                                "accept_urls": true,
+                                "accept_data_uri": false,
+                                "mime_prefix": "image/"
+                            }]
+                        }
+                    }
+                }]
+            }))
+            .unwrap();
+            for _ in 0..4 {
+                let (mut sock, _) = listener_3.accept().await.unwrap();
+                let (first_line, _, req_body) = read_http_request(&mut sock).await;
+                if first_line.starts_with("GET /v1/mcp/capabilities ") {
+                    write_http_response(
+                        &mut sock,
+                        "200 OK",
+                        &[("Content-Type", "application/json")],
+                        &catalog,
+                    )
+                    .await;
+                } else if first_line.starts_with("POST /v1/mcp/uploads ") {
+                    let n = upload_seq_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    let resp = serde_json::to_vec(&json!({
+                        "ref": format!("tako_upload://img_{n}")
+                    }))
+                    .unwrap();
+                    write_http_response(
+                        &mut sock,
+                        "200 OK",
+                        &[("Content-Type", "application/json")],
+                        &resp,
+                    )
+                    .await;
+                } else if first_line.starts_with("POST /v1/mcp ") {
+                    let rpc: Value = serde_json::from_slice(&req_body).unwrap();
+                    *captured_images_3_srv.lock().unwrap() =
+                        rpc["params"]["arguments"].get("images").cloned();
+                    let resp = serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": { "content": [{"type": "text", "text": "cloud upload vision ok"}] }
+                    }))
+                    .unwrap();
+                    write_http_response(
+                        &mut sock,
+                        "200 OK",
+                        &[("Content-Type", "application/json")],
+                        &resp,
+                    )
+                    .await;
+                } else {
+                    panic!("unexpected request in case 3: {first_line}");
+                }
+            }
+        });
+
+        let tmp_3 = TempDir::new().unwrap();
+        let paths_3 = AppPaths::for_test(tmp_3.path());
+        save_switch_auth(&paths_3, Some("cr_consult_b2_3"), None, None).unwrap();
+        let mut st_3 = read_switch_state(&paths_3);
+        st_3.base_url = format!("http://{addr_3}");
+        save_switch_state(&paths_3, &st_3).unwrap();
+        let png_3 = tmp_3.path().join("shot.png");
+        let jpg_3 = tmp_3.path().join("detail.jpeg");
+        std::fs::write(&png_3, &png_bytes).unwrap();
+        std::fs::write(&jpg_3, &jpg_bytes).unwrap();
+
+        let upload_resp = handle_jsonrpc_message(
+            &paths_3,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 204,
+                "method": "tools/call",
+                "params": {
+                    "name": "tako_consult",
+                    "arguments": {
+                        "question": "check uploaded layout",
+                        "images": [
+                            png_3.to_string_lossy(),
+                            {"path": jpg_3.to_string_lossy(), "detail": "high"},
+                            "https://cdn.example.com/ui.png"
+                        ]
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(upload_resp["result"]["isError"], json!(false));
+        assert_eq!(
+            upload_resp["result"]["content"][0]["text"],
+            json!("cloud upload vision ok")
+        );
+        server_3.await.unwrap();
+
+        let sent_3 = captured_images_3.lock().unwrap().clone().unwrap();
+        let arr_3 = sent_3.as_array().unwrap();
+        assert_eq!(arr_3.len(), 3);
+        assert_eq!(arr_3[0], json!("tako_upload://img_1"));
+        assert_eq!(
+            arr_3[1],
+            json!({"url": "tako_upload://img_2", "detail": "high"})
+        );
+        assert_eq!(arr_3[2], json!("https://cdn.example.com/ui.png"));
     }
 }

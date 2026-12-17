@@ -482,7 +482,9 @@ pub fn build_tools_catalog(cfg: &McpToolsConfig) -> Vec<Value> {
     if cfg.consult {
         tools.push(json!({
             "name": "tako_consult",
-            "description": "Consult another frontier model via Tako POST /v1/chat/completions for a second opinion, architecture critique, visual review, or verification (e.g. gpt-6.2-sol, gpt-6.2-astra, deepseek-v4.1-flash, swe-2-1, claude-opus-5-5, deepseek-v4-pro, gemini-4-neon). To review a screenshot or UI, pass images: an array of local file paths (this server reads png/jpeg/webp/gif and encodes them — never paste base64 yourself), https:// URLs, or data:image/...;base64,... URLs. Omit images for the original text-only call. If the chosen model cannot see images, a vision-capable model is used instead and named in the reply.",
+            "description": format!(
+                "Consult another frontier model via Tako POST /v1/chat/completions for a second opinion, architecture critique, visual review, or verification (e.g. gpt-6.2-sol, gpt-6.2-astra, deepseek-v4.1-flash, swe-2-1, claude-opus-5-5, deepseek-v4-pro, gemini-4-neon). {CONSULT_IMAGES_DESCRIPTION_NOTE}"
+            ),
             "annotations": {
                 "readOnlyHint": true,
                 "destructiveHint": false,
@@ -496,25 +498,7 @@ pub fn build_tools_catalog(cfg: &McpToolsConfig) -> Vec<Value> {
                     "context": { "type": "string", "description": "Optional relevant code/logs/constraints context." },
                     "model": { "type": "string", "description": "Model ID (default from Tako Switch settings, e.g. gpt-6.2-sol / gpt-6.2-astra / deepseek-v4.1-flash / swe-2-1 / claude-opus-5-5 / deepseek-v4-pro / gemini-4-neon). When images are present, a text-only model is replaced by a vision model." },
                     "system_prompt": { "type": "string", "description": "Optional advisor system instruction." },
-                    "images": {
-                        "type": "array",
-                        "maxItems": 8,
-                        "description": "Optional images for visual review (max 8, each <= 10MB). Each item is a local file path (png/jpeg/jpg/webp/gif; read and base64-encoded here), an https:// image URL, a data:image/<mime>;base64,... URL, or an object {path|url|data_url, detail?}. detail is auto, low, or high.",
-                        "items": {
-                            "oneOf": [
-                                { "type": "string" },
-                                {
-                                    "type": "object",
-                                    "properties": {
-                                        "path": { "type": "string", "description": "Local image file path." },
-                                        "url": { "type": "string", "description": "https:// image URL, or a local path when path is omitted." },
-                                        "data_url": { "type": "string", "description": "data:image/<mime>;base64,... URL." },
-                                        "detail": { "type": "string", "enum": ["auto", "low", "high"], "description": "Optional vision detail hint." }
-                                    }
-                                }
-                            ]
-                        }
-                    }
+                    "images": consult_images_property_schema()
                 },
                 "required": ["question"]
             }
@@ -541,17 +525,115 @@ pub fn build_tools_catalog(cfg: &McpToolsConfig) -> Vec<Value> {
     tools
 }
 
-/// The deployed remote MCP catalog does not declare `images` yet. Sending an
-/// image call there would drop the pictures, so those calls stay local until
-/// the catalog schema grows the field. Text-only consult keeps using the cloud.
-fn consult_images_need_local_execution(name: &str, args: &Value) -> bool {
+const CONSULT_IMAGES_DESCRIPTION_NOTE: &str = "To review a screenshot or UI, pass images: an array of local file paths (this server reads png/jpeg/webp/gif and encodes them — never paste base64 yourself), https:// URLs, or data:image/...;base64,... URLs. Omit images for the original text-only call. If the chosen model cannot see images, a vision-capable model is used instead and named in the reply.";
+
+fn consult_images_property_schema() -> Value {
+    json!({
+        "type": "array",
+        "maxItems": 8,
+        "description": "Optional images for visual review (max 8, each <= 10MB). Each item is a local file path (png/jpeg/jpg/webp/gif; read and base64-encoded here), an https:// image URL, a data:image/<mime>;base64,... URL, or an object {path|url|data_url, detail?}. detail is auto, low, or high.",
+        "items": {
+            "oneOf": [
+                { "type": "string" },
+                {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Local image file path." },
+                        "url": { "type": "string", "description": "https:// image URL, or a local path when path is omitted." },
+                        "data_url": { "type": "string", "description": "data:image/<mime>;base64,... URL." },
+                        "detail": { "type": "string", "enum": ["auto", "low", "high"], "description": "Optional vision detail hint." }
+                    }
+                }
+            ]
+        }
+    })
+}
+
+fn tool_declares_property(tool: &Value, prop: &str) -> bool {
+    tool.get("inputSchema")
+        .and_then(|s| s.get("properties"))
+        .and_then(Value::as_object)
+        .is_some_and(|props| props.contains_key(prop))
+}
+
+fn cloud_catalog_consult_supports_images(catalog: &crate::mcp_bridge::CloudMcpCatalog) -> bool {
+    catalog
+        .find_tool("tako_consult")
+        .is_some_and(|tool| tool_declares_property(tool, "images"))
+}
+
+/// When the online cloud catalog's `tako_consult` does not declare
+/// `inputSchema.properties.images` yet, merge the local `images` schema and
+/// visual review note into the returned `tools/list` entry so clients can
+/// discover and invoke visual review. If the cloud catalog already declares
+/// `images`, preserve the cloud definition verbatim.
+fn augment_cloud_consult_tool_schema(tools: &mut [Value]) {
+    for tool in tools.iter_mut() {
+        if tool.get("name").and_then(Value::as_str) != Some("tako_consult") {
+            continue;
+        }
+        if tool_declares_property(tool, "images") {
+            continue;
+        }
+        let Some(obj) = tool.as_object_mut() else {
+            continue;
+        };
+        let schema_entry = obj
+            .entry("inputSchema".to_string())
+            .or_insert_with(|| json!({ "type": "object", "properties": {} }));
+        if !schema_entry.is_object() {
+            *schema_entry = json!({ "type": "object", "properties": {} });
+        }
+        if let Some(schema_obj) = schema_entry.as_object_mut() {
+            let props_entry = schema_obj
+                .entry("properties".to_string())
+                .or_insert_with(|| json!({}));
+            if !props_entry.is_object() {
+                *props_entry = json!({});
+            }
+            if let Some(props_obj) = props_entry.as_object_mut() {
+                props_obj.insert("images".to_string(), consult_images_property_schema());
+            }
+        }
+        let existing_desc = obj
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if !existing_desc.contains("pass images:") {
+            let merged_desc = if existing_desc.is_empty() {
+                CONSULT_IMAGES_DESCRIPTION_NOTE.to_string()
+            } else {
+                format!("{existing_desc} {CONSULT_IMAGES_DESCRIPTION_NOTE}")
+            };
+            obj.insert("description".to_string(), Value::String(merged_desc));
+        }
+    }
+}
+
+fn consult_args_have_non_empty_images(name: &str, args: &Value) -> bool {
     if name != "tako_consult" {
         return false;
     }
     match args.get("images") {
+        None | Some(Value::Null) => false,
         Some(Value::Array(items)) => !items.is_empty(),
-        _ => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(_) => true,
     }
+}
+
+/// Fall back to local `tako_consult` execution only when non-empty `images`
+/// are passed AND the remote MCP catalog does not yet declare
+/// `inputSchema.properties.images`. Once the cloud catalog declares `images`,
+/// calls flow through `execute_cloud_tool`, which encodes local paths first.
+fn consult_images_need_local_execution(
+    name: &str,
+    args: &Value,
+    catalog: &crate::mcp_bridge::CloudMcpCatalog,
+) -> bool {
+    consult_args_have_non_empty_images(name, args)
+        && !cloud_catalog_consult_supports_images(catalog)
 }
 
 fn normalize_tool_arguments(raw: Option<&Value>) -> Value {
@@ -639,6 +721,7 @@ pub async fn handle_jsonrpc_message(paths: &AppPaths, msg: Value) -> Option<Valu
                 Some(cat) => {
                     let mut list =
                         crate::mcp_bridge::filter_cloud_tools_for_config(&cat, &state.mcp);
+                    augment_cloud_consult_tool_schema(&mut list);
                     if state.mcp.web_page {
                         let existing: HashSet<String> = list
                             .iter()
@@ -663,9 +746,7 @@ pub async fn handle_jsonrpc_message(paths: &AppPaths, msg: Value) -> Option<Valu
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = normalize_tool_arguments(params.get("arguments"));
-            if !crate::mcp_bridge::is_local_only_tool(name)
-                && !consult_images_need_local_execution(name, &args)
-            {
+            if !crate::mcp_bridge::is_local_only_tool(name) {
                 if let Some(cat) = crate::mcp_bridge::fetch_cloud_catalog(paths, 4).await {
                     if cat.has_tool(name) {
                         let state = read_switch_state(paths);
@@ -683,19 +764,22 @@ pub async fn handle_jsonrpc_message(paths: &AppPaths, msg: Value) -> Option<Valu
                                 }
                             }));
                         }
-                        if let crate::mcp_bridge::CloudBridgeOutcome::Handled {
-                            content,
-                            is_error,
-                        } = crate::mcp_bridge::execute_cloud_tool(paths, name, &args, &cat).await
-                        {
-                            return Some(json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": {
-                                    "content": content,
-                                    "isError": is_error
-                                }
-                            }));
+                        if !consult_images_need_local_execution(name, &args, &cat) {
+                            if let crate::mcp_bridge::CloudBridgeOutcome::Handled {
+                                content,
+                                is_error,
+                            } = crate::mcp_bridge::execute_cloud_tool(paths, name, &args, &cat)
+                                .await
+                            {
+                                return Some(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "content": content,
+                                        "isError": is_error
+                                    }
+                                }));
+                            }
                         }
                     }
                 }
@@ -2979,6 +3063,14 @@ fn consult_image_extension_ok(path: &Path) -> bool {
 /// Resolve one `images[]` entry into an OpenAI `image_url.url` value.
 /// Local paths are read and encoded here so the caller never pastes base64.
 fn resolve_consult_image(paths: &AppPaths, raw: &str) -> Result<String, String> {
+    resolve_consult_image_in(paths, None, raw)
+}
+
+fn resolve_consult_image_in(
+    paths: &AppPaths,
+    cwd: Option<&Path>,
+    raw: &str,
+) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("images 项为空：请传本地图片路径、https:// 图片 URL，或 data:image/...;base64,...".to_string());
@@ -2990,20 +3082,22 @@ fn resolve_consult_image(paths: &AppPaths, raw: &str) -> Result<String, String> 
     if lower.starts_with("http://") {
         return Err("images 只接受 https:// 图片 URL，不接受明文 http://".to_string());
     }
-    if lower.starts_with("data:") {
+    if trimmed.len() >= 5 && trimmed.as_bytes()[..5].eq_ignore_ascii_case(b"data:") {
         let Some((meta, payload)) = trimmed.split_once(',') else {
             return Err("images 里的 data URL 缺少逗号分隔：需要 data:image/<mime>;base64,<数据>".to_string());
         };
-        let meta_body = meta.trim_start_matches("data:").trim_start_matches("DATA:");
+        let meta_body = &meta[5..];
         let meta_lower = meta_body.to_ascii_lowercase();
-        if !meta_lower.starts_with("image/") || !meta_lower.contains(";base64") {
+        let mut meta_parts = meta_lower.split(';');
+        let mime = meta_parts.next().unwrap_or("").trim();
+        let has_base64 = meta_parts.any(|p| p.trim() == "base64");
+        if !mime.starts_with("image/") || !has_base64 {
             return Err(
                 "images 里的 data URL 必须是 data:image/<png|jpeg|webp|gif>;base64,...".to_string(),
             );
         }
-        let mime = meta_body.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
         if !matches!(
-            mime.as_str(),
+            mime,
             "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif"
         ) {
             return Err(format!(
@@ -3027,11 +3121,13 @@ fn resolve_consult_image(paths: &AppPaths, raw: &str) -> Result<String, String> 
         })?;
         return Ok(format!("data:{sniffed};base64,{}", STANDARD.encode(&decoded)));
     }
-    if lower.starts_with("data") {
-        return Err("images 里的 data URL 格式不对：需要 data:image/<mime>;base64,...".to_string());
-    }
 
-    let path = expand_user_path(paths, trimmed);
+    let mut path = expand_user_path(paths, trimmed);
+    if let Some(dir) = cwd {
+        if path.is_relative() {
+            path = dir.join(path);
+        }
+    }
     if !path.is_file() {
         return Err(format!(
             "images 本地文件不存在或不是普通文件: {}",
@@ -3872,6 +3968,10 @@ mod tests {
         vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F']
     }
 
+    fn tiny_webp() -> Vec<u8> {
+        vec![b'R', b'I', b'F', b'F', 0x04, 0x00, 0x00, 0x00, b'W', b'E', b'B', b'P']
+    }
+
     #[test]
     fn consult_images_encode_local_files_urls_and_reject_bad_input() {
         let tmp = TempDir::new().unwrap();
@@ -3890,14 +3990,70 @@ mod tests {
         let jpg_url = resolve_consult_image(&paths, jpg_path.to_str().unwrap()).unwrap();
         assert!(jpg_url.starts_with("data:image/jpeg;base64,"));
 
+        // B3: Relative paths starting with `data` / `Data` must resolve as local files,
+        // never be misclassified as malformed data URLs.
+        let rel_lower_dir = TempDir::new().unwrap();
+        let rel_lower_file = rel_lower_dir.path().join("data").join("shot.png");
+        std::fs::create_dir_all(rel_lower_file.parent().unwrap()).unwrap();
+        std::fs::write(&rel_lower_file, tiny_png()).unwrap();
+        let rel_lower_url =
+            resolve_consult_image_in(&paths, Some(rel_lower_dir.path()), "data/shot.png").unwrap();
+        assert!(rel_lower_url.starts_with("data:image/png;base64,"));
+
+        let rel_mixed_dir = TempDir::new().unwrap();
+        let rel_mixed_file = rel_mixed_dir.path().join("Data").join("ui.webp");
+        std::fs::create_dir_all(rel_mixed_file.parent().unwrap()).unwrap();
+        std::fs::write(&rel_mixed_file, tiny_webp()).unwrap();
+        let rel_mixed_url =
+            resolve_consult_image_in(&paths, Some(rel_mixed_dir.path()), "Data/ui.webp").unwrap();
+        assert!(rel_mixed_url.starts_with("data:image/webp;base64,"));
+
+        assert!(resolve_consult_image(&paths, "data/nonexistent_shot.png")
+            .unwrap_err()
+            .contains("不存在"));
+        assert!(resolve_consult_image(&paths, "Data/nonexistent_ui.webp")
+            .unwrap_err()
+            .contains("不存在"));
+
         let https = "https://cdn.example.com/ui.png";
         assert_eq!(resolve_consult_image(&paths, https).unwrap(), https);
         assert!(resolve_consult_image(&paths, "http://cdn.example.com/ui.png")
             .unwrap_err()
             .contains("https://"));
 
-        let data_url = format!("data:image/png;base64,{}", STANDARD.encode(tiny_png()));
+        // B3: Single ASCII case-insensitive `data:` prefix stripping (`data:`, `Data:`, `DATA:`)
+        // while rejecting repeated prefixes like `data:data:` or `DATA:data:`.
+        let png_b64 = STANDARD.encode(tiny_png());
+        let webp_b64 = STANDARD.encode(tiny_webp());
+        let data_url = format!("data:image/png;base64,{png_b64}");
         assert_eq!(resolve_consult_image(&paths, &data_url).unwrap(), data_url);
+        assert_eq!(
+            resolve_consult_image(&paths, &format!("Data:image/png;base64,{png_b64}")).unwrap(),
+            data_url
+        );
+        assert_eq!(
+            resolve_consult_image(&paths, &format!("DATA:IMAGE/PNG;BASE64,{png_b64}")).unwrap(),
+            data_url
+        );
+        assert_eq!(
+            resolve_consult_image(&paths, &format!("dAtA:Image/Webp;Base64,{webp_b64}")).unwrap(),
+            format!("data:image/webp;base64,{webp_b64}")
+        );
+        assert!(
+            resolve_consult_image(&paths, &format!("data:data:image/png;base64,{png_b64}"))
+                .unwrap_err()
+                .contains("data:image")
+        );
+        assert!(
+            resolve_consult_image(&paths, &format!("DATA:data:image/png;base64,{png_b64}"))
+                .unwrap_err()
+                .contains("data:image")
+        );
+        assert!(
+            resolve_consult_image(&paths, &format!("Data:Data:image/png;base64,{png_b64}"))
+                .unwrap_err()
+                .contains("data:image")
+        );
         assert!(resolve_consult_image(&paths, "data:text/plain;base64,YQ==")
             .unwrap_err()
             .contains("data:image"));
@@ -3965,22 +4121,90 @@ mod tests {
         assert!(!consult_model_rejects_vision("gpt-6.2-sol"));
         assert!(!consult_model_rejects_vision("gemini-4-neon"));
 
+        let cat_without_images = crate::mcp_bridge::CloudMcpCatalog {
+            schema_version: 1,
+            protocol_version: "2024-11-05".to_string(),
+            etag: "v1".to_string(),
+            instructions: String::new(),
+            tools: vec![json!({
+                "name": "tako_consult",
+                "description": "Cloud consult without images.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "question": { "type": "string" }
+                    },
+                    "required": ["question"]
+                }
+            })],
+        };
+        let cat_with_images = crate::mcp_bridge::CloudMcpCatalog {
+            schema_version: 1,
+            protocol_version: "2024-11-05".to_string(),
+            etag: "v2".to_string(),
+            instructions: String::new(),
+            tools: vec![json!({
+                "name": "tako_consult",
+                "description": "Cloud consult with native images.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "question": { "type": "string" },
+                        "images": { "type": "array", "maxItems": 4 }
+                    },
+                    "required": ["question"]
+                }
+            })],
+        };
+
         assert!(consult_images_need_local_execution(
             "tako_consult",
-            &json!({"images": ["/tmp/shot.png"]})
+            &json!({"images": ["/tmp/shot.png"]}),
+            &cat_without_images
         ));
         assert!(!consult_images_need_local_execution(
             "tako_consult",
-            &json!({"question": "text only"})
+            &json!({"images": ["/tmp/shot.png"]}),
+            &cat_with_images
         ));
         assert!(!consult_images_need_local_execution(
             "tako_consult",
-            &json!({"images": []})
+            &json!({"question": "text only"}),
+            &cat_without_images
+        ));
+        assert!(!consult_images_need_local_execution(
+            "tako_consult",
+            &json!({"images": []}),
+            &cat_without_images
         ));
         assert!(!consult_images_need_local_execution(
             "tako_web_search",
-            &json!({"images": ["/tmp/shot.png"]})
+            &json!({"images": ["/tmp/shot.png"]}),
+            &cat_without_images
         ));
+
+        // B1 unit check: inject local `images` schema & visual note only when cloud lacks it.
+        let mut missing_tools = cat_without_images.tools.clone();
+        augment_cloud_consult_tool_schema(&mut missing_tools);
+        assert_eq!(
+            missing_tools[0]["inputSchema"]["properties"]["images"]["maxItems"],
+            json!(8)
+        );
+        assert!(missing_tools[0]["description"]
+            .as_str()
+            .unwrap()
+            .contains("pass images:"));
+
+        let mut existing_tools = cat_with_images.tools.clone();
+        augment_cloud_consult_tool_schema(&mut existing_tools);
+        assert_eq!(
+            existing_tools[0]["inputSchema"]["properties"]["images"]["maxItems"],
+            json!(4)
+        );
+        assert_eq!(
+            existing_tools[0]["description"],
+            json!("Cloud consult with native images.")
+        );
     }
 
     #[tokio::test]
