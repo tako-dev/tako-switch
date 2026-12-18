@@ -2,9 +2,11 @@ pub mod adapters;
 pub mod agy_proxy;
 pub mod announcements;
 pub mod auth;
+mod catalog_sync;
 pub mod cli_tools;
 pub mod client_monitor;
 pub mod config;
+mod context_limits;
 pub mod edgeone;
 pub mod edgeone_sites;
 pub mod extensions;
@@ -239,6 +241,8 @@ pub struct SettingsPatch {
     pub read_announcement_ids: Option<Vec<String>>,
     #[serde(default, deserialize_with = "deserialize_nullable_u64")]
     pub max_context_window: Option<Option<u64>>,
+    pub series_overrides: Option<std::collections::BTreeMap<String, u64>>,
+    pub model_overrides: Option<std::collections::BTreeMap<String, u64>>,
 }
 
 fn current_cached_account(app: &AppHandle, paths: &AppPaths) -> Option<AccountStatus> {
@@ -752,12 +756,11 @@ fn update_account_and_tray(
 
     let next_sig = Some(status_sig(&status));
     let has_status_value = status.wallet_remain_usd.is_some() || status.is_enterprise_mode();
-    if prev_sig != next_sig
-        && status.logged_in
-        && has_status_value
-        && adapters::claude::ClaudeAdapter.read_mode(paths) == AppMode::Tako
-    {
-        let _ = adapters::claude::ClaudeAdapter.apply_mode(paths, AppMode::Tako);
+    if prev_sig != next_sig && status.logged_in && has_status_value {
+        let _guard = catalog_sync::lock();
+        if adapters::claude::ClaudeAdapter.read_mode(paths) == AppMode::Tako {
+            let _ = adapters::claude::ClaudeAdapter.apply_mode(paths, AppMode::Tako);
+        }
     }
 
     refresh_tray(app, paths);
@@ -840,6 +843,7 @@ async fn get_dashboard(app: AppHandle, refresh_account: bool) -> Result<Dashboar
 }
 
 fn sync_after_account_login(paths: &AppPaths) {
+    let _guard = catalog_sync::lock();
     for &app_id in AppId::all() {
         let adapter = get_adapter(app_id);
         let should_sync = adapter.read_mode(paths) == AppMode::Tako
@@ -1408,17 +1412,47 @@ async fn launch_cli_in_terminal(
     .map_err(|e| format!("启动终端失败: {e}"))?
 }
 
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextSync {
+    failures: std::collections::BTreeMap<String, String>,
+    codex_updated: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsSave {
+    #[serde(flatten)]
+    state: SwitchState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_sync: Option<ContextSync>,
+}
+
+impl std::ops::Deref for SettingsSave {
+    type Target = SwitchState;
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
 pub fn apply_settings_patch_for_paths(
     paths: &AppPaths,
     input: SettingsPatch,
-) -> Result<SwitchState, String> {
+) -> Result<SettingsSave, String> {
+    let mut revisions = catalog_sync::lock();
+    let sync_context = input.max_context_window.is_some()
+        || input.series_overrides.is_some()
+        || input.model_overrides.is_some();
     let mut state = read_switch_state(paths);
     let prev_base = state.normalized_base_url();
     let prev_agy_key = state.agy_api_key.clone();
     let prev_codex_default_pure_view = state.codex_default_pure_view;
     let prev_workbuddy_default_model = state.workbuddy_default_model.clone();
     let prev_claude_workspace_mode = state.claude_workspace_mode;
-    let prev_max_context_window = state.max_context_window;
+    context_limits::apply_overrides(
+        paths, &mut state, input.series_overrides, input.model_overrides,
+    )?;
+    let prev_ui_mode = state.ui_mode;
     let prev_name = state.normalized_gateway_name();
     let prev_subtitle = state.normalized_gateway_subtitle();
     let prev_zh = state.prefer_chinese_ui;
@@ -1646,26 +1680,29 @@ pub fn apply_settings_patch_for_paths(
         || edgeone_mcp_changed;
     let workbuddy_default_changed = prev_workbuddy_default_model != state.workbuddy_default_model;
     let claude_workspace_changed = prev_claude_workspace_mode != state.claude_workspace_mode;
-    let max_context_changed = prev_max_context_window != state.max_context_window;
-    if endpoint_or_profile_changed || claude_workspace_changed || max_context_changed {
-        for &app_id in AppId::all() {
-            if !app_id.requires_local_gateway() {
-                continue;
-            }
-            let targeted_change = (claude_workspace_changed && app_id == AppId::Claude)
-                || (max_context_changed
-                    && matches!(app_id, AppId::Claude | AppId::WorkBuddy));
-            if !endpoint_or_profile_changed && !targeted_change {
-                continue;
-            }
-            let adapter = get_adapter(app_id);
-            if adapter.read_mode(paths) == AppMode::Tako {
-                let _ = adapter.apply_mode(paths, AppMode::Tako);
+    let mut report = ContextSync::default();
+    if sync_context || endpoint_or_profile_changed || prev_ui_mode != state.ui_mode {
+        revisions.invalidate_all(paths);
+    }
+    for &app_id in AppId::all() {
+        let context_target = sync_context && matches!(app_id, AppId::Claude | AppId::WorkBuddy);
+        if !app_id.requires_local_gateway()
+            || !(endpoint_or_profile_changed || context_target || (claude_workspace_changed && app_id == AppId::Claude))
+        {
+            continue;
+        }
+        let adapter = get_adapter(app_id);
+        if adapter.read_mode(paths) == AppMode::Tako {
+            if let Err(err) = adapter.apply_mode(paths, AppMode::Tako) {
+                report.failures.insert(app_id.as_str().into(), err);
             }
         }
     }
-    if max_context_changed {
-        crate::agy_proxy::sync_codex_catalog_context_window_from_cache(paths);
+    if sync_context && get_adapter(AppId::Codex).read_mode(paths) != AppMode::Official {
+        match agy_proxy::sync_codex_catalog_context_window_from_cache(paths) {
+            Ok(_) => report.codex_updated = true,
+            Err(err) => { report.failures.insert("codex".into(), err); }
+        }
     }
     if workbuddy_default_changed
         && get_adapter(AppId::WorkBuddy).read_mode(paths) == AppMode::Tako
@@ -1677,7 +1714,10 @@ pub fn apply_settings_patch_for_paths(
         let _ = ide_plugins::sync_ide_chinese_preferences(paths, state.prefer_chinese_ui);
     }
 
-    Ok(state)
+    if !sync_context && !report.failures.is_empty() {
+        return Err(format!("配置已保存，但客户端同步失败：{}", report.failures.into_values().collect::<Vec<_>>().join("；")));
+    }
+    Ok(SettingsSave { state, context_sync: sync_context.then_some(report) })
 }
 
 fn apply_auto_launch_registration(app: &AppHandle, enabled: bool) -> Result<(), String> {
@@ -1691,11 +1731,9 @@ fn apply_auto_launch_registration(app: &AppHandle, enabled: bool) -> Result<(), 
 }
 
 #[tauri::command]
-async fn save_settings(app: AppHandle, input: SettingsPatch) -> Result<SwitchState, String> {
+async fn save_settings(app: AppHandle, input: SettingsPatch) -> Result<SettingsSave, String> {
     let paths = AppPaths::detect()?;
-    let prev_state = read_switch_state(&paths);
-    let prev_ui_mode = prev_state.ui_mode;
-    let prev_max_context_window = prev_state.max_context_window;
+    let prev_ui_mode = read_switch_state(&paths).ui_mode;
     let theme_changed = input.theme_pref.is_some();
     // Apply the OS-level autostart registration first so a failing platform
     // operation aborts the whole save without persisting a divergent preference.
@@ -1703,30 +1741,11 @@ async fn save_settings(app: AppHandle, input: SettingsPatch) -> Result<SwitchSta
         apply_auto_launch_registration(&app, desired)?;
     }
     let state = apply_settings_patch_for_paths(&paths, input)?;
-    if prev_ui_mode != state.ui_mode || prev_max_context_window != state.max_context_window {
-        // Re-sync active desktop clients immediately so mode or context-limit updates
-        // propagate across Claude, WorkBuddy, and Codex catalogs without manual steps.
+    if prev_ui_mode != state.ui_mode {
         let paths_bg = paths.clone();
         tauri::async_runtime::spawn(async move {
-            let claude_tako = get_adapter(AppId::Claude).read_mode(&paths_bg) == AppMode::Tako;
-            if claude_tako {
-                let _ = crate::agy_proxy::refresh_claude_catalog_cache(&paths_bg).await;
-                let _ = get_adapter(AppId::Claude).apply_mode(&paths_bg, AppMode::Tako);
-            }
-            let wb_tako = get_adapter(AppId::WorkBuddy).read_mode(&paths_bg) == AppMode::Tako;
-            if wb_tako {
-                let _ = crate::agy_proxy::refresh_workbuddy_catalog_cache(&paths_bg).await;
-                let _ = get_adapter(AppId::WorkBuddy).apply_mode(&paths_bg, AppMode::Tako);
-            }
-            let codex_mode = get_adapter(AppId::Codex).read_mode(&paths_bg);
-            match codex_mode {
-                AppMode::Fusion => {
-                    let _ = crate::agy_proxy::refresh_codex_fusion_catalog(&paths_bg).await;
-                }
-                AppMode::Tako => {
-                    let _ = crate::agy_proxy::refresh_codex_managed_catalog(&paths_bg).await;
-                }
-                AppMode::Official => {}
+            for id in [AppId::Claude, AppId::WorkBuddy, AppId::Codex] {
+                let _ = refresh_active_client(&paths_bg, id).await;
             }
         });
     }
@@ -1987,23 +2006,27 @@ fn sync_legacy_edgeone_mcp_for_tako_clients(paths: &AppPaths) {
                         || adapters::codex::CodexAdapter::needs_managed_work_hardening(paths, &doc)
                 })
                 .unwrap_or(false);
-        if codex.read_mode(paths) == AppMode::Tako
-            && (adapters::codex::CodexAdapter::needs_mcp_refresh(paths) || legacy_managed)
         {
-            // needs_mcp_refresh covers MCP drift; legacy_managed migrates the
-            // retired custom-provider full-managed config onto the built-in
-            // provider detour (fixes threads pinned to the official provider
-            // leaking the hijacked key to api.openai.com — the 401 report).
-            let _ = codex.apply_mode(paths, AppMode::Tako);
-        }
-        let wb = adapters::workbuddy::WorkBuddyAdapter;
-        if wb.read_mode(paths) == AppMode::Tako
-            && adapters::workbuddy::WorkBuddyAdapter::needs_mcp_refresh(paths)
-        {
-            let _ = wb.apply_mode(paths, AppMode::Tako);
+            let _guard = catalog_sync::lock();
+            if codex.read_mode(paths) == AppMode::Tako
+                && (adapters::codex::CodexAdapter::needs_mcp_refresh(paths) || legacy_managed)
+            {
+                // needs_mcp_refresh covers MCP drift; legacy_managed migrates the
+                // retired custom-provider full-managed config onto the built-in
+                // provider detour (fixes threads pinned to the official provider
+                // leaking the hijacked key to api.openai.com — the 401 report).
+                let _ = codex.apply_mode(paths, AppMode::Tako);
+            }
+            let wb = adapters::workbuddy::WorkBuddyAdapter;
+            if wb.read_mode(paths) == AppMode::Tako
+                && adapters::workbuddy::WorkBuddyAdapter::needs_mcp_refresh(paths)
+            {
+                let _ = wb.apply_mode(paths, AppMode::Tako);
+            }
         }
     }
     if config::effective_agy_api_key(paths).is_some() {
+        let _guard = catalog_sync::lock();
         let agy = adapters::antigravity::AntigravityAdapter;
         if agy.read_mode(paths) == AppMode::Tako
             && adapters::antigravity::AntigravityAdapter::needs_mcp_refresh(paths)
@@ -2650,14 +2673,17 @@ where
         current_app: None,
     });
 
-    let mut state = read_switch_state(paths);
-    state.prefer_chinese_ui = enable;
-    save_switch_state(paths, &state)?;
+    {
+        let _guard = catalog_sync::lock();
+        let mut state = read_switch_state(paths);
+        state.prefer_chinese_ui = enable;
+        save_switch_state(paths, &state)?;
 
-    for &app_id in &[AppId::Codex, AppId::Claude, AppId::Antigravity] {
-        let adapter = get_adapter(app_id);
-        if adapter.read_mode(paths) == AppMode::Tako {
-            let _ = adapter.apply_mode(paths, AppMode::Tako);
+        for &app_id in &[AppId::Codex, AppId::Claude, AppId::Antigravity] {
+            let adapter = get_adapter(app_id);
+            if adapter.read_mode(paths) == AppMode::Tako {
+                let _ = adapter.apply_mode(paths, AppMode::Tako);
+            }
         }
     }
     sync_standalone_chinese_for_installed(paths, enable);
@@ -3194,6 +3220,13 @@ async fn run_elevated_ui_patch_worker(
 }
 
 #[tauri::command]
+async fn list_context_models() -> Result<Vec<context_limits::ContextModel>, String> {
+    let paths = AppPaths::detect()?;
+    let catalog = agy_proxy::fetch_plaza_models_for_ui_with_refresh(&paths, true).await?;
+    Ok(context_limits::options(catalog.models))
+}
+
+#[tauri::command]
 async fn list_plaza_models(
     force_refresh: Option<bool>,
 ) -> Result<agy_proxy::ClientModelsResponse, String> {
@@ -3222,10 +3255,32 @@ async fn get_running_states() -> Result<std::collections::BTreeMap<String, bool>
     .map_err(|err| format!("读取运行状态失败: {err}"))?
 }
 
+async fn refresh_active_client(paths: &AppPaths, app_id: AppId) -> Result<(), String> {
+    let mode = get_adapter(app_id).read_mode(paths);
+    match (app_id, mode) {
+        (AppId::Claude, AppMode::Tako) => agy_proxy::refresh_claude_catalog_cache(paths).await,
+        (AppId::WorkBuddy, AppMode::Tako) => agy_proxy::refresh_workbuddy_catalog_cache(paths).await,
+        (AppId::Codex, AppMode::Tako) => agy_proxy::refresh_codex_managed_catalog(paths).await.map(|_| ()),
+        (AppId::Codex, AppMode::Fusion) => agy_proxy::refresh_codex_fusion_catalog(paths).await.map(|_| ()),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn select_mode(paths: &AppPaths, app_id: AppId, mode: AppMode) -> Result<(), String> {
+    let mut revisions = catalog_sync::lock();
+    let mut state = read_switch_state(paths);
+    state.set_explicit_official(app_id, mode == AppMode::Official);
+    save_switch_state(paths, &state)?;
+    revisions.invalidate(paths, app_id);
+    get_adapter(app_id).apply_mode(paths, mode)
+}
+
 async fn ensure_default_tako_mode_before_launch(
     paths: &AppPaths,
     app_id: AppId,
 ) -> Result<bool, String> {
+    let activated = {
+        let mut revisions = catalog_sync::lock();
     if config::read_main_api_key(paths).is_none() {
         return Ok(false);
     }
@@ -3246,23 +3301,12 @@ async fn ensure_default_tako_mode_before_launch(
     } else {
         AppMode::Tako
     };
-    if app_id == AppId::Claude {
-        let _ = crate::agy_proxy::refresh_claude_catalog_cache(paths).await;
-    } else if app_id == AppId::WorkBuddy {
-        let _ = crate::agy_proxy::refresh_workbuddy_catalog_cache(paths).await;
-    } else if app_id == AppId::Codex {
-        match codex_target {
-            AppMode::Fusion => {
-                let _ = crate::agy_proxy::refresh_codex_fusion_catalog(paths).await;
-            }
-            AppMode::Tako => {
-                let _ = crate::agy_proxy::refresh_codex_managed_catalog(paths).await;
-            }
-            AppMode::Official => {}
-        }
-    }
+    revisions.invalidate(paths, app_id);
     get_adapter(app_id).apply_mode(paths, codex_target)?;
-    Ok(true)
+    codex_target
+    };
+    let _ = refresh_active_client(paths, app_id).await;
+    Ok(get_adapter(app_id).read_mode(paths) == activated)
 }
 
 #[tauri::command]
@@ -3273,33 +3317,12 @@ async fn set_app_mode(
     auto_restart: bool,
 ) -> Result<AppSnapshot, String> {
     let paths = AppPaths::detect()?;
-    let mut state = read_switch_state(&paths);
-    state.set_explicit_official(app_id, mode == AppMode::Official);
-    save_switch_state(&paths, &state)?;
-    if mode == AppMode::Tako {
-        if app_id == AppId::Claude {
-            let _ = crate::agy_proxy::refresh_claude_catalog_cache(&paths).await;
-        } else if app_id == AppId::WorkBuddy {
-            let _ = crate::agy_proxy::refresh_workbuddy_catalog_cache(&paths).await;
-        }
-    }
-    if mode == AppMode::Fusion && app_id == AppId::Codex {
-        // Best-effort: a failed refresh leaves the seed catalog in place and
-        // must not block the mode switch itself.
-        let _ = crate::agy_proxy::refresh_codex_fusion_catalog(&paths).await;
-    }
-    if mode == AppMode::Tako && app_id == AppId::Codex {
-        // Same best-effort contract as the fusion catalog: the adapter seeds
-        // an empty-but-valid file before config points at it.
-        let _ = crate::agy_proxy::refresh_codex_managed_catalog(&paths).await;
-    }
-    let adapter = get_adapter(app_id);
     let mode_str = match mode {
         AppMode::Tako => "tako",
         AppMode::Official => "official",
         AppMode::Fusion => "fusion",
     };
-    if let Err(err) = adapter.apply_mode(&paths, mode) {
+    if let Err(err) = select_mode(&paths, app_id, mode) {
         telemetry::track_event(
             &paths,
             "client_switch",
@@ -3339,6 +3362,13 @@ async fn set_app_mode(
             "auto_restart": auto_restart,
         }),
     );
+    if mode != AppMode::Official {
+        let _ = refresh_active_client(&paths, app_id).await;
+    }
+    let adapter = get_adapter(app_id);
+    if adapter.read_mode(&paths) != mode {
+        return Ok(snapshot_app(&paths, app_id));
+    }
     if auto_restart && adapter.is_running(&paths) {
         adapter.quit_app(&paths)?;
         std::thread::sleep(std::time::Duration::from_millis(450));
@@ -3448,40 +3478,30 @@ async fn save_client_model_filter(
     if normalized.mode == config::ModelFilterMode::Custom && normalized.enabled_ids.is_empty() {
         return Err("至少保留 1 个展示模型".to_string());
     }
-    let mut state = read_switch_state(&paths);
-    let cred_tag = config::catalog_cred_tag_for_app(&paths, app_id);
-    let cached_presets = config::read_persisted_client_presets(
-        &paths,
-        &state.normalized_base_url(),
-        cred_tag.as_deref(),
-    );
-    state.record_pinned_dismissals_on_custom_save(app_id, &normalized, cached_presets.as_ref());
-    *state.model_filters.for_app_mut(app_id) = normalized;
-    save_switch_state(&paths, &state)?;
-    if app_id == AppId::Claude {
-        let _ = crate::agy_proxy::refresh_claude_catalog_cache(&paths).await;
+    let state = {
+        let mut revisions = catalog_sync::lock();
+        let mut state = read_switch_state(&paths);
+        let cred_tag = config::catalog_cred_tag_for_app(&paths, app_id);
+        let cached_presets = config::read_persisted_client_presets(
+            &paths,
+            &state.normalized_base_url(),
+            cred_tag.as_deref(),
+        );
+        state.record_pinned_dismissals_on_custom_save(app_id, &normalized, cached_presets.as_ref());
+        *state.model_filters.for_app_mut(app_id) = normalized;
+        save_switch_state(&paths, &state)?;
+        revisions.invalidate(&paths, app_id);
         let adapter = get_adapter(app_id);
-        if adapter.read_mode(&paths) == AppMode::Tako {
+        if matches!(app_id, AppId::Claude | AppId::WorkBuddy)
+            && adapter.read_mode(&paths) == AppMode::Tako
+        {
             adapter.apply_mode(&paths, AppMode::Tako)?;
+        } else if app_id == AppId::Codex && adapter.read_mode(&paths) != AppMode::Official {
+            let _ = agy_proxy::sync_codex_catalog_context_window_from_cache(&paths);
         }
-    } else if app_id == AppId::WorkBuddy {
-        let _ = crate::agy_proxy::refresh_workbuddy_catalog_cache(&paths).await;
-        let adapter = get_adapter(app_id);
-        if adapter.read_mode(&paths) == AppMode::Tako {
-            adapter.apply_mode(&paths, AppMode::Tako)?;
-        }
-    } else if app_id == AppId::Codex {
-        let codex_mode = get_adapter(app_id).read_mode(&paths);
-        match codex_mode {
-            AppMode::Fusion => {
-                let _ = crate::agy_proxy::refresh_codex_fusion_catalog(&paths).await;
-            }
-            AppMode::Tako => {
-                let _ = crate::agy_proxy::refresh_codex_managed_catalog(&paths).await;
-            }
-            AppMode::Official => {}
-        }
-    }
+        state
+    };
+    let _ = refresh_active_client(&paths, app_id).await;
     let _ = app.emit("state-changed", ());
     Ok(state)
 }
@@ -3535,7 +3555,11 @@ async fn codex_refresh_fusion_catalog() -> Result<adapters::codex::CodexCatalogR
 #[tauri::command]
 fn codex_recover_official_auth(app: AppHandle) -> Result<AppSnapshot, String> {
     let paths = AppPaths::detect()?;
-    adapters::codex::CodexAdapter::recover_official_auth_into_fusion(&paths)?;
+    {
+        let mut revisions = catalog_sync::lock();
+        revisions.invalidate(&paths, AppId::Codex);
+        adapters::codex::CodexAdapter::recover_official_auth_into_fusion(&paths)?;
+    }
     refresh_tray(&app, &paths);
     Ok(snapshot_app(&paths, AppId::Codex))
 }
@@ -4083,10 +4107,7 @@ pub fn run() {
                         });
                     } else if let Some((app_id, mode)) = parse_tray_mode_id(id) {
                         if let Ok(paths) = AppPaths::detect() {
-                            let mut st = read_switch_state(&paths);
-                            st.set_explicit_official(app_id, mode == AppMode::Official);
-                            let _ = save_switch_state(&paths, &st);
-                            if get_adapter(app_id).apply_mode(&paths, mode).is_ok() {
+                            if select_mode(&paths, app_id, mode).is_ok() {
                                 let mode_str = match mode {
                                     AppMode::Tako => "tako",
                                     AppMode::Official => "official",
@@ -4168,36 +4189,8 @@ pub fn run() {
                     // Hydrate remote server client upgrade manifest on startup without requiring login.
                     let _ = fetch_manifest(&sync_paths).await;
                     if config::read_main_api_key(&sync_paths).is_some() {
-                        let claude_tako =
-                            adapters::claude::ClaudeAdapter.read_mode(&sync_paths) == AppMode::Tako;
-                        let wb_tako =
-                            adapters::workbuddy::WorkBuddyAdapter.read_mode(&sync_paths)
-                                == AppMode::Tako;
-                        let codex_mode = adapters::codex::CodexAdapter.read_mode(&sync_paths);
-                        if claude_tako
-                            && crate::agy_proxy::refresh_claude_catalog_cache(&sync_paths)
-                                .await
-                                .is_ok()
-                        {
-                            let _ = adapters::claude::ClaudeAdapter
-                                .apply_mode(&sync_paths, AppMode::Tako);
-                        }
-                        if wb_tako
-                            && crate::agy_proxy::refresh_workbuddy_catalog_cache(&sync_paths)
-                                .await
-                                .is_ok()
-                        {
-                            let _ = adapters::workbuddy::WorkBuddyAdapter
-                                .apply_mode(&sync_paths, AppMode::Tako);
-                        }
-                        match codex_mode {
-                            AppMode::Fusion => {
-                                let _ = crate::agy_proxy::refresh_codex_fusion_catalog(&sync_paths).await;
-                            }
-                            AppMode::Tako => {
-                                let _ = crate::agy_proxy::refresh_codex_managed_catalog(&sync_paths).await;
-                            }
-                            AppMode::Official => {}
+                        for id in [AppId::Claude, AppId::WorkBuddy, AppId::Codex] {
+                            let _ = refresh_active_client(&sync_paths, id).await;
                         }
                     }
                 }
@@ -4324,6 +4317,7 @@ pub fn run() {
             diagnose_app,
             list_client_models,
             list_plaza_models,
+            list_context_models,
             save_client_model_filter,
             check_app_updates,
             install_or_upgrade_app,
@@ -5057,6 +5051,39 @@ mod tests {
             claude_auto["modelSettings"]["claude-opus-5-5"]["autoCompactWindow"].as_u64(),
             Some(400_000)
         );
+
+        let check_clients = |expected: u64, fusion: bool| {
+            let read = |path| -> serde_json::Value {
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+            };
+            let claude = read(paths.home.join(".claude").join("settings.json"));
+            let settings = &claude["modelSettings"];
+            assert!(settings.as_object().unwrap().len() <= agy_proxy::CLAUDE_MODEL_SETTINGS_KEY_CAP);
+            assert_eq!(settings["claude-opus-5-5"]["autoCompactWindow"], expected);
+            let (path, slug) = if fusion {
+                (adapters::codex::CodexAdapter::fusion_catalog_path(&paths), "tako-claude-opus-5-5")
+            } else {
+                (adapters::codex::CodexAdapter::managed_catalog_path(&paths), "claude-opus-5-5")
+            };
+            let codex = read(path);
+            let row = codex["models"].as_array().unwrap().iter().find(|row| row["slug"] == slug).unwrap();
+            assert_eq!(row["context_window"], expected);
+            let buddy = read(paths.workbuddy_dir.join("models.json"));
+            let row = buddy["models"].as_array().unwrap().iter().find(|row| row["id"] == "claude-opus-5-5").unwrap();
+            assert_eq!(row["maxInputTokens"], expected);
+        };
+        let patch = |input| apply_settings_patch_for_paths(&paths, serde_json::from_value(input).unwrap());
+        patch(serde_json::json!({"seriesOverrides":{"claude":600000}})).unwrap();
+        check_clients(600_000, true);
+        patch(serde_json::json!({"modelOverrides":{"claude-opus-5-5":128000}})).unwrap();
+        check_clients(128_000, true);
+        assert!(patch(serde_json::json!({"modelOverrides":{"claude-haiku-4-5":400000}})).is_err());
+        check_clients(128_000, true);
+        get_adapter(AppId::Codex).apply_mode(&paths, AppMode::Tako).unwrap();
+        patch(serde_json::json!({"modelOverrides":{}})).unwrap();
+        check_clients(600_000, false);
+        patch(serde_json::json!({"seriesOverrides":{}})).unwrap();
+        check_clients(400_000, false);
     }
 
     #[test]
@@ -5101,5 +5128,126 @@ mod tests {
         assert!(raw_off.contains("# keep comment"));
         assert!(raw_off.contains("conversationDetailMode = \"STEPS_PROSE\""));
         assert!(raw_off.contains("reviewDelivery = \"inline\""));
+    }
+
+    #[test]
+    fn context_settings_report_partial_failures_and_recover_on_same_value_retry() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        config::save_switch_auth(&paths, Some("test-partial-key"), None, None).unwrap();
+        let mut st = read_switch_state(&paths);
+        st.ui_mode = config::UiMode::Developer;
+        st.model_filters.claude.mode = config::ModelFilterMode::All;
+        st.model_filters.codex.mode = config::ModelFilterMode::All;
+        st.model_filters.workbuddy.mode = config::ModelFilterMode::All;
+        save_switch_state(&paths, &st).unwrap();
+
+        let base_url = st.normalized_base_url();
+        let cred_tag = config::catalog_cred_tag_for_main_key(&paths).unwrap();
+        let catalog = serde_json::json!({
+            "schema_version": 2,
+            "models": [
+                {
+                    "id": "claude-opus-5-5",
+                    "capability": "chat",
+                    "context_window": 400_000,
+                    "effective_context_window": 400_000,
+                    "max_context_window": 1_000_000,
+                    "endpoints": ["openai", "openai-response", "anthropic"]
+                }
+            ]
+        });
+        config::write_persisted_catalog_bucket(&paths, &base_url, &cred_tag, None, catalog.clone())
+            .unwrap();
+        let wb_cache = serde_json::json!([
+            {
+                "id": "claude-opus-5-5",
+                "displayName": "Claude Opus 5.5",
+                "contextWindow": 400_000,
+                "maxContextWindow": 1_000_000,
+                "supportsImages": true,
+                "supportsReasoning": true,
+                "effortLevels": ["high"]
+            }
+        ]);
+        std::fs::write(
+            paths.switch_dir().join("workbuddy-catalog.json"),
+            serde_json::to_vec(&wb_cache).unwrap(),
+        )
+        .unwrap();
+
+        get_adapter(AppId::Claude).apply_mode(&paths, AppMode::Tako).unwrap();
+        get_adapter(AppId::Codex).apply_mode(&paths, AppMode::Tako).unwrap();
+        get_adapter(AppId::WorkBuddy).apply_mode(&paths, AppMode::Tako).unwrap();
+
+        // 1. Simulate missing persisted catalog (Codex failure) AND unwritable Claude settings path
+        // while WorkBuddy stays healthy and succeeds.
+        std::fs::remove_file(paths.catalog_cache_path()).unwrap();
+        let claude_settings_path = paths.home.join(".claude").join("settings.json");
+        std::fs::remove_file(&claude_settings_path).unwrap();
+        std::fs::create_dir_all(&claude_settings_path).unwrap();
+
+        let patch_600k: SettingsPatch =
+            serde_json::from_str(r#"{"maxContextWindow":600000}"#).unwrap();
+        let partial = apply_settings_patch_for_paths(&paths, patch_600k).unwrap();
+        assert_eq!(partial.max_context_window, Some(600_000));
+        let sync = partial.context_sync.as_ref().expect("context_sync report");
+        assert!(!sync.codex_updated);
+        assert!(sync.failures.contains_key("codex"), "missing codex failure: {:?}", sync.failures);
+        assert!(sync.failures.contains_key("claude"), "missing claude failure: {:?}", sync.failures);
+        assert!(!sync.failures.contains_key("workbuddy"), "workbuddy should still succeed: {:?}", sync.failures);
+
+        // WorkBuddy still got synced even though Claude and Codex failed.
+        let wb_models_path = paths.workbuddy_dir.join("models.json");
+        let wb_models: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&wb_models_path).unwrap()).unwrap();
+        assert_eq!(wb_models["models"][0]["maxInputTokens"].as_u64(), Some(600_000));
+
+        // 2. Restore Claude & Codex, block WorkBuddy write (mcp.json replaced by dir while models.json
+        // still marks Tako mode), and retry with the EXACT SAME value.
+        std::fs::remove_dir(&claude_settings_path).unwrap();
+        config::write_persisted_catalog_bucket(&paths, &base_url, &cred_tag, None, catalog)
+            .unwrap();
+        let wb_mcp_path = paths.workbuddy_dir.join("mcp.json");
+        if wb_mcp_path.exists() {
+            std::fs::remove_file(&wb_mcp_path).unwrap();
+        }
+        std::fs::create_dir_all(&wb_mcp_path).unwrap();
+
+        let mid_retry: SettingsPatch =
+            serde_json::from_str(r#"{"maxContextWindow":600000}"#).unwrap();
+        let mid_result = apply_settings_patch_for_paths(&paths, mid_retry).unwrap();
+        let mid_sync = mid_result.context_sync.as_ref().expect("mid retry report");
+        assert!(mid_sync.codex_updated);
+        assert!(mid_sync.failures.contains_key("workbuddy"), "missing workbuddy failure: {:?}", mid_sync.failures);
+        assert!(!mid_sync.failures.contains_key("claude"));
+        assert!(!mid_sync.failures.contains_key("codex"));
+
+        // 3. Unblock WorkBuddy and retry with the EXACT SAME value -> all three succeed cleanly.
+        std::fs::remove_dir(&wb_mcp_path).unwrap();
+        let final_retry: SettingsPatch =
+            serde_json::from_str(r#"{"maxContextWindow":600000}"#).unwrap();
+        let recovered = apply_settings_patch_for_paths(&paths, final_retry).unwrap();
+        let recovered_sync = recovered.context_sync.as_ref().expect("final retry report");
+        assert!(recovered_sync.failures.is_empty(), "unexpected failures: {:?}", recovered_sync.failures);
+        assert!(recovered_sync.codex_updated);
+
+        let claude_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&claude_settings_path).unwrap()).unwrap();
+        assert_eq!(
+            claude_json["modelSettings"]["claude-opus-5-5"]["autoCompactWindow"].as_u64(),
+            Some(600_000)
+        );
+        let codex_managed: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(adapters::codex::CodexAdapter::managed_catalog_path(&paths)).unwrap(),
+        )
+        .unwrap();
+        let opus_row = codex_managed["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["slug"].as_str() == Some("claude-opus-5-5"))
+            .unwrap();
+        assert_eq!(opus_row["context_window"].as_u64(), Some(600_000));
     }
 }

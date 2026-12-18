@@ -1413,6 +1413,10 @@ pub struct SwitchState {
     /// `None` means automatic (follow server recommended default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub series_overrides: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_overrides: BTreeMap<String, u64>,
 }
 
 impl SwitchState {
@@ -1456,6 +1460,8 @@ impl SwitchState {
             dismissed_pinned_models: BTreeMap::new(),
             read_announcement_ids: Vec::new(),
             max_context_window: None,
+            series_overrides: BTreeMap::new(),
+            model_overrides: BTreeMap::new(),
         }
     }
 
@@ -2094,7 +2100,11 @@ pub fn read_switch_auth(paths: &AppPaths) -> SwitchAuth {
 }
 
 pub fn write_switch_auth(paths: &AppPaths, auth: &SwitchAuth) -> Result<(), String> {
+    let mut revisions = crate::catalog_sync::lock();
     let normalized = normalize_switch_auth(auth.clone());
+    if read_main_api_key(paths) != normalized.api_key {
+        revisions.invalidate_all(paths);
+    }
     if normalized.api_key.is_none() && normalized.saved_keys.is_empty() {
         let path = paths.auth_path();
         if path.exists() {

@@ -16,7 +16,7 @@ use base64::Engine;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -357,6 +357,60 @@ impl ClaudeAdapter {
         }
     }
 
+    fn restore_managed_windows(
+        settings: &mut Map<String, Value>,
+        meta: &mut ClaudeManagedModelSettingsMeta,
+        backup: Option<&Map<String, Value>>,
+    ) {
+        let original = backup.and_then(|root| root.get("modelSettings")).and_then(Value::as_object);
+        let mut previous = std::mem::take(&mut meta.managed_native_keys);
+        for key in settings.keys().filter(|key| key.starts_with(CLAUDE_TAKO_MODEL_WIRE_PREFIX)) {
+            let prior = original.and_then(|entries| entries.get(key))
+                .and_then(|entry| entry.get("autoCompactWindow")).cloned();
+            previous.insert(key.clone(), prior);
+        }
+        for (key, prior) in previous {
+            let existed = settings.contains_key(&key);
+            Self::restore_or_strip_auto_compact_window(settings, &key, prior);
+            if existed && original.is_some_and(|entries| entries.contains_key(&key)) {
+                settings.entry(key).or_insert_with(|| Value::Object(Map::new()));
+            }
+        }
+    }
+
+    fn plan_model_windows(
+        paths: &AppPaths,
+        settings: &mut Map<String, Value>,
+        meta: &mut ClaudeManagedModelSettingsMeta,
+        backup: Option<&Map<String, Value>>,
+    ) -> Vec<String> {
+        Self::restore_managed_windows(settings, meta, backup);
+        let mut remaining = CLAUDE_MODEL_SETTINGS_KEY_CAP.saturating_sub(settings.len());
+        let state = read_switch_state(paths);
+        let filter = state.effective_model_filter_for_paths(paths, AppId::Claude);
+        let mut skipped = Vec::new();
+        for (wire, window) in crate::agy_proxy::load_claude_model_context_windows(paths, &filter) {
+            let existing = settings.get(&wire);
+            if (existing.is_none() && remaining == 0) || existing.is_some_and(|entry| !entry.is_object()) {
+                let id = crate::agy_proxy::decode_claude_wire_model_id(&wire).unwrap_or(wire);
+                if state.context_preference(&id).is_some() {
+                    skipped.push(id);
+                }
+                continue;
+            }
+            if existing.is_none() {
+                remaining -= 1;
+            }
+            if !wire.starts_with(CLAUDE_TAKO_MODEL_WIRE_PREFIX) {
+                let prior = existing.and_then(|entry| entry.get("autoCompactWindow")).cloned();
+                meta.managed_native_keys.insert(wire.clone(), prior);
+            }
+            let entry = settings.entry(wire).or_insert_with(|| Value::Object(Map::new()));
+            entry["autoCompactWindow"] = Value::from(window);
+        }
+        skipped
+    }
+
     /// Sync per-model `modelSettings.<model>.autoCompactWindow` into `~/.claude/settings.json`
     /// for both non-Claude Tako wire models (`claude-tako-*`) and server-authoritative native
     /// `claude-*` models (e.g. `claude-opus-5-5`, `claude-sonnet-5` capped at 400K).
@@ -381,6 +435,7 @@ impl ClaudeAdapter {
         let backup_obj = read_backup(paths, "claude", "claude_code_settings.json")
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .and_then(|v| v.as_object().cloned());
+        let mut skipped = Vec::new();
         let backup_had_model_settings = backup_obj
             .as_ref()
             .is_some_and(|o| o.contains_key("modelSettings"));
@@ -399,77 +454,11 @@ impl ClaudeAdapter {
                 );
             }
 
-            let state = read_switch_state(paths);
-            let claude_filter = state.effective_model_filter_for_paths(paths, AppId::Claude);
-            let windows =
-                crate::agy_proxy::load_claude_model_context_windows(paths, &claude_filter);
-            let desired: HashMap<String, u64> = windows.iter().cloned().collect();
-
-            let ms_val = root
-                .entry("modelSettings".to_string())
-                .or_insert_with(|| Value::Object(Map::new()));
-            if !ms_val.is_object() {
-                *ms_val = Value::Object(Map::new());
-            }
-            if let Some(ms_obj) = ms_val.as_object_mut() {
-                // 1. Clear stale autoCompactWindow on `claude-tako-*` keys no longer < 1M
-                let stale_wire_keys: Vec<String> = ms_obj
-                    .keys()
-                    .filter(|k| {
-                        k.starts_with(CLAUDE_TAKO_MODEL_WIRE_PREFIX) && !desired.contains_key(*k)
-                    })
-                    .cloned()
-                    .collect();
-                for key in stale_wire_keys {
-                    Self::restore_or_strip_auto_compact_window(ms_obj, &key, None);
-                }
-
-                // 2. Clear/restore stale Tako-managed native `claude-*` keys no longer < 1M
-                let stale_native_keys: Vec<String> = meta
-                    .managed_native_keys
-                    .keys()
-                    .filter(|k| !desired.contains_key(*k))
-                    .cloned()
-                    .collect();
-                for key in stale_native_keys {
-                    let prev = meta.managed_native_keys.remove(&key).flatten();
-                    Self::restore_or_strip_auto_compact_window(ms_obj, &key, prev);
-                }
-
-                // 3. Write/update active non-1M entries (native + wire) in priority order
-                for (wire_id, ctx_window) in windows {
-                    let already_present = ms_obj.contains_key(&wire_id);
-                    if !already_present && ms_obj.len() >= CLAUDE_MODEL_SETTINGS_KEY_CAP {
-                        continue;
-                    }
-                    if !wire_id.starts_with(CLAUDE_TAKO_MODEL_WIRE_PREFIX)
-                        && !meta.managed_native_keys.contains_key(&wire_id)
-                    {
-                        let prev = ms_obj
-                            .get(&wire_id)
-                            .and_then(Value::as_object)
-                            .and_then(|o| o.get("autoCompactWindow"))
-                            .cloned();
-                        meta.managed_native_keys.insert(wire_id.clone(), prev);
-                    }
-                    let entry_val = ms_obj
-                        .entry(wire_id)
-                        .or_insert_with(|| Value::Object(Map::new()));
-                    if !entry_val.is_object() {
-                        *entry_val = Value::Object(Map::new());
-                    }
-                    if let Some(entry_obj) = entry_val.as_object_mut() {
-                        entry_obj.insert("autoCompactWindow".to_string(), Value::from(ctx_window));
-                    }
-                }
-
-                // Prune any tracked native key that could not be written (e.g. cap reached after user deletion)
-                meta.managed_native_keys
-                    .retain(|k, _| ms_obj.contains_key(k));
-
-                if ms_obj.is_empty() && !backup_had_model_settings {
-                    root.remove("modelSettings");
-                }
+            let settings = root.entry("modelSettings").or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut().ok_or("Claude 的 modelSettings 不是对象，已保留原配置")?;
+            skipped = Self::plan_model_windows(paths, settings, &mut meta, backup_obj.as_ref());
+            if settings.is_empty() && !backup_had_model_settings {
+                root.remove("modelSettings");
             }
         } else {
             let backup_had_model = backup_obj
@@ -482,19 +471,8 @@ impl ClaudeAdapter {
                 root.remove("model");
             }
 
-            let managed_native = std::mem::take(&mut meta.managed_native_keys);
             if let Some(ms_obj) = root.get_mut("modelSettings").and_then(Value::as_object_mut) {
-                let tako_keys: Vec<String> = ms_obj
-                    .keys()
-                    .filter(|k| k.starts_with(CLAUDE_TAKO_MODEL_WIRE_PREFIX))
-                    .cloned()
-                    .collect();
-                for key in tako_keys {
-                    Self::restore_or_strip_auto_compact_window(ms_obj, &key, None);
-                }
-                for (key, prev) in managed_native {
-                    Self::restore_or_strip_auto_compact_window(ms_obj, &key, prev);
-                }
+                Self::restore_managed_windows(ms_obj, &mut meta, backup_obj.as_ref());
                 if ms_obj.is_empty() && !backup_had_model_settings {
                     root.remove("modelSettings");
                 }
@@ -516,67 +494,31 @@ impl ClaudeAdapter {
         let bytes = serde_json::to_vec_pretty(&Value::Object(root))
             .map_err(|e| format!("序列化 {} 失败: {e}", path.display()))?;
         write_atomic(&path, &bytes, false)?;
-        Self::write_claude_managed_model_settings_meta(paths, &meta)
+        Self::write_claude_managed_model_settings_meta(paths, &meta)?;
+        if !skipped.is_empty() {
+            let examples = skipped.iter().take(3).cloned().collect::<Vec<_>>().join("、");
+            return Err(format!("已保留用户配置，受 60 个键位或已有字段限制，{} 个覆盖未写入：{examples}", skipped.len()));
+        }
+        Ok(())
     }
 
     fn are_claude_code_model_settings_synced(paths: &AppPaths) -> bool {
-        let state = read_switch_state(paths);
-        let claude_filter = state.effective_model_filter_for_paths(paths, AppId::Claude);
-        let expected =
-            crate::agy_proxy::load_claude_model_context_windows(paths, &claude_filter);
-        let desired: HashMap<&str, u64> = expected
-            .iter()
-            .map(|(k, v)| (k.as_str(), *v))
-            .collect();
-        let meta = Self::read_claude_managed_model_settings_meta(paths);
-        if meta
-            .managed_native_keys
-            .keys()
-            .any(|k| !desired.contains_key(k.as_str()))
-        {
-            return false;
-        }
         let Ok(root) = read_json_object_or_empty(&Self::claude_code_settings_path(paths)) else {
             return false;
         };
-        let ms_obj = root.get("modelSettings").and_then(Value::as_object);
-        if let Some(ms) = ms_obj {
-            let has_stale_wire = ms.iter().any(|(k, v)| {
-                k.starts_with(CLAUDE_TAKO_MODEL_WIRE_PREFIX)
-                    && !desired.contains_key(k.as_str())
-                    && v.as_object()
-                        .is_some_and(|o| o.contains_key("autoCompactWindow"))
-            });
-            if has_stale_wire {
-                return false;
-            }
-        }
-        if expected.is_empty() {
-            return true;
-        }
-        let Some(ms_obj) = ms_obj else {
-            return false;
+        let current = match root.get("modelSettings") {
+            Some(Value::Object(settings)) => settings.clone(),
+            None => Map::new(),
+            _ => return false,
         };
-        for (wire_id, ctx) in &expected {
-            if let Some(entry) = ms_obj.get(wire_id) {
-                if entry
-                    .as_object()
-                    .and_then(|o| o.get("autoCompactWindow"))
-                    .and_then(Value::as_u64)
-                    != Some(*ctx)
-                {
-                    return false;
-                }
-                if !wire_id.starts_with(CLAUDE_TAKO_MODEL_WIRE_PREFIX)
-                    && !meta.managed_native_keys.contains_key(wire_id)
-                {
-                    return false;
-                }
-            } else if ms_obj.len() < CLAUDE_MODEL_SETTINGS_KEY_CAP {
-                return false;
-            }
-        }
-        true
+        let backup = read_backup(paths, "claude", "claude_code_settings.json")
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        let meta = Self::read_claude_managed_model_settings_meta(paths);
+        let mut planned_meta = meta.clone();
+        let mut planned = current.clone();
+        Self::plan_model_windows(paths, &mut planned, &mut planned_meta, backup.as_ref().and_then(Value::as_object)).is_empty()
+            && planned == current
+            && planned_meta.managed_native_keys == meta.managed_native_keys
     }
 
     fn tako_deployment_logo_data_uri() -> String {
@@ -2418,10 +2360,24 @@ mod tests {
         assert_eq!(opus.get("effortLevel").and_then(Value::as_str), Some("high"));
         assert!(ClaudeAdapter::are_claude_code_model_settings_synced(&paths));
 
+        let mut state = read_switch_state(&paths);
+        state.model_overrides.insert("claude-sonnet-5".into(), 128_000);
+        save_switch_state(&paths, &state).unwrap();
+        let failure = adapter.apply_mode(&paths, AppMode::Tako).unwrap_err();
+        assert!(failure.contains("claude-sonnet-5"));
+        assert!(!ClaudeAdapter::are_claude_code_model_settings_synced(&paths));
+        let mut reduced = read_json_object_or_empty(&cc_settings).unwrap();
+        assert_eq!(reduced["modelSettings"]["user-model-00"]["effortLevel"], "medium");
+        reduced.get_mut("modelSettings").unwrap().as_object_mut().unwrap().remove("user-model-00");
+        fs::write(&cc_settings, serde_json::to_vec(&reduced).unwrap()).unwrap();
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        let recovered = read_json_object_or_empty(&cc_settings).unwrap();
+        assert_eq!(recovered["modelSettings"]["claude-sonnet-5"]["autoCompactWindow"], 128_000);
+        assert!(ClaudeAdapter::are_claude_code_model_settings_synced(&paths));
         adapter.apply_mode(&paths, AppMode::Official).unwrap();
         let cc_off = read_json_object_or_empty(&cc_settings).unwrap();
         let ms_off = cc_off.get("modelSettings").and_then(Value::as_object).unwrap();
-        assert_eq!(ms_off.len(), CLAUDE_MODEL_SETTINGS_KEY_CAP);
+        assert_eq!(ms_off.len(), CLAUDE_MODEL_SETTINGS_KEY_CAP - 1);
         let opus_off = ms_off.get("claude-opus-5-5").and_then(Value::as_object).unwrap();
         assert!(opus_off.get("autoCompactWindow").is_none());
         assert_eq!(opus_off.get("effortLevel").and_then(Value::as_str), Some("high"));

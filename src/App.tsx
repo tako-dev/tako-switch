@@ -2071,12 +2071,19 @@ export default function App() {
   };
 
   const handleSaveSettingsPatch = async (patch: SettingsPatch, note?: string) => {
-    if (!dashboard || savingSettings) return;
+    const contextPatch = "maxContextWindow" in patch || "seriesOverrides" in patch || "modelOverrides" in patch;
+    if (!dashboard || savingSettings) {
+      if (contextPatch) throw new Error("设置正在同步，请稍后重试");
+      return;
+    }
     setSavingSettings(true);
     setErrorMsg(null);
     try {
-      const saved = await api.saveSettings(patch);
+      const { contextSync, ...saved } = await api.saveSettings(patch);
       setDashboard((prev) => (prev ? { ...prev, state: saved } : prev));
+      if (contextSync?.codexUpdated && dashboard.apps.some((app) => app.id === "codex" && app.running)) {
+        setNeedsRestart((prev) => ({ ...prev, codex: true }));
+      }
       if (
         patch.workbuddyDefaultModel !== undefined &&
         dashboard.apps.find((a) => a.id === "workbuddy")?.running
@@ -2089,9 +2096,11 @@ export default function App() {
       ) {
         setNeedsRestart((prev) => ({ ...prev, claude: true }));
       }
-      if (note) showTransientNote(note);
+      if (note && !Object.keys(contextSync?.failures ?? {}).length) showTransientNote(note);
+      return contextSync;
     } catch (err) {
       setErrorMsg(`保存设置失败：${String(err)}`);
+      if (contextPatch) throw err;
     } finally {
       setSavingSettings(false);
     }
@@ -3492,7 +3501,7 @@ export default function App() {
             onPatchAppUi={(app) => void handlePatchAppUi(app)}
             onRestoreAppUi={(app) => void handleRestoreAppUi(app)}
             onOpenModelPicker={(id) => openModelSquarePage(id)}
-            onSaveInlineSettings={handleSaveSettingsPatch}
+            onSaveInlineSettings={async (patch, note) => { await handleSaveSettingsPatch(patch, note); }}
           />
         )}
 

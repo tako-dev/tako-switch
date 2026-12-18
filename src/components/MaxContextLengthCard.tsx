@@ -1,137 +1,28 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertCircle, AlertTriangle, Check, Loader2 } from "lucide-react";
-import type { SettingsPatch } from "../lib/api";
+import { api, type ContextSync, type SettingsPatch } from "../lib/api";
+import { CompactFloorHint, ContextOverrides } from "./ContextOverrides";
 
-export const CONTEXT_WINDOW_MIN_TOKENS = 32_000;
-export const CONTEXT_WINDOW_MAX_TOKENS = 1_000_000;
-export const CONTEXT_WINDOW_WARN_THRESHOLD = 400_000;
+import {
+  CONTEXT_WINDOW_MAX_TOKENS, CONTEXT_WINDOW_WARN_THRESHOLD, PRESET_OPTIONS, PRESET_TOKEN_SET,
+  formatContextLengthLabel, parseCustomContextInput, resolveDraftFromSaved, resolveOptionFromSaved,
+  type ContextInputUnit, type ContextLengthOption,
+} from "../lib/context-length";
 
-export type ContextLengthOption =
-  | "auto"
-  | "128000"
-  | "200000"
-  | "400000"
-  | "600000"
-  | "1000000"
-  | "custom";
-
-export type ContextInputUnit = "k" | "tokens";
-
-export interface ParsedCustomContext {
-  valid: boolean;
-  tokens: number | null;
-  error: string | null;
-  fixTo: number | null;
-  fixLabel: string | null;
-}
-
-const PRESET_OPTIONS: {
-  id: ContextLengthOption;
-  label: string;
-  tokens?: number;
-  high?: boolean;
-}[] = [
-  { id: "auto", label: "自动(400K)" },
-  { id: "128000", label: "128K", tokens: 128_000 },
-  { id: "200000", label: "200K", tokens: 200_000 },
-  { id: "400000", label: "400K", tokens: 400_000 },
-  { id: "600000", label: "600K", tokens: 600_000, high: true },
-  { id: "1000000", label: "1M", tokens: 1_000_000, high: true },
-  { id: "custom", label: "自定义" },
-];
-
-const PRESET_TOKEN_SET = new Set<number>([128_000, 200_000, 400_000, 600_000, 1_000_000]);
-
-export function parseCustomContextInput(
-  rawInput: string,
-  unit: ContextInputUnit,
-): ParsedCustomContext {
-  const raw = rawInput.trim().replace(/,/g, "");
-  if (!raw) {
-    return {
-      valid: false,
-      tokens: null,
-      error: "请输入正整数数值（范围 32K – 1,000K）。",
-      fixTo: 400_000,
-      fixLabel: "设为 400K",
-    };
-  }
-  if (!/^\d+$/.test(raw)) {
-    return {
-      valid: false,
-      tokens: null,
-      error: "格式无效：仅支持输入正整数，请移除符号或小数点。",
-      fixTo: 400_000,
-      fixLabel: "设为 400K",
-    };
-  }
-  const num = Number(raw);
-  const tokens = unit === "k" ? num * 1000 : num;
-  if (!Number.isFinite(tokens) || tokens < CONTEXT_WINDOW_MIN_TOKENS) {
-    return {
-      valid: false,
-      tokens,
-      error: "低于允许下限：最小支持 32K（32,000 tokens），请调高后重试。",
-      fixTo: CONTEXT_WINDOW_MIN_TOKENS,
-      fixLabel: "设为 32K",
-    };
-  }
-  if (tokens > CONTEXT_WINDOW_MAX_TOKENS) {
-    return {
-      valid: false,
-      tokens,
-      error: "超出允许上限：最大支持 1,000K（1,000,000 tokens），请调低后重试。",
-      fixTo: CONTEXT_WINDOW_MAX_TOKENS,
-      fixLabel: "设为 1M",
-    };
-  }
-  return { valid: true, tokens, error: null, fixTo: null, fixLabel: null };
-}
-
-export function formatContextLengthLabel(
-  option: ContextLengthOption,
-  customTokens?: number | null,
-): string {
-  if (option === "auto") return "自动(400K)";
-  if (option === "custom") {
-    if (!customTokens) return "自定义";
-    if (customTokens === 1_000_000) return "1M";
-    if (customTokens % 1000 === 0) return `${customTokens / 1000}K`;
-    return `${customTokens.toLocaleString("en-US")} tokens`;
-  }
-  const n = Number(option);
-  return n === 1_000_000 ? "1M" : `${n / 1000}K`;
-}
-
-function resolveOptionFromSaved(saved: number | null | undefined): ContextLengthOption {
-  if (saved == null) return "auto";
-  if (PRESET_TOKEN_SET.has(saved)) {
-    return String(saved) as ContextLengthOption;
-  }
-  return "custom";
-}
-
-function resolveDraftFromSaved(saved: number | null | undefined): {
-  unit: ContextInputUnit;
-  raw: string;
-} {
-  if (saved == null) {
-    return { unit: "k", raw: "300" };
-  }
-  if (saved % 1000 === 0) {
-    return { unit: "k", raw: String(saved / 1000) };
-  }
-  return { unit: "tokens", raw: String(saved) };
-}
+export * from "../lib/context-length";
 
 interface MaxContextLengthCardProps {
+  seriesOverrides?: SettingsPatch["seriesOverrides"];
+  modelOverrides?: SettingsPatch["modelOverrides"];
   savedMaxContextWindow: number | null | undefined;
   disabled: boolean;
-  onSavePatch: (patch: SettingsPatch, note?: string) => Promise<void>;
+  onSavePatch: (patch: SettingsPatch, note?: string) => Promise<ContextSync | undefined>;
 }
 
 export function MaxContextLengthCard({
   savedMaxContextWindow,
+  seriesOverrides,
+  modelOverrides,
   disabled,
   onSavePatch,
 }: MaxContextLengthCardProps) {
@@ -143,6 +34,8 @@ export function MaxContextLengthCard({
   const [customRaw, setCustomRaw] = useState<string>(initialDraft.raw);
   const [localSaving, setLocalSaving] = useState(false);
   const [savedFlash, setSavedFlash] = useState(false);
+  const [pending, setPending] = useState<{ patch: SettingsPatch; failures: ContextSync["failures"] } | null>(null);
+  const [codexUpdated, setCodexUpdated] = useState(false);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -181,8 +74,8 @@ export function MaxContextLengthCard({
 
   const showHighWarn = !customInvalid && activeTokens > CONTEXT_WINDOW_WARN_THRESHOLD;
 
-  const commitSave = async (nextTokens: number | null, label: string) => {
-    if (isBusy) return;
+  const save = async (patch: SettingsPatch, note: string) => {
+    if (isBusy) return false;
     if (flashTimerRef.current) {
       clearTimeout(flashTimerRef.current);
       flashTimerRef.current = null;
@@ -190,16 +83,33 @@ export function MaxContextLengthCard({
     setLocalSaving(true);
     setSavedFlash(false);
     try {
-      await onSavePatch({ maxContextWindow: nextTokens }, `已更新最大上下文长度为 ${label}`);
+      if (pending?.failures.codex) {
+        await api.listContextModels().catch(() => undefined);
+      }
+      const report = await onSavePatch(patch, note);
+      if (!report) throw new Error("未收到客户端同步结果");
+      setCodexUpdated(report.codexUpdated);
+      if (Object.keys(report.failures).length) {
+        setPending({ patch, failures: report.failures });
+        return true;
+      }
+      setPending(null);
       setSavedFlash(true);
       flashTimerRef.current = setTimeout(() => {
         setSavedFlash(false);
         flashTimerRef.current = null;
       }, 1800);
+      return true;
+    } catch {
+      if ("maxContextWindow" in patch) setOption(resolveOptionFromSaved(savedMaxContextWindow));
+      return false;
     } finally {
       setLocalSaving(false);
     }
   };
+
+  const commitSave = (nextTokens: number | null, label: string) =>
+    save({ maxContextWindow: nextTokens }, `已更新最大上下文长度为 ${label}`);
 
   const handleSelectOption = (nextOpt: ContextLengthOption, tokens?: number) => {
     if (isBusy) return;
@@ -272,7 +182,7 @@ export function MaxContextLengthCard({
               className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--success)] whitespace-nowrap"
             >
               <Check className="h-3 w-3" />
-              <span>已生效</span>
+              <span>已保存</span>
             </span>
           )}
         </div>
@@ -479,10 +389,29 @@ export function MaxContextLengthCard({
         </div>
       )}
 
-      {/* Single Restrained Gray Caption */}
+      {pending && (
+        <div role="alert" className="mt-2 rounded-lg border border-[var(--warning-border)] bg-[var(--warning-soft)] p-2 text-xs text-[var(--text-secondary)] [overflow-wrap:anywhere]">
+          <strong>设置已保存，部分客户端未同步</strong>
+          {Object.entries(pending.failures).map(([id, reason]) => (
+            <div key={id}>{({ claude: "Claude", codex: "Codex", workbuddy: "WorkBuddy" } as Record<string, string>)[id] ?? id}：{reason}</div>
+          ))}
+          <button type="button" className="mt-1 font-semibold text-[var(--accent)]" disabled={isBusy}
+            onClick={() => void save(pending.patch, "已重新同步上下文设置")}>重试同步</button>
+        </div>
+      )}
+      {codexUpdated && <p role="status" className="mt-2 text-xs text-[var(--text-secondary)]">Codex 目录已更新，重启 Codex 后生效。</p>}
+      <CompactFloorHint tokens={activeTokens} />
       <p className="mt-[9px] text-[11.5px] text-[var(--text-muted)] leading-[1.45]">
         实际按模型与平台支持上限自动适配，同步至 Claude、Codex、WorkBuddy
       </p>
+      <ContextOverrides
+        globalWindow={savedMaxContextWindow}
+        series={seriesOverrides ?? {}}
+        models={modelOverrides ?? {}}
+        disabled={isBusy}
+        globalWarning={showHighWarn}
+        save={save}
+      />
     </section>
   );
 }
