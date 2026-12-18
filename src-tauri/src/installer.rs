@@ -1504,26 +1504,20 @@ pub async fn install_or_upgrade_app_with_lock(
             "正在无损重放 Tako 配置"
         };
         emit_progress(app, app_id, "configuring", 95, msg);
-        if app_id == AppId::Claude {
-            let _ = crate::agy_proxy::refresh_claude_catalog_cache(paths).await;
-        } else if app_id == AppId::WorkBuddy {
-            let _ = crate::agy_proxy::refresh_workbuddy_catalog_cache(paths).await;
-        } else if app_id == AppId::Codex {
-            match target_mode {
-                AppMode::Fusion => {
-                    let _ = crate::agy_proxy::refresh_codex_fusion_catalog(paths).await;
-                }
-                AppMode::Tako => {
-                    let _ = crate::agy_proxy::refresh_codex_managed_catalog(paths).await;
-                }
-                AppMode::Official => {}
+        let result = {
+            let mut revisions = crate::catalog_sync::lock();
+            if crate::config::read_switch_state(paths).is_explicit_official(app_id) {
+                Ok(())
+            } else {
+                revisions.invalidate(paths, app_id);
+                get_adapter(app_id).apply_mode(paths, target_mode)
             }
-        }
-        let adapter = get_adapter(app_id);
-        if let Err(err) = adapter.apply_mode(paths, target_mode) {
+        };
+        if let Err(err) = result {
             emit_progress(app, app_id, "error", 0, &err);
             return Err(err);
         }
+        let _ = crate::refresh_active_client(paths, app_id).await;
     }
 
     // If user enabled Chinese UI preference, automatically refresh standalone Chinese locale

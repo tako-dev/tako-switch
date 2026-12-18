@@ -26,6 +26,7 @@ import {
   type AppId,
   type AppSnapshot,
   type AppUpdateStatus,
+  type ContextSync,
   type DashboardPayload,
   type InstallProgressEvent,
   type SettingsPatch,
@@ -90,7 +91,7 @@ interface GeneralSettingsPanelProps {
   onRenameKeyAlias: (keyId: string, alias: string | null) => Promise<void>;
   onLogout: () => void;
   onRefreshAccount: () => void;
-  onSavePatch: (patch: SettingsPatch, note?: string) => Promise<void>;
+  onSavePatch: (patch: SettingsPatch, note?: string) => Promise<ContextSync | undefined>;
   onCheckUpdates: () => void;
   onInstallSelfUpdate: () => void;
   onInstallOrUpgrade: (appId: AppId) => void;
@@ -279,6 +280,8 @@ export function GeneralSettingsPanel({
       {/* Max Context Length Card (top card) */}
       <MaxContextLengthCard
         savedMaxContextWindow={dashboard?.state.maxContextWindow}
+        seriesOverrides={dashboard?.state.seriesOverrides}
+        modelOverrides={dashboard?.state.modelOverrides}
         disabled={savingSettings || !dashboard}
         onSavePatch={onSavePatch}
       />

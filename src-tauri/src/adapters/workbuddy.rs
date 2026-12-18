@@ -228,21 +228,14 @@ impl WorkBuddyAdapter {
                 return cached;
             }
         }
-        Self::default_fallback_specs(&filter)
-            .into_iter()
-            .map(|mut spec| {
-                let base_ctx = spec
-                    .context_window
-                    .unwrap_or_else(|| crate::agy_proxy::model_context_window(&spec.id));
-                spec.context_window = Some(crate::agy_proxy::apply_user_max_context_window(
-                    &spec.id,
-                    base_ctx,
-                    None,
-                    state.max_context_window,
-                ));
-                spec
-            })
-            .collect()
+        let pricing = crate::agy_proxy::persisted_main_pricing(paths, &state);
+        let mut specs = Self::default_fallback_specs(&filter);
+        for spec in &mut specs {
+            spec.context_window = Some(crate::agy_proxy::workbuddy_context_window(
+                &state, &pricing, &spec.id, None, None,
+            ));
+        }
+        specs
     }
 
     fn build_workbuddy_model_value(
@@ -2311,6 +2304,45 @@ fn launch_windows_workbuddy(paths: &AppPaths) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn offline_fallback_obeys_account_limits_with_missing_broken_empty_or_filtered_cache() {
+        use crate::config::{self, ModelFilterMode, UiMode};
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        config::save_switch_auth(&paths, Some("test-account"), None, None).unwrap();
+        let mut state = read_switch_state(&paths);
+        state.ui_mode = UiMode::Developer;
+        state.model_filters.workbuddy.mode = ModelFilterMode::Custom;
+        state.model_filters.workbuddy.enabled_ids = vec!["claude-small".into(), "claude-legacy".into()];
+        state.series_overrides.insert("claude".into(), 600_000);
+        config::save_switch_state(&paths, &state).unwrap();
+        for (account, limit) in [("test-account", 200_000), ("other-account", 900_000)] {
+            config::write_persisted_catalog_bucket(
+                &paths, &state.normalized_base_url(), &config::catalog_credential_tag(account), None,
+                serde_json::json!({"schema_version":2, "models":[
+                    {"id":"claude-small", "capability":"chat", "context_window":128000, "max_context_window":limit},
+                    {"id":"claude-legacy", "capability":"chat", "context_window":160000}
+                ]}),
+            ).unwrap();
+        }
+        let cache = paths.switch_dir().join("workbuddy-catalog.json");
+        for contents in [
+            None,
+            Some("{"),
+            Some("[]"),
+            Some(r#"[{"id":"other","displayName":"other","supportsImages":false,"supportsReasoning":false,"effortLevels":[]}]"#),
+            Some(r#"[{"id":"claude-small","displayName":"Claude Small","contextWindow":1000000,"maxContextWindow":1000000,"supportsImages":true,"supportsReasoning":false,"effortLevels":[]},{"id":"claude-legacy","displayName":"Claude Legacy","contextWindow":1000000,"supportsImages":true,"supportsReasoning":false,"effortLevels":[]}]"#),
+        ] {
+            if let Some(contents) = contents {
+                std::fs::write(&cache, contents).unwrap();
+            }
+            let models = WorkBuddyAdapter::resolve_target_models(&paths);
+            assert_eq!(models.len(), 2);
+            assert_eq!(models[0].context_window, Some(200_000));
+            assert_eq!(models[1].context_window, Some(160_000));
+        }
+    }
+
     use super::*;
     use crate::config::{save_switch_auth, save_switch_state};
     use tempfile::TempDir;

@@ -507,6 +507,17 @@ export interface CatalogMediaSpec {
   };
 }
 
+export type ContextSeries = "codex" | "claude" | "other";
+
+export interface ContextModel {
+  id: string;
+  family: string;
+  displayName: string;
+  series: ContextSeries;
+  defaultWindow: number;
+  maxWindow: number;
+}
+
 export interface ClientModelOption {
   id: string;
   displayName: string;
@@ -564,6 +575,11 @@ export interface ClientModelsResponse {
 export type ClaudeWorkspaceMode = "agent_only" | "full";
 export type ReleaseChannel = "stable" | "canary";
 
+export interface ContextSync {
+  failures: Partial<Record<AppId, string>>;
+  codexUpdated: boolean;
+}
+
 export interface SwitchState {
   baseUrl: string;
   agyApiKey?: string | null;
@@ -600,6 +616,8 @@ export interface SwitchState {
   cliWorkDir?: string | null;
   readAnnouncementIds?: string[];
   maxContextWindow?: number | null;
+  seriesOverrides?: Partial<Record<ContextSeries, number>>;
+  modelOverrides?: Record<string, number>;
 }
 
 export type AnnouncementType =
@@ -899,6 +917,8 @@ export interface SettingsPatch {
   cliWorkDir?: string | null;
   readAnnouncementIds?: string[];
   maxContextWindow?: number | null;
+  seriesOverrides?: Partial<Record<ContextSeries, number>>;
+  modelOverrides?: Record<string, number>;
 }
 
 export interface UsageAccount {
@@ -1524,7 +1544,7 @@ export const api = {
   logoutAccount: () => invoke<AccountStatus>("logout_account"),
   openUrl: (url: string) => invoke<void>("open_url", { url }),
   saveSettings: (input: SettingsPatch) =>
-    invoke<SwitchState>("save_settings", { input }),
+    invoke<SwitchState & { contextSync?: ContextSync }>("save_settings", { input }),
   syncWindowTheme: (themePref: ThemePref, isDark: boolean) =>
     invoke<void>("sync_window_theme", { themePref, isDark }),
   showWindowSystemMenu: () => invoke<void>("show_window_system_menu"),
@@ -1558,6 +1578,7 @@ export const api = {
   diagnoseApp: (appId: AppId) => invoke<DiagnosticResult>("diagnose_app", { appId }),
   listClientModels: (appId: AppId, forceRefresh = false) =>
     invoke<ClientModelsResponse>("list_client_models", { appId, forceRefresh }),
+  listContextModels: () => invoke<ContextModel[]>("list_context_models"),
   listPlazaModels: (forceRefresh = false) =>
     invoke<ClientModelsResponse>("list_plaza_models", { forceRefresh }),
   saveClientModelFilter: (appId: AppId, filter: ClientModelFilter) =>

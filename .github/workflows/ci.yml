@@ -33,6 +33,9 @@ jobs:
       - name: Register turnstile browser regression
         run: npm run test:register-turnstile-ui
 
+      - name: Context settings browser regression
+        run: npm run test:context-ui
+
       - name: Validate manifest sync, release gates, and win-lab unit tests
         run: |
           python3 -m unittest -v scripts/test_sync_manifest.py

@@ -3691,25 +3691,13 @@ pub fn model_context_window(id: &str) -> u64 {
     }
 }
 
-const GEMINI_4_SAFE_CONTEXT_CAP: u64 = 400_000;
-
 /// Returns the client-side safety ceiling for a model family.
 pub fn model_safety_context_cap(id: &str) -> u64 {
-    let lower = id.trim().to_ascii_lowercase();
-    let bare = lower
-        .strip_prefix("models/")
-        .or_else(|| lower.strip_prefix("anthropic/"))
-        .unwrap_or(&lower);
-    if bare.starts_with("gemini-4") {
-        GEMINI_4_SAFE_CONTEXT_CAP
-    } else {
-        crate::config::MAX_USER_MAX_CONTEXT_WINDOW
-    }
+    crate::context_limits::safety_cap(id)
 }
 
 /// Applies the user's optional maximum context preference with safe clamping:
 /// `min(user_pref, server_max_ctx.unwrap_or(base_ctx), model_safety_context_cap(id))`.
-/// When `user_pref` is `None` (Auto), returns `base_ctx` unchanged.
 /// Compatible with older servers that omit `max_context_window` by falling back to `base_ctx`.
 pub fn apply_user_max_context_window(
     id: &str,
@@ -3717,9 +3705,7 @@ pub fn apply_user_max_context_window(
     server_max_ctx: Option<u64>,
     user_pref: Option<u64>,
 ) -> u64 {
-    let Some(pref) = user_pref else {
-        return base_ctx;
-    };
+    let pref = user_pref.unwrap_or(base_ctx);
     let physical_cap = server_max_ctx.filter(|&n| n >= 1_000).unwrap_or(base_ctx);
     let safe_cap = model_safety_context_cap(id);
     pref.min(physical_cap).min(safe_cap)
@@ -4328,6 +4314,17 @@ pub fn build_codex_models_catalog_with_user_pref(
     cached_model_messages: Option<&Value>,
     user_max_context_window: Option<u64>,
 ) -> Value {
+    build_codex_catalog_with_preferences(upstream_models, pricing, cached_model_messages, |_| {
+        user_max_context_window
+    })
+}
+
+fn build_codex_catalog_with_preferences(
+    upstream_models: &Value,
+    pricing: &PricingCache,
+    cached_model_messages: Option<&Value>,
+    preference: impl Fn(&str) -> Option<u64>,
+) -> Value {
     let raw_items = upstream_models
         .get("data")
         .and_then(Value::as_array)
@@ -4424,6 +4421,7 @@ pub fn build_codex_models_catalog_with_user_pref(
                 upstream_ctx_by_id.get(&id.to_ascii_lowercase()).copied(),
             );
             let base_effective_ctx = codex_override_ctx.unwrap_or(base_ctx);
+            let user_max_context_window = preference(&id);
             let ctx_window = apply_user_max_context_window(
                 &id,
                 base_effective_ctx,
@@ -4922,6 +4920,14 @@ pub fn build_claude_models_catalog_with_user_pref(
     pricing: &PricingCache,
     user_max_context_window: Option<u64>,
 ) -> Value {
+    build_claude_catalog_with_preferences(upstream_models, pricing, |_| user_max_context_window)
+}
+
+fn build_claude_catalog_with_preferences(
+    upstream_models: &Value,
+    pricing: &PricingCache,
+    preference: impl Fn(&str) -> Option<u64>,
+) -> Value {
     let raw_items = upstream_models
         .get("data")
         .and_then(Value::as_array)
@@ -5024,6 +5030,7 @@ pub fn build_claude_models_catalog_with_user_pref(
                 .and_then(Value::as_u64)
                 .filter(|&n| n >= 1_000);
             let base_max_with_override = claude_override_ctx.unwrap_or(base_max_in);
+            let user_max_context_window = preference(&item.id);
             let max_input_tokens = apply_user_max_context_window(
                 &item.id,
                 base_max_with_override,
@@ -5204,7 +5211,8 @@ async fn fetch_v1_catalog_and_pricing_for_refresh(
 /// Refreshes the cached Claude catalog so the adapter can write `inferenceModels`
 /// without doing network I/O itself.
 pub async fn refresh_claude_catalog_cache(paths: &AppPaths) -> Result<(), String> {
-    let state = read_switch_state(paths);
+    let refresh = crate::catalog_sync::Refresh::begin(paths, AppId::Claude, AppMode::Tako)?;
+    let state = &refresh.state;
     let base_url = state.normalized_base_url();
     let api_key = read_main_api_key(paths)
         .ok_or_else(|| "未登录 Tako 账号或缺少 API Key".to_string())?;
@@ -5225,8 +5233,10 @@ pub async fn refresh_claude_catalog_cache(paths: &AppPaths) -> Result<(), String
     );
     let filtered = filter_claude_models_catalog(&full, &claude_filter);
     let bytes = serde_json::to_vec(&filtered).map_err(|e| e.to_string())?;
-    fs::write(claude_catalog_cache_path(paths), bytes)
-        .map_err(|e| format!("写入 Claude 模型缓存失败: {e}"))
+    refresh.commit(|| {
+        write_atomic(&claude_catalog_cache_path(paths), &bytes, false)?;
+        get_adapter(AppId::Claude).apply_mode(paths, AppMode::Tako)
+    })
 }
 
 pub fn load_claude_inference_models(
@@ -5292,7 +5302,6 @@ pub fn load_claude_model_context_windows(
     const CLAUDE_SONNET_5_5_WINDOW: u64 = 1_000_000;
 
     let switch_state = read_switch_state(paths);
-    let user_pref = switch_state.max_context_window;
     let persisted_pricing = read_any_persisted_catalog_body(
         paths,
         &switch_state.normalized_base_url(),
@@ -5312,6 +5321,7 @@ pub fn load_claude_model_context_windows(
                           cached_max_window: Option<u64>,
                           allow_native_claude: bool| {
         let wire_id = encode_claude_wire_model_id(raw_id);
+        let user_pref = switch_state.context_preference(raw_id);
         let is_native_claude = wire_id.eq_ignore_ascii_case(raw_id.trim());
         if is_native_claude && !allow_native_claude && user_pref.is_none() {
             // Without an authoritative server window or explicit user preference,
@@ -5320,18 +5330,17 @@ pub fn load_claude_model_context_windows(
         }
         let lower = raw_id.trim().to_ascii_lowercase();
         let base_ctx = catalog_window.unwrap_or_else(|| model_context_window(raw_id));
-        let physical_max = cached_max_window.or_else(|| {
-            persisted_pricing
-                .as_ref()
-                .and_then(|p| p.prices.get(&lower))
-                .and_then(|info| info.max_context_window)
-        });
-        let ctx = if user_pref.is_some() {
-            apply_user_max_context_window(raw_id, base_ctx, physical_max, user_pref)
-                .max(CLAUDE_CODE_MIN_AUTO_COMPACT_WINDOW)
-        } else {
-            base_ctx
-        };
+        let physical_max = persisted_pricing
+            .as_ref()
+            .and_then(|pricing| pricing.prices.get(&lower))
+            .and_then(|info| info.max_context_window)
+            .into_iter()
+            .chain(cached_max_window)
+            .min();
+        let mut ctx = apply_user_max_context_window(raw_id, base_ctx, physical_max, user_pref);
+        if user_pref.is_some() && physical_max.unwrap_or(base_ctx) >= CLAUDE_CODE_MIN_AUTO_COMPACT_WINDOW {
+            ctx = ctx.max(CLAUDE_CODE_MIN_AUTO_COMPACT_WINDOW);
+        }
         if (CLAUDE_CODE_MIN_AUTO_COMPACT_WINDOW..CLAUDE_SONNET_5_5_WINDOW).contains(&ctx)
             && seen.insert(wire_id.to_ascii_lowercase())
         {
@@ -5430,7 +5439,16 @@ pub fn load_claude_model_context_windows(
         push_model(raw_id, Some(model_context_window(raw_id)), None, false);
     }
 
-    out.truncate(CLAUDE_MODEL_SETTINGS_KEY_CAP);
+    if !switch_state.model_overrides.is_empty() || !switch_state.series_overrides.is_empty() {
+        out.sort_by_key(|(wire, _)| {
+            let id = decode_claude_wire_model_id(wire).unwrap_or_else(|| wire.clone());
+            let key = id.to_ascii_lowercase();
+            (
+                !switch_state.model_overrides.contains_key(&key),
+                !switch_state.series_overrides.contains_key(crate::context_limits::series(&key)),
+            )
+        });
+    }
     out
 }
 
@@ -5738,7 +5756,7 @@ pub fn build_workbuddy_model_options(
     }
 }
 
-fn write_workbuddy_catalog_cache(paths: &AppPaths, resp: &ClientModelsResponse) {
+fn write_workbuddy_catalog_cache(paths: &AppPaths, resp: &ClientModelsResponse) -> Result<(), String> {
     let entries: Vec<CachedWorkBuddyModel> = resp
         .models
         .iter()
@@ -5756,15 +5774,15 @@ fn write_workbuddy_catalog_cache(paths: &AppPaths, resp: &ClientModelsResponse) 
             effort_levels: m.effort_levels.clone(),
         })
         .collect();
-    if let Ok(bytes) = serde_json::to_vec(&entries) {
-        let _ = write_atomic(&workbuddy_catalog_cache_path(paths), &bytes, false);
-    }
+    let bytes = serde_json::to_vec(&entries).map_err(|err| err.to_string())?;
+    write_atomic(&workbuddy_catalog_cache_path(paths), &bytes, false)
 }
 
 /// Refreshes the cached WorkBuddy model catalog so `WorkBuddyAdapter::apply_mode`
 /// can write accurate `models.json` capabilities without performing network I/O itself.
 pub async fn refresh_workbuddy_catalog_cache(paths: &AppPaths) -> Result<(), String> {
-    let state = read_switch_state(paths);
+    let refresh = crate::catalog_sync::Refresh::begin(paths, AppId::WorkBuddy, AppMode::Tako)?;
+    let state = &refresh.state;
     let base_url = state.normalized_base_url();
     let api_key = read_main_api_key(paths)
         .ok_or_else(|| "未登录 Tako 账号或缺少 API Key".to_string())?;
@@ -5788,8 +5806,38 @@ pub async fn refresh_workbuddy_catalog_cache(paths: &AppPaths) -> Result<(), Str
         &empty_perf,
         &wb_filter,
     );
-    write_workbuddy_catalog_cache(paths, &resp);
-    Ok(())
+    refresh.commit(|| {
+        write_workbuddy_catalog_cache(paths, &resp)?;
+        get_adapter(AppId::WorkBuddy).apply_mode(paths, AppMode::Tako)
+    })
+}
+
+pub(crate) fn persisted_main_pricing(paths: &AppPaths, state: &crate::config::SwitchState) -> PricingCache {
+    read_any_persisted_catalog_body(
+        paths, &state.normalized_base_url(), catalog_cred_tag_for_main_key(paths).as_deref(),
+    ).map(|body| parse_pricing_metadata(&body)).unwrap_or_default()
+}
+
+pub(crate) fn workbuddy_context_window(
+    state: &crate::config::SwitchState,
+    pricing: &PricingCache,
+    id: &str,
+    cached_window: Option<u64>,
+    cached_max: Option<u64>,
+) -> u64 {
+    let info = pricing.prices.get(&id.trim().to_ascii_lowercase());
+    let server_window = info
+        .filter(|entry| entry.context_window_from_server)
+        .and_then(|entry| entry.effective_context_window.or(entry.context_window));
+    let base = server_window
+        .or(cached_window)
+        .unwrap_or_else(|| model_context_window(id));
+    let physical = info
+        .and_then(|entry| entry.max_context_window)
+        .or(server_window)
+        .or(cached_max)
+        .filter(|limit| *limit >= 1_000);
+    apply_user_max_context_window(id, base, physical, state.context_preference(id))
 }
 
 pub fn load_workbuddy_model_catalog(
@@ -5808,12 +5856,7 @@ pub fn load_workbuddy_model_catalog(
         &state.normalized_base_url(),
         cred_tag.as_deref(),
     );
-    let persisted_pricing = if state.max_context_window.is_some() {
-        read_any_persisted_catalog_body(paths, &state.normalized_base_url(), cred_tag.as_deref())
-            .map(|body| parse_pricing_metadata(&body))
-    } else {
-        None
-    };
+    let persisted_pricing = persisted_main_pricing(paths, &state);
     let allowed = normalized_filter_set(AppId::WorkBuddy, filter);
     let mut selected: Vec<crate::adapters::workbuddy::WorkBuddyModelEntrySpec> = cached
         .into_iter()
@@ -5822,25 +5865,9 @@ pub fn load_workbuddy_model_catalog(
             Some(set) => set.contains(&catalog_filter_key(AppId::WorkBuddy, &m.id)),
         })
         .map(|m| {
-            let effective_ctx = if state.max_context_window.is_some() {
-                let base_ctx = m
-                    .context_window
-                    .unwrap_or_else(|| model_context_window(&m.id));
-                let physical_max = m.max_context_window.or_else(|| {
-                    persisted_pricing
-                        .as_ref()
-                        .and_then(|p| p.prices.get(&m.id.to_ascii_lowercase()))
-                        .and_then(|info| info.max_context_window)
-                });
-                Some(apply_user_max_context_window(
-                    &m.id,
-                    base_ctx,
-                    physical_max,
-                    state.max_context_window,
-                ))
-            } else {
-                m.context_window
-            };
+            let effective_ctx = Some(workbuddy_context_window(
+                &state, &persisted_pricing, &m.id, m.context_window, m.max_context_window,
+            ));
             crate::adapters::workbuddy::WorkBuddyModelEntrySpec {
                 id: m.id,
                 display_name: m.display_name,
@@ -7702,22 +7729,14 @@ async fn notify_heartbeat_catalog_etag_with_cache(
             return false;
         }
         // Propagate newly pushed/recommended models immediately to file-backed desktop adapters.
-        let claude_tako = get_adapter(AppId::Claude).read_mode(paths) == AppMode::Tako;
-        if claude_tako && refresh_claude_catalog_cache(paths).await.is_ok() {
-            if !is_active_main_catalog_context(paths, norm_base, trimmed_key) {
-                return false;
-            }
-            let _ = get_adapter(AppId::Claude).apply_mode(paths, AppMode::Tako);
+        if get_adapter(AppId::Claude).read_mode(paths) == AppMode::Tako {
+            let _ = refresh_claude_catalog_cache(paths).await;
         }
         if !is_active_main_catalog_context(paths, norm_base, trimmed_key) {
             return false;
         }
-        let wb_tako = get_adapter(AppId::WorkBuddy).read_mode(paths) == AppMode::Tako;
-        if wb_tako && refresh_workbuddy_catalog_cache(paths).await.is_ok() {
-            if !is_active_main_catalog_context(paths, norm_base, trimmed_key) {
-                return false;
-            }
-            let _ = get_adapter(AppId::WorkBuddy).apply_mode(paths, AppMode::Tako);
+        if get_adapter(AppId::WorkBuddy).read_mode(paths) == AppMode::Tako {
+            let _ = refresh_workbuddy_catalog_cache(paths).await;
         }
         if !is_active_main_catalog_context(paths, norm_base, trimmed_key) {
             return false;
@@ -7866,14 +7885,6 @@ pub async fn fetch_client_models_for_ui_with_refresh(
         Some(&simple_roster),
     );
 
-    if app_id == AppId::Claude {
-        let full = build_claude_models_catalog(&json_body, &pricing);
-        let filtered = filter_claude_models_catalog(&full, &effective_filter);
-        if let Ok(bytes) = serde_json::to_vec(&filtered) {
-            let _ = fs::write(claude_catalog_cache_path(paths), bytes);
-        }
-    }
-
     let mut resp = match app_id {
         AppId::DshTako => unreachable!(),
         AppId::Claude => build_claude_model_options(&json_body, &pricing, &perf, &effective_filter),
@@ -7881,12 +7892,7 @@ pub async fn fetch_client_models_for_ui_with_refresh(
         AppId::Antigravity => {
             build_antigravity_model_options(&json_body, &pricing, &perf, &effective_filter)
         }
-        AppId::WorkBuddy => {
-            let resp =
-                build_workbuddy_model_options(&json_body, &pricing, &perf, &effective_filter);
-            write_workbuddy_catalog_cache(paths, &resp);
-            resp
-        }
+        AppId::WorkBuddy => build_workbuddy_model_options(&json_body, &pricing, &perf, &effective_filter),
     };
     if switch_state.ui_mode == UiMode::Developer
         && switch_state.model_filters.for_app(app_id).mode == ModelFilterMode::Recommended
@@ -8020,11 +8026,11 @@ async fn handle_codex_models(
     if status == StatusCode::OK {
         if let Ok(json_body) = serde_json::from_slice::<Value>(&bytes) {
             if json_body.get("data").and_then(Value::as_array).is_some() {
-                let mut full_catalog = build_codex_models_catalog_with_user_pref(
+                let mut full_catalog = build_codex_catalog_with_preferences(
                     &json_body,
                     &pricing,
                     cached_mm.as_ref(),
-                    switch_state.max_context_window,
+                    |id| switch_state.context_preference(id),
                 );
                 // rows served live feed the same client catalog cache as the
                 // file-based catalogs — give gpt rows the official
@@ -8106,10 +8112,10 @@ async fn handle_claude_models(
     if status == StatusCode::OK {
         if let Ok(json_body) = serde_json::from_slice::<Value>(&bytes) {
             if json_body.get("data").and_then(Value::as_array).is_some() {
-                let full_catalog = build_claude_models_catalog_with_user_pref(
+                let full_catalog = build_claude_catalog_with_preferences(
                     &json_body,
                     &pricing,
-                    switch_state.max_context_window,
+                    |id| switch_state.context_preference(id),
                 );
                 let claude_roster = simple_mode_roster_for_app(AppId::Claude, &pricing);
                 let claude_filter = switch_state.effective_model_filter_with_catalog(
@@ -8918,155 +8924,79 @@ pub fn build_codex_managed_catalog(paths: &AppPaths, tako_catalog: Option<&Value
 
 /// Synchronously reapplies the user's max_context_window preference to the active
 /// local Codex catalog (managed or fusion) using the persisted catalog snapshot.
-pub fn sync_codex_catalog_context_window_from_cache(paths: &AppPaths) {
-    let codex_mode = crate::adapters::get_adapter(AppId::Codex).read_mode(paths);
-    if !matches!(codex_mode, crate::adapters::AppMode::Tako | crate::adapters::AppMode::Fusion) {
-        return;
-    }
+pub fn sync_codex_catalog_context_window_from_cache(paths: &AppPaths) -> Result<usize, String> {
+    let mode = get_adapter(AppId::Codex).read_mode(paths);
     let state = read_switch_state(paths);
-    let cred_tag = catalog_cred_tag_for_main_key(paths);
-    let Some(body) =
-        read_any_persisted_catalog_body(paths, &state.normalized_base_url(), cred_tag.as_deref())
-    else {
-        return;
-    };
-    let json_body = synthesize_v1_models_from_unified_catalog(&body);
-    let pricing = parse_pricing_metadata(&body);
-    let full = build_codex_models_catalog_with_user_pref(
-        &json_body,
-        &pricing,
-        None,
-        state.max_context_window,
-    );
-    let codex_roster = simple_mode_roster_for_app(AppId::Codex, &pricing);
-    let codex_filter = state.effective_model_filter_with_catalog(
-        AppId::Codex,
-        pricing.client_presets.as_ref(),
-        Some(&codex_roster),
-    );
-    let filtered = filter_codex_models_catalog(&full, &codex_filter);
-    match codex_mode {
-        crate::adapters::AppMode::Tako => {
-            let merged = build_codex_managed_catalog(paths, Some(&filtered));
-            if let Ok(bytes) = serde_json::to_vec_pretty(&merged) {
-                let _ = write_atomic(
-                    &crate::adapters::codex::CodexAdapter::managed_catalog_path(paths),
-                    &bytes,
-                    false,
-                );
-            }
-        }
-        crate::adapters::AppMode::Fusion => {
-            let merged = build_fusion_merged_catalog_with_official(paths, None, Some(&filtered));
-            if let Ok(bytes) = serde_json::to_vec_pretty(&merged) {
-                let _ = write_atomic(
-                    &crate::adapters::codex::CodexAdapter::fusion_catalog_path(paths),
-                    &bytes,
-                    false,
-                );
-            }
-        }
-        crate::adapters::AppMode::Official => {}
-    }
-}
-
-/// Fetch the Tako model list and rewrite the full-managed catalog file
-/// (unprefixed rows). Codex reads the file only at startup; callers surface
-/// the restart hint themselves. Row count is returned for diagnostics.
-pub async fn refresh_codex_managed_catalog(paths: &AppPaths) -> Result<usize, String> {
-    sanitize_codex_models_cache(paths);
-    let state = read_switch_state(paths);
-    let base_url = state.normalized_base_url();
-    let api_key = read_main_api_key(paths)
-        .ok_or_else(|| "未登录 Tako 账号或缺少 API Key".to_string())?;
-    let (json_body, pricing) = fetch_v1_catalog_and_pricing_for_refresh(
-        paths,
-        &base_url,
-        state.bypass_system_proxy,
-        &api_key,
+    let body = read_any_persisted_catalog_body(
+        paths, &state.normalized_base_url(), catalog_cred_tag_for_main_key(paths).as_deref(),
+    ).ok_or("缺少当前账号的模型目录，请联网重试")?;
+    write_codex_catalog(
+        paths, mode, &state, &synthesize_v1_models_from_unified_catalog(&body),
+        &parse_pricing_metadata(&body), None,
     )
-    .await?;
-    let full = build_codex_models_catalog_with_user_pref(
-        &json_body,
-        &pricing,
-        None,
-        state.max_context_window,
-    );
-    let codex_roster = simple_mode_roster_for_app(AppId::Codex, &pricing);
-    let codex_filter = state.effective_model_filter_with_catalog(
-        AppId::Codex,
-        pricing.client_presets.as_ref(),
-        Some(&codex_roster),
-    );
-    let filtered = filter_codex_models_catalog(&full, &codex_filter);
-
-    let merged = build_codex_managed_catalog(paths, Some(&filtered));
-    let count = merged
-        .get("models")
-        .and_then(Value::as_array)
-        .map(|a| a.len())
-        .unwrap_or(0);
-    let bytes = serde_json::to_vec_pretty(&merged).map_err(|e| e.to_string())?;
-    write_atomic(
-        &crate::adapters::codex::CodexAdapter::managed_catalog_path(paths),
-        &bytes,
-        false,
-    )?;
-    Ok(count)
 }
 
-/// Fetch the Tako model list (and official ChatGPT models when logged in),
-/// merge them and rewrite the fusion catalog file on disk. Codex only reads
-/// the file at startup, so callers should surface a restart hint after this succeeds.
+fn write_codex_catalog(
+    paths: &AppPaths,
+    mode: AppMode,
+    state: &crate::config::SwitchState,
+    models: &Value,
+    pricing: &PricingCache,
+    official: Option<&Value>,
+) -> Result<usize, String> {
+    use crate::adapters::codex::CodexAdapter;
+    let full = build_codex_catalog_with_preferences(models, pricing, None, |id| state.context_preference(id));
+    let roster = simple_mode_roster_for_app(AppId::Codex, pricing);
+    let filter = state.effective_model_filter_with_catalog(
+        AppId::Codex, pricing.client_presets.as_ref(), Some(&roster),
+    );
+    let filtered = filter_codex_models_catalog(&full, &filter);
+    if !filtered["models"].as_array().is_some_and(|rows| rows.iter().any(|row| {
+        row["slug"].as_str().is_some_and(|slug| !slug.is_empty() && slug != "codex-auto-review")
+    })) {
+        return Err("模型目录为空，请检查模型筛选或联网重试".into());
+    }
+    let (path, merged) = match mode {
+        AppMode::Tako => (CodexAdapter::managed_catalog_path(paths), build_codex_managed_catalog(paths, Some(&filtered))),
+        AppMode::Fusion => (CodexAdapter::fusion_catalog_path(paths), build_fusion_merged_catalog_with_official(paths, official, Some(&filtered))),
+        AppMode::Official => return Err("Codex 已切换为官方模式".into()),
+    };
+    let bytes = serde_json::to_vec_pretty(&merged).map_err(|err| err.to_string())?;
+    write_atomic(&path, &bytes, false)?;
+    if mode == AppMode::Fusion {
+        migrate_codex_fusion_active_model(paths, &merged);
+    }
+    Ok(merged["models"].as_array().map_or(0, Vec::len))
+}
+
+pub async fn refresh_codex_managed_catalog(paths: &AppPaths) -> Result<usize, String> {
+    refresh_codex_catalog(paths, AppMode::Tako).await
+}
+
 pub async fn refresh_codex_fusion_catalog(paths: &AppPaths) -> Result<usize, String> {
-    sanitize_codex_models_cache(paths);
-    let state = read_switch_state(paths);
+    refresh_codex_catalog(paths, AppMode::Fusion).await
+}
+
+async fn refresh_codex_catalog(paths: &AppPaths, mode: AppMode) -> Result<usize, String> {
+    let refresh = crate::catalog_sync::Refresh::begin(paths, AppId::Codex, mode)?;
+    let state = &refresh.state;
     let base_url = state.normalized_base_url();
-    let api_key = read_main_api_key(paths)
-        .ok_or_else(|| "未登录 Tako 账号或缺少 API Key".to_string())?;
-    let (catalog_res, official_catalog) = tokio::join!(
-        fetch_v1_catalog_and_pricing_for_refresh(
-            paths,
-            &base_url,
-            state.bypass_system_proxy,
-            &api_key,
-        ),
-        fetch_codex_official_models(paths, state.bypass_system_proxy)
+    let credential = read_main_api_key(paths).ok_or("请先登录 Tako 账号")?;
+    let (catalog, official) = tokio::join!(
+        fetch_v1_catalog_and_pricing_for_refresh(paths, &base_url, state.bypass_system_proxy, &credential),
+        async {
+            if mode == AppMode::Fusion {
+                fetch_codex_official_models(paths, state.bypass_system_proxy).await
+            } else {
+                None
+            }
+        }
     );
-
-    let (json_body, pricing) = catalog_res?;
-    let full = build_codex_models_catalog_with_user_pref(
-        &json_body,
-        &pricing,
-        None,
-        state.max_context_window,
-    );
-    let codex_roster = simple_mode_roster_for_app(AppId::Codex, &pricing);
-    let codex_filter = state.effective_model_filter_with_catalog(
-        AppId::Codex,
-        pricing.client_presets.as_ref(),
-        Some(&codex_roster),
-    );
-    let filtered = filter_codex_models_catalog(&full, &codex_filter);
-
-    let merged = build_fusion_merged_catalog_with_official(
-        paths,
-        official_catalog.as_ref(),
-        Some(&filtered),
-    );
-    let count = merged
-        .get("models")
-        .and_then(Value::as_array)
-        .map(|a| a.len())
-        .unwrap_or(0);
-    let bytes = serde_json::to_vec_pretty(&merged).map_err(|e| e.to_string())?;
-    write_atomic(
-        &crate::adapters::codex::CodexAdapter::fusion_catalog_path(paths),
-        &bytes,
-        false,
-    )?;
-    migrate_codex_fusion_active_model(paths, &merged);
-    Ok(count)
+    let (models, pricing) = catalog?;
+    refresh.commit(|| {
+        sanitize_codex_models_cache(paths);
+        write_codex_catalog(paths, mode, state, &models, &pricing, official.as_ref())
+    })
 }
 
 async fn handle_request(
@@ -14779,7 +14709,7 @@ mod tests {
     }
 
     #[test]
-    fn load_claude_model_context_windows_caps_at_60_and_prioritizes_native_models() {
+    fn claude_candidates_keep_existing_keys_beyond_cap_and_prioritize_overrides() {
         let tmp = tempfile::TempDir::new().unwrap();
         let paths = AppPaths::for_test(tmp.path());
         fs::create_dir_all(paths.switch_dir()).unwrap();
@@ -14814,9 +14744,17 @@ mod tests {
         .unwrap();
 
         let windows = load_claude_model_context_windows(&paths, &ClientModelFilter::default_claude());
-        assert_eq!(windows.len(), CLAUDE_MODEL_SETTINGS_KEY_CAP);
+        assert!(windows.len() > CLAUDE_MODEL_SETTINGS_KEY_CAP);
         assert_eq!(windows[0], ("claude-opus-5-5".to_string(), 400_000));
         assert_eq!(windows[1], ("claude-sonnet-5".to_string(), 400_000));
+
+        let mut state = read_switch_state(&paths);
+        let selected = "aaa-custom-model-69";
+        state.model_overrides.insert(selected.into(), 128_000);
+        crate::config::save_switch_state(&paths, &state).unwrap();
+        let windows = load_claude_model_context_windows(&paths, &ClientModelFilter::default_claude());
+        assert!(windows.len() > CLAUDE_MODEL_SETTINGS_KEY_CAP);
+        assert_eq!(windows[0], (encode_claude_wire_model_id(selected), 128_000));
     }
 
     #[test]
@@ -14959,6 +14897,136 @@ mod tests {
         assert_eq!(claude_by_id.get("claude-haiku-4-5"), Some(&200_000));
         assert_eq!(claude_by_id.get("gemini-4-neon"), Some(&400_000));
         assert_eq!(claude_by_id.get("legacy-model-400k"), Some(&400_000));
+    }
+
+    #[tokio::test]
+    async fn async_catalog_refreshes_reject_stale_commits_after_mode_switch_or_settings_change() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::oneshot;
+
+        async fn spawn_gated_catalog_server(
+            body: Value,
+        ) -> (
+            String,
+            oneshot::Receiver<()>,
+            oneshot::Sender<()>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let (entered_tx, entered_rx) = oneshot::channel::<()>();
+            let (release_tx, release_rx) = oneshot::channel::<()>();
+            let payload = serde_json::to_vec(&body).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut req_buf = [0u8; 4096];
+                let _ = stream.read(&mut req_buf).await;
+                let _ = entered_tx.send(());
+                let _ = release_rx.await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.write_all(&payload).await;
+                let _ = stream.shutdown().await;
+            });
+            (format!("http://{addr}"), entered_rx, release_tx, handle)
+        }
+
+        let catalog_body = json!({
+            "schema_version": 2,
+            "models": [
+                {
+                    "id": "claude-opus-5-5",
+                    "capability": "chat",
+                    "context_window": 400_000,
+                    "effective_context_window": 400_000,
+                    "max_context_window": 1_000_000,
+                    "endpoints": ["openai", "openai-response", "anthropic"]
+                }
+            ]
+        });
+
+        // 1. Mid-await switch to Official on Claude, WorkBuddy, and Codex must reject stale async refresh.
+        for app_id in [AppId::Claude, AppId::WorkBuddy, AppId::Codex] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let paths = AppPaths::for_test(tmp.path());
+            let (base_url, entered_rx, release_tx, server_handle) =
+                spawn_gated_catalog_server(catalog_body.clone()).await;
+            let key = format!("test-race-mode-{}", app_id.as_str());
+            crate::config::save_switch_auth(&paths, Some(&key), None, None).unwrap();
+            let mut st = read_switch_state(&paths);
+            st.base_url = base_url;
+            st.ui_mode = UiMode::Developer;
+            st.model_filters.for_app_mut(app_id).mode = ModelFilterMode::All;
+            crate::config::save_switch_state(&paths, &st).unwrap();
+            crate::select_mode(&paths, app_id, AppMode::Tako).unwrap();
+
+            let paths_task = paths.clone();
+            let task = tokio::spawn(async move {
+                match app_id {
+                    AppId::Claude => refresh_claude_catalog_cache(&paths_task).await,
+                    AppId::WorkBuddy => refresh_workbuddy_catalog_cache(&paths_task).await,
+                    AppId::Codex => refresh_codex_managed_catalog(&paths_task).await.map(|_| ()),
+                    _ => unreachable!(),
+                }
+            });
+
+            entered_rx.await.unwrap();
+            crate::select_mode(&paths, app_id, AppMode::Official).unwrap();
+            let _ = release_tx.send(());
+
+            let res = task.await.unwrap();
+            assert!(res.is_err(), "stale refresh for {app_id:?} should be rejected");
+            assert_eq!(
+                get_adapter(app_id).read_mode(&paths),
+                AppMode::Official,
+                "{app_id:?} must stay in Official mode after stale refresh finishes"
+            );
+            server_handle.abort();
+        }
+
+        // 2. Mid-await settings update to 128K must not be overwritten by a slower 600K refresh.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let (base_url, entered_rx, release_tx, server_handle) =
+            spawn_gated_catalog_server(catalog_body.clone()).await;
+        crate::config::save_switch_auth(&paths, Some("test-race-settings"), None, None).unwrap();
+        let mut st = read_switch_state(&paths);
+        st.base_url = base_url.clone();
+        st.ui_mode = UiMode::Developer;
+        st.max_context_window = Some(600_000);
+        st.model_filters.claude.mode = ModelFilterMode::All;
+        st.model_filters.codex.mode = ModelFilterMode::All;
+        st.model_filters.workbuddy.mode = ModelFilterMode::All;
+        crate::config::save_switch_state(&paths, &st).unwrap();
+        let cred_tag = catalog_cred_tag_for_main_key(&paths).unwrap();
+        crate::config::write_persisted_catalog_bucket(&paths, &base_url, &cred_tag, None, catalog_body)
+            .unwrap();
+        crate::select_mode(&paths, AppId::Claude, AppMode::Tako).unwrap();
+
+        let paths_task = paths.clone();
+        let slow_refresh = tokio::spawn(async move { refresh_claude_catalog_cache(&paths_task).await });
+        entered_rx.await.unwrap();
+
+        let patch_128k: crate::SettingsPatch =
+            serde_json::from_str(r#"{"maxContextWindow":128000}"#).unwrap();
+        crate::apply_settings_patch_for_paths(&paths, patch_128k).unwrap();
+        let _ = release_tx.send(());
+
+        assert!(slow_refresh.await.unwrap().is_err());
+        let claude_json: Value = serde_json::from_slice(
+            &fs::read(paths.home.join(".claude").join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            claude_json["modelSettings"]["claude-opus-5-5"]["autoCompactWindow"].as_u64(),
+            Some(128_000)
+        );
+        server_handle.abort();
     }
 
 }
