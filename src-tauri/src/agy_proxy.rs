@@ -4432,11 +4432,7 @@ fn build_codex_catalog_with_preferences(
                 ctx_from_server || codex_override_ctx.is_some() || user_max_context_window.is_some();
             let codex_input_modalities: Value = match p_info.map(|p| p.input_modalities.as_slice()) {
                 Some(mods) if !mods.is_empty() => {
-                    let mut out = vec!["text"];
-                    if mods.iter().any(|m| m == "image") {
-                        out.push("image");
-                    }
-                    json!(out)
+                    json!(codex_input_modalities_whitelist(mods))
                 }
                 _ => json!(["text", "image"]),
             };
@@ -8848,6 +8844,48 @@ fn finalize_local_catalog_rows(rows: &mut [Value]) {
     finalize_local_catalog_rows_impl(rows, false);
 }
 
+/// Normalize a modality list against the Codex client schema. `InputModality`
+/// is a strict enum (`text` / `image` / `audio`), so any extra value the
+/// upstream pricing feed carries (`pdf`, `video`, vendor extensions) must be
+/// dropped here — a single unknown variant makes the client reject the whole
+/// catalog. Entries are lowercased, deduplicated in first-seen order, and
+/// always at least `["text"]`.
+fn codex_input_modalities_whitelist(mods: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for m in mods {
+        let norm = m.trim().to_ascii_lowercase();
+        if matches!(norm.as_str(), "text" | "image" | "audio") && !out.iter().any(|x| x == &norm) {
+            out.push(norm);
+        }
+    }
+    if !out.iter().any(|x| x == "text") {
+        out.insert(0, "text".to_string());
+    }
+    out
+}
+
+/// Whitelist the `input_modalities` field of one catalog row in place, for
+/// rows recovered from on-disk catalog files that may predate the whitelist
+/// (or were poisoned while it was missing). Operates on raw JSON arrays so
+/// both freshly built and previously persisted rows end up schema-clean.
+fn normalize_codex_row_input_modalities(obj: &mut Map<String, Value>) {
+    let raw: Vec<String> = obj
+        .get("input_modalities")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let filtered = codex_input_modalities_whitelist(&raw);
+    obj.insert(
+        "input_modalities".to_string(),
+        json!(filtered),
+    );
+}
+
 fn finalize_local_catalog_rows_impl(rows: &mut [Value], all_proxied: bool) {
     for (idx, row) in rows.iter_mut().enumerate() {
         if let Some(obj) = row.as_object_mut() {
@@ -8864,6 +8902,7 @@ fn finalize_local_catalog_rows_impl(rows: &mut [Value], all_proxied: bool) {
             );
             obj.insert("prefer_websockets".to_string(), Value::Bool(false));
             obj.insert("priority".to_string(), json!(idx as i64 + 1));
+            normalize_codex_row_input_modalities(obj);
         }
     }
 }
@@ -10308,6 +10347,76 @@ mod tests {
 
         let review = models.last().unwrap();
         assert_eq!(review["visibility"].as_str(), Some("hide"));
+    }
+
+    #[test]
+    fn build_codex_models_catalog_whitelists_input_modalities() {
+        let pricing = parse_pricing_metadata(&json!({
+            "data": [
+                {"model_name": "claude-opus-4-8", "input_modalities": ["Text", "pdf", "IMAGE", "video", "document"]},
+                {"model_name": "gemini-3.8-flash", "input_modalities": ["pdf", "video"]},
+                {"model_name": "swe-2-1", "input_modalities": ["text", "image", "audio", "pdf"]}
+            ]
+        }));
+        let upstream = json!({
+            "data": [
+                {"id": "claude-opus-4-8", "supported_endpoint_types": ["openai", "openai-response", "anthropic"]},
+                {"id": "gemini-3.8-flash", "supported_endpoint_types": ["openai", "openai-response", "gemini"]},
+                {"id": "swe-2-1", "supported_endpoint_types": ["openai", "openai-response"]}
+            ]
+        });
+
+        let catalog = build_codex_models_catalog(&upstream, &pricing, None);
+        let models = catalog["models"].as_array().unwrap();
+        assert!(!models.is_empty());
+
+        for row in models {
+            let mods: Vec<&str> = row["input_modalities"]
+                .as_array()
+                .expect("input_modalities must be an array")
+                .iter()
+                .map(|m| m.as_str().unwrap())
+                .collect();
+            assert!(
+                !mods.is_empty(),
+                "every catalog row must carry at least one modality"
+            );
+            assert!(
+                mods.iter().all(|m| matches!(*m, "text" | "image" | "audio")),
+                "input_modalities {:?} for {} contains a value outside the Codex enum",
+                mods,
+                row["slug"].as_str().unwrap_or("?")
+            );
+        }
+
+        let claude = models.iter().find(|m| m["slug"] == "claude-opus-4-8").unwrap();
+        assert_eq!(claude["input_modalities"], json!(["text", "image"]));
+
+        // Unknown-only input collapses onto the guaranteed text fallback.
+        let gemini = models.iter().find(|m| m["slug"] == "gemini-3.8-flash").unwrap();
+        assert_eq!(gemini["input_modalities"], json!(["text"]));
+
+        // Audio is part of the client enum and must survive filtering.
+        let swe = models.iter().find(|m| m["slug"] == "swe-2-1").unwrap();
+        assert_eq!(swe["input_modalities"], json!(["text", "image", "audio"]));
+    }
+
+    #[test]
+    fn finalize_local_catalog_rows_strips_poisoned_pdf_modalities() {
+        let mut rows = vec![
+            json!({"slug": "claude-opus-4-8", "input_modalities": ["text", "pdf", "image"]}),
+            json!({"slug": "gemini-3.8-flash", "input_modalities": ["pdf", "video"]}),
+            json!({"slug": "no-modality-row"}),
+            json!({"slug": "mixed-case-row", "input_modalities": ["PDF", "Image", "TEXT", "audio", "image"]}),
+            json!({"slug": "no-text-row", "input_modalities": ["image", "audio"]}),
+        ];
+        finalize_local_catalog_rows_impl(&mut rows, true);
+
+        assert_eq!(rows[0]["input_modalities"], json!(["text", "image"]));
+        assert_eq!(rows[1]["input_modalities"], json!(["text"]));
+        assert_eq!(rows[2]["input_modalities"], json!(["text"]));
+        assert_eq!(rows[3]["input_modalities"], json!(["image", "text", "audio"]));
+        assert_eq!(rows[4]["input_modalities"], json!(["text", "image", "audio"]));
     }
 
     #[test]
