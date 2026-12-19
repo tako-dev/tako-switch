@@ -144,9 +144,15 @@ export function RegisterModal({
         | undefined;
       if (!data || data.source !== "tako-desktop-turnstile") return;
       if (data.event === "resize") {
-        const requested = Number((data as { height?: unknown }).height);
-        if (Number.isFinite(requested) && requested > 0) {
-          setTurnstileFrameHeight(Math.max(48, Math.min(320, Math.round(requested))));
+        // Only a genuine positive number counts: Number(true) would coerce to 1
+        // and clamp the frame down to 48px, hiding the puzzle again.
+        const height = (data as { height?: unknown }).height;
+        if (
+          typeof height === "number" &&
+          Number.isFinite(height) &&
+          height > 0
+        ) {
+          setTurnstileFrameHeight(Math.max(48, Math.min(320, Math.round(height))));
         }
         return;
       }
@@ -322,7 +328,7 @@ export function RegisterModal({
         aria-label="注册 Tako 账号"
         onSubmit={handleSubmit}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-[404px] rounded-[15px] border border-[var(--border)] bg-[var(--bg-card)] p-5 shadow-[var(--shadow-modal)] flex flex-col gap-3.5"
+        className="w-full max-w-[404px] max-h-[calc(100vh-32px)] overflow-y-auto subtle-scroll rounded-[15px] border border-[var(--border)] bg-[var(--bg-card)] p-5 shadow-[var(--shadow-modal)] flex flex-col gap-3.5"
       >
         <div className="flex items-center justify-between">
           <h3 className="text-[14px] font-semibold text-[var(--text-primary)]">
@@ -487,7 +493,7 @@ export function RegisterModal({
                   </div>
                   <div
                     data-testid="turnstile-frame-shell"
-                    className="relative rounded-[8px] border border-[var(--border)] bg-[var(--bg-subtle)]/50 overflow-hidden min-h-[70px]"
+                    className="relative shrink-0 rounded-[8px] border border-[var(--border)] bg-[var(--bg-subtle)]/50 overflow-hidden min-h-[70px]"
                   >
                     <iframe
                       ref={turnstileFrameRef}
