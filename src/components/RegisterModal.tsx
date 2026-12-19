@@ -65,6 +65,9 @@ export function RegisterModal({
   const [turnstileStatus, setTurnstileStatus] =
     useState<TurnstileFrameStatus>("loading");
   const [turnstileFrameLoaded, setTurnstileFrameLoaded] = useState(false);
+  // The backend-hosted frame asks to grow when it falls back to the puzzle
+  // slider, which needs far more vertical space than the compact checkbox.
+  const [turnstileFrameHeight, setTurnstileFrameHeight] = useState(70);
   const [submitting, setSubmitting] = useState(false);
   const [sendingCode, setSendingCode] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -140,6 +143,19 @@ export function RegisterModal({
         | { source?: string; event?: string; token?: string }
         | undefined;
       if (!data || data.source !== "tako-desktop-turnstile") return;
+      if (data.event === "resize") {
+        // Only a genuine positive number counts: Number(true) would coerce to 1
+        // and clamp the frame down to 48px, hiding the puzzle again.
+        const height = (data as { height?: unknown }).height;
+        if (
+          typeof height === "number" &&
+          Number.isFinite(height) &&
+          height > 0
+        ) {
+          setTurnstileFrameHeight(Math.max(48, Math.min(320, Math.round(height))));
+        }
+        return;
+      }
       if (data.event === "verify" && data.token) {
         if (consumedTurnstileTokensRef.current.has(data.token)) return;
         setTurnstileToken(data.token);
@@ -192,6 +208,7 @@ export function RegisterModal({
     setTurnstileToken("");
     setTurnstileStatus("loading");
     setTurnstileFrameLoaded(false);
+    setTurnstileFrameHeight(70);
     setTurnstileKey((k) => k + 1);
   };
 
@@ -311,7 +328,7 @@ export function RegisterModal({
         aria-label="注册 Tako 账号"
         onSubmit={handleSubmit}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-[404px] rounded-[15px] border border-[var(--border)] bg-[var(--bg-card)] p-5 shadow-[var(--shadow-modal)] flex flex-col gap-3.5"
+        className="w-full max-w-[404px] max-h-[calc(100vh-32px)] overflow-y-auto subtle-scroll rounded-[15px] border border-[var(--border)] bg-[var(--bg-card)] p-5 shadow-[var(--shadow-modal)] flex flex-col gap-3.5"
       >
         <div className="flex items-center justify-between">
           <h3 className="text-[14px] font-semibold text-[var(--text-primary)]">
@@ -476,7 +493,7 @@ export function RegisterModal({
                   </div>
                   <div
                     data-testid="turnstile-frame-shell"
-                    className="relative rounded-[8px] border border-[var(--border)] bg-[var(--bg-subtle)]/50 overflow-hidden min-h-[70px]"
+                    className="relative shrink-0 rounded-[8px] border border-[var(--border)] bg-[var(--bg-subtle)]/50 overflow-hidden min-h-[70px]"
                   >
                     <iframe
                       ref={turnstileFrameRef}
@@ -484,7 +501,8 @@ export function RegisterModal({
                       title="Cloudflare Turnstile"
                       src={`${normalizedOrigin}/desktop/turnstile?k=${turnstileKey}`}
                       onLoad={handleTurnstileFrameLoad}
-                      className="w-full h-[70px] border-0 relative z-10"
+                      className="w-full border-0 relative z-10"
+                      style={{ height: `${turnstileFrameHeight}px` }}
                     />
                     {turnstileStatus === "loading" && !turnstileFrameLoaded && (
                       <div

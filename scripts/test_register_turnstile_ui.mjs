@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createServer } from "vite";
 
@@ -228,9 +229,9 @@ try {
   const chromium = await loadChromium();
   browser = await launchBrowser(chromium);
 
-  async function openRegisterModal({ frameMode }) {
+  async function openRegisterModal({ frameMode, viewport }) {
     const context = await browser.newContext({
-      viewport: { width: 820, height: 720 },
+      viewport: viewport ?? { width: 820, height: 720 },
     });
     const page = await context.newPage();
     const pageErrors = [];
@@ -618,6 +619,260 @@ try {
       "E3: iframe 加载完成后迟到的 verify 必须正常解锁发送验证码",
     );
     assert.deepEqual(pageErrors, [], "E4: 静默等待与迟到验证不得产生页面异常");
+    await context.close();
+  }
+
+  // =========================================================================
+  // F. 备用滑块降级时 iframe 必须按后端 resize 握手长高：
+  //    滑块拼图需要远大于紧凑验证框的纵向空间，iframe 固定 70px 会把滑块
+  //    整体裁掉，用户根本看不到也拖不到。resize 消息必须来自合法验证
+  //    iframe，且高度需收敛在安全区间。
+  // =========================================================================
+  {
+    const { context, page, pageErrors } = await openRegisterModal({
+      frameMode: "fixture",
+    });
+    const frame0 = await waitForTurnstileFrame(page, 0);
+    const shell = page.getByTestId("turnstile-frame-shell");
+    const iframeBox = async () =>
+      page
+        .locator('iframe[title="Cloudflare Turnstile"]')
+        .evaluate((el) => el.getBoundingClientRect().height);
+
+    assert.equal(
+      await iframeBox(),
+      70,
+      "F1: 紧凑验证框初始高度必须保持 70px",
+    );
+
+    // 合法 iframe 通知降级滑块所需高度 —— 宿主必须长高。
+    await frame0.evaluate(() => {
+      window.parent.postMessage(
+        { source: "tako-desktop-turnstile", event: "resize", height: 236 },
+        "*",
+      );
+    });
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('iframe[title="Cloudflare Turnstile"]')
+          ?.getBoundingClientRect().height === 236,
+      undefined,
+      { timeout: 5000 },
+    );
+    assert.ok(
+      await shell.isVisible(),
+      "F2: 降级 resize 后验证外壳仍必须可见",
+    );
+
+    // 恶意/异常高度必须收敛在安全区间，不允许撑爆弹窗。
+    await frame0.evaluate(() => {
+      window.parent.postMessage(
+        { source: "tako-desktop-turnstile", event: "resize", height: 2000 },
+        "*",
+      );
+    });
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('iframe[title="Cloudflare Turnstile"]')
+          ?.getBoundingClientRect().height === 320,
+      undefined,
+      { timeout: 5000 },
+    );
+    assert.equal(
+      await iframeBox(),
+      320,
+      "F3: 超大 resize 高度必须被钳制到 320px 上限",
+    );
+
+    // 下界钳制：低于滑块拼图最小可用高度的一律抬到 48px。
+    await frame0.evaluate(() => {
+      window.parent.postMessage(
+        { source: "tako-desktop-turnstile", event: "resize", height: 10 },
+        "*",
+      );
+    });
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('iframe[title="Cloudflare Turnstile"]')
+          ?.getBoundingClientRect().height === 48,
+      undefined,
+      { timeout: 5000 },
+    );
+    assert.equal(
+      await iframeBox(),
+      48,
+      "F4: 过小 resize 高度必须被钳制到 48px 下限",
+    );
+
+    // 非数值 height（含布尔 true —— Number(true) 会强转 1 的陷阱）必须被忽略。
+    for (const bogus of [true, "abc", null, undefined, NaN, Infinity, 0, -10]) {
+      await frame0.evaluate((value) => {
+        window.parent.postMessage(
+          { source: "tako-desktop-turnstile", event: "resize", height: value },
+          "*",
+        );
+      }, bogus);
+    }
+    await page.waitForTimeout(300);
+    assert.equal(
+      await iframeBox(),
+      48,
+      "F5: 布尔/字符串/null/NaN/Infinity/非正数 resize 高度必须全部被忽略",
+    );
+
+    // synthetic dispatchEvent 伪造的 resize（ev.source === null）必须被拒绝。
+    await frame0.evaluate(() => {
+      window.parent.postMessage(
+        { source: "tako-desktop-turnstile", event: "resize", height: 236 },
+        "*",
+      );
+    });
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('iframe[title="Cloudflare Turnstile"]')
+          ?.getBoundingClientRect().height === 236,
+      undefined,
+      { timeout: 5000 },
+    );
+    await page.evaluate(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: { source: "tako-desktop-turnstile", event: "resize", height: 320 },
+        }),
+      );
+    });
+    await page.waitForTimeout(200);
+    assert.equal(
+      await iframeBox(),
+      236,
+      "F6: synthetic dispatchEvent 伪造的 resize 必须被拒绝",
+    );
+
+    // 重新加载验证必须把高度复位回紧凑的 70px，并挂载新一代 iframe。
+    await page.getByTestId("turnstile-reload").click();
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('iframe[title="Cloudflare Turnstile"]')
+          ?.getBoundingClientRect().height === 70,
+      undefined,
+      { timeout: 5000 },
+    );
+    await waitForTurnstileFrame(page, 1);
+    assert.equal(
+      await iframeBox(),
+      70,
+      "F7: 重新加载验证后高度必须复位到 70px 且不被旧 resize 残留污染",
+    );
+    assert.deepEqual(pageErrors, [], "F8: resize 握手不得产生页面异常");
+    await context.close();
+  }
+
+  // =========================================================================
+  // G. 真实桌面窗口尺寸（默认 820x650 / 最小 720x560）下弹窗必须自适应滚动：
+  //    降级滑块把验证框撑到 236px（或恶意上限 320px）后，弹窗本身不得溢出
+  //    视口，关闭按钮、滑块区域与注册提交按钮必须能通过滚动触达。
+  // =========================================================================
+  for (const [label, viewport] of [
+    ["默认窗口 820x650", { width: 820, height: 650 }],
+    ["最小窗口 720x560", { width: 720, height: 560 }],
+  ]) {
+    const { context, page, pageErrors } = await openRegisterModal({
+      frameMode: "fixture",
+      viewport,
+    });
+    const frame0 = await waitForTurnstileFrame(page, 0);
+    const dialog = page.locator('[role="dialog"]');
+    const closeBtn = page.getByRole("button", { name: "关闭弹窗" });
+    const submitBtn = page.getByTestId("register-submit");
+    const shell = page.getByTestId("turnstile-frame-shell");
+
+    const expectReachable = async (locator, what, tag) => {
+      await locator.scrollIntoViewIfNeeded();
+      const box = await locator.boundingBox();
+      assert.ok(box, `${tag}: ${what} 必须存在于布局中`);
+      assert.ok(
+        box.y >= -1 && box.y + box.height <= viewport.height + 1,
+        `${tag}: ${what} 滚动后必须完全落在 ${viewport.height}px 视口内（实测 y=${box.y?.toFixed(1)}..${(box.y + box.height).toFixed(1)}）`,
+      );
+    };
+    const expectDialogBounded = async (tag) => {
+      const box = await dialog.boundingBox();
+      assert.ok(box, `${tag}: 注册弹窗必须存在于布局中`);
+      assert.ok(
+        box.height <= viewport.height + 1,
+        `${tag}: 弹窗高度不得超过视口（实测 ${box.height.toFixed(1)} > ${viewport.height}）`,
+      );
+      assert.ok(
+        box.y >= -1,
+        `${tag}: 弹窗顶部不得溢出视口（实测 top=${box.y.toFixed(1)}）`,
+      );
+    };
+
+    // 紧凑初始态就必须可用 —— 无滑块时也不能溢出。
+    await expectDialogBounded(`G-${label}-初始`);
+    await expectReachable(closeBtn, "关闭按钮", `G1-${label}-初始`);
+    await expectReachable(submitBtn, "注册提交按钮", `G2-${label}-初始`);
+
+    // 降级滑块长高到 236px：弹窗靠内部滚动吸收增量，不得撑破窗口。
+    await frame0.evaluate(() => {
+      window.parent.postMessage(
+        { source: "tako-desktop-turnstile", event: "resize", height: 236 },
+        "*",
+      );
+    });
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('iframe[title="Cloudflare Turnstile"]')
+          ?.getBoundingClientRect().height === 236,
+      undefined,
+      { timeout: 5000 },
+    );
+    await expectDialogBounded(`G-${label}-resize236`);
+    await expectReachable(closeBtn, "关闭按钮", `G3-${label}-resize236`);
+    await expectReachable(shell, "验证框外壳", `G4-${label}-resize236`);
+    await expectReachable(submitBtn, "注册提交按钮", `G5-${label}-resize236`);
+    // 滚动触达后必须真的能点击到：提交按钮中心点不得被遮罩外元素拦截。
+    await expectReachable(submitBtn, "注册提交按钮", `G6-${label}-resize236`);
+    const hitTest = await submitBtn.evaluate((el) => {
+      const rect = el.getBoundingClientRect();
+      const hit = document.elementFromPoint(
+        rect.left + rect.width / 2,
+        rect.top + rect.height / 2,
+      );
+      return hit === el || el.contains(hit);
+    });
+    assert.ok(
+      hitTest,
+      `G7-${label}-resize236: 注册提交按钮滚动入视口后必须可被真实点击命中`,
+    );
+
+    // 恶意上限 320px 叠加错误提示（弹窗最大内容量）也必须可滚动触达。
+    await frame0.evaluate(() => {
+      window.parent.postMessage(
+        { source: "tako-desktop-turnstile", event: "resize", height: 320 },
+        "*",
+      );
+    });
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('iframe[title="Cloudflare Turnstile"]')
+          ?.getBoundingClientRect().height === 320,
+      undefined,
+      { timeout: 5000 },
+    );
+    await emitFromFrame(frame0, "error");
+    await page.getByTestId("turnstile-error").waitFor({ state: "visible" });
+    await expectDialogBounded(`G-${label}-resize320+error`);
+    await expectReachable(closeBtn, "关闭按钮", `G8-${label}-resize320+error`);
+    await expectReachable(submitBtn, "注册提交按钮", `G9-${label}-resize320+error`);
+    assert.deepEqual(pageErrors, [], `G10-${label}: 视口回归不得产生页面异常`);
     await context.close();
   }
 
