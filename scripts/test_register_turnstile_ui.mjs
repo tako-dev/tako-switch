@@ -621,6 +621,66 @@ try {
     await context.close();
   }
 
+  // =========================================================================
+  // F. 备用滑块降级时 iframe 必须按后端 resize 握手长高：
+  //    滑块拼图需要远大于紧凑验证框的纵向空间，iframe 固定 70px 会把滑块
+  //    整体裁掉，用户根本看不到也拖不到。resize 消息必须来自合法验证
+  //    iframe，且高度需收敛在安全区间。
+  // =========================================================================
+  {
+    const { context, page, pageErrors } = await openRegisterModal({
+      frameMode: "fixture",
+    });
+    const frame0 = await waitForTurnstileFrame(page, 0);
+    const shell = page.getByTestId("turnstile-frame-shell");
+    const iframeBox = async () =>
+      page
+        .locator('iframe[title="Cloudflare Turnstile"]')
+        .evaluate((el) => el.getBoundingClientRect().height);
+
+    assert.equal(
+      await iframeBox(),
+      70,
+      "F1: 紧凑验证框初始高度必须保持 70px",
+    );
+
+    // 合法 iframe 通知降级滑块所需高度 —— 宿主必须长高。
+    await frame0.evaluate(() => {
+      window.parent.postMessage(
+        { source: "tako-desktop-turnstile", event: "resize", height: 236 },
+        "*",
+      );
+    });
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('iframe[title="Cloudflare Turnstile"]')
+          ?.getBoundingClientRect().height === 236,
+      undefined,
+      { timeout: 5000 },
+    );
+    assert.ok(
+      await shell.isVisible(),
+      "F2: 降级 resize 后验证外壳仍必须可见",
+    );
+
+    // 恶意/异常高度必须收敛在安全区间，不允许撑爆弹窗。
+    await frame0.evaluate(() => {
+      window.parent.postMessage(
+        { source: "tako-desktop-turnstile", event: "resize", height: 2000 },
+        "*",
+      );
+    });
+    await page.waitForTimeout(300);
+    assert.equal(
+      await iframeBox(),
+      320,
+      "F3: 超大 resize 高度必须被钳制到 320px 上限",
+    );
+    assert.deepEqual(pageErrors, [], "F4: resize 握手不得产生页面异常");
+    await context.close();
+  }
+
   console.log("register-turnstile-ui browser regression: PASS");
 } finally {
   if (browser) await browser.close();

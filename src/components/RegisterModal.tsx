@@ -65,6 +65,9 @@ export function RegisterModal({
   const [turnstileStatus, setTurnstileStatus] =
     useState<TurnstileFrameStatus>("loading");
   const [turnstileFrameLoaded, setTurnstileFrameLoaded] = useState(false);
+  // The backend-hosted frame asks to grow when it falls back to the puzzle
+  // slider, which needs far more vertical space than the compact checkbox.
+  const [turnstileFrameHeight, setTurnstileFrameHeight] = useState(70);
   const [submitting, setSubmitting] = useState(false);
   const [sendingCode, setSendingCode] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -140,6 +143,13 @@ export function RegisterModal({
         | { source?: string; event?: string; token?: string }
         | undefined;
       if (!data || data.source !== "tako-desktop-turnstile") return;
+      if (data.event === "resize") {
+        const requested = Number((data as { height?: unknown }).height);
+        if (Number.isFinite(requested) && requested > 0) {
+          setTurnstileFrameHeight(Math.max(48, Math.min(320, Math.round(requested))));
+        }
+        return;
+      }
       if (data.event === "verify" && data.token) {
         if (consumedTurnstileTokensRef.current.has(data.token)) return;
         setTurnstileToken(data.token);
@@ -192,6 +202,7 @@ export function RegisterModal({
     setTurnstileToken("");
     setTurnstileStatus("loading");
     setTurnstileFrameLoaded(false);
+    setTurnstileFrameHeight(70);
     setTurnstileKey((k) => k + 1);
   };
 
@@ -484,7 +495,8 @@ export function RegisterModal({
                       title="Cloudflare Turnstile"
                       src={`${normalizedOrigin}/desktop/turnstile?k=${turnstileKey}`}
                       onLoad={handleTurnstileFrameLoad}
-                      className="w-full h-[70px] border-0 relative z-10"
+                      className="w-full border-0 relative z-10"
+                      style={{ height: `${turnstileFrameHeight}px` }}
                     />
                     {turnstileStatus === "loading" && !turnstileFrameLoaded && (
                       <div
