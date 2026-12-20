@@ -104,6 +104,7 @@ function installDualModesMock(config) {
     homeEntryOrder: config.homeEntryOrder ?? ["desktop", "cli", "ide"],
     desktopAppOrder: [],
     idePluginOrder: [],
+    hiddenApps: Array.isArray(config.hiddenApps) ? config.hiddenApps : [],
     selectedIdeEditor: config.selectedIdeEditor ?? "trae-cn",
     uiMode: config.uiMode ?? "developer",
     uiModeSelected:
@@ -1453,7 +1454,7 @@ try {
     await page.getByTestId("simple-workbuddy-bar").getByRole("button").click();
     await page.waitForTimeout(120);
 
-    // Launch GPT via Codex (official -> auto switches to fusion -> launches codex)
+    // Launch GPT via Codex (official -> auto switches to tako -> launches codex)
     await page.getByTestId("simple-launch-gpt").click();
     await page.waitForTimeout(120);
 
@@ -1479,8 +1480,8 @@ try {
       "Simple WorkBuddy click should invoke launch_app(workbuddy)",
     );
     assert.ok(
-      calls.some((c) => c.command === "set_app_mode" && c.args.appId === "codex" && c.args.mode === "fusion"),
-      "Simple GPT click should auto-switch Codex to fusion mode",
+      calls.some((c) => c.command === "set_app_mode" && c.args.appId === "codex" && c.args.mode === "tako"),
+      "Simple GPT click should auto-switch Codex to tako mode",
     );
     assert.ok(
       calls.some((c) => c.command === "launch_app" && c.args.appId === "codex"),
@@ -2098,10 +2099,9 @@ try {
     await page.getByText("Gemini 4 Neon").waitFor({ state: "visible" });
     await page.getByText("Claude Sonnet 5.5").waitFor({ state: "visible" });
     await page.getByText("GPT-6.2 Sol").waitFor({ state: "visible" });
-    assert.equal(
-      await page.getByText("DeepSeek V4.1 Flash").count(),
-      0,
-      "Simple Mode Model Square should only display curated default models",
+    assert.ok(
+      (await page.getByText("DeepSeek V4.1 Flash").count()) >= 1,
+      "Simple Mode Model Square should include cost-effective mainstay models like DeepSeek",
     );
     await assertCleanLayoutAndIcons(page, "820-simple-model-square");
     await page.screenshot({ path: path.join(outputDir, "27-model-square-simple-820.png") });
@@ -2127,10 +2127,9 @@ try {
     await page.getByText("Gemini 4 Carbon").waitFor({ state: "visible" });
     await page.getByText("Claude Sonnet 5.5").waitFor({ state: "visible" });
     await page.getByText("GPT-6.2 Sol").waitFor({ state: "visible" });
-    assert.equal(
-      await page.getByText("DeepSeek V4.1 Flash").count(),
-      0,
-      "Simple Mode WorkBuddy should show Gemini/Claude/GPT flagship models without non-default clutter",
+    assert.ok(
+      (await page.getByText("DeepSeek V4.1 Flash").count()) >= 1,
+      "Simple Mode WorkBuddy roster intentionally includes cost-effective DeepSeek mainstay",
     );
 
     // Switch back to Developer Mode directly from banner -> full catalog & CLI bucket restore immediately
@@ -2467,6 +2466,172 @@ try {
       calls.filter((c) => c.command === "install_or_upgrade_app").map((c) => c.args.appId),
       ["antigravity", "claude"],
     );
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+  }
+
+  // 18. Customer-reported regression: hidden clients must stay hidden in Simple Mode
+  {
+    const { context, page, pageErrors } = await openPage({
+      uiMode: "developer",
+      uiModeSelected: true,
+      theme: "light",
+      workbuddyInstalled: true,
+    });
+
+    // Hide WorkBuddy via General Settings (same flow a user takes);
+    // hide Claude too so we can verify its tier shortcut is blocked.
+    await page.getByTestId("topbar-general-settings").click();
+    await page.getByTestId("settings-visible-tools-card").waitFor({ state: "visible" });
+    await page.getByTestId("settings-visible-app-workbuddy").click();
+    await page.waitForTimeout(150);
+    await page.getByTestId("settings-visible-app-claude").click();
+    await page.waitForTimeout(150);
+    const saveCalls = await page.evaluate(() => window.__TAKO_TEST__.calls);
+    assert.ok(
+      saveCalls.some(
+        (c) =>
+          c.command === "save_settings" &&
+          Array.isArray(c.args?.input?.hiddenApps) &&
+          c.args.input.hiddenApps.includes("workbuddy"),
+      ),
+      "Hiding WorkBuddy should persist hiddenApps=[workbuddy]",
+    );
+
+    // Return home first (the mode switcher only renders on the home route),
+    // then switch to Simple Mode: WorkBuddy card must be absent, others remain
+    await page.getByTestId("topbar-general-settings").click();
+    await page.getByTestId("topbar-mode-simple").click();
+    await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
+    await page.getByTestId("simple-hero-gemini").waitFor({ state: "visible" });
+    assert.equal(
+      await page.getByTestId("simple-workbuddy-bar").count(),
+      0,
+      "Simple Mode must not render WorkBuddy after the user hid it in settings",
+    );
+    await page.screenshot({ path: path.join(outputDir, "18-simple-wb-hidden.png") });
+
+    // Guide modal must not leak WorkBuddy either
+    await page.getByTestId("simple-open-guide").click();
+    await page.getByTestId("simple-guide-modal").waitFor({ state: "visible" });
+    assert.equal(
+      await page.getByTestId("simple-guide-modal").getByText(/WorkBuddy/).count(),
+      0,
+      "Guide modal must not advertise WorkBuddy while hidden",
+    );
+    await page.keyboard.press("Escape");
+    await page.getByTestId("simple-guide-modal").waitFor({ state: "hidden" });
+
+    // Ctrl/Cmd+2 (hidden Claude) must not launch, while Ctrl/Cmd+1 (visible Antigravity) still works
+    await page.keyboard.press("Control+2");
+    await page.waitForTimeout(150);
+    assert.equal(
+      await page.evaluate(
+        () =>
+          window.__TAKO_TEST__.calls.filter(
+            (c) => c.command === "launch_app" && c.args.appId === "claude",
+          ).length,
+      ),
+      0,
+      "Tier shortcut must not launch a hidden client",
+    );
+    await page.keyboard.press("Control+1");
+    await page.waitForTimeout(150);
+    assert.ok(
+      (await page.evaluate(
+        () =>
+          window.__TAKO_TEST__.calls.filter(
+            (c) => c.command === "launch_app" && c.args.appId === "antigravity",
+          ).length,
+      )) >= 1,
+      "Tier shortcut for visible Antigravity should still launch",
+    );
+
+    // Simulate restart/refresh: reopen with hiddenApps already persisted — WorkBuddy stays hidden
+    await context.close();
+    const { context: ctx2, page: page2, pageErrors: errors2 } = await openPage({
+      uiMode: "simple",
+      uiModeSelected: true,
+      theme: "light",
+      workbuddyInstalled: true,
+      hiddenApps: ["workbuddy"],
+    });
+    await page2.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
+    await page2.getByTestId("simple-hero-gemini").waitFor({ state: "visible" });
+    assert.equal(
+      await page2.getByTestId("simple-workbuddy-bar").count(),
+      0,
+      "WorkBuddy must stay hidden in Simple Mode after refresh/restart",
+    );
+    assert.deepEqual([...pageErrors, ...errors2], []);
+    await ctx2.close();
+  }
+
+  // 19. Hidden clients must not leak into update badges, counts, or batch updates
+  {
+    const { context, page, pageErrors } = await openPage(
+      {
+        uiMode: "simple",
+        uiModeSelected: true,
+        theme: "light",
+        workbuddyInstalled: true,
+        hiddenApps: ["claude"],
+        mockAppUpdates: true,
+      },
+      { width: 820, height: 650 },
+    );
+    await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
+    await page.getByTestId("simple-check-updates-btn").click();
+    // mockAppUpdates offers updates for antigravity + claude; hiding claude
+    // must leave exactly 1 visible update everywhere
+    await page.getByText("1 项更新").waitFor({ state: "visible" });
+    assert.equal(
+      await page.getByText("2 项更新").count(),
+      0,
+      "Update count must exclude hidden clients",
+    );
+    await page.getByTestId("simple-update-all-clients").waitFor({ state: "visible" });
+    await page.getByTestId("simple-update-all-clients").click();
+    await page.getByTestId("update-preview-confirm").click();
+    await page.getByText("1 个客户端已更新完成").waitFor({ state: "visible" });
+    const calls = await page.evaluate(() => window.__TAKO_TEST__.calls);
+    assert.deepEqual(
+      calls.filter((c) => c.command === "install_or_upgrade_app").map((c) => c.args.appId),
+      ["antigravity"],
+      "Batch update must never touch hidden clients",
+    );
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+  }
+
+  // 20. Fallback: hiding everything except an uninstalled client must not blank the list
+  {
+    const { context, page, pageErrors } = await openPage(
+      {
+        uiMode: "simple",
+        uiModeSelected: true,
+        theme: "light",
+        workbuddyInstalled: false,
+        hiddenApps: ["antigravity", "claude", "codex", "dsh-tako"],
+      },
+      { width: 820, height: 650 },
+    );
+    await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
+    // The installed-only rule yields so the user keeps a visible install entry
+    await page.getByTestId("simple-workbuddy-bar").waitFor({ state: "visible" });
+    assert.equal(
+      await page.getByTestId("simple-hero-gemini").count(),
+      0,
+      "Hidden clients must not come back even in the fallback",
+    );
+    // Guide modal must still offer the WorkBuddy entry instead of going blank
+    await page.getByTestId("simple-open-guide").click();
+    await page.getByTestId("simple-guide-modal").waitFor({ state: "visible" });
+    assert.ok(
+      (await page.getByTestId("simple-guide-modal").getByText(/WorkBuddy/).count()) >= 1,
+      "Guide modal must not go blank when only an uninstalled client remains visible",
+    );
+    await page.screenshot({ path: path.join(outputDir, "20-simple-fallback-not-blank.png") });
     assert.deepEqual(pageErrors, []);
     await context.close();
   }

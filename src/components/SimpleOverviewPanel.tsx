@@ -42,6 +42,9 @@ import type { McpToolKey } from "./McpInlineTheater";
 import {
   buildSimpleDynamicSubtitles,
   buildSimpleModelGuideItems,
+  isSimpleTierLaunchable,
+  resolveEffectiveHiddenApps,
+  resolveVisibleSimpleAppIds,
   type SimpleModelLabelMap,
   type SimpleModelTier,
 } from "../lib/simple-roster";
@@ -304,6 +307,22 @@ export function SimpleOverviewPanel({
     [modelLabels],
   );
 
+  const hiddenAppsKey = (dashboard?.state.hiddenApps ?? []).join(",");
+
+  const allApps = dashboard?.apps ?? [];
+  const appsById = new Map<AppId, AppSnapshot>(allApps.map((a) => [a.id, a]));
+  const loggedIn = Boolean(dashboard?.account.loggedIn);
+  const wbInstalled = Boolean(appsById.get("workbuddy")?.install.installed);
+
+  const hiddenAppsSet = useMemo(
+    () =>
+      resolveEffectiveHiddenApps(
+        dashboard?.state.hiddenApps,
+        allApps.map((a) => a.id),
+      ),
+    [hiddenAppsKey, allApps],
+  );
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape" && showGuide) {
@@ -311,33 +330,36 @@ export function SimpleOverviewPanel({
         return;
       }
       if (showGuide || !(e.metaKey || e.ctrlKey)) return;
-      if (e.key === "1") {
-        e.preventDefault();
-        onLaunchModelClient("gemini");
-      } else if (e.key === "2") {
-        e.preventDefault();
-        onLaunchModelClient("claude");
-      } else if (e.key === "3") {
-        e.preventDefault();
-        onLaunchModelClient("gpt");
-      }
+      const tier =
+        e.key === "1" ? "gemini" : e.key === "2" ? "claude" : e.key === "3" ? "gpt" : null;
+      if (!tier) return;
+      if (!isSimpleTierLaunchable(tier, hiddenAppsSet)) return;
+      e.preventDefault();
+      onLaunchModelClient(tier);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [showGuide, onLaunchModelClient]);
+  }, [showGuide, onLaunchModelClient, hiddenAppsSet]);
 
   const isMacPlatform =
     typeof navigator !== "undefined" &&
     /mac/i.test(navigator.platform || navigator.userAgent);
   const shortcutPrefix = isMacPlatform ? "⌘" : "Ctrl+";
 
-  const allApps = dashboard?.apps ?? [];
-  const appsById = new Map<AppId, AppSnapshot>(allApps.map((a) => [a.id, a]));
-  const loggedIn = Boolean(dashboard?.account.loggedIn);
-  const wbInstalled = Boolean(appsById.get("workbuddy")?.install.installed);
+  const visibleRowIds = useMemo(
+    () =>
+      new Set(
+        resolveVisibleSimpleAppIds(
+          SIMPLE_CLIENT_ROWS.map((meta) => meta.appId),
+          hiddenAppsSet,
+          wbInstalled,
+        ),
+      ),
+    [hiddenAppsSet, wbInstalled],
+  );
 
-  const visibleEntries = SIMPLE_CLIENT_ROWS.filter(
-    (meta) => meta.appId !== "workbuddy" || wbInstalled,
+  const visibleEntries = SIMPLE_CLIENT_ROWS.filter((meta) =>
+    visibleRowIds.has(meta.appId),
   )
     .map((meta) => ({
       meta,
@@ -347,8 +369,20 @@ export function SimpleOverviewPanel({
       Boolean(entry.app),
     );
 
-  const visibleGuideItems = guideItems.filter(
-    (item) => item.id !== "workbuddy" || wbInstalled,
+  const visibleGuideAppIds = useMemo(
+    () =>
+      new Set(
+        resolveVisibleSimpleAppIds(
+          guideItems.map((item) => item.appId),
+          hiddenAppsSet,
+          wbInstalled,
+        ),
+      ),
+    [guideItems, hiddenAppsSet, wbInstalled],
+  );
+
+  const visibleGuideItems = guideItems.filter((item) =>
+    visibleGuideAppIds.has(item.appId),
   );
 
   const selfUpdateActive = Boolean(
@@ -358,7 +392,10 @@ export function SimpleOverviewPanel({
         selfUpdateSummary.status === "installing"),
   );
   const updatableAppsCount = allApps.filter(
-    (a) => a.install.installed && Boolean(updatesMap[a.id]?.hasUpdate),
+    (a) =>
+      a.install.installed &&
+      !hiddenAppsSet.has(a.id) &&
+      Boolean(updatesMap[a.id]?.hasUpdate),
   ).length;
   const totalUpdateCount =
     updatableAppsCount + (selfUpdateSummary?.status === "available" ? 1 : 0);
