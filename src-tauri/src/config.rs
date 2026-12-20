@@ -2468,11 +2468,12 @@ pub fn read_switch_state(paths: &AppPaths) -> SwitchState {
         .as_ref()
         .and_then(|v| v.as_object())
         .is_some_and(|obj| obj.contains_key("claudePermissionMode"));
+    // Only persist the migration when the previous state was parsed successfully (or the
+    // file did not exist at all). A corrupt existing state file must never be overwritten
+    // with factory defaults — the migrated preference applies in memory only for that case.
+    let migration_needs_persist = !key_present && (!path.exists() || parsed.is_some());
     if !key_present {
         state.claude_permission_mode = detect_initial_claude_permission_mode(paths);
-        // Persist immediately: without this, the next read would re-probe a settings.json
-        // that Tako may have since written itself, flipping the preference back and forth.
-        let _ = save_switch_state(paths, &state);
     }
 
     if state.base_url.trim().is_empty() {
@@ -2504,6 +2505,12 @@ pub fn read_switch_state(paths: &AppPaths) -> SwitchState {
     state.mcp.normalize();
     state.normalize_hidden_apps();
     state.normalize_layout_preferences();
+    if migration_needs_persist {
+        // Persist the migrated preference: without this, the next read would re-probe a
+        // settings.json that Tako may have since written itself, flipping the preference
+        // back and forth.
+        let _ = save_switch_state(paths, &state);
+    }
     state
 }
 

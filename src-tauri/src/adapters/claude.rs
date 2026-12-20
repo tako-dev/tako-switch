@@ -319,14 +319,17 @@ impl ClaudeAdapter {
                     PermissionModeAction::Adopt(value.to_string())
                 };
             }
-            // The user hand-edited the key away from the exact value Tako wrote: without an
-            // explicit user takeover (force), background sync must respect the edit.
-            if !force
-                && current.is_some()
-                && meta.managed_value.is_some()
-                && current != meta.managed_value.as_deref()
-            {
-                return PermissionModeAction::RespectUserEdit;
+            // Any on-disk value that is not exactly what Tako last wrote is user-owned.
+            // Without an explicit user takeover (force), background sync must never
+            // overwrite it — regardless of whether ownership metadata survived. With
+            // metadata present, release it once (RespectUserEdit); with empty metadata the
+            // value was never Tako's to begin with, so convergence is a plain no-op.
+            if !force && current.is_some() && current != meta.managed_value.as_deref() {
+                return if meta.managed_value.is_some() || meta.preexisting_value.is_some() {
+                    PermissionModeAction::RespectUserEdit
+                } else {
+                    PermissionModeAction::Noop
+                };
             }
             return PermissionModeAction::Write(value.to_string());
         }
@@ -368,17 +371,12 @@ impl ClaudeAdapter {
             return Ok(());
         }
         let path = Self::claude_code_settings_path(paths);
-        if !path.exists() {
-            if desired.is_none() {
-                // The file is gone: any ownership metadata is stale. Clean it up so a
-                // future user-created settings.json is never misjudged as Tako-written.
-                meta.managed_value = None;
-                meta.preexisting_value = None;
-                return Self::write_claude_permission_mode_meta(paths, &meta);
-            }
-            if !enable {
-                return Ok(());
-            }
+        if !path.exists() && desired.is_none() {
+            // The file is gone: any ownership metadata is stale. Clean it up so a
+            // future user-created settings.json is never misjudged as Tako-written.
+            meta.managed_value = None;
+            meta.preexisting_value = None;
+            return Self::write_claude_permission_mode_meta(paths, &meta);
         }
         backup_file_once(paths, "claude", "claude_code_settings.json", &path)?;
         let mut root = read_json_object_or_empty(&path)?;
@@ -493,6 +491,10 @@ impl ClaudeAdapter {
         let state = read_switch_state(paths);
         let desired = state.claude_permission_mode.settings_value();
         let meta = Self::read_claude_permission_mode_meta(paths);
+        // follow_local / management-off with zero ownership: nothing to enforce, converged.
+        if desired.is_none() && meta.managed_value.is_none() && meta.preexisting_value.is_none() {
+            return true;
+        }
         let current = if path.exists() {
             read_json_object_or_empty(&path)
                 .ok()
@@ -2684,9 +2686,19 @@ mod tests {
     #[test]
     fn permission_mode_plan_pure_logic_matrix() {
         let empty = ClaudePermissionModeMeta::default();
-        // Explicit mode: write when different.
+        // Explicit mode with an untracked user value: background sync never overwrites it,
+        // a deliberate takeover does.
         assert_eq!(
             ClaudeAdapter::plan_permission_mode_action(Some("default"), &empty, Some("acceptEdits"), false),
+            PermissionModeAction::Noop
+        );
+        assert_eq!(
+            ClaudeAdapter::plan_permission_mode_action(Some("default"), &empty, Some("acceptEdits"), true),
+            PermissionModeAction::Write("acceptEdits".to_string())
+        );
+        // Absent key in explicit mode: background sync may create it (nothing user-owned lost).
+        assert_eq!(
+            ClaudeAdapter::plan_permission_mode_action(None, &empty, Some("acceptEdits"), false),
             PermissionModeAction::Write("acceptEdits".to_string())
         );
         // No-op when already correct AND ownership already tracked.
@@ -2730,6 +2742,12 @@ mod tests {
         assert_eq!(
             ClaudeAdapter::plan_permission_mode_action(None, &empty, None, false),
             PermissionModeAction::Noop
+        );
+        // Same guarantee with a different user value, plus: with metadata present, a
+        // diverging hand-edit releases ownership exactly once.
+        assert_eq!(
+            ClaudeAdapter::plan_permission_mode_action(Some("plan"), &tracked, Some("acceptEdits"), false),
+            PermissionModeAction::RespectUserEdit
         );
     }
 
@@ -3046,13 +3064,19 @@ mod tests {
         fs::create_dir_all(cc_settings.parent().unwrap()).unwrap();
         fs::write(&cc_settings, br#"{"permissions":{"defaultMode":"plan"}}"#).unwrap();
 
-        // User explicitly opts into Tako-managed acceptEdits in the settings UI (force path):
-        // they pick acceptEdits over their own local plan mode.
+        // Even with an explicit acceptEdits preference, background apply_mode must not
+        // overwrite the user's own plan-mode setting — only the deliberate takeover may.
         let mut st = read_switch_state(&paths);
         st.claude_permission_mode = crate::config::ClaudePermissionMode::AcceptEdits;
         save_switch_state(&paths, &st).unwrap();
         let adapter = ClaudeAdapter;
         adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        let cc_bg = read_json_object_or_empty(&cc_settings).unwrap();
+        assert_eq!(
+            cc_bg.get("permissions").and_then(|p| p.get("defaultMode")).and_then(Value::as_str),
+            Some("plan"),
+            "background apply_mode must not overwrite a user-owned value even in explicit mode"
+        );
         ClaudeAdapter::force_claude_code_permission_mode(&paths, true).unwrap();
         let cc = read_json_object_or_empty(&cc_settings).unwrap();
         assert_eq!(
@@ -3120,6 +3144,23 @@ mod tests {
         );
         assert!(!ClaudeAdapter::claude_permission_mode_meta_path(&paths).exists(),
             "stale ownership must be released");
+
+        // Multi-round stability: ownership is released, so every further background sync
+        // converges — no re-apply, no overwrite, round after round.
+        assert!(ClaudeAdapter::is_claude_code_permission_mode_synced(&paths),
+            "sync must converge once ownership is released");
+        assert!(!ClaudeAdapter::ensure_tako_profile_up_to_date(&paths).unwrap(),
+            "profile repair must not re-trigger after ownership release");
+        for round in 2..=3 {
+            adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+            let cc_round = read_json_object_or_empty(&cc_settings).unwrap();
+            assert_eq!(
+                cc_round.get("permissions").and_then(|p| p.get("defaultMode")).and_then(Value::as_str),
+                Some("plan"),
+                "round {round}: user hand-edit must survive repeated background sync"
+            );
+            assert!(ClaudeAdapter::is_claude_code_permission_mode_synced(&paths));
+        }
 
         // A deliberate UI takeover still wins — and captures the hand-edit for restoration.
         ClaudeAdapter::force_claude_code_permission_mode(&paths, true).unwrap();
@@ -3238,6 +3279,71 @@ mod tests {
         assert!(
             cc_final.get("permissions").and_then(|p| p.get("defaultMode")).is_none(),
             "unmanaged value must be stripped once nothing uses it"
+        );
+    }
+
+    #[test]
+    fn permission_mode_cli_tako_switch_never_overwrites_hand_edit_in_single_click() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_claude_secret"), Some("2"), Some("oauth")).unwrap();
+
+        // Desktop already Tako-managed and owning acceptEdits.
+        let adapter = ClaudeAdapter;
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        let cc_settings = ClaudeAdapter::claude_code_settings_path(&paths);
+
+        // User hand-edits the managed value to plan mode.
+        let mut cc = read_json_object_or_empty(&cc_settings).unwrap();
+        cc.get_mut("permissions")
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .insert("defaultMode".to_string(), Value::String("plan".to_string()));
+        fs::write(&cc_settings, serde_json::to_vec_pretty(&Value::Object(cc)).unwrap()).unwrap();
+
+        // A single CLI switch click runs sync + profile repair back to back: the hand-edit
+        // must survive the whole sequence, not just the first half.
+        crate::cli_tools::set_cli_tool_mode_for_paths(
+            &paths,
+            crate::cli_tools::CliToolId::ClaudeCli,
+            AppMode::Tako,
+        )
+        .unwrap();
+        let cc_after = read_json_object_or_empty(&cc_settings).unwrap();
+        assert_eq!(
+            cc_after.get("permissions").and_then(|p| p.get("defaultMode")).and_then(Value::as_str),
+            Some("plan"),
+            "single CLI switch must never overwrite the user's hand-edit"
+        );
+        assert!(ClaudeAdapter::is_claude_code_permission_mode_synced(&paths));
+        // Repeated clicks stay converged.
+        crate::cli_tools::set_cli_tool_mode_for_paths(
+            &paths,
+            crate::cli_tools::CliToolId::ClaudeCli,
+            AppMode::Tako,
+        )
+        .unwrap();
+        let cc_repeat = read_json_object_or_empty(&cc_settings).unwrap();
+        assert_eq!(
+            cc_repeat.get("permissions").and_then(|p| p.get("defaultMode")).and_then(Value::as_str),
+            Some("plan")
+        );
+    }
+
+    #[test]
+    fn permission_mode_migration_never_overwrites_corrupt_state_file() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(paths.state_path().parent().unwrap()).unwrap();
+        // A corrupt existing state file must be preserved byte-for-byte; the migration
+        // only applies in memory.
+        let corrupt = b"{ not valid json {{{";
+        fs::write(paths.state_path(), corrupt).unwrap();
+        let _ = read_switch_state(&paths);
+        assert_eq!(
+            fs::read(paths.state_path()).unwrap(),
+            corrupt,
+            "corrupt state file must never be overwritten with factory defaults"
         );
     }
 }
