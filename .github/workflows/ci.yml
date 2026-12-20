@@ -36,6 +36,9 @@ jobs:
       - name: Context settings browser regression
         run: npm run test:context-ui
 
+      - name: Claude permission mode browser regression
+        run: npm run test:claude-permission-ui
+
       - name: Validate manifest sync, release gates, and win-lab unit tests
         run: |
           python3 -m unittest -v scripts/test_sync_manifest.py

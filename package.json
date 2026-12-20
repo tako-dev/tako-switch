@@ -15,7 +15,8 @@
     "test:growth-ui": "node scripts/test_growth_ui.mjs",
     "test:context-ui": "node scripts/test_context_ui.mjs",
     "test:register-turnstile-ui": "node scripts/test_register_turnstile_ui.mjs",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "test:claude-permission-ui": "node scripts/test_claude_permission_ui.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.9.1",

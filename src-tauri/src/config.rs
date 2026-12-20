@@ -1170,6 +1170,46 @@ pub enum HomeEntryView {
     Ide,
 }
 
+/// User-selectable default permission mode for Claude Code sessions
+/// (Desktop Code sessions via the 3p deployment profile and CLI sessions via
+/// `~/.claude/settings.json` → `permissions.defaultMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ClaudePermissionMode {
+    /// Historical Tako default: sessions start in `acceptEdits` (auto-approve file edits).
+    #[default]
+    #[serde(rename = "acceptEdits")]
+    AcceptEdits,
+    /// Official ask-every-time behavior (`default`).
+    #[serde(rename = "default")]
+    Standard,
+    /// Sessions start in Plan mode (`plan`).
+    #[serde(rename = "plan")]
+    Plan,
+    /// Sessions start in Bypass Permissions mode (`bypassPermissions`).
+    #[serde(rename = "bypassPermissions")]
+    BypassPermissions,
+    /// Never manage the default permission mode: keep whatever the user configured
+    /// locally and leave any existing `defaultMode` untouched.
+    #[serde(rename = "follow_local")]
+    FollowLocal,
+}
+
+impl ClaudePermissionMode {
+    /// Wire value written into the Claude 3p deployment profile
+    /// (`codeDefaultPermissionMode`) and `~/.claude/settings.json`
+    /// (`permissions.defaultMode`). `None` for `FollowLocal`, which strips the
+    /// key instead of writing it.
+    pub fn settings_value(self) -> Option<&'static str> {
+        match self {
+            Self::AcceptEdits => Some("acceptEdits"),
+            Self::Standard => Some("default"),
+            Self::Plan => Some("plan"),
+            Self::BypassPermissions => Some("bypassPermissions"),
+            Self::FollowLocal => None,
+        }
+    }
+}
+
 /// Per-CLI persisted preferences (default model, mode, reasoning effort, skip-permissions flag).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1367,6 +1407,11 @@ pub struct SwitchState {
     /// Defaults to `AgentOnly` (`desktopHome: "off"`) so users land straight in Agent/Code mode.
     #[serde(default)]
     pub claude_workspace_mode: ClaudeWorkspaceMode,
+    /// User-selectable default permission mode for Claude Code sessions (Desktop + CLI).
+    /// Defaults to `AcceptEdits` (historical behavior); `FollowLocal` never touches
+    /// the user's own `defaultMode` configuration.
+    #[serde(default)]
+    pub claude_permission_mode: ClaudePermissionMode,
     /// Hide the homepage "Usage & Invite" banner card when set to true.
     #[serde(default)]
     pub hide_growth_card: bool,
@@ -1446,6 +1491,7 @@ impl SwitchState {
             hidden_apps: Vec::new(),
             workbuddy_default_model: None,
             claude_workspace_mode: ClaudeWorkspaceMode::AgentOnly,
+            claude_permission_mode: ClaudePermissionMode::AcceptEdits,
             hide_growth_card: false,
             home_entry_view: HomeEntryView::Desktop,
             home_entry_order: HomeEntryGroup::default_order(),
@@ -2409,6 +2455,30 @@ pub fn read_switch_state(paths: &AppPaths) -> SwitchState {
     let Ok(mut state) = serde_json::from_str::<SwitchState>(&raw) else {
         return default;
     };
+    // One-time upgrade migration: state files written before the permission mode became
+    // configurable have no `claudePermissionMode` key. If the user already pinned a
+    // `defaultMode` in `~/.claude/settings.json`, honor it by defaulting to `follow_local`
+    // instead of silently overwriting their choice with the historical `acceptEdits`.
+    let key_present = serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .is_some_and(|obj| obj.contains_key("claudePermissionMode"));
+    if !key_present {
+        let cli_settings_path = paths.home.join(".claude").join("settings.json");
+        let has_local_default_mode = fs::read(&cli_settings_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|v| {
+                v.get("permissions")?
+                    .get("defaultMode")?
+                    .as_str()
+                    .map(str::to_string)
+            })
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_local_default_mode {
+            state.claude_permission_mode = ClaudePermissionMode::FollowLocal;
+        }
+    }
     if state.base_url.trim().is_empty() {
         state.base_url = default.base_url;
     }

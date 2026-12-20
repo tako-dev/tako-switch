@@ -228,6 +228,7 @@ pub struct SettingsPatch {
     pub hidden_apps: Option<Vec<AppId>>,
     pub workbuddy_default_model: Option<String>,
     pub claude_workspace_mode: Option<config::ClaudeWorkspaceMode>,
+    pub claude_permission_mode: Option<config::ClaudePermissionMode>,
     pub hide_growth_card: Option<bool>,
     pub home_entry_view: Option<config::HomeEntryView>,
     pub home_entry_order: Option<Vec<config::HomeEntryGroup>>,
@@ -1449,6 +1450,7 @@ pub fn apply_settings_patch_for_paths(
     let prev_codex_default_pure_view = state.codex_default_pure_view;
     let prev_workbuddy_default_model = state.workbuddy_default_model.clone();
     let prev_claude_workspace_mode = state.claude_workspace_mode;
+    let prev_claude_permission_mode = state.claude_permission_mode;
     context_limits::apply_overrides(
         paths, &mut state, input.series_overrides, input.model_overrides,
     )?;
@@ -1565,6 +1567,9 @@ pub fn apply_settings_patch_for_paths(
     if let Some(claude_ws) = input.claude_workspace_mode {
         state.claude_workspace_mode = claude_ws;
     }
+    if let Some(claude_perm) = input.claude_permission_mode {
+        state.claude_permission_mode = claude_perm;
+    }
     if let Some(hide_growth) = input.hide_growth_card {
         state.hide_growth_card = hide_growth;
     }
@@ -1680,14 +1685,30 @@ pub fn apply_settings_patch_for_paths(
         || edgeone_mcp_changed;
     let workbuddy_default_changed = prev_workbuddy_default_model != state.workbuddy_default_model;
     let claude_workspace_changed = prev_claude_workspace_mode != state.claude_workspace_mode;
+    let claude_permission_changed = prev_claude_permission_mode != state.claude_permission_mode;
     let mut report = ContextSync::default();
+    // CLI `~/.claude/settings.json` follows the same preference for any Tako-managed surface
+    // (Desktop or CLI). Sync it even when neither desktop nor CLI is currently managed, so
+    // switching away from an explicit mode strips only Tako-written values.
+    if claude_permission_changed {
+        let cli_managed = state
+            .cli_tool_prefs
+            .get("claude-cli")
+            .and_then(|p| p.mode)
+            == Some(AppMode::Tako);
+        let desktop_managed = get_adapter(AppId::Claude).read_mode(paths) == AppMode::Tako;
+        let enable = cli_managed || desktop_managed;
+        if let Err(err) = adapters::claude::ClaudeAdapter::sync_claude_code_permission_mode(paths, enable) {
+            report.failures.insert("claude".into(), err);
+        }
+    }
     if sync_context || endpoint_or_profile_changed || prev_ui_mode != state.ui_mode {
         revisions.invalidate_all(paths);
     }
     for &app_id in AppId::all() {
         let context_target = sync_context && matches!(app_id, AppId::Claude | AppId::WorkBuddy);
         if !app_id.requires_local_gateway()
-            || !(endpoint_or_profile_changed || context_target || (claude_workspace_changed && app_id == AppId::Claude))
+            || !(endpoint_or_profile_changed || context_target || ((claude_workspace_changed || claude_permission_changed) && app_id == AppId::Claude))
         {
             continue;
         }
