@@ -1,5 +1,5 @@
 use crate::adapters::claude::ClaudeAdapter;
-use crate::adapters::{merge_tako_mcp_server, read_json_object_or_empty, AppMode};
+use crate::adapters::{merge_tako_mcp_server, read_json_object_or_empty, AppMode, DesktopAppAdapter};
 use crate::agy_proxy::{
     ensure_gateway_service, is_proxy_healthy, stop_gateway_service_if_unused,
     CLAUDE_CODE_LOCAL_PLACEHOLDER_TOKEN, CLAUDE_CODE_PROXY_BASE_URL, LOCAL_GATEWAY_PORT,
@@ -1519,6 +1519,7 @@ pub fn set_cli_tool_mode_for_paths(
                     let mcp_cfg_path = paths.home.join(".claude.json");
                     let _ = merge_tako_mcp_server(&mcp_cfg_path, paths, true);
                     let _ = ClaudeAdapter::set_claude_code_mcp_permissions(paths, true);
+                    let _ = ClaudeAdapter::sync_claude_code_permission_mode(paths, true);
                     let _ = ClaudeAdapter::ensure_tako_profile_up_to_date(paths);
                 }
                 AppMode::Official => {
@@ -1533,6 +1534,11 @@ pub fn set_cli_tool_mode_for_paths(
                             .map_err(|e| format!("序列化 {} 失败: {e}", settings_path.display()))?;
                         write_atomic(&settings_path, &bytes, false)?;
                     }
+                    // Keep managing the CLI default permission mode only while Claude Desktop
+                    // is still Tako-managed; otherwise strip Tako-owned values.
+                    let desktop_managed =
+                        ClaudeAdapter.read_mode(paths) == AppMode::Tako;
+                    let _ = ClaudeAdapter::sync_claude_code_permission_mode(paths, desktop_managed);
                     if !paths.is_test {
                         let _ = stop_gateway_service_if_unused(paths);
                     }

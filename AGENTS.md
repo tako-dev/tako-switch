@@ -71,6 +71,7 @@
    - 写入官方原生 `Claude-3p` 隔离配置槽（`inferenceCredentialKind: "static"` + `_meta.json` `entries`）与 `managedMcpServers`（`transport: "stdio"` + `toolPolicy`）；`1p` 官方登录槽与对话历史保持隔离。
    - 切换为 `AppMode::Tako` 时，Tako MCP **只允许**通过 3p profile 的 `managedMcpServers`（`stdio`）注入，**严禁**同时往 3p 用户态 `claude_desktop_config.json` 写入同名 `tako` 服务（否则 Claude Desktop 会重复拉起两个 MCP 进程）。
    - `/claude/v1/models` 只暴露真实 `claude-*` 模型（保持 `supports_1m: false` 避免桌面端出现重复 `[1m]` 条目），并在转发前剥离请求体里的 `[1m]` 后缀。
+   - 默认权限模式（`codeDefaultPermissionMode` 与 `~/.claude/settings.json` 的 `permissions.defaultMode`）由用户自选（`ClaudePermissionMode`）；`follow_local` 时严禁写入任一位置，且只有 Tako 自己写入过并仍原封未动的值才允许剥离（`claude-permission-mode.json` 跟踪所有权），用户手改的配置永远保留。
 3. **`CodexAdapter` 无损合并规则（`src-tauri/src/adapters/codex.rs` + `agy_proxy.rs`）**：
    - 对 `~/.codex/config.toml` 做增量表合并而非整文件覆盖，保留用户自定义 MCP 与非冲突字段。
    - `/codex/models` 过滤模型时（Recommended / Custom / All）必须始终保留隐藏的 `codex-auto-review` 条目。

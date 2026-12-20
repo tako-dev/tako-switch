@@ -573,6 +573,12 @@ export interface ClientModelsResponse {
 }
 
 export type ClaudeWorkspaceMode = "agent_only" | "full";
+export type ClaudePermissionMode =
+  | "acceptEdits"
+  | "default"
+  | "plan"
+  | "bypassPermissions"
+  | "follow_local";
 export type ReleaseChannel = "stable" | "canary";
 
 export interface ContextSync {
@@ -604,6 +610,7 @@ export interface SwitchState {
   hiddenApps?: AppId[];
   workbuddyDefaultModel?: string | null;
   claudeWorkspaceMode?: ClaudeWorkspaceMode;
+  claudePermissionMode?: ClaudePermissionMode;
   hideGrowthCard?: boolean;
   homeEntryView?: HomeEntryView;
   homeEntryOrder?: HomeEntryGroup[];
@@ -905,6 +912,7 @@ export interface SettingsPatch {
   hiddenApps?: AppId[];
   workbuddyDefaultModel?: string;
   claudeWorkspaceMode?: ClaudeWorkspaceMode;
+  claudePermissionMode?: ClaudePermissionMode;
   hideGrowthCard?: boolean;
   homeEntryView?: HomeEntryView;
   homeEntryOrder?: HomeEntryGroup[];

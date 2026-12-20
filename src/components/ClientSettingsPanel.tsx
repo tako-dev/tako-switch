@@ -20,6 +20,7 @@ import {
   type AppSnapshot,
   type AppUpdateStatus,
   type ClientModelOption,
+  type ClaudePermissionMode,
   type CodexLoginProbe,
   type DashboardPayload,
   type InstallProgressEvent,
@@ -895,9 +896,17 @@ export function ClientSettingsPanel({
             </div>
           )}
 
-          {/* Claude-only: Workspace Mode + Collapsible Gateway Subtitle */}
+          {/* Claude-only: Workspace Mode + Default Permission Mode + Collapsible Gateway Subtitle */}
           {app.id === "claude" && (() => {
             const workspaceMode = dashboard.state.claudeWorkspaceMode ?? "agent_only";
+            const permissionMode = dashboard.state.claudePermissionMode ?? "acceptEdits";
+            const permissionModeLabels: Record<string, string> = {
+              acceptEdits: "自动放行编辑（推荐）",
+              default: "逐项确认（官方默认）",
+              plan: "计划模式（先审后做）",
+              bypassPermissions: "跳过全部确认",
+              follow_local: "跟随本地配置",
+            };
             return (
               <>
                 <div className="tako-setting-row flex flex-wrap items-center justify-between gap-4">
@@ -908,8 +917,8 @@ export function ClientSettingsPanel({
                     <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5 leading-snug">
                       {workspaceMode === "agent_only"
                         ? app.mode === "tako" && app.running
-                          ? "默认直达纯 Agent（Code）模式，允许直接读取本机目录并默认放行文件修改；切换后点击上方「重启」生效。"
-                          : "默认直达纯 Agent（Code）模式，免选文件夹即可读写本机目录并默认放行文件修改，彻底避开受限 Chat 模式。"
+                          ? "默认直达纯 Agent（Code）模式，允许直接读取本机目录；切换后点击上方「重启」生效。"
+                          : "默认直达纯 Agent（Code）模式，免选文件夹即可读写本机目录，彻底避开受限 Chat 模式。"
                         : app.mode === "tako" && app.running
                           ? "完整模式同时显示 Chat / Cowork / Code 标签页（Chat 无法直接读取本机目录）；切换后点击上方「重启」生效。"
                           : "完整模式同时显示 Chat、Cowork 与 Code 三个标签页（注：Chat 由官方限制无法直接读取本机目录）。"}
@@ -934,6 +943,48 @@ export function ClientSettingsPanel({
                       );
                     }}
                   />
+                </div>
+
+                <div className="tako-setting-row flex flex-wrap items-center justify-between gap-4">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                      默认权限模式
+                    </div>
+                    <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5 leading-snug">
+                      {permissionMode === "follow_local"
+                        ? "跟随本地配置：Tako 完全不改写 ~/.claude/settings.json 里的 defaultMode，保留你自己手改的设置。"
+                        : permissionMode === "bypassPermissions"
+                          ? "跳过全部确认：所有操作（含命令执行与文件修改）都不再逐项确认，请仅在你信任的工作目录中使用。"
+                          : app.mode === "tako" && app.running
+                            ? "Code 会话与命令行启动时的默认权限模式；切换后点击上方「重启」生效，命令行下次启动生效。"
+                            : "Code 会话与命令行启动时的默认权限模式，下次打开 Claude Desktop 与命令行生效。"}
+                    </p>
+                  </div>
+                  <select
+                    aria-label="Claude 默认权限模式"
+                    data-testid="claude-permission-mode-select"
+                    value={permissionMode}
+                    disabled={savingInlineSetting}
+                    onChange={(e) => {
+                      const nextVal = e.target.value;
+                      const label = permissionModeLabels[nextVal] ?? nextVal;
+                      const suffix =
+                        app.mode === "tako" && app.running
+                          ? "（重启 Claude Desktop 后生效）"
+                          : "（下次打开 Claude Desktop 生效）";
+                      void onSaveInlineSettings(
+                        { claudePermissionMode: nextVal as ClaudePermissionMode },
+                        `Claude 默认权限模式已设为${label}${suffix}`,
+                      );
+                    }}
+                    className="h-[34px] max-w-[230px] px-2.5 rounded-[9px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)] cursor-pointer disabled:opacity-50 shrink-0"
+                  >
+                    <option value="acceptEdits">自动放行编辑（推荐）</option>
+                    <option value="default">逐项确认（官方默认）</option>
+                    <option value="plan">计划模式（先审后做）</option>
+                    <option value="bypassPermissions">跳过全部确认</option>
+                    <option value="follow_local">跟随本地配置</option>
+                  </select>
                 </div>
 
                 <div className="py-3">
