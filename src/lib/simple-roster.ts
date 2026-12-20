@@ -4,6 +4,61 @@ import { collapseCodexSimpleIds } from "./codex-series.ts";
 export type SimpleModelTier = "gemini" | "claude" | "gpt";
 export type SimpleModelLabelMap = Partial<Record<AppId, string[]>>;
 
+/** Simple-mode model tier → the desktop client that owns it. */
+export const SIMPLE_TIER_TARGET_APP: Record<SimpleModelTier, AppId> = {
+  gemini: "antigravity",
+  claude: "claude",
+  gpt: "codex",
+};
+
+/**
+ * Mirrors the "never hide everything" normalization enforced by the backend
+ * and `App.tsx`: when every present client is hidden the setting is treated
+ * as empty instead of rendering a blank home. Returns a Set for O(1) lookup.
+ */
+export function resolveEffectiveHiddenApps(
+  hiddenApps: readonly AppId[] | null | undefined,
+  presentAppIds: readonly AppId[],
+): Set<AppId> {
+  const set = new Set(hiddenApps ?? []);
+  if (
+    presentAppIds.length > 0 &&
+    presentAppIds.every((id) => set.has(id))
+  ) {
+    return new Set();
+  }
+  return set;
+}
+
+/**
+ * Simple Mode visibility rule for one client row: honor the persisted
+ * `hiddenApps` setting (shared with Developer Mode), plus the historical
+ * special case that WorkBuddy only shows once installed. When the strict
+ * filtering would empty the list, the installed-only rule is dropped first
+ * (so a WorkBuddy install card still offers a way forward); if hidden apps
+ * alone already cover everything, `resolveEffectiveHiddenApps` has already
+ * normalized the hidden set to empty before this ever runs.
+ */
+export function resolveVisibleSimpleAppIds<T extends AppId>(
+  rowAppIds: readonly T[],
+  hiddenApps: ReadonlySet<AppId>,
+  workbuddyInstalled: boolean,
+): T[] {
+  const strict = rowAppIds.filter(
+    (id) => !hiddenApps.has(id) && (id !== "workbuddy" || workbuddyInstalled),
+  );
+  if (strict.length > 0) return strict;
+  return rowAppIds.filter((id) => !hiddenApps.has(id));
+}
+
+/** Whether a ⌘/Ctrl+N tier shortcut may launch its client in Simple Mode. */
+export function isSimpleTierLaunchable(
+  tier: SimpleModelTier,
+  hiddenApps: ReadonlySet<AppId>,
+): boolean {
+  return !hiddenApps.has(SIMPLE_TIER_TARGET_APP[tier]);
+}
+
 export interface SimpleModelGuideItem {
   id: SimpleModelTier | "workbuddy" | "deepseek";
   appId: AppId;

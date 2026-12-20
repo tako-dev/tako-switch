@@ -6,6 +6,9 @@ import {
   buildSimpleModelGuideItems,
   extractServerSimpleIdsByApp,
   isSimpleNoiseModelId,
+  isSimpleTierLaunchable,
+  resolveEffectiveHiddenApps,
+  resolveVisibleSimpleAppIds,
   resolveSimpleModeUnionIds,
 } from "../src/lib/simple-roster.ts";
 
@@ -196,4 +199,67 @@ test("buildSimpleDynamicSubtitles and buildSimpleModelGuideItems surface flagshi
     offlineGuide.find((item) => item.appId === "workbuddy")?.models.includes("DeepSeek V4.1 Flash"),
     true,
   );
+});
+
+test("resolveEffectiveHiddenApps mirrors the never-hide-everything normalization", () => {
+  const all = ["antigravity", "workbuddy", "dsh-tako", "claude", "codex"];
+  assert.deepEqual([...resolveEffectiveHiddenApps(undefined, all)], []);
+  assert.deepEqual([...resolveEffectiveHiddenApps(null, all)], []);
+  assert.deepEqual([...resolveEffectiveHiddenApps(["workbuddy"], all)], ["workbuddy"]);
+  // Hiding every present client is treated as "nothing hidden" (blank home is worse)
+  assert.deepEqual([...resolveEffectiveHiddenApps(all, all)], []);
+  // A subset of present clients still applies normally
+  assert.deepEqual(
+    [...resolveEffectiveHiddenApps(["workbuddy", "claude"], all)],
+    ["workbuddy", "claude"],
+  );
+  // Unknown ids in hiddenApps must not trick the guard: when every present
+  // client is hidden the normalization still fires regardless of stale entries
+  assert.deepEqual(
+    [...resolveEffectiveHiddenApps(["workbuddy", "bogus"], ["workbuddy"])],
+    [],
+  );
+});
+
+test("resolveVisibleSimpleAppIds honors hiddenApps and never returns an empty list", () => {
+  const rows = ["antigravity", "workbuddy", "dsh-tako", "claude", "codex"];
+  const hidden = (ids) => new Set(ids);
+
+  // Normal case: hidden apps drop out, others stay in row order
+  assert.deepEqual(
+    resolveVisibleSimpleAppIds(rows, hidden(["workbuddy", "claude"]), true),
+    ["antigravity", "dsh-tako", "codex"],
+  );
+  // Regression: hidden WorkBuddy must not reappear even when installed
+  assert.equal(
+    resolveVisibleSimpleAppIds(rows, hidden(["workbuddy"]), true).includes("workbuddy"),
+    false,
+  );
+  // Uninstalled WorkBuddy drops out of a non-empty list
+  assert.deepEqual(
+    resolveVisibleSimpleAppIds(rows, hidden([]), false),
+    ["antigravity", "dsh-tako", "claude", "codex"],
+  );
+  // Edge: hiding everything except an uninstalled WorkBuddy must not blank the
+  // list — the installed-only rule yields and the install card stays as a way forward
+  assert.deepEqual(
+    resolveVisibleSimpleAppIds(rows, hidden(["antigravity", "dsh-tako", "claude", "codex"]), false),
+    ["workbuddy"],
+  );
+  // All-hidden input normalized upstream still renders the full list
+  assert.deepEqual(
+    resolveVisibleSimpleAppIds(rows, new Set(), true),
+    rows,
+  );
+});
+
+test("isSimpleTierLaunchable blocks shortcuts for hidden clients only", () => {
+  assert.equal(isSimpleTierLaunchable("gemini", new Set(["antigravity"])), false);
+  assert.equal(isSimpleTierLaunchable("gemini", new Set()), true);
+  assert.equal(isSimpleTierLaunchable("claude", new Set(["claude"])), false);
+  assert.equal(isSimpleTierLaunchable("gpt", new Set(["codex"])), false);
+  // Hiding an unrelated client (or WorkBuddy, which has no tier) never blocks tiers
+  assert.equal(isSimpleTierLaunchable("gemini", new Set(["workbuddy", "claude"])), true);
+  assert.equal(isSimpleTierLaunchable("gpt", new Set(["workbuddy"])), true);
+  assert.equal(isSimpleTierLaunchable("claude", new Set()), true);
 });

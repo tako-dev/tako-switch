@@ -76,6 +76,7 @@ import {
   SimpleOverviewPanel,
   type SimpleModelTier,
 } from "./components/SimpleOverviewPanel";
+import { SIMPLE_TIER_TARGET_APP } from "./lib/simple-roster";
 import { WebPagePanel } from "./components/WebPagePanel";
 import { RegisterModal } from "./components/RegisterModal";
 import { InviteWelcomeStrip } from "./components/InviteWelcomeStrip";
@@ -2536,9 +2537,7 @@ export default function App() {
 
   const handleLaunchSimpleModelClient = useCallback(
     async (tier: SimpleModelTier) => {
-      const appId: AppId =
-        tier === "gemini" ? "antigravity" : tier === "claude" ? "claude" : "codex";
-      await handleLaunchSimpleApp(appId);
+      await handleLaunchSimpleApp(SIMPLE_TIER_TARGET_APP[tier]);
     },
     [handleLaunchSimpleApp],
   );
@@ -2714,6 +2713,7 @@ export default function App() {
       .filter(
         (app) =>
           app.install.installed &&
+          !hiddenAppsSet.has(app.id) &&
           Boolean(updatesMap[app.id]?.hasUpdate) &&
           !busyAppsRef.current[app.id],
       )
