@@ -162,11 +162,17 @@ try {
             `${theme} ${width}: follow_local must surface the follow-local explanation`);
         }
 
+        // Selecting bypassPermissions surfaces the safety warning copy.
+        await select.selectOption("bypassPermissions");
+        const warnText = await page.evaluate(() => document.body.innerText);
+        assert.ok(warnText.includes("仅在你信任的工作目录"),
+          `${theme} ${width}: bypassPermissions must surface the safety warning`);
+
         // Changing the select emits exactly the claudePermissionMode patch.
         await select.selectOption("plan");
         const saves = await page.evaluate(() => window.saves);
-        assert.equal(saves.length, 1, `${theme} ${width}: expected exactly one save`);
-        assert.deepEqual(saves[0], { claudePermissionMode: "plan" },
+        assert.equal(saves.length, 2, `${theme} ${width}: expected exactly two saves`);
+        assert.deepEqual(saves[1], { claudePermissionMode: "plan" },
           `${theme} ${width}: patch payload mismatch`);
         assert.equal(await select.inputValue(), "plan",
           `${theme} ${width}: select must follow the updated state`);

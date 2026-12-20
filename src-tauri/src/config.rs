@@ -2449,36 +2449,32 @@ pub fn read_main_api_id(paths: &AppPaths) -> Option<String> {
 pub fn read_switch_state(paths: &AppPaths) -> SwitchState {
     let path = paths.state_path();
     let default = SwitchState::default_for(paths);
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return default;
-    };
-    let Ok(mut state) = serde_json::from_str::<SwitchState>(&raw) else {
-        return default;
-    };
-    // One-time upgrade migration: state files written before the permission mode became
-    // configurable have no `claudePermissionMode` key. If the user already pinned a
-    // `defaultMode` in `~/.claude/settings.json`, honor it by defaulting to `follow_local`
-    // instead of silently overwriting their choice with the historical `acceptEdits`.
-    let key_present = serde_json::from_str::<serde_json::Value>(&raw)
-        .ok()
-        .and_then(|v| v.as_object().cloned())
+    let raw_bytes = fs::read(&path).unwrap_or_default();
+    let raw_str = String::from_utf8_lossy(&raw_bytes);
+    // Tolerate UTF-8 BOMs written by Windows editors before any JSON parsing.
+    let raw = raw_str.strip_prefix('\u{feff}').unwrap_or(&raw_str);
+    let parsed = serde_json::from_str::<serde_json::Value>(raw).ok();
+    let mut state = parsed
+        .as_ref()
+        .and_then(|_| serde_json::from_str::<SwitchState>(raw).ok())
+        .unwrap_or_else(|| default.clone());
+
+    // Permission-mode migration: decide once, then persist so the preference never
+    // re-derives from a moving target. Applies to (a) legacy state files written before
+    // the preference existed, (b) unparsable state files, and (c) fresh installs without
+    // any state file. A pre-existing local `defaultMode` that is NOT one Tako itself
+    // wrote means the user manages their own permission mode -> `follow_local`.
+    let key_present = parsed
+        .as_ref()
+        .and_then(|v| v.as_object())
         .is_some_and(|obj| obj.contains_key("claudePermissionMode"));
     if !key_present {
-        let cli_settings_path = paths.home.join(".claude").join("settings.json");
-        let has_local_default_mode = fs::read(&cli_settings_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .and_then(|v| {
-                v.get("permissions")?
-                    .get("defaultMode")?
-                    .as_str()
-                    .map(str::to_string)
-            })
-            .is_some_and(|s| !s.trim().is_empty());
-        if has_local_default_mode {
-            state.claude_permission_mode = ClaudePermissionMode::FollowLocal;
-        }
+        state.claude_permission_mode = detect_initial_claude_permission_mode(paths);
+        // Persist immediately: without this, the next read would re-probe a settings.json
+        // that Tako may have since written itself, flipping the preference back and forth.
+        let _ = save_switch_state(paths, &state);
     }
+
     if state.base_url.trim().is_empty() {
         state.base_url = default.base_url;
     }
@@ -2509,6 +2505,49 @@ pub fn read_switch_state(paths: &AppPaths) -> SwitchState {
     state.normalize_hidden_apps();
     state.normalize_layout_preferences();
     state
+}
+
+/// Read `~/.claude/settings.json` tolerantly (UTF-8 BOM stripped, unparsable content
+/// treated as absent) and return `permissions.defaultMode` when it is a non-empty string.
+fn read_local_default_mode(paths: &AppPaths) -> Option<String> {
+    let cli_settings_path = paths.home.join(".claude").join("settings.json");
+    let bytes = fs::read(&cli_settings_path).ok()?;
+    let raw_str = String::from_utf8_lossy(&bytes);
+    let raw = raw_str.strip_prefix('\u{feff}').unwrap_or(&raw_str);
+    serde_json::from_str::<serde_json::Value>(raw)
+        .ok()?
+        .get("permissions")?
+        .get("defaultMode")?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Read the tracked `managedValue` from `claude-permission-mode.json` without depending on
+/// the adapters module (which is not linked into pure config helpers in every build flavor).
+fn read_managed_permission_mode_value(paths: &AppPaths) -> Option<String> {
+    let meta_path = paths.switch_dir().join("claude-permission-mode.json");
+    let bytes = fs::read(&meta_path).ok()?;
+    serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()?
+        .get("managedValue")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Initial permission-mode preference when the state file carries no explicit choice:
+/// `follow_local` whenever the user pinned a `defaultMode` themselves (any value that is
+/// not the one Tako currently owns), `acceptEdits` (historical default) otherwise.
+fn detect_initial_claude_permission_mode(paths: &AppPaths) -> ClaudePermissionMode {
+    let local = read_local_default_mode(paths);
+    match (local, read_managed_permission_mode_value(paths)) {
+        (Some(local_value), Some(managed)) if local_value == managed => {
+            ClaudePermissionMode::AcceptEdits
+        }
+        (Some(_), _) => ClaudePermissionMode::FollowLocal,
+        (None, _) => ClaudePermissionMode::AcceptEdits,
+    }
 }
 
 pub fn save_switch_state(paths: &AppPaths, state: &SwitchState) -> Result<(), String> {

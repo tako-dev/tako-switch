@@ -917,8 +917,8 @@ export function ClientSettingsPanel({
                     <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5 leading-snug">
                       {workspaceMode === "agent_only"
                         ? app.mode === "tako" && app.running
-                          ? "默认直达纯 Agent（Code）模式，允许直接读取本机目录并默认放行文件修改；切换后点击上方「重启」生效。"
-                          : "默认直达纯 Agent（Code）模式，免选文件夹即可读写本机目录并默认放行文件修改，彻底避开受限 Chat 模式。"
+                          ? "默认直达纯 Agent（Code）模式，允许直接读取本机目录；切换后点击上方「重启」生效。"
+                          : "默认直达纯 Agent（Code）模式，免选文件夹即可读写本机目录，彻底避开受限 Chat 模式。"
                         : app.mode === "tako" && app.running
                           ? "完整模式同时显示 Chat / Cowork / Code 标签页（Chat 无法直接读取本机目录）；切换后点击上方「重启」生效。"
                           : "完整模式同时显示 Chat、Cowork 与 Code 三个标签页（注：Chat 由官方限制无法直接读取本机目录）。"}
@@ -953,9 +953,11 @@ export function ClientSettingsPanel({
                     <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5 leading-snug">
                       {permissionMode === "follow_local"
                         ? "跟随本地配置：Tako 完全不改写 ~/.claude/settings.json 里的 defaultMode，保留你自己手改的设置。"
-                        : app.mode === "tako" && app.running
-                          ? "Code 会话与命令行启动时的默认权限模式；切换后点击上方「重启」生效，命令行下次启动生效。"
-                          : "Code 会话与命令行启动时的默认权限模式，下次打开 Claude Desktop 与命令行生效。"}
+                        : permissionMode === "bypassPermissions"
+                          ? "跳过全部确认：所有操作（含命令执行与文件修改）都不再逐项确认，请仅在你信任的工作目录中使用。"
+                          : app.mode === "tako" && app.running
+                            ? "Code 会话与命令行启动时的默认权限模式；切换后点击上方「重启」生效，命令行下次启动生效。"
+                            : "Code 会话与命令行启动时的默认权限模式，下次打开 Claude Desktop 与命令行生效。"}
                     </p>
                   </div>
                   <select

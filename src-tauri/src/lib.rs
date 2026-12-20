@@ -1688,17 +1688,15 @@ pub fn apply_settings_patch_for_paths(
     let claude_permission_changed = prev_claude_permission_mode != state.claude_permission_mode;
     let mut report = ContextSync::default();
     // CLI `~/.claude/settings.json` follows the same preference for any Tako-managed surface
-    // (Desktop or CLI). Sync it even when neither desktop nor CLI is currently managed, so
-    // switching away from an explicit mode strips only Tako-written values.
+    // (Desktop or CLI). This is a deliberate user takeover (the user just picked the mode),
+    // so the chosen value may overwrite the file — while the displaced user-authored value
+    // is still captured for later restoration. Management state is derived from disk
+    // (`read_claude_cli_mode` / 3p applied profile), not just persisted preferences.
     if claude_permission_changed {
-        let cli_managed = state
-            .cli_tool_prefs
-            .get("claude-cli")
-            .and_then(|p| p.mode)
-            == Some(AppMode::Tako);
+        let cli_managed = crate::cli_tools::read_claude_cli_mode(paths) == AppMode::Tako;
         let desktop_managed = get_adapter(AppId::Claude).read_mode(paths) == AppMode::Tako;
         let enable = cli_managed || desktop_managed;
-        if let Err(err) = adapters::claude::ClaudeAdapter::sync_claude_code_permission_mode(paths, enable) {
+        if let Err(err) = adapters::claude::ClaudeAdapter::force_claude_code_permission_mode(paths, enable) {
             report.failures.insert("claude".into(), err);
         }
     }

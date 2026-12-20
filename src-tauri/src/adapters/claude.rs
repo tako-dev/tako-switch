@@ -49,9 +49,10 @@ struct ClaudePermissionModeMeta {
     /// we only touch the key when the on-disk value still matches what we wrote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     managed_value: Option<String>,
-    /// The value present on disk when Tako first took over the key (if any), restored when
-    /// management stops or the user switches to `follow_local`. Captured exactly once so
-    /// the original user setting survives any number of later mode switches.
+    /// The last user-authored value seen at this key: either the value present when Tako
+    /// first took over, or a hand-edit the user made while Tako managed the key (captured
+    /// when ownership was dropped or re-taken). Restored when management stops or the user
+    /// switches to `follow_local`, so user configuration is never permanently lost.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     preexisting_value: Option<String>,
 }
@@ -73,6 +74,9 @@ enum PermissionModeAction {
     /// Leave the file untouched but forget stale ownership: the on-disk value diverged
     /// from what Tako wrote, so the user's hand-edit wins.
     DropOwnership,
+    /// Background sync must not overwrite the user's hand-edit: capture it as the latest
+    /// user-authored value and release ownership of Tako's stale write.
+    RespectUserEdit,
 }
 
 pub struct ClaudeAdapter;
@@ -294,10 +298,14 @@ impl ClaudeAdapter {
     }
 
     /// Planned mutation for `permissions.defaultMode` in `~/.claude/settings.json`.
+    /// `force` distinguishes a deliberate user takeover (UI mode switch) from background
+    /// sync (`apply_mode` / `ensure_tako_profile_up_to_date`): background sync must never
+    /// overwrite a value the user hand-edited away from what Tako wrote.
     fn plan_permission_mode_action(
         current: Option<&str>,
         meta: &ClaudePermissionModeMeta,
         desired: Option<&str>,
+        force: bool,
     ) -> PermissionModeAction {
         if let Some(value) = desired {
             if current == Some(value) {
@@ -310,6 +318,15 @@ impl ClaudeAdapter {
                 } else {
                     PermissionModeAction::Adopt(value.to_string())
                 };
+            }
+            // The user hand-edited the key away from the exact value Tako wrote: without an
+            // explicit user takeover (force), background sync must respect the edit.
+            if !force
+                && current.is_some()
+                && meta.managed_value.is_some()
+                && current != meta.managed_value.as_deref()
+            {
+                return PermissionModeAction::RespectUserEdit;
             }
             return PermissionModeAction::Write(value.to_string());
         }
@@ -333,22 +350,36 @@ impl ClaudeAdapter {
         PermissionModeAction::Noop
     }
 
-    /// Sync the user's chosen default permission mode into `~/.claude/settings.json`
-    /// (`permissions.defaultMode`). Explicit modes write the wire value; `FollowLocal` and
-    /// Official mode restore the pre-takeover user value (or remove Tako's key when there
-    /// was none) — but only while the on-disk value still matches what Tako itself wrote.
-    /// User-authored or hand-edited configuration is never stripped or overwritten silently.
-    pub(crate) fn sync_claude_code_permission_mode(
+    /// Shared implementation for [`Self::sync_claude_code_permission_mode`] and
+    /// [`Self::force_claude_code_permission_mode`]. See the plan function for the
+    /// background-vs-takeover distinction.
+    fn sync_claude_code_permission_mode_impl(
         paths: &AppPaths,
         enable: bool,
+        force: bool,
     ) -> Result<(), String> {
-        let path = Self::claude_code_settings_path(paths);
-        if !path.exists() && !enable {
-            return Ok(());
-        }
         let state = read_switch_state(paths);
         let desired = enable.then(|| state.claude_permission_mode.settings_value()).flatten();
         let mut meta = Self::read_claude_permission_mode_meta(paths);
+        // follow_local / management-off with zero ownership: Tako never touched this key,
+        // so touch nothing at all — no backup, no read (a corrupt settings.json must not
+        // make an unrelated switch fail), no write.
+        if desired.is_none() && meta.managed_value.is_none() && meta.preexisting_value.is_none() {
+            return Ok(());
+        }
+        let path = Self::claude_code_settings_path(paths);
+        if !path.exists() {
+            if desired.is_none() {
+                // The file is gone: any ownership metadata is stale. Clean it up so a
+                // future user-created settings.json is never misjudged as Tako-written.
+                meta.managed_value = None;
+                meta.preexisting_value = None;
+                return Self::write_claude_permission_mode_meta(paths, &meta);
+            }
+            if !enable {
+                return Ok(());
+            }
+        }
         backup_file_once(paths, "claude", "claude_code_settings.json", &path)?;
         let mut root = read_json_object_or_empty(&path)?;
         let current = root
@@ -356,15 +387,14 @@ impl ClaudeAdapter {
             .and_then(|p| p.get("defaultMode"))
             .and_then(Value::as_str)
             .map(str::to_string);
-        let action = Self::plan_permission_mode_action(current.as_deref(), &meta, desired);
+        let action = Self::plan_permission_mode_action(current.as_deref(), &meta, desired, force);
         let mut file_dirty = false;
         match &action {
             PermissionModeAction::Write(value) => {
-                // Capture the displaced user value exactly once, before the first takeover.
-                if meta.preexisting_value.is_none()
-                    && meta.managed_value.is_none()
-                    && current.is_some()
-                {
+                // Capture the user-authored value being displaced: on first takeover the
+                // pre-takeover value, on re-takeover the user's hand-edit. Never overwrite
+                // an already captured value with one Tako itself wrote.
+                if current.is_some() && meta.managed_value.as_deref() != current.as_deref() {
                     meta.preexisting_value = current.clone();
                 }
                 let permissions = root
@@ -386,6 +416,13 @@ impl ClaudeAdapter {
                     meta.preexisting_value = Some(value.clone());
                 }
                 meta.managed_value = Some(value.clone());
+            }
+            PermissionModeAction::RespectUserEdit => {
+                // Background sync must not overwrite the user's hand-edit: leave the file
+                // untouched and release all ownership tracking. If the user later takes
+                // over again, the write path captures their latest hand-edit as pre-existing.
+                meta.preexisting_value = None;
+                meta.managed_value = None;
             }
             PermissionModeAction::Restore(prev) => {
                 if let Some(perm_obj) = root.get_mut("permissions").and_then(Value::as_object_mut) {
@@ -410,8 +447,11 @@ impl ClaudeAdapter {
                 meta.preexisting_value = None;
             }
             PermissionModeAction::DropOwnership => {
-                meta.managed_value = None;
+                // The on-disk value diverged from what Tako wrote: the user's hand-edit
+                // wins and stays in place, so forget all ownership tracking rather than
+                // leaving stale metadata behind.
                 meta.preexisting_value = None;
+                meta.managed_value = None;
             }
             PermissionModeAction::Noop => {}
         }
@@ -424,6 +464,27 @@ impl ClaudeAdapter {
             Self::write_claude_permission_mode_meta(paths, &meta)?;
         }
         Ok(())
+    }
+
+    /// Sync the user's chosen default permission mode into `~/.claude/settings.json`
+    /// (`permissions.defaultMode`) as part of background maintenance (`apply_mode`,
+    /// `ensure_tako_profile_up_to_date`, CLI mode switches). Hand-edited user values are
+    /// never overwritten in this path: they are captured and ownership is released instead.
+    pub(crate) fn sync_claude_code_permission_mode(
+        paths: &AppPaths,
+        enable: bool,
+    ) -> Result<(), String> {
+        Self::sync_claude_code_permission_mode_impl(paths, enable, false)
+    }
+
+    /// Deliberate user takeover: the user just picked an explicit permission mode in the
+    /// settings UI, so the chosen value may overwrite whatever is on disk. The displaced
+    /// user-authored value is still captured for later restoration.
+    pub(crate) fn force_claude_code_permission_mode(
+        paths: &AppPaths,
+        enable: bool,
+    ) -> Result<(), String> {
+        Self::sync_claude_code_permission_mode_impl(paths, enable, true)
     }
 
     /// Whether `~/.claude/settings.json` already reflects the user's chosen permission mode.
@@ -444,7 +505,7 @@ impl ClaudeAdapter {
         } else {
             None
         };
-        Self::plan_permission_mode_action(current.as_deref(), &meta, desired)
+        Self::plan_permission_mode_action(current.as_deref(), &meta, desired, false)
             == PermissionModeAction::Noop
     }
 
@@ -1188,7 +1249,11 @@ impl DesktopAppAdapter for ClaudeAdapter {
                 remove_legacy_edgeone_mcp_server(&mcp_1p)?;
                 remove_legacy_edgeone_mcp_server(&mcp_3p)?;
                 Self::set_claude_code_mcp_permissions(paths, false)?;
-                Self::sync_claude_code_permission_mode(paths, false)?;
+                // Only release CLI permission-mode management when the CLI itself is no
+                // longer Tako-managed; stripping it here would break a still-managed CLI.
+                let cli_still_managed =
+                    crate::cli_tools::read_claude_cli_mode(paths) == AppMode::Tako;
+                Self::sync_claude_code_permission_mode(paths, cli_still_managed)?;
                 Self::sync_claude_code_model_settings(paths, false)?;
                 Self::sync_claude_chinese_locale(paths, false)?;
                 stop_gateway_service_if_unused(paths)
@@ -2621,7 +2686,7 @@ mod tests {
         let empty = ClaudePermissionModeMeta::default();
         // Explicit mode: write when different.
         assert_eq!(
-            ClaudeAdapter::plan_permission_mode_action(Some("default"), &empty, Some("acceptEdits")),
+            ClaudeAdapter::plan_permission_mode_action(Some("default"), &empty, Some("acceptEdits"), false),
             PermissionModeAction::Write("acceptEdits".to_string())
         );
         // No-op when already correct AND ownership already tracked.
@@ -2630,17 +2695,17 @@ mod tests {
             preexisting_value: None,
         };
         assert_eq!(
-            ClaudeAdapter::plan_permission_mode_action(Some("acceptEdits"), &tracked, Some("acceptEdits")),
+            ClaudeAdapter::plan_permission_mode_action(Some("acceptEdits"), &tracked, Some("acceptEdits"), false),
             PermissionModeAction::Noop
         );
         // Matching but untracked -> adopt ownership without touching the file.
         assert_eq!(
-            ClaudeAdapter::plan_permission_mode_action(Some("acceptEdits"), &empty, Some("acceptEdits")),
+            ClaudeAdapter::plan_permission_mode_action(Some("acceptEdits"), &empty, Some("acceptEdits"), false),
             PermissionModeAction::Adopt("acceptEdits".to_string())
         );
         // Management off / follow_local with clean ownership and no pre-existing value -> remove.
         assert_eq!(
-            ClaudeAdapter::plan_permission_mode_action(Some("acceptEdits"), &tracked, None),
+            ClaudeAdapter::plan_permission_mode_action(Some("acceptEdits"), &tracked, None, false),
             PermissionModeAction::Remove
         );
         // Pre-existing user value captured at takeover -> restored instead of removed.
@@ -2649,21 +2714,21 @@ mod tests {
             preexisting_value: Some("plan".to_string()),
         };
         assert_eq!(
-            ClaudeAdapter::plan_permission_mode_action(Some("acceptEdits"), &with_prev, None),
+            ClaudeAdapter::plan_permission_mode_action(Some("acceptEdits"), &with_prev, None, false),
             PermissionModeAction::Restore("plan".to_string())
         );
         // User-edited value diverging from Tako's write must be preserved.
         assert_eq!(
-            ClaudeAdapter::plan_permission_mode_action(Some("plan"), &tracked, None),
+            ClaudeAdapter::plan_permission_mode_action(Some("plan"), &tracked, None, false),
             PermissionModeAction::DropOwnership
         );
         // Never-managed user values are never stripped.
         assert_eq!(
-            ClaudeAdapter::plan_permission_mode_action(Some("plan"), &empty, None),
+            ClaudeAdapter::plan_permission_mode_action(Some("plan"), &empty, None, false),
             PermissionModeAction::Noop
         );
         assert_eq!(
-            ClaudeAdapter::plan_permission_mode_action(None, &empty, None),
+            ClaudeAdapter::plan_permission_mode_action(None, &empty, None, false),
             PermissionModeAction::Noop
         );
     }
@@ -2834,7 +2899,7 @@ mod tests {
     }
 
     #[test]
-    fn permission_mode_migration_honors_preexisting_local_default_mode() {
+    fn permission_mode_migration_honors_preexisting_local_default_mode_and_sticks() {
         let tmp = TempDir::new().unwrap();
         let paths = AppPaths::for_test(tmp.path());
 
@@ -2860,13 +2925,113 @@ mod tests {
             crate::config::ClaudePermissionMode::FollowLocal,
             "upgrade must honor a pre-existing local defaultMode"
         );
-
-        // Fresh installs without any local defaultMode keep the historical acceptEdits default.
+        // Migration is persisted: even after the user later deletes the local defaultMode,
+        // follow_local sticks instead of flipping back to acceptEdits.
         fs::remove_file(&cc_settings).unwrap();
-        let state_fresh = read_switch_state(&paths);
+        let state_again = read_switch_state(&paths);
         assert_eq!(
-            state_fresh.claude_permission_mode,
+            state_again.claude_permission_mode,
+            crate::config::ClaudePermissionMode::FollowLocal,
+            "migrated preference must be persisted, not re-derived"
+        );
+    }
+
+    #[test]
+    fn permission_mode_upgrade_without_local_default_mode_is_stable_no_oscillation() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_claude_secret"), Some("2"), Some("oauth")).unwrap();
+
+        // Legacy upgrade: state file without the key, no local defaultMode anywhere.
+        let default_state = crate::config::SwitchState::default_for(&paths);
+        let mut raw = serde_json::to_value(&default_state).unwrap();
+        raw.as_object_mut().unwrap().remove("claudePermissionMode");
+        fs::create_dir_all(paths.state_path().parent().unwrap()).unwrap();
+        fs::write(paths.state_path(), serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+
+        // First read resolves acceptEdits and persists it.
+        assert_eq!(
+            read_switch_state(&paths).claude_permission_mode,
             crate::config::ClaudePermissionMode::AcceptEdits
+        );
+        // Tako writes its managed value into settings.json...
+        let adapter = ClaudeAdapter;
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        let cc_settings = ClaudeAdapter::claude_code_settings_path(&paths);
+        let cc = read_json_object_or_empty(&cc_settings).unwrap();
+        assert_eq!(
+            cc.get("permissions").and_then(|p| p.get("defaultMode")).and_then(Value::as_str),
+            Some("acceptEdits")
+        );
+        // ...and every subsequent read stays acceptEdits instead of flipping to follow_local
+        // just because a defaultMode now exists on disk.
+        for round in 0..3 {
+            assert_eq!(
+                read_switch_state(&paths).claude_permission_mode,
+                crate::config::ClaudePermissionMode::AcceptEdits,
+                "round {round}: preference must not oscillate"
+            );
+            assert!(!ClaudeAdapter::ensure_tako_profile_up_to_date(&paths).unwrap());
+        }
+    }
+
+    #[test]
+    fn permission_mode_fresh_install_with_local_default_mode_follows_local() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        // No switch-state.json at all (first install), but the user already ran Claude Code
+        // with a pinned defaultMode.
+        let cc_settings = ClaudeAdapter::claude_code_settings_path(&paths);
+        fs::create_dir_all(cc_settings.parent().unwrap()).unwrap();
+        fs::write(&cc_settings, br#"{"permissions":{"defaultMode":"plan"}}"#).unwrap();
+
+        assert_eq!(
+            read_switch_state(&paths).claude_permission_mode,
+            crate::config::ClaudePermissionMode::FollowLocal,
+            "first install must respect a pre-existing local defaultMode"
+        );
+    }
+
+    #[test]
+    fn permission_mode_migration_tolerates_utf8_bom_settings() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        // Windows editors often save settings.json with a UTF-8 BOM.
+        let cc_settings = ClaudeAdapter::claude_code_settings_path(&paths);
+        fs::create_dir_all(cc_settings.parent().unwrap()).unwrap();
+        let mut bom = "\u{feff}".to_string();
+        bom.push_str(r#"{"permissions":{"defaultMode":"plan"}}"#);
+        fs::write(&cc_settings, bom.as_bytes()).unwrap();
+
+        assert_eq!(
+            read_switch_state(&paths).claude_permission_mode,
+            crate::config::ClaudePermissionMode::FollowLocal,
+            "BOM-prefixed settings.json must still be detected"
+        );
+    }
+
+    #[test]
+    fn permission_mode_migration_ignores_tako_owned_default_mode() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        // Simulate a partially-migrated install: Tako already wrote and owns acceptEdits,
+        // but the state file still lacks the key (e.g. state file restored from backup).
+        let cc_settings = ClaudeAdapter::claude_code_settings_path(&paths);
+        fs::create_dir_all(cc_settings.parent().unwrap()).unwrap();
+        fs::write(&cc_settings, br#"{"permissions":{"defaultMode":"acceptEdits"}}"#).unwrap();
+        ClaudeAdapter::write_claude_permission_mode_meta(
+            &paths,
+            &ClaudePermissionModeMeta {
+                managed_value: Some("acceptEdits".to_string()),
+                preexisting_value: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            read_switch_state(&paths).claude_permission_mode,
+            crate::config::ClaudePermissionMode::AcceptEdits,
+            "Tako-owned defaultMode must not count as user-authored"
         );
     }
 
@@ -2881,13 +3046,19 @@ mod tests {
         fs::create_dir_all(cc_settings.parent().unwrap()).unwrap();
         fs::write(&cc_settings, br#"{"permissions":{"defaultMode":"plan"}}"#).unwrap();
 
-        // User explicitly opts into Tako-managed acceptEdits in the UI.
+        // User explicitly opts into Tako-managed acceptEdits in the settings UI (force path):
+        // they pick acceptEdits over their own local plan mode.
+        let mut st = read_switch_state(&paths);
+        st.claude_permission_mode = crate::config::ClaudePermissionMode::AcceptEdits;
+        save_switch_state(&paths, &st).unwrap();
         let adapter = ClaudeAdapter;
         adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        ClaudeAdapter::force_claude_code_permission_mode(&paths, true).unwrap();
         let cc = read_json_object_or_empty(&cc_settings).unwrap();
         assert_eq!(
             cc.get("permissions").and_then(|p| p.get("defaultMode")).and_then(Value::as_str),
-            Some("acceptEdits")
+            Some("acceptEdits"),
+            "deliberate takeover must write the chosen mode"
         );
 
         // Switching to follow_local restores the original plan mode instead of deleting it.
@@ -2901,6 +3072,7 @@ mod tests {
             Some("plan"),
             "follow_local must restore the pre-takeover user value"
         );
+        assert!(!ClaudeAdapter::claude_permission_mode_meta_path(&paths).exists());
 
         // Ownership fully released: Official mode must not touch the restored user value.
         state.claude_permission_mode = crate::config::ClaudePermissionMode::AcceptEdits;
@@ -2911,6 +3083,161 @@ mod tests {
             cc_off.get("permissions").and_then(|p| p.get("defaultMode")).and_then(Value::as_str),
             Some("plan"),
             "restored user value must survive Official mode"
+        );
+    }
+
+    #[test]
+    fn permission_mode_background_sync_never_overwrites_user_hand_edit() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_claude_secret"), Some("2"), Some("oauth")).unwrap();
+
+        // Tako writes acceptEdits under management.
+        let adapter = ClaudeAdapter;
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        let cc_settings = ClaudeAdapter::claude_code_settings_path(&paths);
+        assert_eq!(
+            read_json_object_or_empty(&cc_settings).unwrap()
+                .get("permissions").and_then(|p| p.get("defaultMode")).and_then(Value::as_str),
+            Some("acceptEdits")
+        );
+
+        // User hand-edits the managed value to plan mode.
+        let mut cc = read_json_object_or_empty(&cc_settings).unwrap();
+        cc.get_mut("permissions")
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .insert("defaultMode".to_string(), Value::String("plan".to_string()));
+        fs::write(&cc_settings, serde_json::to_vec_pretty(&Value::Object(cc)).unwrap()).unwrap();
+
+        // Background maintenance (profile repair / re-apply) must NOT overwrite the edit.
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        let cc_after = read_json_object_or_empty(&cc_settings).unwrap();
+        assert_eq!(
+            cc_after.get("permissions").and_then(|p| p.get("defaultMode")).and_then(Value::as_str),
+            Some("plan"),
+            "background apply_mode must respect the user's hand-edit"
+        );
+        assert!(!ClaudeAdapter::claude_permission_mode_meta_path(&paths).exists(),
+            "stale ownership must be released");
+
+        // A deliberate UI takeover still wins — and captures the hand-edit for restoration.
+        ClaudeAdapter::force_claude_code_permission_mode(&paths, true).unwrap();
+        let cc_forced = read_json_object_or_empty(&cc_settings).unwrap();
+        assert_eq!(
+            cc_forced.get("permissions").and_then(|p| p.get("defaultMode")).and_then(Value::as_str),
+            Some("acceptEdits")
+        );
+        let mut state = read_switch_state(&paths);
+        state.claude_permission_mode = crate::config::ClaudePermissionMode::FollowLocal;
+        save_switch_state(&paths, &state).unwrap();
+        ClaudeAdapter::sync_claude_code_permission_mode(&paths, true).unwrap();
+        let cc_restored = read_json_object_or_empty(&cc_settings).unwrap();
+        assert_eq!(
+            cc_restored.get("permissions").and_then(|p| p.get("defaultMode")).and_then(Value::as_str),
+            Some("plan"),
+            "follow_local must restore the user's hand-edited value, not delete it"
+        );
+    }
+
+    #[test]
+    fn permission_mode_follow_local_never_reads_or_writes_unmanaged_file() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_claude_secret"), Some("2"), Some("oauth")).unwrap();
+
+        let mut state = read_switch_state(&paths);
+        state.claude_permission_mode = crate::config::ClaudePermissionMode::FollowLocal;
+        save_switch_state(&paths, &state).unwrap();
+
+        // Corrupt settings.json must not break follow_local sync: Tako never touched the key,
+        // so the file is neither read nor written — a parse error cannot surface.
+        let cc_settings = ClaudeAdapter::claude_code_settings_path(&paths);
+        fs::create_dir_all(cc_settings.parent().unwrap()).unwrap();
+        fs::write(&cc_settings, b"{ this is not valid json !!!").unwrap();
+        let before = fs::read(&cc_settings).unwrap();
+        ClaudeAdapter::sync_claude_code_permission_mode(&paths, true).unwrap();
+        assert_eq!(fs::read(&cc_settings).unwrap(), before, "corrupt file must be untouched");
+        // Same guarantee on the management-off path.
+        ClaudeAdapter::sync_claude_code_permission_mode(&paths, false).unwrap();
+        assert_eq!(fs::read(&cc_settings).unwrap(), before);
+
+        // Missing file is equally fine.
+        fs::remove_file(&cc_settings).unwrap();
+        ClaudeAdapter::sync_claude_code_permission_mode(&paths, true).unwrap();
+        assert!(!cc_settings.exists());
+    }
+
+    #[test]
+    fn permission_mode_stale_meta_cleaned_when_settings_deleted() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_claude_secret"), Some("2"), Some("oauth")).unwrap();
+
+        // Tako owns the key, then the user deletes the whole settings file.
+        let adapter = ClaudeAdapter;
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        let cc_settings = ClaudeAdapter::claude_code_settings_path(&paths);
+        assert!(ClaudeAdapter::claude_permission_mode_meta_path(&paths).exists());
+        fs::remove_file(&cc_settings).unwrap();
+
+        // Switching to Official cleans up the stale ownership metadata.
+        adapter.apply_mode(&paths, AppMode::Official).unwrap();
+        assert!(
+            !ClaudeAdapter::claude_permission_mode_meta_path(&paths).exists(),
+            "stale ownership metadata must be removed when the file is gone"
+        );
+    }
+
+    #[test]
+    fn permission_mode_desktop_official_keeps_cli_managed_value() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_claude_secret"), Some("2"), Some("oauth")).unwrap();
+
+        // Desktop in Tako mode owns acceptEdits.
+        let adapter = ClaudeAdapter;
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        let cc_settings = ClaudeAdapter::claude_code_settings_path(&paths);
+        assert_eq!(
+            read_json_object_or_empty(&cc_settings).unwrap()
+                .get("permissions").and_then(|p| p.get("defaultMode")).and_then(Value::as_str),
+            Some("acceptEdits")
+        );
+
+        // CLI switches to Tako management: env vars prove it on disk.
+        let mut cc = read_json_object_or_empty(&cc_settings).unwrap();
+        let env = cc.entry("env".to_string()).or_insert_with(|| Value::Object(Map::new()));
+        if let Some(obj) = env.as_object_mut() {
+            obj.insert(
+                "ANTHROPIC_BASE_URL".to_string(),
+                Value::String(crate::agy_proxy::CLAUDE_CODE_PROXY_BASE_URL.to_string()),
+            );
+        }
+        fs::write(&cc_settings, serde_json::to_vec_pretty(&Value::Object(cc)).unwrap()).unwrap();
+        assert_eq!(crate::cli_tools::read_claude_cli_mode(&paths), AppMode::Tako);
+
+        // Desktop alone goes back to Official: the CLI is still managed, so defaultMode stays.
+        adapter.apply_mode(&paths, AppMode::Official).unwrap();
+        let cc_after = read_json_object_or_empty(&cc_settings).unwrap();
+        assert_eq!(
+            cc_after.get("permissions").and_then(|p| p.get("defaultMode")).and_then(Value::as_str),
+            Some("acceptEdits"),
+            "CLI-managed defaultMode must survive desktop-only Official switch"
+        );
+
+        // Once the CLI leaves Tako management too, the value is stripped.
+        let mut cc2 = read_json_object_or_empty(&cc_settings).unwrap();
+        if let Some(obj) = cc2.get_mut("env").and_then(Value::as_object_mut) {
+            obj.remove("ANTHROPIC_BASE_URL");
+        }
+        fs::write(&cc_settings, serde_json::to_vec_pretty(&Value::Object(cc2)).unwrap()).unwrap();
+        assert_eq!(crate::cli_tools::read_claude_cli_mode(&paths), AppMode::Official);
+        adapter.apply_mode(&paths, AppMode::Official).unwrap();
+        let cc_final = read_json_object_or_empty(&cc_settings).unwrap();
+        assert!(
+            cc_final.get("permissions").and_then(|p| p.get("defaultMode")).is_none(),
+            "unmanaged value must be stripped once nothing uses it"
         );
     }
 }
