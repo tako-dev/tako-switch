@@ -4,9 +4,9 @@ use crate::adapters::{
     InstallInfo, EDGEONE_MCP_SERVER_KEY,
 };
 use crate::agy_proxy::{
-    ensure_gateway_service, is_proxy_healthy, stop_gateway_service_if_unused,
-    CLAUDE_MODEL_SETTINGS_KEY_CAP, CLAUDE_PROXY_BASE_URL, CLAUDE_TAKO_MODEL_WIRE_PREFIX,
-    LOCAL_GATEWAY_PORT, LOCAL_GATEWAY_URL,
+    decode_claude_wire_model_id, encode_claude_wire_model_id, ensure_gateway_service,
+    is_proxy_healthy, stop_gateway_service_if_unused, CLAUDE_MODEL_SETTINGS_KEY_CAP,
+    CLAUDE_PROXY_BASE_URL, CLAUDE_TAKO_MODEL_WIRE_PREFIX, LOCAL_GATEWAY_PORT, LOCAL_GATEWAY_URL,
 };
 use crate::config::{
     backup_file_once, read_backup, read_main_api_key, read_switch_state, write_atomic, AppPaths,
@@ -24,13 +24,129 @@ const TAKO_LOGO_PNG: &[u8] = include_bytes!("../../icons/128x128.png");
 
 #[cfg(target_os = "macos")]
 use crate::adapters::{
-    find_macos_app, is_macos_bundle_id_running, launch_macos_app, quit_macos_bundle_id,
+    find_macos_app, is_macos_bundle_id_running, launch_macos_app_with_env, quit_macos_bundle_id,
     read_macos_app_bundle_version, sync_macos_apple_languages,
 };
 
 pub const TAKO_CLAUDE_3P_UUID: &str = "7a405017-c100-4a80-9000-7a4050170001";
 #[cfg(target_os = "macos")]
 const CLAUDE_MACOS_BUNDLE_ID: &str = "com.anthropic.claudefordesktop";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClaudeLocalSubagentConfig {
+    pub subagent_model: Option<String>,
+    pub workflow_subagent_model: Option<String>,
+    pub subagent_model_force: Option<String>,
+    /// Explicit tier overrides read from `~/.claude/settings.json` `env`:
+    /// keys are canonical tier names (`"opus"`, `"sonnet"`, `"haiku"`, `"fable"`).
+    pub tier_models: BTreeMap<String, String>,
+}
+
+/// Returns true for Claude Code's built-in model/tier aliases that should be passed
+/// through verbatim rather than wire-encoded as a literal model ID.
+pub fn is_claude_model_alias(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let base = lower.strip_suffix("[1m]").unwrap_or(&lower);
+    matches!(
+        base,
+        "haiku"
+            | "sonnet"
+            | "opus"
+            | "fable"
+            | "mythos"
+            | "best"
+            | "opusplan"
+            | "inherit"
+            | "default"
+    )
+}
+
+fn strip_claude_1m_suffix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case("[1m]") {
+        &trimmed[..trimmed.len() - 4]
+    } else {
+        trimmed
+    }
+}
+
+/// Canonicalizes a user-configured model ID from `~/.claude/settings.json` `env` to its
+/// upstream Tako model ID (`None` for empty values or built-in tier aliases).
+pub fn canonicalize_claude_local_model_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || is_claude_model_alias(trimmed) {
+        return None;
+    }
+    let base = strip_claude_1m_suffix(trimmed).trim();
+    if base.is_empty() {
+        return None;
+    }
+    Some(decode_claude_wire_model_id(base).unwrap_or_else(|| base.to_string()))
+}
+
+/// Encodes a subagent model value for Claude Desktop 3p (`availableModelsMatch: "exact"`):
+/// built-in aliases pass through unchanged, native `claude-*` strips `[1m]`, and non-Claude
+/// models map to their `claude-tako-<safe-base16>` wire alias.
+pub fn encode_claude_desktop_subagent_model(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || is_claude_model_alias(trimmed) {
+        return trimmed.to_string();
+    }
+    let base = strip_claude_1m_suffix(trimmed).trim();
+    encode_claude_wire_model_id(base)
+}
+
+impl ClaudeLocalSubagentConfig {
+    /// Returns all deduplicated canonical upstream model IDs referenced by the user's
+    /// local subagent / tier environment variables.
+    pub fn referenced_model_ids(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let candidates = self
+            .subagent_model
+            .iter()
+            .chain(self.workflow_subagent_model.iter())
+            .chain(self.tier_models.values());
+        for raw in candidates {
+            if let Some(id) = canonicalize_claude_local_model_id(raw) {
+                if seen.insert(id.to_ascii_lowercase()) {
+                    out.push(id);
+                }
+            }
+        }
+        out
+    }
+
+    /// Environment variables to forward to Claude Desktop on launch so Claude Desktop 3p
+    /// (`CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST=1`, which strips `settings.json` `env` model
+    /// keys inside `claude.exe`) still honors the user's local subagent model choice without
+    /// mutating `~/.claude/settings.json` or polluting global OS environment variables.
+    pub fn launch_env_vars(&self) -> Vec<(String, String)> {
+        let mut vars = Vec::new();
+        if let Some(ref model) = self.subagent_model {
+            let encoded = encode_claude_desktop_subagent_model(model);
+            if !encoded.is_empty() {
+                vars.push(("CLAUDE_CODE_SUBAGENT_MODEL".to_string(), encoded));
+            }
+        }
+        if let Some(ref model) = self.workflow_subagent_model {
+            let encoded = encode_claude_desktop_subagent_model(model);
+            if !encoded.is_empty() {
+                vars.push(("CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL".to_string(), encoded));
+            }
+        }
+        if let Some(ref force) = self.subagent_model_force {
+            if !force.is_empty() {
+                vars.push(("CLAUDE_CODE_SUBAGENT_MODEL_FORCE".to_string(), force.clone()));
+            }
+        }
+        vars
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -111,6 +227,51 @@ impl ClaudeAdapter {
 
     fn claude_code_settings_path(paths: &AppPaths) -> PathBuf {
         paths.home.join(".claude").join("settings.json")
+    }
+
+    /// Read-only inspection of subagent and tier model overrides in `~/.claude/settings.json`
+    /// (`env.*`). Never modifies or creates the file.
+    pub fn read_claude_local_subagent_config(paths: &AppPaths) -> ClaudeLocalSubagentConfig {
+        let path = Self::claude_code_settings_path(paths);
+        if !path.exists() {
+            return ClaudeLocalSubagentConfig::default();
+        }
+        let Ok(root) = read_json_object_or_empty(&path) else {
+            return ClaudeLocalSubagentConfig::default();
+        };
+        let Some(env_obj) = root.get("env").and_then(Value::as_object) else {
+            return ClaudeLocalSubagentConfig::default();
+        };
+        let read_env = |key: &str| -> Option<String> {
+            env_obj
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let mut cfg = ClaudeLocalSubagentConfig {
+            subagent_model: read_env("CLAUDE_CODE_SUBAGENT_MODEL"),
+            workflow_subagent_model: read_env("CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL"),
+            subagent_model_force: read_env("CLAUDE_CODE_SUBAGENT_MODEL_FORCE"),
+            tier_models: BTreeMap::new(),
+        };
+        for (env_key, tier) in [
+            ("ANTHROPIC_DEFAULT_OPUS_MODEL", "opus"),
+            ("ANTHROPIC_DEFAULT_SONNET_MODEL", "sonnet"),
+            ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "haiku"),
+            ("ANTHROPIC_DEFAULT_FABLE_MODEL", "fable"),
+        ] {
+            if let Some(val) = read_env(env_key) {
+                cfg.tier_models.insert(tier.to_string(), val);
+            }
+        }
+        if !cfg.tier_models.contains_key("haiku") {
+            if let Some(val) = read_env("ANTHROPIC_SMALL_FAST_MODEL") {
+                cfg.tier_models.insert("haiku".to_string(), val);
+            }
+        }
+        cfg
     }
 
     fn ant_did_3p_path(paths: &AppPaths) -> PathBuf {
@@ -935,6 +1096,13 @@ impl ClaudeAdapter {
         }
         let state = read_switch_state(paths);
         let expected_home = state.claude_workspace_mode.desktop_home_value();
+        let claude_filter = state.effective_model_filter_for_paths(paths, AppId::Claude);
+        let local_subagent = Self::read_claude_local_subagent_config(paths);
+        let expected_inference_models = crate::agy_proxy::load_claude_inference_models_with_subagent(
+            paths,
+            &claude_filter,
+            &local_subagent,
+        );
         let up_to_date = Self::is_bypass_permissions_enabled(paths)
             && Self::are_claude_code_model_settings_synced(paths)
             && Self::is_claude_code_permission_mode_synced(paths)
@@ -977,6 +1145,9 @@ impl ClaudeAdapter {
                             .get("modelDiscoveryEnabled")
                             .and_then(Value::as_bool)
                             == Some(true)
+                        && expected_inference_models
+                            .as_ref()
+                            .is_none_or(|expected| prof.get("inferenceModels") == Some(expected))
                 });
         if up_to_date {
             return Ok(false);
@@ -1217,15 +1388,20 @@ impl DesktopAppAdapter for ClaudeAdapter {
     }
 
     fn launch_app(&self, paths: &AppPaths) -> Result<(), String> {
-        let _ = paths;
+        let launch_env = if self.read_mode(paths) == AppMode::Tako {
+            Self::read_claude_local_subagent_config(paths).launch_env_vars()
+        } else {
+            Vec::new()
+        };
+        let _ = (&paths, &launch_env);
         #[cfg(target_os = "macos")]
         {
             let app_path = find_macos_app(paths, &["Claude.app"], CLAUDE_MACOS_BUNDLE_ID);
-            launch_macos_app(app_path.as_deref(), CLAUDE_MACOS_BUNDLE_ID)
+            launch_macos_app_with_env(app_path.as_deref(), CLAUDE_MACOS_BUNDLE_ID, &launch_env)
         }
         #[cfg(target_os = "windows")]
         {
-            launch_windows_claude(paths)
+            launch_windows_claude(paths, &launch_env)
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         Err("当前操作系统不支持拉起 Claude Desktop".to_string())
@@ -1415,10 +1591,15 @@ impl DesktopAppAdapter for ClaudeAdapter {
                     "organizationInstructions".to_string(),
                     Value::String(instructions.to_string()),
                 );
-                // Desktop only offers effort levels for gateway models declared here.
+                // Desktop only offers effort levels and exact-match allowlist for gateway models declared here.
                 let claude_filter = state.effective_model_filter_for_paths(paths, AppId::Claude);
+                let local_subagent = Self::read_claude_local_subagent_config(paths);
                 if let Some(inference_models) =
-                    crate::agy_proxy::load_claude_inference_models(paths, &claude_filter)
+                    crate::agy_proxy::load_claude_inference_models_with_subagent(
+                        paths,
+                        &claude_filter,
+                        &local_subagent,
+                    )
                 {
                     profile.insert("inferenceModels".to_string(), inference_models);
                 }
@@ -1539,6 +1720,43 @@ impl DesktopAppAdapter for ClaudeAdapter {
                                 .to_string(),
                         ),
                     }
+                    if let Some(models) = prof.get("inferenceModels").and_then(Value::as_array) {
+                        if let Some(haiku_entry) = models.iter().find(|m| {
+                            m.get("anthropicFamilyTier").and_then(Value::as_str) == Some("haiku")
+                        }) {
+                            let haiku_name = haiku_entry
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("claude-haiku-5-5");
+                            let haiku_display = decode_claude_wire_model_id(haiku_name)
+                                .unwrap_or_else(|| haiku_name.to_string());
+                            notes.push(format!("子代理 Haiku 档位: 已就绪 ({haiku_display})"));
+                        } else {
+                            notes.push(
+                                "提示: Claude-3p 模型列表缺少 Haiku 档位，请重新点击 Tako 或刷新模型列表"
+                                    .to_string(),
+                            );
+                        }
+                        let local_subagent = Self::read_claude_local_subagent_config(paths);
+                        if let Some(ref sub) = local_subagent.subagent_model {
+                            let encoded = encode_claude_desktop_subagent_model(sub);
+                            let allowed = is_claude_model_alias(sub)
+                                || models.iter().any(|m| {
+                                    m.get("name")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|n| n.eq_ignore_ascii_case(&encoded))
+                                });
+                            if allowed {
+                                notes.push(format!(
+                                    "自定义子代理模型: {sub}（已加入 3p 白名单；通过 Tako Switch 重启 Claude 桌面端即可生效）"
+                                ));
+                            } else {
+                                notes.push(format!(
+                                    "提示: 本地 CLAUDE_CODE_SUBAGENT_MODEL={sub} 尚未同步到 3p 白名单，请重新点击 Tako"
+                                ));
+                            }
+                        }
+                    }
                 }
             }
             if !Self::has_managed_tako_mcp(paths) {
@@ -1625,7 +1843,7 @@ fn quit_windows_claude() -> Result<(), String> {
 }
 
 #[cfg(target_os = "windows")]
-fn launch_windows_claude(paths: &AppPaths) -> Result<(), String> {
+fn launch_windows_claude(paths: &AppPaths, env_vars: &[(String, String)]) -> Result<(), String> {
     let local_app_data = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| paths.home.join("AppData").join("Local"));
@@ -1633,6 +1851,9 @@ fn launch_windows_claude(paths: &AppPaths) -> Result<(), String> {
     if exe.exists() {
         // DETACHED_PROCESS: GUI 子进程不挂到父进程控制台上，更新重启后也能独立存活。
         let mut cmd = std::process::Command::new(&exe);
+        for (k, v) in env_vars {
+            cmd.env(k, v);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -3608,5 +3829,227 @@ mod tests {
             Some("acceptEdits"),
             "Official-mode CLI config must never be touched"
         );
+    }
+
+    #[test]
+    fn claude_3p_subagent_haiku_tier_and_non_claude_subagent_model_end_to_end() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_claude_secret"), Some("2"), Some("oauth")).unwrap();
+
+        // Seed a full Claude catalog cache including Haiku and non-Claude models.
+        let catalog = serde_json::json!({
+            "data": [
+                {"id": "claude-opus-5-5", "display_name": "Claude Opus 5.5", "anthropic_family_tier": "opus", "is_family_default": true},
+                {"id": "claude-sonnet-5-5", "display_name": "Claude Sonnet 5.5", "anthropic_family_tier": "sonnet", "is_family_default": true},
+                {"id": "claude-fable-5-2", "display_name": "Claude Fable 5.2", "anthropic_family_tier": "fable", "is_family_default": true},
+                {"id": "claude-haiku-5-5", "display_name": "Claude Haiku 5.5", "anthropic_family_tier": "haiku", "is_family_default": true},
+                {"id": "deepseek-v4.1-flash", "display_name": "DeepSeek V4.1 Flash"},
+                {"id": "glm-5.4", "display_name": "GLM 5.4"}
+            ]
+        });
+        write_atomic(
+            &paths.switch_dir().join("claude-catalog.json"),
+            serde_json::to_vec(&catalog).unwrap().as_slice(),
+            false,
+        )
+        .unwrap();
+
+        // User pins a non-Claude subagent model in ~/.claude/settings.json that isn't even
+        // in their Simple Mode / Custom filter (`glm-5.4`) and sets workflow subagent to `deepseek-v4.1-flash`.
+        let cc_settings = ClaudeAdapter::claude_code_settings_path(&paths);
+        fs::create_dir_all(cc_settings.parent().unwrap()).unwrap();
+        fs::write(
+            &cc_settings,
+            br#"{
+                "env": {
+                    "CLAUDE_CODE_SUBAGENT_MODEL": "deepseek-v4.1-flash",
+                    "CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL": "glm-5.4",
+                    "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1"
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let adapter = ClaudeAdapter;
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+
+        // 1. User's ~/.claude/settings.json env values must NEVER be mutated or encoded in place.
+        let cc_after = read_json_object_or_empty(&cc_settings).unwrap();
+        assert_eq!(
+            cc_after["env"]["CLAUDE_CODE_SUBAGENT_MODEL"].as_str(),
+            Some("deepseek-v4.1-flash")
+        );
+        assert_eq!(
+            cc_after["env"]["CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL"].as_str(),
+            Some("glm-5.4")
+        );
+
+        // 2. 3p profile `inferenceModels` includes Haiku tier (`anthropicFamilyTier="haiku"`,
+        //    `isFamilyDefault=true`) AND both non-Claude subagent models in wire-encoded form.
+        let prof = read_json_object_or_empty(&ClaudeAdapter::profile_3p_path(&paths)).unwrap();
+        let models = prof["inferenceModels"].as_array().unwrap();
+        let haiku = models
+            .iter()
+            .find(|m| m["name"].as_str() == Some("claude-haiku-5-5"))
+            .expect("claude-haiku-5-5 must be included in 3p inferenceModels");
+        assert_eq!(haiku["anthropicFamilyTier"].as_str(), Some("haiku"));
+        assert_eq!(haiku["isFamilyDefault"].as_bool(), Some(true));
+
+        let ds_wire = encode_claude_wire_model_id("deepseek-v4.1-flash");
+        let glm_wire = encode_claude_wire_model_id("glm-5.4");
+        assert!(models.iter().any(|m| m["name"].as_str() == Some(ds_wire.as_str())));
+        assert!(models.iter().any(|m| m["name"].as_str() == Some(glm_wire.as_str())));
+
+        // 3. Launch env forwards wire-encoded subagent models to Claude Desktop without
+        //    polluting global OS environment or modifying settings.json.
+        let local_cfg = ClaudeAdapter::read_claude_local_subagent_config(&paths);
+        assert_eq!(
+            local_cfg.launch_env_vars(),
+            vec![
+                ("CLAUDE_CODE_SUBAGENT_MODEL".to_string(), ds_wire.clone()),
+                (
+                    "CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL".to_string(),
+                    glm_wire.clone()
+                ),
+                (
+                    "CLAUDE_CODE_SUBAGENT_MODEL_FORCE".to_string(),
+                    "1".to_string()
+                ),
+            ]
+        );
+
+        // 4. Diagnostics surface both Haiku tier readiness and custom subagent whitelist status.
+        let diag = adapter.diagnose(&paths);
+        assert!(diag.notes.iter().any(|n| n.contains("子代理 Haiku 档位: 已就绪 (claude-haiku-5-5)")));
+        assert!(diag.notes.iter().any(|n| n.contains("自定义子代理模型: deepseek-v4.1-flash")));
+
+        // 5. Updating user's ~/.claude/settings.json to map ANTHROPIC_DEFAULT_HAIKU_MODEL to
+        //    a non-Claude model causes ensure_tako_profile_up_to_date to refresh the 3p profile
+        //    and wire `anthropicFamilyTier="haiku"` onto the wire-encoded entry.
+        fs::write(
+            &cc_settings,
+            br#"{
+                "env": {
+                    "CLAUDE_CODE_SUBAGENT_MODEL": "deepseek-v4.1-flash",
+                    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "deepseek-v4.1-flash"
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(ClaudeAdapter::ensure_tako_profile_up_to_date(&paths).unwrap());
+        assert!(!ClaudeAdapter::ensure_tako_profile_up_to_date(&paths).unwrap());
+
+        let prof2 = read_json_object_or_empty(&ClaudeAdapter::profile_3p_path(&paths)).unwrap();
+        let models2 = prof2["inferenceModels"].as_array().unwrap();
+        let ds_entry = models2
+            .iter()
+            .find(|m| m["name"].as_str() == Some(ds_wire.as_str()))
+            .unwrap();
+        assert_eq!(ds_entry["anthropicFamilyTier"].as_str(), Some("haiku"));
+        assert_eq!(ds_entry["isFamilyDefault"].as_bool(), Some(true));
+        let native_haiku = models2
+            .iter()
+            .find(|m| m["name"].as_str() == Some("claude-haiku-5-5"))
+            .unwrap();
+        assert!(
+            native_haiku.get("isFamilyDefault").is_none(),
+            "previous haiku default flag must be cleared when user overrides ANTHROPIC_DEFAULT_HAIKU_MODEL"
+        );
+    }
+
+    #[test]
+    fn claude_local_subagent_encoding_preserves_aliases_and_strips_1m_suffix() {
+        assert!(is_claude_model_alias("haiku"));
+        assert!(is_claude_model_alias("SONNET[1m]"));
+        assert!(is_claude_model_alias("inherit"));
+        assert!(!is_claude_model_alias("deepseek-v4.1-flash"));
+        assert!(!is_claude_model_alias("claude-haiku-5-5"));
+
+        assert_eq!(encode_claude_desktop_subagent_model("haiku"), "haiku");
+        assert_eq!(encode_claude_desktop_subagent_model("inherit"), "inherit");
+        assert_eq!(
+            encode_claude_desktop_subagent_model("claude-sonnet-5-5[1m]"),
+            "claude-sonnet-5-5"
+        );
+        let ds_wire = encode_claude_desktop_subagent_model("deepseek-v4.1-flash[1m]");
+        assert_eq!(ds_wire, encode_claude_wire_model_id("deepseek-v4.1-flash"));
+        assert_eq!(
+            canonicalize_claude_local_model_id(&ds_wire).as_deref(),
+            Some("deepseek-v4.1-flash")
+        );
+        assert_eq!(canonicalize_claude_local_model_id("haiku"), None);
+    }
+
+    #[test]
+    fn ensure_tako_profile_up_to_date_upgrades_legacy_profile_missing_haiku() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_claude_secret"), Some("2"), Some("oauth")).unwrap();
+
+        // Simulate legacy v2.4.24 pre-filtered claude-catalog.json (without Haiku) alongside
+        // a persisted unified catalog bucket that DOES contain claude-haiku-5-5.
+        let legacy_catalog = serde_json::json!({
+            "data": [
+                {"id": "claude-opus-5-5", "display_name": "Claude Opus 5.5", "anthropic_family_tier": "opus", "is_family_default": true},
+                {"id": "claude-sonnet-5-5", "display_name": "Claude Sonnet 5.5", "anthropic_family_tier": "sonnet", "is_family_default": true}
+            ]
+        });
+        write_atomic(
+            &paths.switch_dir().join("claude-catalog.json"),
+            serde_json::to_vec(&legacy_catalog).unwrap().as_slice(),
+            false,
+        )
+        .unwrap();
+
+        let adapter = ClaudeAdapter;
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        let prof_before = read_json_object_or_empty(&ClaudeAdapter::profile_3p_path(&paths)).unwrap();
+        assert!(
+            !prof_before["inferenceModels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["anthropicFamilyTier"].as_str() == Some("haiku"))
+        );
+
+        // Now persist unified catalog containing claude-haiku-5-5 (even with server
+        // recommended_models omitting Haiku, mirroring live production).
+        let state = read_switch_state(&paths);
+        let cred_tag = crate::config::catalog_cred_tag_for_main_key(&paths).unwrap();
+        let unified = serde_json::json!({
+            "schema_version": 2,
+            "models": [
+                {"id": "claude-opus-5-5", "primary_capability": "chat", "supported_endpoint_types": ["anthropic"]},
+                {"id": "claude-sonnet-5-5", "primary_capability": "chat", "supported_endpoint_types": ["anthropic"]},
+                {"id": "claude-haiku-5-5", "primary_capability": "chat", "supported_endpoint_types": ["anthropic"]}
+            ],
+            "client_presets": {
+                "desktop": {
+                    "claude": {
+                        "recommended_models": ["claude-opus-5-5", "claude-sonnet-5-5"]
+                    }
+                }
+            }
+        });
+        crate::config::write_persisted_catalog_bucket(
+            &paths,
+            &state.normalized_base_url(),
+            &cred_tag,
+            None,
+            unified,
+        )
+        .unwrap();
+
+        assert!(ClaudeAdapter::ensure_tako_profile_up_to_date(&paths).unwrap());
+        let prof_after = read_json_object_or_empty(&ClaudeAdapter::profile_3p_path(&paths)).unwrap();
+        let haiku = prof_after["inferenceModels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"].as_str() == Some("claude-haiku-5-5"))
+            .expect("upgrade must backfill claude-haiku-5-5 from persisted catalog");
+        assert_eq!(haiku["anthropicFamilyTier"].as_str(), Some("haiku"));
+        assert_eq!(haiku["isFamilyDefault"].as_bool(), Some(true));
     }
 }

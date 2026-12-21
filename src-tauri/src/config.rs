@@ -27,10 +27,13 @@ pub const DEFAULT_TELEMETRY_URL: &str = "https://telemetry.lven.asia";
 pub const MIN_USER_MAX_CONTEXT_WINDOW: u64 = 32_000;
 pub const MAX_USER_MAX_CONTEXT_WINDOW: u64 = 1_000_000;
 
+pub const DEFAULT_CLAUDE_HAIKU_MODEL: &str = "claude-haiku-5-5";
+
 pub const DEFAULT_CLAUDE_RECOMMENDED_MODELS: &[&str] = &[
     "claude-opus-5-5",
     "claude-sonnet-5-5",
     "claude-fable-5-2",
+    DEFAULT_CLAUDE_HAIKU_MODEL,
     "gpt-6.2-sol",
     "gpt-6.2-astra",
     "swe-2-1",
@@ -94,6 +97,7 @@ pub const SIMPLE_MODE_CLAUDE_MODELS: &[&str] = &[
     "claude-opus-5-5",
     "claude-sonnet-5-5",
     "claude-fable-5-2",
+    DEFAULT_CLAUDE_HAIKU_MODEL,
     "deepseek-v4.1-flash",
 ];
 pub const SIMPLE_MODE_CODEX_MODELS: &[&str] = &[
@@ -910,6 +914,59 @@ fn prefer_simple_candidate(
     }
 }
 
+/// Ensures Claude Desktop's recommended/simple roster always retains a Haiku tier
+/// model when one is available. Claude Desktop 3p resets `ANTHROPIC_DEFAULT_HAIKU_MODEL`
+/// to `""` and enforces `availableModelsMatch: "exact"` from `inferenceModels`, so
+/// omitting Haiku causes `model: "haiku"` / Explore subagents to silently fall back
+/// to the main session model (e.g. Opus).
+fn ensure_claude_haiku_in_ids(
+    app_id: AppId,
+    ids: &mut Vec<String>,
+    available_ids: Option<&HashSet<String>>,
+) {
+    if app_id != AppId::Claude {
+        return;
+    }
+    let has_haiku = ids
+        .iter()
+        .any(|id| id.trim().to_ascii_lowercase().starts_with("claude-haiku-"));
+    if has_haiku {
+        return;
+    }
+    let haiku_id = match available_ids {
+        Some(avail) => {
+            let haiku_rank = SIMPLE_CLAUDE_TIERS
+                .iter()
+                .position(|t| *t == "haiku")
+                .unwrap_or(2);
+            let mut best: Option<(u32, u32, bool, String)> = None;
+            for raw in avail {
+                let lower = raw.trim().to_ascii_lowercase();
+                if let Some((major, minor, rank, dated)) = parse_simple_claude_id(&lower) {
+                    if rank == haiku_rank {
+                        if let Some(next) =
+                            prefer_simple_candidate(&best, major, minor, dated, &lower)
+                        {
+                            best = Some(next);
+                        }
+                    }
+                }
+            }
+            match best {
+                Some((_, _, _, id)) => id,
+                None => return,
+            }
+        }
+        None => DEFAULT_CLAUDE_HAIKU_MODEL.to_string(),
+    };
+    let insert_pos = ids
+        .iter()
+        .rposition(|id| id.trim().to_ascii_lowercase().starts_with("claude-"))
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    ids.insert(insert_pos, haiku_id);
+}
+
 /// Derives the Simple Mode roster from the live catalog + server `client_presets`.
 ///
 /// Priority order:
@@ -956,6 +1013,7 @@ pub fn derive_simple_roster_with_presets(
                 sort_simple_ids_by_family(app_id, &mut rec_kept);
                 let mut combined = pinned_kept;
                 combined.extend(rec_kept);
+                ensure_claude_haiku_in_ids(app_id, &mut combined, Some(available_ids));
                 return ClientModelFilter::collapse_codex_simple_series(app_id, combined);
             }
         }
@@ -3544,6 +3602,7 @@ mod tests {
                 "claude-opus-5-5".to_string(),
                 "claude-sonnet-5-5".to_string(),
                 "claude-fable-5-2".to_string(),
+                "claude-haiku-5-5".to_string(),
                 "deepseek-v4.1-flash".to_string(),
             ]
         );
