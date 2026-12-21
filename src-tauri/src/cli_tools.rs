@@ -2023,6 +2023,13 @@ pub fn launch_cli_in_terminal_for_paths(
         if tool_id == CliToolId::Traex || tool_id == CliToolId::ClaudeCli {
             let _ = ensure_gateway_service(paths);
         }
+        if tool_id == CliToolId::ClaudeCli {
+            // CLI-only Tako installs never pass through the desktop profile repair, so a
+            // permission-mode preference change (e.g. the default upgrade) can sit in the
+            // state file without reaching ~/.claude/settings.json. Converge it losslessly
+            // right before the session starts — user hand-edits stay protected.
+            let _ = crate::adapters::claude::ClaudeAdapter::ensure_claude_code_cli_permission_mode_up_to_date(paths);
+        }
     }
 
     let launch_cmd = if use_secondary.unwrap_or(false) {
