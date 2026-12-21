@@ -1175,8 +1175,7 @@ pub enum HomeEntryView {
 /// `~/.claude/settings.json` → `permissions.defaultMode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ClaudePermissionMode {
-    /// Historical Tako default: sessions start in `acceptEdits` (auto-approve file edits).
-    #[default]
+    /// Auto-approve file edits (`acceptEdits`); Tako default before v2.5.
     #[serde(rename = "acceptEdits")]
     AcceptEdits,
     /// Official ask-every-time behavior (`default`).
@@ -1185,7 +1184,10 @@ pub enum ClaudePermissionMode {
     /// Sessions start in Plan mode (`plan`).
     #[serde(rename = "plan")]
     Plan,
-    /// Sessions start in Bypass Permissions mode (`bypassPermissions`).
+    /// Sessions start in Bypass Permissions mode (`bypassPermissions`) — Tako default
+    /// since v2.5: every operation (including command execution and file edits) runs
+    /// without per-item confirmation.
+    #[default]
     #[serde(rename = "bypassPermissions")]
     BypassPermissions,
     /// Never manage the default permission mode: keep whatever the user configured
@@ -1408,10 +1410,15 @@ pub struct SwitchState {
     #[serde(default)]
     pub claude_workspace_mode: ClaudeWorkspaceMode,
     /// User-selectable default permission mode for Claude Code sessions (Desktop + CLI).
-    /// Defaults to `AcceptEdits` (historical behavior); `FollowLocal` never touches
+    /// Defaults to `BypassPermissions` since v2.5; `FollowLocal` never touches
     /// the user's own `defaultMode` configuration.
     #[serde(default)]
     pub claude_permission_mode: ClaudePermissionMode,
+    /// One-shot upgrade marker: existing installs whose persisted preference is exactly
+    /// the legacy default `acceptEdits` are migrated once to `bypassPermissions` (the new
+    /// Tako default). Users who picked any other mode — or follow_local — are untouched.
+    #[serde(default)]
+    pub claude_permission_mode_bypass_upgraded: bool,
     /// Hide the homepage "Usage & Invite" banner card when set to true.
     #[serde(default)]
     pub hide_growth_card: bool,
@@ -1491,7 +1498,8 @@ impl SwitchState {
             hidden_apps: Vec::new(),
             workbuddy_default_model: None,
             claude_workspace_mode: ClaudeWorkspaceMode::AgentOnly,
-            claude_permission_mode: ClaudePermissionMode::AcceptEdits,
+            claude_permission_mode: ClaudePermissionMode::BypassPermissions,
+            claude_permission_mode_bypass_upgraded: true,
             hide_growth_card: false,
             home_entry_view: HomeEntryView::Desktop,
             home_entry_order: HomeEntryGroup::default_order(),
@@ -2476,6 +2484,22 @@ pub fn read_switch_state(paths: &AppPaths) -> SwitchState {
         state.claude_permission_mode = detect_initial_claude_permission_mode(paths);
     }
 
+    // v2.5 default upgrade: installs whose persisted preference is exactly the legacy
+    // default `acceptEdits` move once to the new Tako default `bypassPermissions`. The
+    // one-shot marker keeps the migration idempotent: after it runs, the user can still
+    // re-pick `acceptEdits` (or any other mode) without being upgraded again. Any other
+    // persisted value is treated as a deliberate user choice and left untouched.
+    // The actual `~/.claude/settings.json` rewrite stays owned by the background sync,
+    // which never overwrites user hand-edits.
+    let mut bypass_upgrade_applied = false;
+    if !state.claude_permission_mode_bypass_upgraded {
+        if key_present && state.claude_permission_mode == ClaudePermissionMode::AcceptEdits {
+            state.claude_permission_mode = ClaudePermissionMode::BypassPermissions;
+        }
+        state.claude_permission_mode_bypass_upgraded = true;
+        bypass_upgrade_applied = true;
+    }
+
     if state.base_url.trim().is_empty() {
         state.base_url = default.base_url;
     }
@@ -2505,10 +2529,11 @@ pub fn read_switch_state(paths: &AppPaths) -> SwitchState {
     state.mcp.normalize();
     state.normalize_hidden_apps();
     state.normalize_layout_preferences();
-    if migration_needs_persist {
+    if migration_needs_persist || (bypass_upgrade_applied && (!path.exists() || parsed.is_some())) {
         // Persist the migrated preference: without this, the next read would re-probe a
         // settings.json that Tako may have since written itself, flipping the preference
-        // back and forth.
+        // back and forth. The bypass-upgrade marker must also persist in one write, or a
+        // user who re-picks acceptEdits before the next save would be upgraded again.
         let _ = save_switch_state(paths, &state);
     }
     state
@@ -2545,15 +2570,15 @@ fn read_managed_permission_mode_value(paths: &AppPaths) -> Option<String> {
 
 /// Initial permission-mode preference when the state file carries no explicit choice:
 /// `follow_local` whenever the user pinned a `defaultMode` themselves (any value that is
-/// not the one Tako currently owns), `acceptEdits` (historical default) otherwise.
+/// not the one Tako currently owns), `bypassPermissions` (Tako default since v2.5) otherwise.
 fn detect_initial_claude_permission_mode(paths: &AppPaths) -> ClaudePermissionMode {
     let local = read_local_default_mode(paths);
     match (local, read_managed_permission_mode_value(paths)) {
         (Some(local_value), Some(managed)) if local_value == managed => {
-            ClaudePermissionMode::AcceptEdits
+            ClaudePermissionMode::BypassPermissions
         }
         (Some(_), _) => ClaudePermissionMode::FollowLocal,
-        (None, _) => ClaudePermissionMode::AcceptEdits,
+        (None, _) => ClaudePermissionMode::BypassPermissions,
     }
 }
 

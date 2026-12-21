@@ -119,7 +119,7 @@ const server = await createServer({
 });
 
 const EXPECTED_OPTIONS = [
-  ["acceptEdits", "自动放行编辑（推荐）"],
+  ["acceptEdits", "自动放行编辑"],
   ["default", "逐项确认（官方默认）"],
   ["plan", "计划模式（先审后做）"],
   ["bypassPermissions", "跳过全部确认"],
@@ -133,7 +133,7 @@ try {
   browser = await launchBrowser(chromium);
   for (const [width, height] of [[820, 650], [720, 560]]) {
     for (const theme of ["light", "dark"]) {
-      for (const initialMode of ["acceptEdits", "follow_local"]) {
+      for (const initialMode of ["bypassPermissions", "acceptEdits", "follow_local"]) {
         const page = await browser.newPage({ viewport: { width, height }, colorScheme: theme });
         page.setDefaultTimeout(6500);
         const errors = [];
