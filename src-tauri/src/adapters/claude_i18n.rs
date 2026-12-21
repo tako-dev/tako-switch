@@ -28,19 +28,17 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub const CLAUDE_PATCH_GUARD_COMMENT: &str = "/* __TAKO_CLAUDE_ZH_PATCH_V1__ */";
+// 2026-12-21 事故定案：彻底移除空状态"美化"CSS 注入，永不恢复。上游每周改版，输入区
+// 内部 DOM 结构随时会变——任何针对 epitaxy 内部选择器的布局覆写（宽高/margin/gap）一旦
+// 失配就会把输入框与底部控制栏拆裂（v19.39161.x：.epitaxy-prompt 底部 margin 覆写 +
+// .w-80 宽度覆写导致输入区上下拆裂、控制栏贴边、发送按钮不可见）。即便是纯装饰问候语
+// 也属越权设计覆写，上游自身已带问候语渲染，不值得再冒一次失配风险。
+// 此处只保留按 style id 剥离老补丁残留的能力，确保存量用户重打补丁后被彻底清除。
 const CLAUDE_UI_POLISH_STYLE_ID: &str = "tako-claude-code-landing-polish";
-const CLAUDE_UI_POLISH_MARKER: &str = "/* __TAKO_CLAUDE_UI_POLISH_V1__ */";
-const CLAUDE_UI_POLISH_STYLE_TAG: &str = r#"<style id="tako-claude-code-landing-polish">/* __TAKO_CLAUDE_UI_POLISH_V1__ */
-[data-testid="epitaxy-start-card"]{padding-inline:1.5rem;gap:.875rem!important}
-[data-testid="epitaxy-start-card"]::before{content:"今天想一起完成什么？";display:block;width:min(100%,40rem);text-align:center;font-size:1.45rem;font-weight:500;letter-spacing:-.02em;line-height:1.35;color:var(--cds-text-primary,inherit);margin-bottom:.25rem;opacity:.94}
-[data-testid="epitaxy-start-card"] .w-80,[data-testid="epitaxy-start-card"]>ul,[data-testid="epitaxy-start-card"] [data-start-card-environments],[data-testid="epitaxy-start-card"] [data-start-card-setup]{width:min(100%,40rem)!important;max-width:100%!important}
-[data-testid="epitaxy-start-card"] [data-start-card-environments],[data-testid="epitaxy-start-card"] [data-start-card-setup]>ul,[data-testid="epitaxy-start-card"] [data-start-card-setup]>.rounded-xl{border-radius:1rem!important}
-@media (min-height:680px){.epitaxy-chat-panel:has([data-testid="epitaxy-start-card"]) .epitaxy-prompt{margin-bottom:clamp(1.5rem,11vh,6.25rem);transition:margin-bottom 180ms ease}}
-</style>"#;
 
 /// Bump this only when Claude Desktop's patch engine / injected script / polish CSS changes
 /// independently of `claude_zh_dict.json` (dictionary edits auto-bump via content hash).
-pub const CLAUDE_UI_PATCH_ENGINE_REV: u32 = 2;
+pub const CLAUDE_UI_PATCH_ENGINE_REV: u32 = 3;
 pub const CLAUDE_ZH_DICT_RAW: &str = include_str!("claude_zh_dict.json");
 
 const KNOWN_DYNAMIC_EN: &[(&str, &str)] = &[
@@ -1463,35 +1461,16 @@ fn patch_app_asar_in_memory(
     Ok(shell_en_to_zh)
 }
 
-fn patch_ion_index_html_ui_polish(raw: &str) -> (String, bool) {
-    if raw.contains(CLAUDE_UI_POLISH_MARKER) {
-        return (raw.to_string(), false);
-    }
-    let cleaned = if let Some(start) = raw.find(&format!("<style id=\"{CLAUDE_UI_POLISH_STYLE_ID}\"")) {
+/// 剥离历史注入的空状态美化样式块（V1/V2 均按同一 style id 清除），不再注入任何替代物。
+/// 返回 (结果 HTML, 是否有剥离动作)。
+fn strip_legacy_ui_polish_style(raw: &str) -> (String, bool) {
+    if let Some(start) = raw.find(&format!("<style id=\"{CLAUDE_UI_POLISH_STYLE_ID}\"")) {
         if let Some(end_rel) = raw[start..].find("</style>") {
             let end = start + end_rel + "</style>".len();
-            format!("{}{}", &raw[..start], &raw[end..])
-        } else {
-            raw.to_string()
+            return (format!("{}{}", &raw[..start], &raw[end..]), true);
         }
-    } else {
-        raw.to_string()
-    };
-    if let Some(pos) = cleaned.rfind("</body>") {
-        let mut out = String::with_capacity(cleaned.len() + CLAUDE_UI_POLISH_STYLE_TAG.len());
-        out.push_str(&cleaned[..pos]);
-        out.push_str(CLAUDE_UI_POLISH_STYLE_TAG);
-        out.push_str(&cleaned[pos..]);
-        (out, true)
-    } else if let Some(pos) = cleaned.rfind("</head>") {
-        let mut out = String::with_capacity(cleaned.len() + CLAUDE_UI_POLISH_STYLE_TAG.len());
-        out.push_str(&cleaned[..pos]);
-        out.push_str(CLAUDE_UI_POLISH_STYLE_TAG);
-        out.push_str(&cleaned[pos..]);
-        (out, true)
-    } else {
-        (cleaned, false)
     }
+    (raw.to_string(), false)
 }
 
 fn patch_ion_asar_in_memory(
@@ -1586,13 +1565,13 @@ fn patch_ion_asar_in_memory(
         .map_err(|e| format!("序列化 i18n/zh-Hans.json 失败: {e}"))?;
     archive.set_file("i18n/zh-Hans.json", zh_bytes)?;
 
-    // 3b. Inject clean pure-CSS empty-state layout polish into index.html (scoped strictly
-    //     to `:has([data-testid="epitaxy-start-card"])` so active conversations are untouched).
+    // 3b. 剥离历史注入的空状态美化样式残留（2026-12-21 起永不注入任何自定义 CSS：
+    //     上游每周改版，针对 epitaxy 内部选择器的布局覆写一旦失配即拆裂输入区）。
     if let Some(html_bytes) = archive.get_file("index.html") {
         if let Ok(html_str) = std::str::from_utf8(html_bytes) {
-            let (patched_html, changed) = patch_ion_index_html_ui_polish(html_str);
+            let (stripped_html, changed) = strip_legacy_ui_polish_style(html_str);
             if changed {
-                archive.set_file("index.html", patched_html.into_bytes())?;
+                archive.set_file("index.html", stripped_html.into_bytes())?;
             }
         }
     }
@@ -2902,17 +2881,32 @@ mod tests {
     }
 
     #[test]
-    fn ion_index_html_ui_polish_injects_once_and_is_idempotent() {
-        let html = "<!doctype html><html><head></head><body><div id=\"root\"></div></body></html>";
-        let (patched, changed) = patch_ion_index_html_ui_polish(html);
-        assert!(changed);
-        assert!(patched.contains(CLAUDE_UI_POLISH_STYLE_ID));
-        assert!(patched.contains(CLAUDE_UI_POLISH_MARKER));
-        assert!(patched.ends_with("</body></html>"));
+    fn legacy_ui_polish_style_is_stripped_and_nothing_is_injected() {
+        // 干净 HTML：不注入任何自定义样式，不改动内容。
+        let clean_html = "<!doctype html><html><head></head><body><div id=\"root\"></div></body></html>";
+        let (out, changed) = strip_legacy_ui_polish_style(clean_html);
+        assert!(!changed);
+        assert_eq!(out, clean_html);
 
-        let (second, changed_again) = patch_ion_index_html_ui_polish(&patched);
+        // 2026-12-21 回归防线：模拟老补丁注入的 V1 全套布局规则——重新打补丁时必须
+        // 按 style id 整体剥离且不注入任何替代物，输出回到干净 HTML。
+        let legacy_html = concat!(
+            "<!doctype html><html><head></head><body><div id=\"root\"></div>",
+            "<style id=\"tako-claude-code-landing-polish\">/* __TAKO_CLAUDE_UI_POLISH_V1__ */",
+            "[data-testid=\"epitaxy-start-card\"] .w-80{width:min(100%,40rem)!important}",
+            "@media (min-height:680px){.epitaxy-chat-panel:has([data-testid=\"epitaxy-start-card\"]) .epitaxy-prompt{margin-bottom:clamp(1.5rem,11vh,6.25rem)}}",
+            "</style></body></html>"
+        );
+        let (stripped, changed) = strip_legacy_ui_polish_style(legacy_html);
+        assert!(changed);
+        assert_eq!(stripped, clean_html);
+        assert!(!stripped.contains(CLAUDE_UI_POLISH_STYLE_ID));
+        assert!(!stripped.contains("epitaxy"));
+
+        // 剥离幂等：二次处理不再有任何动作。
+        let (again, changed_again) = strip_legacy_ui_polish_style(&stripped);
         assert!(!changed_again);
-        assert_eq!(second, patched);
+        assert_eq!(again, stripped);
     }
 
     #[test]
