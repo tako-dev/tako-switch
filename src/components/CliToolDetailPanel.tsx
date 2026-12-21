@@ -32,6 +32,7 @@ import {
   type ClientModelsResponse,
 } from "../lib/api";
 import { copyTextWithFallback } from "../lib/growth";
+import { traexEfforts, traexModelPatch } from "../lib/traex-efforts";
 import {
   formatOfficialDiscountBadge,
   formatPlazaMoney,
@@ -78,13 +79,6 @@ interface CliToolDetailPanelProps {
   onRefresh: () => void;
   onNotify: (message: string) => void;
 }
-
-const TRAEX_EFFORTS = [
-  { id: "low", label: "低" },
-  { id: "medium", label: "中" },
-  { id: "high", label: "高" },
-  { id: "xhigh", label: "极高" },
-];
 
 const QUICK_FILTERS: { id: PlazaQuickFilterId | "recommended"; label: string }[] = [
   { id: "all", label: "全部" },
@@ -315,6 +309,12 @@ export function CliToolDetailPanel({
   const takoEngineBusy = busyCliKey === "tako-cli:install";
   const syncAuthBusy = busyCliKey === "tako-cli:sync-auth";
   const anyToolBusy = modeBusy || configBusy || launchBusy || installBusy;
+  const findModel = (id: string) => catalog?.models.find((model) => model.id.toLowerCase() === id.toLowerCase());
+  const effortOptions = traexEfforts(findModel(tool.model));
+  const selectModel = (id: string) => {
+    const model = findModel(id);
+    onUpdateConfig(tool.id, tool.supportsEffort && model ? traexModelPatch(model, tool.effort) : { model: id });
+  };
 
   const modeChoices: { id: AppMode; label: string }[] = tool.supportedModes.map((m) => ({
     id: m,
@@ -755,7 +755,7 @@ export function CliToolDetailPanel({
           </div>
 
           {/* Reasoning Effort (TraeX) */}
-          {tool.supportsEffort && (
+          {tool.supportsEffort && effortOptions.length > 0 && (
             <div className="tako-setting-row flex flex-wrap items-center justify-between gap-3">
               <div className="min-w-0 flex-1">
                 <div className="text-[13px] font-medium text-[var(--text-primary)]">
@@ -766,7 +766,7 @@ export function CliToolDetailPanel({
                 </p>
               </div>
               <div className="tako-tab-seg tako-tab-seg-sm">
-                {TRAEX_EFFORTS.map((ef) => (
+                {effortOptions.map((ef) => (
                   <button
                     key={ef.id}
                     type="button"
@@ -970,7 +970,7 @@ export function CliToolDetailPanel({
                 onChange={(e) => setCustomModelDraft(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && customModelDraft.trim()) {
-                    onUpdateConfig(tool.id, { model: customModelDraft.trim() });
+                    selectModel(customModelDraft.trim());
                     setCustomModelDraft("");
                   }
                 }}
@@ -981,7 +981,7 @@ export function CliToolDetailPanel({
                 <button
                   type="button"
                   onClick={() => {
-                    onUpdateConfig(tool.id, { model: customModelDraft.trim() });
+                    selectModel(customModelDraft.trim());
                     setCustomModelDraft("");
                   }}
                   className="h-8 px-2.5 rounded-[9px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11.5px] font-medium cursor-pointer"
@@ -1096,13 +1096,13 @@ export function CliToolDetailPanel({
                     tabIndex={0}
                     onClick={() => {
                       if (!isSelected && !anyToolBusy) {
-                        onUpdateConfig(tool.id, { model: m.id });
+                        selectModel(m.id);
                       }
                     }}
                     onKeyDown={(e) => {
                       if ((e.key === "Enter" || e.key === " ") && !isSelected && !anyToolBusy) {
                         e.preventDefault();
-                        onUpdateConfig(tool.id, { model: m.id });
+                        selectModel(m.id);
                       }
                     }}
                     className={`rounded-[11px] border p-3 flex flex-col gap-2 transition cursor-pointer ${

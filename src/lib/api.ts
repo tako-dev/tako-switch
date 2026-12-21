@@ -528,6 +528,8 @@ export interface ClientModelOption {
   recommended: boolean;
   visible: boolean;
   effortLevels: string[];
+  reasoningDeclared?: boolean;
+  defaultReasoningLevel?: string;
   isFree: boolean;
   isDynamicPricing: boolean;
   standardLoadUsdPerM: number | null;

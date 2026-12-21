@@ -88,6 +88,7 @@ pub struct WorkBuddyModelEntrySpec {
     pub supports_images: bool,
     pub supports_reasoning: bool,
     pub effort_levels: Vec<String>,
+    pub default_reasoning_level: Option<String>,
 }
 
 impl WorkBuddyAdapter {
@@ -283,13 +284,14 @@ impl WorkBuddyAdapter {
                 // defaults thinking to OFF unless `onlyReasoning: true` (matching built-in
                 // reasoning models in `acc-product-config-v3`). Setting `onlyReasoning: true`
                 // + explicit `supportedEfforts` makes the effort selector active by default.
-                obj.insert("onlyReasoning".to_string(), Value::Bool(true));
+                let can_disable = efforts.iter().any(|level| level == "off");
+                obj.insert("onlyReasoning".to_string(), Value::Bool(!can_disable));
                 obj.insert(
                     "reasoning".to_string(),
                     json!({
                         "defaultEffort": default_effort,
                         "supportedEfforts": efforts,
-                        "canDisableThinking": false,
+                        "canDisableThinking": can_disable,
                         "summary": "auto",
                     }),
                 );
@@ -689,7 +691,7 @@ fn compute_workbuddy_efforts(spec: &WorkBuddyModelEntrySpec) -> (Vec<String>, Op
     if !spec.supports_reasoning {
         return (Vec::new(), None);
     }
-    const EFFORT_ORDER: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
+    const EFFORT_ORDER: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
     let mut efforts: Vec<String> = Vec::new();
     for &lvl in EFFORT_ORDER {
         if spec
@@ -703,7 +705,10 @@ fn compute_workbuddy_efforts(spec: &WorkBuddyModelEntrySpec) -> (Vec<String>, Op
     if efforts.is_empty() {
         return (efforts, None);
     }
-    let default_effort = if efforts.iter().any(|e| e == "medium") {
+    let declared = spec.default_reasoning_level.as_deref().map(|level| if level == "none" { "off" } else { level });
+    let default_effort = if let Some(level) = declared.filter(|level| efforts.iter().any(|item| item == level)) {
+        level.to_string()
+    } else if efforts.iter().any(|e| e == "medium") {
         "medium".to_string()
     } else if efforts.iter().any(|e| e == "high") {
         "high".to_string()
@@ -1113,50 +1118,11 @@ fn build_fallback_spec_from_id(id: &str) -> WorkBuddyModelEntrySpec {
         || lower.contains("kimi")
         || lower.contains("glm-5");
 
-    let effort_levels: Vec<String> = if lower.starts_with("gpt-6")
-        || lower.starts_with("gpt-5")
-        || lower == "swe-2-1"
-    {
-        vec![
-            "low".to_string(),
-            "medium".to_string(),
-            "high".to_string(),
-            "xhigh".to_string(),
-            "max".to_string(),
-        ]
-    } else if lower == "swe-2" || lower == "swe-2-flash" {
-        vec!["medium".to_string(), "high".to_string(), "max".to_string()]
-    } else if lower == "gemini-4-neon" || lower == "gemini-4-hydrogen" {
-        vec![
-            "low".to_string(),
-            "medium".to_string(),
-            "high".to_string(),
-            "xhigh".to_string(),
-        ]
-    } else if lower.starts_with("claude-opus")
-        || lower.starts_with("claude-sonnet")
-        || lower.starts_with("deepseek-v4")
-        || lower.starts_with("deepseek-r")
-        || lower.starts_with("gemini-4")
-        || lower.starts_with("gemini-3")
-        || lower.starts_with("glm-5")
-        || lower.starts_with("kimi-k3")
-        || lower.starts_with("grok-4")
-        || lower.starts_with("minimax-m")
-        || lower.starts_with("mimo-v2")
-        || lower.starts_with("o1")
-        || lower.starts_with("o3")
-        || lower.starts_with("o4")
-        || lower.starts_with("swe-")
-    {
-        vec!["low".to_string(), "medium".to_string(), "high".to_string()]
-    } else {
-        Vec::new()
-    };
-    let supports_reasoning = !effort_levels.is_empty();
+    let (supports_reasoning, effort_levels) = crate::agy_proxy::workbuddy_fallback_efforts(id, &[]);
 
     WorkBuddyModelEntrySpec {
         id: id.to_string(),
+        default_reasoning_level: None,
         display_name,
         context_window,
         supports_images,
@@ -2519,6 +2485,19 @@ mod tests {
         assert!(!WorkBuddyAdapter::mcp_json_path(&paths).exists());
         assert!(!WorkBuddyAdapter::settings_json_path(&paths).exists());
         assert!(!approvals_path.exists());
+    }
+
+    #[test]
+    fn future_model_uses_declared_default_and_permitted_efforts() {
+        let mut spec = build_fallback_spec_from_id("future-workbuddy");
+        spec.supports_reasoning = true;
+        spec.effort_levels = ["off", "minimal", "medium", "max"].map(str::to_string).to_vec();
+        spec.default_reasoning_level = Some("minimal".to_string());
+        let value = WorkBuddyAdapter::build_workbuddy_model_value("", &spec);
+        assert_eq!(value["reasoning"]["defaultEffort"], "minimal");
+        assert_eq!(value["reasoning"]["canDisableThinking"], true);
+        assert_eq!(value["thinkingLevelMap"]["off"], "off");
+        assert!(value["thinkingLevelMap"]["high"].is_null());
     }
 
     #[test]

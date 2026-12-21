@@ -91,7 +91,8 @@ const PRICING_FETCH_TIMEOUT: Duration = Duration::from_secs(12);
 const PERF_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const AIHOT_FETCH_TIMEOUT: Duration = Duration::from_secs(6);
 const MODELS_FETCH_TIMEOUT: Duration = Duration::from_secs(12);
-const ALLOWED_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+const ALLOWED_EFFORTS: &[&str] = &["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const CLAUDE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 const AGY_GOOGLE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
 const AGY_MAX_CUSTOM_PLACEHOLDERS: usize = 32;
 pub const OFFICIAL_PRICE_RATIO_BASE: f64 = 20.4;
@@ -217,6 +218,9 @@ pub struct ClientModelOption {
     pub recommended: bool,
     pub visible: bool,
     pub effort_levels: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_reasoning_level: Option<String>,
+    pub reasoning_declared: bool,
     pub is_free: bool,
     pub is_dynamic_pricing: bool,
     pub standard_load_usd_per_m: Option<f64>,
@@ -2704,15 +2708,10 @@ pub fn parse_perf_metrics_summary(body: &Value) -> HashMap<String, ModelPerfInfo
 }
 
 pub fn effective_effort_levels(base_id: &str, pricing: &PricingCache) -> Option<Vec<String>> {
-    if let Some(levels) = pricing.reasoning_levels.get(base_id) {
-        if levels.len() >= 2 {
-            return Some(levels.clone());
-        }
-    }
-    if base_id == "gemini-3.1-pro-preview" || base_id == "gemini-3.1-pro" {
-        return Some(vec!["low".to_string(), "high".to_string()]);
-    }
-    None
+    let levels: Vec<_> = pricing.reasoning_levels.get(base_id)?.iter()
+        .filter(|level| !matches!(level.as_str(), "off" | "none"))
+        .cloned().collect();
+    (levels.len() >= 2).then_some(levels)
 }
 
 fn agy_allowed(base: &str, pricing: &PricingCache) -> bool {
@@ -2767,7 +2766,7 @@ fn antigravity_effort_levels(
         return Some(Vec::new());
     }
     if catalog.is_none() && listed.is_none() {
-        if pricing.schema_version < 2 && pricing.prices.is_empty() {
+        if pricing.schema_version < 2 && (pricing.prices.is_empty() || crate::config::legacy_agy_alias(base_id).is_some()) {
             if let Some((_, levels)) = crate::config::OFFLINE_AGY_GOOGLE_LEVELS.iter()
                 .find(|(name, _)| *name == base_id)
             {
@@ -2844,33 +2843,6 @@ pub fn effort_label(effort: &str) -> &'static str {
         "max" => "Max",
         _ => "Medium",
     }
-}
-
-/// Returns true for model slugs that match Antigravity's built-in `geminimodels` catalog or
-/// native gateway image models, which do not consume the 32 custom placeholder slots.
-pub fn is_antigravity_builtin_model(id: &str) -> bool {
-    matches!(
-        id.trim().to_ascii_lowercase().as_str(),
-        "gemini-3.1-pro-low"
-            | "gemini-3.1-pro-high"
-            | "gemini-3.1-pro-preview"
-            | "gemini-3.1-pro-preview-customtools"
-            | "gemini-3.1-flash-lite-preview"
-            | "gemini-3.1-flash-image"
-            | "gemini-3-pro-image"
-            | "gemini-3.5-flash-low"
-            | "gemini-3.5-flash-medium"
-            | "gemini-3.5-flash-high"
-            | "gemini-3.6-flash-low"
-            | "gemini-3.6-flash-medium"
-            | "gemini-3.6-flash-high"
-            | "gemini-3.7-flash-low"
-            | "gemini-3.7-flash-medium"
-            | "gemini-3.7-flash-high"
-            | "gemini-3.8-flash-low"
-            | "gemini-3.8-flash-medium"
-            | "gemini-3.8-flash-high"
-    )
 }
 
 fn split_effort_slug(id: &str) -> (&str, u8) {
@@ -3019,13 +2991,7 @@ fn collect_antigravity_base_candidates(body: &Value, pricing: &PricingCache) -> 
             pricing.prices.get(&base_id.to_ascii_lowercase()).and_then(|info| info.display_name.as_deref())
                 .or_else(|| obj.get("displayName").and_then(Value::as_str)),
         );
-        // Emit Antigravity's built-in slug `gemini-3.1-pro-{low,high}` for
-        // `gemini-3.1-pro-preview` so it takes 0 custom placeholder slots.
-        let variant_prefix = if base_id == "gemini-3.1-pro-preview" {
-            "gemini-3.1-pro".to_string()
-        } else {
-            base_id.to_string()
-        };
+        let variant_prefix = crate::config::legacy_agy_alias(base_id).unwrap_or(base_id).to_string();
 
         candidates.push(AgyBaseCandidate {
             base_id: base_id.to_string(),
@@ -3081,7 +3047,7 @@ fn antigravity_candidate_matches(
     let lower_prefix = cand.variant_prefix.to_ascii_lowercase();
     allowed.contains(&lower_base)
         || allowed.contains(&lower_prefix)
-        || (lower_base == "gemini-3.1-pro" && allowed.contains("gemini-3.1-pro-preview"))
+        || crate::config::legacy_agy_base(&lower_base).is_some_and(|base| allowed.contains(base))
 }
 
 fn resolve_antigravity_selected_base_ids(
@@ -3183,7 +3149,7 @@ pub fn expand_models_catalog_with_filter(
                         }
                     }
                     entries.push(ExpandedEntry {
-                        builtin: agy_native(&cand.base_id, pricing) || is_antigravity_builtin_model(&synth_id),
+                        builtin: agy_native(&cand.base_id, pricing),
                         id: synth_id,
                         value: Value::Object(variant),
                     });
@@ -3198,7 +3164,9 @@ pub fn expand_models_catalog_with_filter(
                 }
             }
             entries.push(ExpandedEntry {
-                builtin: is_antigravity_builtin_model(&cand.base_id),
+                builtin: pricing.prices.get(&cand.base_id.to_ascii_lowercase())
+                    .and_then(|info| info.antigravity_native)
+                    .unwrap_or_else(|| crate::config::OFFLINE_AGY_BUILTINS.contains(&cand.base_id.as_str())),
                 id: cand.base_id,
                 value: Value::Object(next_obj),
             });
@@ -3247,7 +3215,7 @@ pub fn parse_gemini_action_path(path: &str) -> Option<(String, String)> {
 
 fn split_synthetic_model_id(model: &str) -> Option<(&str, &str)> {
     let (base, effort) = model.rsplit_once('-')?;
-    (!base.is_empty() && (ALLOWED_EFFORTS.contains(&effort) || matches!(effort, "minimal" | "off")))
+    (!base.is_empty() && ALLOWED_EFFORTS.contains(&effort))
         .then_some((base, effort))
 }
 
@@ -3266,11 +3234,11 @@ pub fn resolve_synthetic_route(
     }
     let target_base = if let Some(hit) = cached {
         hit.base_model.as_str()
-    } else if base == "gemini-3.1-pro" && !pricing.prices.contains_key(base) {
-            "gemini-3.1-pro-preview"
-        } else {
-            base
-        };
+    } else if !pricing.prices.contains_key(base) {
+        crate::config::legacy_agy_base(base).unwrap_or(base)
+    } else {
+        base
+    };
     if !agy_allowed(target_base, pricing) {
         return None;
     }
@@ -4154,7 +4122,7 @@ fn gpt_series_sort_parts(lower: &str) -> Option<(u32, u32, u8)> {
     let parsed = parse_codex_series_version(lower)?;
     let major = *parsed.version.first()?;
     let minor = parsed.version.get(1).copied().unwrap_or(0);
-    let tier_rank = match parsed.series {
+    let tier_rank = match parsed.series.as_str() {
         "astra" => 0,
         "sol" => 1,
         "terra" => 2,
@@ -4254,17 +4222,11 @@ fn effort_description(effort: &str) -> &'static str {
 
 fn codex_efforts_for_model(id: &str, pricing: &PricingCache) -> (&'static str, Vec<&'static str>) {
     if let Some(levels) = pricing.reasoning_levels.get(id) {
-        let mapped: Vec<&'static str> = levels
-            .iter()
-            .filter_map(|lvl| match lvl.as_str() {
-                "low" => Some("low"),
-                "medium" => Some("medium"),
-                "high" => Some("high"),
-                "xhigh" => Some("xhigh"),
-                "max" => Some("max"),
-                _ => None,
-            })
+        let mut mapped: Vec<_> = ALLOWED_EFFORTS.iter().copied()
+            .filter(|level| levels.iter().any(|item| item == level))
+            .map(|level| if level == "off" { "none" } else { level })
             .collect();
+        mapped.dedup();
         if !mapped.is_empty() {
             let default_lvl = if mapped.contains(&"high") {
                 "high"
@@ -4294,9 +4256,7 @@ fn codex_efforts_for_model(id: &str, pricing: &PricingCache) -> (&'static str, V
     ("medium", vec!["low", "medium", "high"])
 }
 
-/// Codex desktop series whose older generations stay in the catalog but are
-/// folded out of the default picker. Order is the default display order.
-const CODEX_FOLDABLE_SERIES: [&str; 4] = ["astra", "sol", "terra", "luna"];
+const CODEX_SERIES_ORDER: [&str; 4] = ["astra", "sol", "terra", "luna"];
 
 /// A `gpt-<version>-<series>` id, with an optional dated snapshot suffix stripped
 /// so `gpt-6.3-astra-20260101` still belongs to the astra series.
@@ -4307,13 +4267,11 @@ const CODEX_FOLDABLE_SERIES: [&str; 4] = ["astra", "sol", "terra", "luna"];
 /// version bump.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CodexSeriesVersion {
-    series: &'static str,
+    series: String,
     version: Vec<u32>,
 }
 
-/// Series name when `id` is a foldable Codex generation (`astra` / `sol` /
-/// `terra` / `luna`), otherwise `None`. Dated snapshot suffixes are ignored.
-pub fn codex_series_id(id: &str) -> Option<&'static str> {
+pub fn codex_series_id(id: &str) -> Option<String> {
     parse_codex_series_version(id).map(|parsed| parsed.series)
 }
 
@@ -4322,9 +4280,13 @@ fn parse_codex_series_version(id: &str) -> Option<CodexSeriesVersion> {
     let bare = lower.strip_prefix("models/").unwrap_or(&lower);
     let base = strip_dated_snapshot_suffix(bare).unwrap_or(bare);
     let rest = base.strip_prefix("gpt-")?;
-    let (version_text, series) = CODEX_FOLDABLE_SERIES
-        .iter()
-        .find_map(|series| rest.strip_suffix(&format!("-{series}")).map(|ver| (ver, *series)))?;
+    let (version_text, series) = rest.split_once('-')?;
+    if !series.starts_with(|ch: char| ch.is_ascii_lowercase())
+        || !series.bytes().all(|ch| ch.is_ascii_alphanumeric())
+        || matches!(series, "pro" | "mini" | "nano" | "codex" | "chat" | "preview" | "latest" | "turbo")
+    {
+        return None;
+    }
     if version_text.is_empty()
         || !version_text
             .chars()
@@ -4342,7 +4304,7 @@ fn parse_codex_series_version(id: &str) -> Option<CodexSeriesVersion> {
     if version.is_empty() {
         return None;
     }
-    Some(CodexSeriesVersion { series, version })
+    Some(CodexSeriesVersion { series: series.to_string(), version })
 }
 
 fn codex_series_version_cmp(left: &[u32], right: &[u32]) -> std::cmp::Ordering {
@@ -4361,30 +4323,23 @@ fn codex_series_version_cmp(left: &[u32], right: &[u32]) -> std::cmp::Ordering {
 /// Series absent from `ids` are omitted. Comparison is case-insensitive and
 /// ignores a trailing dated snapshot suffix.
 pub fn latest_codex_series_ids<'a>(ids: impl IntoIterator<Item = &'a str>) -> Vec<String> {
-    let mut best: Vec<Option<(&'a str, Vec<u32>)>> = vec![None; CODEX_FOLDABLE_SERIES.len()];
+    let mut best: Vec<(String, &'a str, Vec<u32>)> = Vec::new();
     for id in ids {
         let Some(parsed) = parse_codex_series_version(id) else {
             continue;
         };
-        let Some(slot) = CODEX_FOLDABLE_SERIES
-            .iter()
-            .position(|series| *series == parsed.series)
-        else {
-            continue;
-        };
-        let replace = match &best[slot] {
-            None => true,
-            Some((_, version)) => {
-                codex_series_version_cmp(&parsed.version, version) == std::cmp::Ordering::Greater
+        if let Some((_, winner, version)) = best.iter_mut().find(|row| row.0 == parsed.series) {
+            if codex_series_version_cmp(&parsed.version, version).is_gt() {
+                *winner = id;
+                *version = parsed.version;
             }
-        };
-        if replace {
-            best[slot] = Some((id, parsed.version));
+        } else {
+            best.push((parsed.series, id, parsed.version));
         }
     }
+    best.sort_by_key(|(series, _, _)| CODEX_SERIES_ORDER.iter().position(|name| name == series).unwrap_or(usize::MAX));
     best.into_iter()
-        .flatten()
-        .map(|(id, _)| id.trim().to_string())
+        .map(|(_, id, _)| id.trim().to_string())
         .filter(|id| !id.is_empty())
         .collect()
 }
@@ -4492,10 +4447,9 @@ fn build_codex_catalog_with_preferences(
             let p_info = pricing.prices.get(&id.to_ascii_lowercase());
             let (mut default_lvl, levels) = codex_efforts_for_model(&id, pricing);
             if let Some(srv_def) = p_info.and_then(|p| p.default_reasoning_level.as_deref()) {
-                if let Some(&matched) = ALLOWED_EFFORTS.iter().find(|&&e| e == srv_def) {
-                    if levels.contains(&matched) {
-                        default_lvl = matched;
-                    }
+                let wanted = if srv_def == "off" { "none" } else { srv_def };
+                if let Some(&matched) = levels.iter().find(|&&level| level == wanted) {
+                    default_lvl = matched;
                 }
             }
             let supported_reasoning_levels: Vec<Value> = levels
@@ -4802,31 +4756,19 @@ fn claude_display_name(id: &str, tier: Option<&str>, major: u32, minor: u32) -> 
         .join(" ")
 }
 
-/// Claude Desktop treats `maxEffort` on `inferenceModels` entries strictly as an upper-bound cap
-/// ("Claude Desktop hides higher levels and never requests them"). For Claude models and reasoning
-/// models, return `"max"` so Desktop exposes all native effort levels supported by the model
-/// (`low / medium / high / xhigh / max`) instead of capping them to `low / medium / high`.
 fn claude_max_effort_level(real_id: &str, pricing: &PricingCache) -> &'static str {
+    if let Some(levels) = pricing.reasoning_levels.get(real_id) {
+        return CLAUDE_EFFORTS.iter().rev().copied()
+            .find(|level| levels.iter().any(|item| item == level)).unwrap_or("low");
+    }
     let lower = real_id.to_ascii_lowercase();
-    if lower.starts_with("claude-")
-        || lower.starts_with("gpt-6")
-        || lower.starts_with("gpt-5")
-        || lower.starts_with("o1")
-        || lower.starts_with("o3")
-        || lower.starts_with("o4")
+    if ["claude-", "gpt-6", "gpt-5", "o1", "o3", "o4", "deepseek-v4", "swe-2", "glm-5", "kimi-k3", "grok-4"]
+        .iter().any(|prefix| lower.starts_with(prefix))
     {
-        return "max";
+        "max"
+    } else {
+        "high"
     }
-    if let Some(levels) = effective_effort_levels(real_id, pricing) {
-        if let Some(level) = ALLOWED_EFFORTS
-            .iter()
-            .rev()
-            .find(|l| levels.iter().any(|x| x == *l))
-        {
-            return level;
-        }
-    }
-    "high"
 }
 
 pub const CLAUDE_TAKO_MODEL_WIRE_PREFIX: &str = "claude-tako-";
@@ -5231,7 +5173,6 @@ pub fn build_claude_inference_models(catalog: &Value, filter: &ClientModelFilter
 }
 
 fn build_single_claude_inference_entry(raw_name: &str, catalog_item: Option<&Value>) -> Map<String, Value> {
-    let name_lower = raw_name.to_ascii_lowercase();
     let wire_name = encode_claude_wire_model_id(raw_name);
     let is_wire_alias = wire_name != raw_name;
     let mut entry = Map::new();
@@ -5268,28 +5209,12 @@ fn build_single_claude_inference_entry(raw_name: &str, catalog_item: Option<&Val
             entry.insert("isFamilyDefault".to_string(), Value::Bool(true));
         }
     }
-    let effective_max_effort = if name_lower.starts_with("claude-")
-        || name_lower.starts_with("gpt-6")
-        || name_lower.starts_with("gpt-5")
-        || name_lower.starts_with("o1")
-        || name_lower.starts_with("o3")
-        || name_lower.starts_with("o4")
-        || name_lower.starts_with("deepseek-v4")
-        || name_lower.starts_with("swe-2")
-        || name_lower.starts_with("glm-5")
-        || name_lower.starts_with("kimi-k3")
-        || name_lower.starts_with("grok-4")
-    {
-        Some("max")
-    } else {
-        catalog_item
-            .and_then(|m| m.get("max_effort_level"))
-            .and_then(Value::as_str)
-            .or(Some("high"))
-    };
-    if let Some(effort) = effective_max_effort {
-        entry.insert("maxEffort".to_string(), Value::String(effort.to_string()));
-    }
+    let max_effort = catalog_item
+        .and_then(|item| item.get("max_effort_level"))
+        .and_then(Value::as_str)
+        .filter(|level| CLAUDE_EFFORTS.contains(level))
+        .unwrap_or_else(|| claude_max_effort_level(raw_name, &PricingCache::default()));
+    entry.insert("maxEffort".to_string(), Value::String(max_effort.to_string()));
     entry
 }
 
@@ -5737,6 +5662,8 @@ struct CachedWorkBuddyModel {
     supports_images: bool,
     supports_reasoning: bool,
     effort_levels: Vec<String>,
+    #[serde(default)]
+    default_reasoning_level: Option<String>,
 }
 
 fn is_workbuddy_chat_capable(opt: &ClientModelOption) -> bool {
@@ -5773,30 +5700,19 @@ fn workbuddy_reasoning_for_model(
     pricing: &PricingCache,
     capabilities: &[String],
 ) -> (bool, Vec<String>) {
-    const VALID_ORDER: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
-    let normalize_levels = |raw: &[String]| -> Vec<String> {
-        let mut out = Vec::new();
-        for &lvl in VALID_ORDER {
-            if raw.iter().any(|r| r.eq_ignore_ascii_case(lvl)) {
-                out.push(lvl.to_string());
-            }
-        }
-        out
-    };
-
     if let Some(levels) = pricing.reasoning_levels.get(id).or_else(|| {
-        pricing
-            .reasoning_levels
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(id))
-            .map(|(_, v)| v)
+        pricing.reasoning_levels.iter().find(|(key, _)| key.eq_ignore_ascii_case(id)).map(|(_, levels)| levels)
     }) {
-        let ordered = normalize_levels(levels);
-        if !ordered.is_empty() {
-            return (true, ordered);
-        }
+        let mut mapped: Vec<String> = levels.iter().map(|level| {
+            if level == "none" { "off".to_string() } else { level.clone() }
+        }).collect();
+        mapped.dedup();
+        return (mapped.iter().any(|level| level != "off"), mapped);
     }
+    workbuddy_fallback_efforts(id, capabilities)
+}
 
+pub(crate) fn workbuddy_fallback_efforts(id: &str, capabilities: &[String]) -> (bool, Vec<String>) {
     let lower = id.trim().to_ascii_lowercase();
     if lower.starts_with("gpt-6") || lower.starts_with("gpt-5") || lower == "swe-2-1" {
         return (
@@ -5820,16 +5736,8 @@ fn workbuddy_reasoning_for_model(
             ],
         );
     }
-    if lower == "gemini-4-neon" || lower == "gemini-4-hydrogen" {
-        return (
-            true,
-            vec![
-                "low".to_string(),
-                "medium".to_string(),
-                "high".to_string(),
-                "xhigh".to_string(),
-            ],
-        );
+    if let Some((_, levels)) = crate::config::OFFLINE_AGY_GOOGLE_LEVELS.iter().find(|(name, _)| *name == lower) {
+        return (true, levels.iter().map(|level| (*level).to_string()).collect());
     }
     if lower.starts_with("o1")
         || lower.starts_with("o3")
@@ -5947,6 +5855,8 @@ pub fn build_workbuddy_model_options(
             };
             let opt = ClientModelOption {
                 family: model_family_label(AppId::WorkBuddy, &id).to_string(),
+                reasoning_declared: pricing.reasoning_levels.contains_key(&id),
+                default_reasoning_level: price_info.default_reasoning_level.clone(),
                 recommended: is_recommended_model_with_presets(
                     AppId::WorkBuddy,
                     &id,
@@ -6040,8 +5950,9 @@ fn write_workbuddy_catalog_cache(paths: &AppPaths, resp: &ClientModelsResponse) 
             } else {
                 m.capabilities.iter().any(|c| c == "vision")
             },
-            supports_reasoning: !m.effort_levels.is_empty(),
+            supports_reasoning: m.effort_levels.iter().any(|level| level != "off"),
             effort_levels: m.effort_levels.clone(),
+            default_reasoning_level: m.default_reasoning_level.clone(),
         })
         .collect();
     let bytes = serde_json::to_vec(&entries).map_err(|err| err.to_string())?;
@@ -6145,6 +6056,7 @@ pub fn load_workbuddy_model_catalog(
                 supports_images: m.supports_images,
                 supports_reasoning: m.supports_reasoning,
                 effort_levels: m.effort_levels,
+                default_reasoning_level: m.default_reasoning_level,
             }
         })
         .collect();
@@ -7202,6 +7114,8 @@ pub fn build_claude_model_options(
                         max_context_window: price_info.max_context_window,
                         visible,
                         effort_levels: Vec::new(),
+                        reasoning_declared: false,
+                        default_reasoning_level: None,
                         is_free: price_info.is_free,
                         is_dynamic_pricing: price_info.is_dynamic_pricing,
                         standard_load_usd_per_m: price_info.standard_load_usd_per_m,
@@ -7363,6 +7277,8 @@ pub fn build_codex_model_options(
                         max_context_window: price_info.max_context_window,
                         visible,
                         effort_levels,
+                        reasoning_declared: true,
+                        default_reasoning_level: m.get("default_reasoning_level").and_then(Value::as_str).map(str::to_owned),
                         is_free: price_info.is_free,
                         is_dynamic_pricing: price_info.is_dynamic_pricing,
                         standard_load_usd_per_m: price_info.standard_load_usd_per_m,
@@ -7490,6 +7406,7 @@ pub fn build_antigravity_model_options(
                 .or_else(|| infer_vendor_name(&cand.base_id, None));
             ClientModelOption {
                 family: model_family_label(AppId::Antigravity, &cand.base_id).to_string(),
+                reasoning_declared: pricing.reasoning_levels.contains_key(&cand.base_id),
                 id: cand.base_id,
                 display_name: cand.display_name,
                 description,
@@ -7498,6 +7415,7 @@ pub fn build_antigravity_model_options(
                 recommended,
                 visible,
                 effort_levels: cand.effort_levels,
+                default_reasoning_level: price_info.default_reasoning_level.clone(),
                 is_free: price_info.is_free,
                 is_dynamic_pricing: price_info.is_dynamic_pricing,
                 standard_load_usd_per_m: price_info.standard_load_usd_per_m,
@@ -7672,6 +7590,8 @@ pub fn build_plaza_model_options(
             recommended,
             visible: true,
             effort_levels,
+            reasoning_declared: pricing.reasoning_levels.contains_key(id_raw),
+            default_reasoning_level: price_info.default_reasoning_level.clone(),
             is_free: price_info.is_free,
             is_dynamic_pricing: price_info.is_dynamic_pricing,
             standard_load_usd_per_m: price_info.standard_load_usd_per_m,
@@ -9736,10 +9656,17 @@ async fn handle_request(
                 if pricing.access_denied {
                     return Ok(json_error_response(StatusCode::FORBIDDEN, "无权读取模型目录"));
                 }
-                let needs_listing = pricing.schema_version >= 2
-                    && split_synthetic_model_id(&model).is_some_and(|(base, _)| agy_google_chat(base, &pricing))
+                let needs_listing = if pricing.schema_version >= 2
                     && !pricing.prices.contains_key(&model.to_ascii_lowercase())
-                    && state.synthetic_routes.read().await.scope.as_ref() != Some(&scope);
+                {
+                    let routes = state.synthetic_routes.read().await;
+                    split_synthetic_model_id(&model).is_some_and(|(base, _)| {
+                        agy_google_chat(base, &pricing)
+                            && (routes.scope.as_ref() != Some(&scope) || !routes.listed.contains(base))
+                    })
+                } else {
+                    false
+                };
                 if needs_listing {
                     let response = handle_models_list(Arc::clone(&state), "/v1beta/models?client=agy", &incoming_headers).await;
                     if !response.status().is_success() {
@@ -10505,6 +10432,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn future_catalog_drives_desktop_caps_defaults_and_cache() {
+        let id = "gpt-9.2-orbit";
+        let catalog = json!({"schema_version": 2, "models": [{
+            "id": id, "capability": "chat", "endpoints": ["openai", "openai-response", "anthropic"],
+            "supported_clients": ["claude", "codex", "workbuddy"],
+            "reasoning_levels": ["none", "off", "minimal", "medium", "xhigh", "max"],
+            "default_reasoning_level": "minimal"
+        }]});
+        let pricing = parse_pricing_metadata(&catalog);
+        assert_eq!(pricing.reasoning_levels[id], ["off", "none", "minimal", "medium", "xhigh", "max"]);
+        let upstream = synthesize_v1_models_from_unified_catalog(&catalog);
+        let filter = ClientModelFilter { mode: ModelFilterMode::All, enabled_ids: vec![] };
+        let claude = build_claude_models_catalog(&upstream, &pricing);
+        let inference = build_claude_inference_models(&claude, &filter);
+        assert!(inference.as_array().unwrap().iter().any(|entry| entry["maxEffort"] == "max" && entry["name"] == encode_claude_wire_model_id(id)), "{inference}");
+        let codex = build_codex_models_catalog(&upstream, &pricing, None);
+        let entry = codex["models"].as_array().unwrap().iter().find(|row| row["slug"] == id).unwrap();
+        assert_eq!(entry["default_reasoning_level"], "minimal");
+        let levels: Vec<_> = entry["supported_reasoning_levels"].as_array().unwrap().iter()
+            .map(|level| level["effort"].as_str().unwrap()).collect();
+        assert_eq!(levels, ["none", "minimal", "medium", "xhigh", "max"]);
+        assert_eq!(latest_codex_series_ids([id, "gpt-9.10-orbit", "gpt-10-mini"]), ["gpt-9.10-orbit"]);
+        let wb = build_workbuddy_model_options(&upstream, &pricing, &HashMap::new(), &filter);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        write_workbuddy_catalog_cache(&paths, &wb).unwrap();
+        let specs = load_workbuddy_model_catalog(&paths, &filter).unwrap();
+        let spec = specs.iter().find(|spec| spec.id == id).unwrap();
+        assert_eq!(spec.default_reasoning_level.as_deref(), Some("minimal"));
+        assert_eq!(spec.effort_levels, ["off", "minimal", "medium", "xhigh", "max"]);
+    }
+
     #[tokio::test]
     async fn antigravity_future_catalog_hot_reload_through_gateway() {
         let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -10582,17 +10542,27 @@ mod tests {
             assert_eq!(thinking["thinkingLevel"], effort.to_ascii_uppercase());
             assert!(thinking.get("thinkingBudget").is_none());
         }
-        for blocked in ["medium", "max", "minimal", "off"] {
+        for blocked in ["medium", "max", "minimal", "off", "none"] {
             let response = client.post(format!("{url}/gemini-future-test-{blocked}:generateContent"))
                 .json(&json!({})).send().await.unwrap();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{blocked}");
         }
-        catalog.write().await["models"][0]["reasoning_levels"] = json!(["low"]);
+        {
+            let mut latest = catalog.write().await;
+            latest["models"][0]["reasoning_levels"] = json!(["low"]);
+            latest["models"].as_array_mut().unwrap().push(json!({
+                "id": "gemini-pending", "vendor": "Google", "capability": "chat",
+                "reasoning_levels": ["low", "high"], "supported_clients": ["antigravity"]
+            }));
+        }
         let refresh = shared_catalog_cache().get_or_fetch_unified_catalog(Some(&paths), &base, true, None, true).await;
         assert!(matches!(refresh, UnifiedCatalogOutcome::Hit(_)));
         let stale = client.post(format!("{url}/gemini-future-test-xhigh:generateContent"))
             .json(&json!({})).send().await.unwrap();
         assert_eq!(stale.status(), StatusCode::BAD_REQUEST);
+        let unlisted = client.post(format!("{url}/gemini-pending-high:generateContent"))
+            .json(&json!({})).send().await.unwrap();
+        assert_eq!(unlisted.status(), StatusCode::BAD_REQUEST);
         assert_eq!(calls.lock().await.len(), 3);
         let menu = client.get(&url).send().await.unwrap().json::<Value>().await.unwrap();
         assert_eq!(menu["models"].as_array().unwrap().len(), 1);
@@ -11375,7 +11345,7 @@ mod tests {
             vec!["gpt-6.10-sol".to_string()]
         );
         assert!(latest_codex_series_ids(["swe-2-1", "claude-opus-5-5"]).is_empty());
-        assert_eq!(codex_series_id("models/gpt-6.3-astra-20260101"), Some("astra"));
+        assert_eq!(codex_series_id("models/gpt-6.3-astra-20260101").as_deref(), Some("astra"));
         assert_eq!(codex_series_id("gpt-image-1"), None);
 
         let pricing = PricingCache::default();
