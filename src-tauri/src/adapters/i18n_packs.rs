@@ -488,9 +488,9 @@ mod tests {
         assert_ne!(claude_ver, APP_VERSION);
         assert_ne!(agy_ver, APP_VERSION);
         assert_ne!(claude_ver, agy_ver);
-        assert!(claude_ver.starts_with("2."));
+        assert!(claude_ver.starts_with(&format!("{CLAUDE_UI_PATCH_ENGINE_REV}.")));
         assert_ne!(claude_ver, LEGACY_CLAUDE_E1_BASELINE);
-        assert!(agy_ver.starts_with("2."));
+        assert!(agy_ver.starts_with(&format!("{ANTIGRAVITY_UI_PATCH_ENGINE_REV}.")));
         assert_ne!(agy_ver, LEGACY_ANTIGRAVITY_E1_BASELINE);
 
         // CRLF normalization must yield identical fingerprint across OS line endings
@@ -555,7 +555,7 @@ mod tests {
 
         // Any future dict hash or engine rev bump must invalidate both legacy and old hashes
         assert!(!is_ui_patch_version_current(AppId::Claude, Some("2.3.10"), "1.deadbeef"));
-        assert!(!is_ui_patch_version_current(AppId::Claude, Some(claude_ver), "3.ec5921fe"));
+        assert!(!is_ui_patch_version_current(AppId::Claude, Some(claude_ver), "3.deadbeef"));
     }
 
     #[test]
