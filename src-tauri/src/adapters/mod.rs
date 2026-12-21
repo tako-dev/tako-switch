@@ -757,7 +757,19 @@ pub fn quit_macos_bundle_id(bundle_id: &str) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 pub fn launch_macos_app(app_path: Option<&Path>, fallback_bundle_id: &str) -> Result<(), String> {
+    launch_macos_app_with_env(app_path, fallback_bundle_id, &[])
+}
+
+#[cfg(target_os = "macos")]
+pub fn launch_macos_app_with_env(
+    app_path: Option<&Path>,
+    fallback_bundle_id: &str,
+    env_vars: &[(String, String)],
+) -> Result<(), String> {
     let mut cmd = std::process::Command::new("/usr/bin/open");
+    for (k, v) in env_vars {
+        cmd.arg("--env").arg(format!("{k}={v}"));
+    }
     if let Some(path) = app_path {
         cmd.arg(path);
     } else {

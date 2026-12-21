@@ -5112,8 +5112,102 @@ fn build_claude_catalog_with_preferences(
 /// Claude Desktop takes a gateway model's effort levels and limits from `inferenceModels`
 /// in the 3p profile; the fields it discovers over `/v1/models` are ignored for that.
 pub fn build_claude_inference_models(catalog: &Value, filter: &ClientModelFilter) -> Value {
-    let filtered = filter_claude_models_catalog(catalog, filter);
-    let models: Vec<Value> = filtered
+    build_claude_inference_models_with_subagent(
+        catalog,
+        filter,
+        &crate::adapters::claude::ClaudeLocalSubagentConfig::default(),
+    )
+}
+
+fn build_single_claude_inference_entry(raw_name: &str, catalog_item: Option<&Value>) -> Map<String, Value> {
+    let name_lower = raw_name.to_ascii_lowercase();
+    let wire_name = encode_claude_wire_model_id(raw_name);
+    let is_wire_alias = wire_name != raw_name;
+    let mut entry = Map::new();
+    entry.insert("name".to_string(), Value::String(wire_name));
+    let label = catalog_item
+        .and_then(|m| m.get("display_name"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| pretty_model_display_name(raw_name));
+    entry.insert("labelOverride".to_string(), Value::String(label));
+    if is_wire_alias {
+        // Tell Claude Desktop / Claude Code CLI to treat multi-vendor Tako models with
+        // full modern Claude agent capabilities (tool calling, effort selector, caching).
+        entry.insert(
+            "behavesAs".to_string(),
+            Value::String("claude-sonnet-5-5".to_string()),
+        );
+    } else {
+        let tier = catalog_item
+            .and_then(|m| m.get("anthropic_family_tier"))
+            .and_then(Value::as_str)
+            .or_else(|| parse_claude_tier_and_version(raw_name).0);
+        if let Some(tier) = tier {
+            entry.insert(
+                "anthropicFamilyTier".to_string(),
+                Value::String(tier.to_string()),
+            );
+        }
+        if catalog_item
+            .and_then(|m| m.get("is_family_default"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            entry.insert("isFamilyDefault".to_string(), Value::Bool(true));
+        }
+    }
+    let effective_max_effort = if name_lower.starts_with("claude-")
+        || name_lower.starts_with("gpt-6")
+        || name_lower.starts_with("gpt-5")
+        || name_lower.starts_with("o1")
+        || name_lower.starts_with("o3")
+        || name_lower.starts_with("o4")
+        || name_lower.starts_with("deepseek-v4")
+        || name_lower.starts_with("swe-2")
+        || name_lower.starts_with("glm-5")
+        || name_lower.starts_with("kimi-k3")
+        || name_lower.starts_with("grok-4")
+    {
+        Some("max")
+    } else {
+        catalog_item
+            .and_then(|m| m.get("max_effort_level"))
+            .and_then(Value::as_str)
+            .or(Some("high"))
+    };
+    if let Some(effort) = effective_max_effort {
+        entry.insert("maxEffort".to_string(), Value::String(effort.to_string()));
+    }
+    entry
+}
+
+/// Builds Claude Desktop 3p `inferenceModels`, ensuring user-configured local subagent /
+/// tier models (e.g. `CLAUDE_CODE_SUBAGENT_MODEL="deepseek-v4.1-flash"` or
+/// `ANTHROPIC_DEFAULT_HAIKU_MODEL="..."` in `~/.claude/settings.json`) are always present
+/// in the exact-match `availableModels` list and wired into the appropriate `anthropicFamilyTier`.
+pub fn build_claude_inference_models_with_subagent(
+    catalog: &Value,
+    filter: &ClientModelFilter,
+    local_subagent: &crate::adapters::claude::ClaudeLocalSubagentConfig,
+) -> Value {
+    build_claude_inference_models_with_options(catalog, filter, local_subagent, false)
+}
+
+pub fn build_claude_inference_models_with_options(
+    catalog: &Value,
+    filter: &ClientModelFilter,
+    local_subagent: &crate::adapters::claude::ClaudeLocalSubagentConfig,
+    ensure_haiku_tier: bool,
+) -> Value {
+    let required_ids = local_subagent.referenced_model_ids();
+    let filtered = filter_claude_models_catalog_with_options(
+        catalog,
+        filter,
+        &required_ids,
+        ensure_haiku_tier,
+    );
+    let mut entries: Vec<Map<String, Value>> = filtered
         .get("data")
         .and_then(Value::as_array)
         .cloned()
@@ -5121,55 +5215,75 @@ pub fn build_claude_inference_models(catalog: &Value, filter: &ClientModelFilter
         .into_iter()
         .filter_map(|m| {
             let raw_name = m.get("id").and_then(Value::as_str)?.to_string();
-            let name_lower = raw_name.to_ascii_lowercase();
-            let wire_name = encode_claude_wire_model_id(&raw_name);
-            let is_wire_alias = wire_name != raw_name;
-            let mut entry = Map::new();
-            entry.insert("name".to_string(), Value::String(wire_name));
-            if let Some(label) = m.get("display_name").and_then(Value::as_str) {
-                entry.insert("labelOverride".to_string(), Value::String(label.to_string()));
-            }
-            if is_wire_alias {
-                // Tell Claude Desktop / Claude Code CLI to treat multi-vendor Tako models with
-                // full modern Claude agent capabilities (tool calling, effort selector, caching).
-                entry.insert(
-                    "behavesAs".to_string(),
-                    Value::String("claude-sonnet-5-5".to_string()),
-                );
-            } else {
-                if let Some(tier) = m.get("anthropic_family_tier").and_then(Value::as_str) {
-                    entry.insert(
-                        "anthropicFamilyTier".to_string(),
-                        Value::String(tier.to_string()),
-                    );
-                }
-                if m.get("is_family_default").and_then(Value::as_bool) == Some(true) {
+            Some(build_single_claude_inference_entry(&raw_name, Some(&m)))
+        })
+        .collect();
+
+    // Synthesize entries for referenced subagent/tier models absent from a stale or offline catalog
+    // cache so Claude Desktop 3p's `availableModelsMatch: "exact"` never drops them.
+    for raw_id in &required_ids {
+        let wire_name = encode_claude_wire_model_id(raw_id);
+        let already_present = entries.iter().any(|e| {
+            e.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n.eq_ignore_ascii_case(&wire_name))
+        });
+        if !already_present {
+            let mut entry = build_single_claude_inference_entry(raw_id, None);
+            if let Some(tier) = entry
+                .get("anthropicFamilyTier")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            {
+                let has_tier_default = entries.iter().any(|e| {
+                    e.get("anthropicFamilyTier").and_then(Value::as_str) == Some(tier.as_str())
+                        && e.get("isFamilyDefault").and_then(Value::as_bool) == Some(true)
+                });
+                if !has_tier_default {
                     entry.insert("isFamilyDefault".to_string(), Value::Bool(true));
                 }
             }
-            let effective_max_effort = if name_lower.starts_with("claude-")
-                || name_lower.starts_with("gpt-6")
-                || name_lower.starts_with("gpt-5")
-                || name_lower.starts_with("o1")
-                || name_lower.starts_with("o3")
-                || name_lower.starts_with("o4")
-                || name_lower.starts_with("deepseek-v4")
-                || name_lower.starts_with("swe-2")
-                || name_lower.starts_with("glm-5")
-                || name_lower.starts_with("kimi-k3")
-                || name_lower.starts_with("grok-4")
+            entries.push(entry);
+        }
+    }
+
+    // Honor explicit `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU,FABLE}_MODEL` (and
+    // `ANTHROPIC_SMALL_FAST_MODEL` as haiku fallback) by wiring `anthropicFamilyTier` +
+    // `isFamilyDefault` onto the matching entry. Never steal a native Claude model's own
+    // different family tier (e.g. don't re-tag `claude-opus-5-5` as `haiku`).
+    for (tier, raw_model) in &local_subagent.tier_models {
+        let Some(canonical) = crate::adapters::claude::canonicalize_claude_local_model_id(raw_model) else {
+            continue;
+        };
+        let target_wire = encode_claude_wire_model_id(&canonical);
+        let Some(target_idx) = entries.iter().position(|e| {
+            e.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n.eq_ignore_ascii_case(&target_wire))
+        }) else {
+            continue;
+        };
+        let existing_tier = entries[target_idx]
+            .get("anthropicFamilyTier")
+            .and_then(Value::as_str);
+        if existing_tier.is_some_and(|t| t != tier.as_str()) {
+            continue;
+        }
+        for (idx, entry) in entries.iter_mut().enumerate() {
+            if idx != target_idx
+                && entry.get("anthropicFamilyTier").and_then(Value::as_str) == Some(tier.as_str())
             {
-                Some("max")
-            } else {
-                m.get("max_effort_level").and_then(Value::as_str)
-            };
-            if let Some(effort) = effective_max_effort {
-                entry.insert("maxEffort".to_string(), Value::String(effort.to_string()));
+                entry.remove("isFamilyDefault");
             }
-            Some(Value::Object(entry))
-        })
-        .collect();
-    Value::Array(models)
+        }
+        entries[target_idx].insert(
+            "anthropicFamilyTier".to_string(),
+            Value::String(tier.clone()),
+        );
+        entries[target_idx].insert("isFamilyDefault".to_string(), Value::Bool(true));
+    }
+
+    Value::Array(entries.into_iter().map(Value::Object).collect())
 }
 
 fn claude_catalog_cache_path(paths: &AppPaths) -> std::path::PathBuf {
@@ -5221,14 +5335,10 @@ pub async fn refresh_claude_catalog_cache(paths: &AppPaths) -> Result<(), String
     .await?;
 
     let full = build_claude_models_catalog(&json_body, &pricing);
-    let claude_roster = simple_mode_roster_for_app(AppId::Claude, &pricing);
-    let claude_filter = state.effective_model_filter_with_catalog(
-        AppId::Claude,
-        pricing.client_presets.as_ref(),
-        Some(&claude_roster),
-    );
-    let filtered = filter_claude_models_catalog(&full, &claude_filter);
-    let bytes = serde_json::to_vec(&filtered).map_err(|e| e.to_string())?;
+    // Persist the full Claude-compatible catalog (not pre-filtered) so offline model-filter
+    // changes, Haiku tier upgrades, and local subagent model pins always resolve against
+    // authoritative catalog metadata without waiting for another network refresh.
+    let bytes = serde_json::to_vec(&full).map_err(|e| e.to_string())?;
     refresh.commit(|| {
         write_atomic(&claude_catalog_cache_path(paths), &bytes, false)?;
         get_adapter(AppId::Claude).apply_mode(paths, AppMode::Tako)
@@ -5239,10 +5349,63 @@ pub fn load_claude_inference_models(
     paths: &AppPaths,
     filter: &ClientModelFilter,
 ) -> Option<Value> {
+    let local_subagent = crate::adapters::claude::ClaudeAdapter::read_claude_local_subagent_config(paths);
+    load_claude_inference_models_with_subagent(paths, filter, &local_subagent)
+}
+
+fn merge_missing_catalog_items(base: &mut Value, extra: &Value) {
+    let Some(extra_items) = extra.get("data").and_then(Value::as_array) else {
+        return;
+    };
+    let Some(base_items) = base.get_mut("data").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let mut existing: HashSet<String> = base_items
+        .iter()
+        .filter_map(|m| m.get("id").and_then(Value::as_str).map(|s| s.to_ascii_lowercase()))
+        .collect();
+    for item in extra_items {
+        if let Some(id) = item.get("id").and_then(Value::as_str) {
+            if existing.insert(id.to_ascii_lowercase()) {
+                base_items.push(item.clone());
+            }
+        }
+    }
+}
+
+pub fn load_claude_inference_models_with_subagent(
+    paths: &AppPaths,
+    filter: &ClientModelFilter,
+    local_subagent: &crate::adapters::claude::ClaudeLocalSubagentConfig,
+) -> Option<Value> {
     let bytes = fs::read(claude_catalog_cache_path(paths)).ok()?;
-    let catalog: Value = serde_json::from_slice(&bytes).ok()?;
+    let mut catalog: Value = serde_json::from_slice(&bytes).ok()?;
     catalog.get("data").and_then(Value::as_array)?;
-    Some(build_claude_inference_models(&catalog, filter))
+
+    // Legacy v2.4.24 caches stored a pre-filtered subset (missing `claude-haiku-*` and
+    // non-recommended subagent models). Backfill missing entries from the persisted unified
+    // catalog when present so upgrades take effect immediately without waiting for network I/O.
+    let switch_state = read_switch_state(paths);
+    let cred_tag = read_main_api_key(paths).map(|k| credential_fingerprint(&k));
+    if let Some(persisted_body) = read_any_persisted_catalog_body(
+        paths,
+        &switch_state.normalized_base_url(),
+        cred_tag.as_deref(),
+    ) {
+        let pricing = parse_pricing_metadata(&persisted_body);
+        let synth = synthesize_v1_models_from_unified_catalog(&persisted_body);
+        let full_persisted = build_claude_models_catalog(&synth, &pricing);
+        merge_missing_catalog_items(&mut catalog, &full_persisted);
+    }
+
+    let ensure_haiku_tier = switch_state.ui_mode == crate::config::UiMode::Simple
+        || switch_state.model_filters.claude.mode != ModelFilterMode::Custom;
+    Some(build_claude_inference_models_with_options(
+        &catalog,
+        filter,
+        local_subagent,
+        ensure_haiku_tier,
+    ))
 }
 
 /// Known non-Claude Tako models whose context window is strictly below the 1M ceiling
@@ -5932,6 +6095,23 @@ pub fn normalize_workbuddy_request_body(body: &[u8]) -> Vec<u8> {
 }
 
 pub fn filter_claude_models_catalog(full_catalog: &Value, filter: &ClientModelFilter) -> Value {
+    filter_claude_models_catalog_with_options(full_catalog, filter, &[], false)
+}
+
+pub fn filter_claude_models_catalog_with_required(
+    full_catalog: &Value,
+    filter: &ClientModelFilter,
+    required_ids: &[String],
+) -> Value {
+    filter_claude_models_catalog_with_options(full_catalog, filter, required_ids, false)
+}
+
+pub fn filter_claude_models_catalog_with_options(
+    full_catalog: &Value,
+    filter: &ClientModelFilter,
+    required_ids: &[String],
+    ensure_haiku_tier: bool,
+) -> Value {
     let raw_data = full_catalog
         .get("data")
         .and_then(Value::as_array)
@@ -5968,6 +6148,42 @@ pub fn filter_claude_models_catalog(full_catalog: &Value, filter: &ClientModelFi
         }
     }
 
+    // If Recommended / Simple mode (or a filter that explicitly asked for a Haiku model such as
+    // `claude-haiku-5-5`) matched no Haiku model in `raw_data` (e.g. server `recommended_models`
+    // omits Haiku or upstream only serves `claude-haiku-4-5`), fall back to the highest-version
+    // Haiku model available so Claude Desktop 3p never clears `ANTHROPIC_DEFAULT_HAIKU_MODEL`.
+    let wants_haiku_fallback = ensure_haiku_tier
+        || filter.mode == ModelFilterMode::Recommended
+        || filter
+            .enabled_ids
+            .iter()
+            .any(|id| id.trim().to_ascii_lowercase().starts_with("claude-haiku-"));
+    if wants_haiku_fallback {
+        let has_haiku = kept.iter().any(|item| {
+            item.get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| parse_claude_tier_and_version(id).0 == Some("haiku"))
+        });
+        if !has_haiku {
+            if let Some(best_haiku) = raw_data.iter().find(|item| {
+                item.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| parse_claude_tier_and_version(id).0 == Some("haiku"))
+            }) {
+                let insert_pos = kept
+                    .iter()
+                    .rposition(|item| {
+                        item.get("id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| id.to_ascii_lowercase().starts_with("claude-"))
+                    })
+                    .map(|idx| idx + 1)
+                    .unwrap_or(0);
+                kept.insert(insert_pos, best_haiku.clone());
+            }
+        }
+    }
+
     if let Some(prio_map) = custom_filter_priority_map(AppId::Claude, filter) {
         kept.sort_by_key(|item| {
             item.get("id")
@@ -5976,6 +6192,34 @@ pub fn filter_claude_models_catalog(full_catalog: &Value, filter: &ClientModelFi
                 .and_then(|key| prio_map.get(&key).copied())
                 .unwrap_or(usize::MAX)
         });
+    }
+
+    // Always retain any model referenced by user's local subagent/tier configuration
+    // (`CLAUDE_CODE_SUBAGENT_MODEL`, `ANTHROPIC_DEFAULT_*_MODEL`, etc.) if present in
+    // the full catalog, so Claude Desktop 3p's `availableModelsMatch: "exact"` allows it.
+    if !required_ids.is_empty() {
+        let mut kept_keys: HashSet<String> = kept
+            .iter()
+            .filter_map(|item| {
+                item.get("id")
+                    .and_then(Value::as_str)
+                    .map(|id| catalog_filter_key(AppId::Claude, id))
+            })
+            .collect();
+        for req_id in required_ids {
+            let key = catalog_filter_key(AppId::Claude, req_id);
+            if key.is_empty() || kept_keys.contains(&key) {
+                continue;
+            }
+            if let Some(found) = raw_data.iter().find(|item| {
+                item.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| catalog_filter_key(AppId::Claude, id) == key)
+            }) {
+                kept_keys.insert(key);
+                kept.push(found.clone());
+            }
+        }
     }
 
     let mut seen_tiers: HashSet<&'static str> = HashSet::new();
@@ -8119,7 +8363,19 @@ async fn handle_claude_models(
                     pricing.client_presets.as_ref(),
                     Some(&claude_roster),
                 );
-                let filtered = filter_claude_models_catalog(&full_catalog, &claude_filter);
+                let local_subagent =
+                    crate::adapters::claude::ClaudeAdapter::read_claude_local_subagent_config(
+                        &state.paths,
+                    );
+                let required_ids = local_subagent.referenced_model_ids();
+                let ensure_haiku_tier = switch_state.ui_mode == crate::config::UiMode::Simple
+                    || switch_state.model_filters.claude.mode != ModelFilterMode::Custom;
+                let filtered = filter_claude_models_catalog_with_options(
+                    &full_catalog,
+                    &claude_filter,
+                    &required_ids,
+                    ensure_haiku_tier,
+                );
                 let catalog = encode_claude_models_response_wire_ids(filtered);
                 if let Ok(out_bytes) = serde_json::to_vec(&catalog) {
                     return Response::builder()
@@ -10525,13 +10781,18 @@ mod tests {
         let rec_ids: Vec<&str> = rec_data.iter().map(|m| m["id"].as_str().unwrap()).collect();
         assert_eq!(
             rec_ids,
-            vec!["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"]
+            vec![
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+                "claude-fable-5-2",
+                "claude-haiku-5-5"
+            ]
         );
         assert!(rec_data
             .iter()
             .all(|m| m["is_family_default"].as_bool() == Some(true)));
         assert_eq!(rec["first_id"].as_str(), Some("claude-opus-5-5"));
-        assert_eq!(rec["last_id"].as_str(), Some("claude-fable-5-2"));
+        assert_eq!(rec["last_id"].as_str(), Some("claude-haiku-5-5"));
 
         let custom = filter_claude_models_catalog(
             &full,
@@ -10587,7 +10848,7 @@ mod tests {
             &empty_perf,
             &ClientModelFilter::default_claude(),
         );
-        assert_eq!(ui_opts.visible_count, 3);
+        assert_eq!(ui_opts.visible_count, 4);
         assert_eq!(ui_opts.total_count, 6);
         assert_eq!(ui_opts.models[0].family, "Claude");
         assert!(ui_opts.models[0].visible);
@@ -13991,6 +14252,7 @@ mod tests {
                 "claude-opus-5-5",
                 "claude-sonnet-5-5",
                 "claude-fable-5-2",
+                "claude-haiku-5-5",
                 "gpt-6.3-astra",
                 "gpt-6.2-sol",
                 "gemini-4-neon",
@@ -15136,6 +15398,86 @@ mod tests {
             Some(128_000)
         );
         server_handle.abort();
+    }
+
+    #[test]
+    fn claude_catalog_haiku_fallback_and_subagent_wire_synthesis() {
+        let pricing = PricingCache::default();
+        // Upstream only offers claude-haiku-4-5 (no claude-haiku-5-5): Recommended mode and
+        // ensure_haiku_tier=true must still include claude-haiku-4-5 as the Haiku default.
+        let upstream = json!({
+            "data": [
+                {"id": "claude-opus-5-5", "owned_by": "claude", "supported_endpoint_types": ["anthropic"]},
+                {"id": "claude-sonnet-5-5", "owned_by": "claude", "supported_endpoint_types": ["anthropic"]},
+                {"id": "claude-haiku-4-5", "owned_by": "claude", "supported_endpoint_types": ["anthropic"]},
+                {"id": "deepseek-v4.1-flash", "owned_by": "deepseek", "supported_endpoint_types": ["anthropic"]}
+            ]
+        });
+        let full = build_claude_models_catalog(&upstream, &pricing);
+        let rec = filter_claude_models_catalog(&full, &ClientModelFilter::default_claude());
+        let rec_ids: Vec<&str> = rec["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert!(rec_ids.contains(&"claude-haiku-4-5"));
+
+        // Even when a server preset omits Haiku (Custom enabled_ids without Haiku),
+        // ensure_haiku_tier=true rescues claude-haiku-4-5, while explicit Developer Custom
+        // (ensure_haiku_tier=false) respects the user's choice.
+        let no_haiku_filter = ClientModelFilter {
+            mode: ModelFilterMode::Custom,
+            enabled_ids: vec!["claude-opus-5-5".to_string()],
+        };
+        let rescued = filter_claude_models_catalog_with_options(&full, &no_haiku_filter, &[], true);
+        assert!(rescued["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"].as_str() == Some("claude-haiku-4-5")));
+        let explicit_custom =
+            filter_claude_models_catalog_with_options(&full, &no_haiku_filter, &[], false);
+        assert!(!explicit_custom["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"].as_str() == Some("claude-haiku-4-5")));
+
+        // Offline/uncached non-Claude subagent model (`minimax-m4`) is synthesized into
+        // `inferenceModels` with a reversible `claude-tako-<safe-base16>` wire ID, and a
+        // conflicting cross-tier native override (`ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-opus-5-5`)
+        // never steals the `opus` tier.
+        let mut tier_models = std::collections::BTreeMap::new();
+        tier_models.insert("haiku".to_string(), "claude-opus-5-5".to_string());
+        let local_subagent = crate::adapters::claude::ClaudeLocalSubagentConfig {
+            subagent_model: Some("minimax-m4".to_string()),
+            workflow_subagent_model: None,
+            subagent_model_force: None,
+            tier_models,
+        };
+        let inf = build_claude_inference_models_with_options(
+            &full,
+            &no_haiku_filter,
+            &local_subagent,
+            true,
+        );
+        let arr = inf.as_array().unwrap();
+        let mm_wire = encode_claude_wire_model_id("minimax-m4");
+        let mm = arr
+            .iter()
+            .find(|m| m["name"].as_str() == Some(mm_wire.as_str()))
+            .expect("uncached non-Claude subagent model must be synthesized into inferenceModels");
+        assert_eq!(mm["behavesAs"].as_str(), Some("claude-sonnet-5-5"));
+        let opus = arr
+            .iter()
+            .find(|m| m["name"].as_str() == Some("claude-opus-5-5"))
+            .unwrap();
+        assert_eq!(
+            opus["anthropicFamilyTier"].as_str(),
+            Some("opus"),
+            "cross-tier override must never steal opus tier from claude-opus-5-5"
+        );
     }
 
 }
