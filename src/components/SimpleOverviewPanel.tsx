@@ -168,6 +168,7 @@ const PREVIEW_MODEL_LABELS: SimpleModelLabelMap = {
     "Gemini 4 Neon",
     "Gemini 4 Carbon",
     "Gemini 4 Hydrogen",
+    "Gemini Helium",
     "Gemini 3.8 Flash",
     "Claude Opus 5.5",
     "Claude Sonnet 5.5",

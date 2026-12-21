@@ -92,6 +92,7 @@ const PERF_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const AIHOT_FETCH_TIMEOUT: Duration = Duration::from_secs(6);
 const MODELS_FETCH_TIMEOUT: Duration = Duration::from_secs(12);
 const ALLOWED_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+const AGY_HELIUM_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
 const AGY_MAX_CUSTOM_PLACEHOLDERS: usize = 32;
 pub const OFFICIAL_PRICE_RATIO_BASE: f64 = 20.4;
 pub const GEMINI_4_PROMO_CUTOFF: &str = "2026-11-30";
@@ -2696,6 +2697,17 @@ pub fn effective_effort_levels(base_id: &str, pricing: &PricingCache) -> Option<
     None
 }
 
+fn antigravity_effort_levels(base_id: &str, pricing: &PricingCache) -> Option<Vec<String>> {
+    if base_id != "gemini-helium" {
+        return effective_effort_levels(base_id, pricing);
+    }
+    let declared = pricing.reasoning_levels.get(base_id);
+    Some(AGY_HELIUM_EFFORTS.iter()
+        .filter(|level| declared.is_none_or(|levels| levels.iter().any(|item| item == **level)))
+        .map(|level| (*level).to_string())
+        .collect())
+}
+
 fn strip_effort_display_suffix(raw: &str) -> String {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -2716,6 +2728,7 @@ pub fn display_base_name(base_id: &str, orig_display: Option<&str>) -> String {
         "gemini-4-carbon" => "Gemini 4 Carbon".to_string(),
         "gemini-4-hydrogen" => "Gemini 4 Hydrogen".to_string(),
         "gemini-4-neon" => "Gemini 4 Neon".to_string(),
+        "gemini-helium" => "Gemini Helium".to_string(),
         "gemini-3.8-flash" => "Gemini 3.8 Flash".to_string(),
         "gemini-3.7-flash" => "Gemini 3.7 Flash".to_string(),
         "gemini-3.6-flash" => "Gemini 3.6 Flash".to_string(),
@@ -2785,6 +2798,10 @@ pub fn is_antigravity_builtin_model(id: &str) -> bool {
             | "gemini-4-hydrogen-medium"
             | "gemini-4-hydrogen-high"
             | "gemini-4-hydrogen-xhigh"
+            | "gemini-helium-low"
+            | "gemini-helium-medium"
+            | "gemini-helium-high"
+            | "gemini-helium-xhigh"
     )
 }
 
@@ -2809,6 +2826,7 @@ fn antigravity_model_sort_key(id: &str) -> (u16, u8, String) {
         "gemini-4-neon" => 10,
         "gemini-4-hydrogen" => 11,
         "gemini-4-carbon" => 12,
+        "gemini-helium" => 13,
         "gemini-3.8-flash" => 14,
         "gemini-3.7-flash" => 15,
         "gemini-3.6-flash" => 16,
@@ -2928,7 +2946,11 @@ fn collect_antigravity_base_candidates(body: &Value, pricing: &PricingCache) -> 
             continue;
         }
 
-        let effort_levels = effective_effort_levels(base_id, pricing).unwrap_or_default();
+        let effort_levels = antigravity_effort_levels(base_id, pricing).unwrap_or_default();
+        let mut raw_obj = obj.clone();
+        if base_id == "gemini-helium" {
+            raw_obj.insert("supportedEffortLevels".to_string(), json!(effort_levels));
+        }
         let display_name = display_base_name(
             base_id,
             obj.get("displayName").and_then(Value::as_str),
@@ -2946,7 +2968,7 @@ fn collect_antigravity_base_candidates(body: &Value, pricing: &PricingCache) -> 
             variant_prefix,
             display_name,
             effort_levels,
-            raw_obj: obj.clone(),
+            raw_obj,
         });
     }
 
@@ -3166,7 +3188,7 @@ pub fn resolve_synthetic_route(
         return Some(hit.clone());
     }
     let (base, effort) = split_synthetic_model_id(model)?;
-    if !effective_effort_levels(base, pricing)?
+    if !antigravity_effort_levels(base, pricing)?
         .iter()
         .any(|level| level == effort)
     {
@@ -10381,6 +10403,37 @@ mod tests {
                 effort: "low".to_string()
             })
         );
+    }
+
+    #[test]
+    fn antigravity_helium_has_four_native_variants_and_routes_even_without_pricing() {
+        let levels = ["low", "medium", "high", "xhigh"];
+        let catalog = json!({"models": [{
+            "id": "gemini-helium", "capability": "chat", "supported_clients": ["antigravity"],
+            "reasoning_levels": ["minimal", "low", "medium", "high", "xhigh"]
+        }]});
+        let pricing = parse_pricing_metadata(&catalog);
+        assert_eq!(simple_mode_roster_for_app(AppId::Antigravity, &pricing), ["gemini-helium"]);
+        let upstream = synthesize_v1beta_models_from_unified_catalog(&catalog, &pricing);
+        for metadata in [&pricing, &PricingCache::default()] {
+            let (expanded, routes) = expand_models_catalog(upstream.clone(), metadata);
+            let variants: Vec<_> = expanded["models"].as_array().unwrap().iter()
+                .filter(|model| model["name"].as_str().unwrap().contains("helium"))
+                .collect();
+            assert_eq!(variants.len(), 4);
+            for ((variant, effort), label) in variants.iter().zip(levels).zip(["Low", "Medium", "High", "XHigh"]) {
+                let id = format!("gemini-helium-{effort}");
+                assert_eq!(variant["name"], format!("models/{id}"));
+                assert_eq!(variant["displayName"], format!("Gemini Helium ({label})"));
+                assert_eq!(variant["supportedEffortLevels"], json!(levels));
+                assert!(is_antigravity_builtin_model(&id));
+                let route = resolve_synthetic_route(&id, &HashMap::new(), metadata).unwrap();
+                assert_eq!(route.base_model, "gemini-helium");
+                assert_eq!(route.effort, effort);
+                assert_eq!(routes.get(&id), Some(&route));
+            }
+            assert!(resolve_synthetic_route("gemini-helium-max", &routes, metadata).is_none());
+        }
     }
 
     #[test]

@@ -54,6 +54,7 @@ pub const DEFAULT_ANTIGRAVITY_RECOMMENDED_MODELS: &[&str] = &[
     "gemini-4-neon",
     "gemini-4-hydrogen",
     "gemini-4-carbon",
+    "gemini-helium",
     "gemini-3.8-flash",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
@@ -79,7 +80,7 @@ pub const DEFAULT_WORKBUDDY_RECOMMENDED_MODELS: &[&str] = &[
 /// neither server `client_presets.desktop.<app>.recommended_models` nor a live
 /// catalog is available). Keeps flagship + cost-effective daily tiers (such as
 /// `deepseek-v4.1-flash` and `gemini-3.8-flash`):
-/// - Antigravity: Gemini 4 series + Gemini 3.8 Flash + Claude 5.5 duo + image
+/// - Antigravity: Gemini 4 series + Gemini Helium + Gemini 3.8 Flash + Claude 5.5 duo + image
 /// - Claude Desktop: Claude flagship/workhorse/light tiers + DeepSeek Flash
 /// - Codex: latest astra/sol/terra/luna in this fallback list + DeepSeek Flash;
 ///   live catalogs collapse older GPT series while preserving non-series models
@@ -88,6 +89,7 @@ pub const SIMPLE_MODE_ANTIGRAVITY_MODELS: &[&str] = &[
     "gemini-4-neon",
     "gemini-4-hydrogen",
     "gemini-4-carbon",
+    "gemini-helium",
     "gemini-3.8-flash",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
@@ -1117,6 +1119,12 @@ pub fn derive_latest_simple_roster(
             if !out.iter().any(|id: &String| id.eq_ignore_ascii_case(&candidate.3)) {
                 out.push(candidate.3.clone());
             }
+        }
+        if app_id == AppId::Antigravity
+            && *family == SimpleModelFamily::Gemini
+            && available_ids.contains("gemini-helium")
+        {
+            out.push("gemini-helium".to_string());
         }
     }
     out
@@ -3589,6 +3597,8 @@ mod tests {
         assert!(agy_simple.enabled_ids.iter().any(|id| id == "gemini-4-neon"));
         assert!(agy_simple.enabled_ids.iter().any(|id| id == "gemini-4-hydrogen"));
         assert!(agy_simple.enabled_ids.iter().any(|id| id == "gemini-4-carbon"));
+        assert!(agy_simple.enabled_ids.iter().any(|id| id == "gemini-helium"));
+        assert!(DEFAULT_ANTIGRAVITY_RECOMMENDED_MODELS.contains(&"gemini-helium"));
         assert!(agy_simple.enabled_ids.iter().any(|id| id == "gemini-3.8-flash"));
         assert!(agy_simple.enabled_ids.iter().any(|id| id == "claude-sonnet-5-5"));
         assert!(agy_simple.enabled_ids.iter().any(|id| id == "claude-opus-5-5"));

@@ -170,6 +170,7 @@ export const SIMPLE_MODE_MODELS_BY_APP: Partial<Record<AppId, string[]>> = {
     "gemini-4-neon",
     "gemini-4-hydrogen",
     "gemini-4-carbon",
+    "gemini-helium",
     "gemini-3.8-flash",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
@@ -393,7 +394,7 @@ export function buildSimpleModelGuideItems(
       title: "主力首选 · Google Antigravity",
       models: [
         `${agyGemini[0]}（默认）`,
-        ...agyGemini.slice(1, 4),
+        ...agyGemini.slice(1, 5),
         ...agyClaude.slice(0, 2),
       ],
       desc: "已同时内置 Gemini 旗舰/轻量 Flash 与 Claude 主力模型；日常办公、读 PDF 长文档、看图与常规编程直接用它就够了。",
