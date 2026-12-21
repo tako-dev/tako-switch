@@ -1140,7 +1140,9 @@ export function ModelPickerModal({
       inflightRef.current[viewApp] = promise;
       try {
         const resp = await promise;
-        cacheRef.current[viewApp] = resp;
+        if (inflightRef.current[viewApp] === promise) {
+          cacheRef.current[viewApp] = resp;
+        }
         return resp;
       } finally {
         if (inflightRef.current[viewApp] === promise) {
@@ -1171,7 +1173,6 @@ export function ModelPickerModal({
       setError(null);
       try {
         const resp = await fetchView(viewApp, forceRefresh);
-        cacheRef.current[viewApp] = resp;
         if (seq !== reqSeqRef.current) return;
         applyResponse(resp);
       } catch (err) {
@@ -1960,7 +1961,11 @@ export function ModelPickerModal({
       pendingCliModel &&
       pendingCliModel.toLowerCase() !== activeCliTool.model.toLowerCase(),
   );
-  const agySlotExceeded = activeFetchAppId === "antigravity" && checkedIds.size > 32;
+  const agySlots = activeFetchAppId === "antigravity" && data
+    ? data.models.reduce((total, model) =>
+        checkedIds.has(model.id.toLowerCase()) ? total + (model.antigravityCustomSlots ?? 1) : total, 0)
+    : 0;
+  const agySlotExceeded = agySlots > 32;
   const activeDesktopLabel =
     DESKTOP_TABS.find((t) => t.id === activeFetchAppId)?.shortLabel ??
     appName ??
@@ -2855,7 +2860,7 @@ export function ModelPickerModal({
                 }
               >
                 {activeFetchAppId === "antigravity"
-                  ? `槽位 ${checkedIds.size}/32${agySlotExceeded ? "（超出将截断）" : ""}`
+                  ? `自定义槽位 ${agySlots}/32${agySlotExceeded ? "（超出将截断）" : ""}`
                   : `已选 ${checkedIds.size}/${data.totalCount}`}
               </span>
             )}

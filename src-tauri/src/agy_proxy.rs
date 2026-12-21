@@ -87,6 +87,7 @@ const PRICING_CACHE_TTL: Duration = Duration::from_secs(300);
 const PERF_CACHE_TTL: Duration = Duration::from_secs(300);
 const AIHOT_CACHE_TTL: Duration = Duration::from_secs(900);
 const UI_MODELS_CACHE_TTL: Duration = Duration::from_secs(120);
+const AGY_MODELS_PATH: &str = "/v1beta/models?client=agy";
 const PRICING_FETCH_TIMEOUT: Duration = Duration::from_secs(12);
 const PERF_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const AIHOT_FETCH_TIMEOUT: Duration = Duration::from_secs(6);
@@ -218,6 +219,8 @@ pub struct ClientModelOption {
     pub recommended: bool,
     pub visible: bool,
     pub effort_levels: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub antigravity_custom_slots: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_reasoning_level: Option<String>,
     pub reasoning_declared: bool,
@@ -1068,7 +1071,7 @@ impl SharedCatalogCache {
             (
                 &self.v1beta_models,
                 &self.v1beta_models_fetch_lock,
-                "/v1beta/models",
+                AGY_MODELS_PATH,
             )
         } else {
             (&self.v1_models, &self.v1_models_fetch_lock, "/v1/models")
@@ -1114,6 +1117,14 @@ impl SharedCatalogCache {
                 .await
                 .map_err(|e| format!("拉取上游模型列表失败: {e}"))?;
             let status = resp.status();
+            if is_v1beta && matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                let mut guard = slot.write().await;
+                if guard.as_ref().is_some_and(|snap| {
+                    snap.base_url == base_url && snap.credential_tag == cred_tag
+                }) {
+                    *guard = None;
+                }
+            }
             if !status.is_success() {
                 let body_text = resp.text().await.unwrap_or_default();
                 let snippet: String = body_text.chars().take(160).collect();
@@ -2906,6 +2917,17 @@ struct AgyBaseCandidate {
     raw_obj: Map<String, Value>,
 }
 
+impl AgyBaseCandidate {
+    fn is_builtin(&self, pricing: &PricingCache) -> bool {
+        if !self.effort_levels.is_empty() {
+            return agy_native(&self.base_id, pricing);
+        }
+        pricing.prices.get(&self.base_id.to_ascii_lowercase())
+            .and_then(|info| info.antigravity_native)
+            .unwrap_or_else(|| crate::config::OFFLINE_AGY_BUILTINS.contains(&self.base_id.as_str()))
+    }
+}
+
 fn collect_antigravity_base_candidates(body: &Value, pricing: &PricingCache) -> Vec<AgyBaseCandidate> {
     let Some(models) = body.get("models").and_then(Value::as_array) else {
         return Vec::new();
@@ -3117,6 +3139,7 @@ pub fn expand_models_catalog_with_filter(
             .and_then(Value::as_u64)
             .is_some_and(|n| n > 0);
 
+        let builtin = cand.is_builtin(pricing);
         if !cand.effort_levels.is_empty() {
             for effort in cand.effort_levels {
                 let synth_id = format!("{}-{effort}", cand.variant_prefix);
@@ -3143,7 +3166,7 @@ pub fn expand_models_catalog_with_filter(
                         }
                     }
                     entries.push(ExpandedEntry {
-                        builtin: agy_native(&cand.base_id, pricing),
+                        builtin,
                         id: synth_id,
                         value: Value::Object(variant),
                     });
@@ -3158,9 +3181,7 @@ pub fn expand_models_catalog_with_filter(
                 }
             }
             entries.push(ExpandedEntry {
-                builtin: pricing.prices.get(&cand.base_id.to_ascii_lowercase())
-                    .and_then(|info| info.antigravity_native)
-                    .unwrap_or_else(|| crate::config::OFFLINE_AGY_BUILTINS.contains(&cand.base_id.as_str())),
+                builtin,
                 id: cand.base_id,
                 value: Value::Object(next_obj),
             });
@@ -5853,6 +5874,7 @@ pub fn build_workbuddy_model_options(
                 Some(set) => set.contains(&catalog_filter_key(AppId::WorkBuddy, &id)),
             };
             let opt = ClientModelOption {
+                antigravity_custom_slots: None,
                 family: model_family_label(AppId::WorkBuddy, &id).to_string(),
                 reasoning_declared: pricing.reasoning_levels.contains_key(&id),
                 default_reasoning_level: price_info.default_reasoning_level.clone(),
@@ -7100,6 +7122,7 @@ pub fn build_claude_model_options(
                         .vendor_name
                         .or_else(|| infer_vendor_name(&id, None));
                     Some(ClientModelOption {
+                        antigravity_custom_slots: None,
                         family,
                         recommended: is_recommended_model_with_presets(
                             AppId::Claude,
@@ -7263,6 +7286,7 @@ pub fn build_codex_model_options(
                         .vendor_name
                         .or_else(|| infer_vendor_name(&id, None));
                     Some(ClientModelOption {
+                        antigravity_custom_slots: None,
                         family: model_family_label(AppId::Codex, &id).to_string(),
                         recommended: is_recommended_model_with_presets(
                             AppId::Codex,
@@ -7354,7 +7378,8 @@ pub fn build_antigravity_model_options(
         .into_iter()
         .map(|cand| {
             let visible = selected.contains(&cand.base_id.to_ascii_lowercase());
-            let recommended = (!cand.effort_levels.is_empty() && agy_native(&cand.base_id, pricing))
+            let builtin = cand.is_builtin(pricing);
+            let recommended = (!cand.effort_levels.is_empty() && builtin)
                 || is_recommended_model_with_presets(
                 AppId::Antigravity,
                 &cand.base_id,
@@ -7404,6 +7429,7 @@ pub fn build_antigravity_model_options(
                 .vendor_name
                 .or_else(|| infer_vendor_name(&cand.base_id, None));
             ClientModelOption {
+                antigravity_custom_slots: Some(if builtin { 0 } else { cand.effort_levels.len().max(1) }),
                 family: model_family_label(AppId::Antigravity, &cand.base_id).to_string(),
                 reasoning_declared: pricing.reasoning_levels.contains_key(&cand.base_id),
                 id: cand.base_id,
@@ -7580,6 +7606,7 @@ pub fn build_plaza_model_options(
         );
 
         models.push(ClientModelOption {
+            antigravity_custom_slots: None,
             id: id_raw.to_string(),
             display_name,
             family,
@@ -7875,47 +7902,16 @@ fn synthesize_v1_models_from_unified_catalog(catalog_body: &Value) -> Value {
     json!({ "object": "list", "data": data })
 }
 
-fn synthesize_v1beta_models_from_unified_catalog(
-    catalog_body: &Value,
-    pricing: &PricingCache,
-) -> Value {
-    let mut models = Vec::new();
-    if let Some(arr) = catalog_body.get("models").and_then(Value::as_array) {
-        for m in arr {
-            let Some(id) = m.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let eps = extract_endpoint_types(m);
-            if !is_model_compatible_with_app(AppId::Antigravity, id, &eps, pricing) {
-                continue;
-            }
-            let mut obj = Map::new();
-            obj.insert("name".to_string(), Value::String(format!("models/{id}")));
-            if let Some(disp) = m.get("display_name").and_then(Value::as_str) {
-                obj.insert("displayName".to_string(), Value::String(disp.to_string()));
-            }
-            if let Some(win) = m
-                .get("effective_context_window")
-                .and_then(Value::as_u64)
-                .filter(|&n| n >= 1_000)
-                .or_else(|| m.get("context_window").and_then(Value::as_u64).filter(|&n| n >= 1_000))
-            {
-                obj.insert("inputTokenLimit".to_string(), json!(win));
-            }
-            if let Some(max_out) = m.get("max_output_tokens").and_then(Value::as_u64).filter(|&n| n > 0) {
-                obj.insert("outputTokenLimit".to_string(), json!(max_out));
-            }
-            if let Some(lvls) = m.get("reasoning_levels").filter(|v| v.is_array()) {
-                obj.insert("supportedEffortLevels".to_string(), lvls.clone());
-            }
-            obj.insert(
-                "supportedGenerationMethods".to_string(),
-                json!(["generateContent", "streamGenerateContent"]),
-            );
-            models.push(Value::Object(obj));
+fn add_antigravity_catalog_media(catalog: &Value, pricing: &mut PricingCache) {
+    for model in catalog["models"].as_array().into_iter().flatten() {
+        let Some(id) = model["id"].as_str().map(str::trim) else { continue };
+        if pricing.prices.get(&id.to_ascii_lowercase())
+            .is_some_and(|info| is_media_only_capabilities(&info.capabilities))
+            && is_model_compatible_with_app(AppId::Antigravity, id, &extract_endpoint_types(model), pricing)
+        {
+            pricing.extra_antigravity_models.push(id.to_string());
         }
     }
-    json!({ "models": models })
 }
 
 /// Prunes orphan catalog buckets from both `catalog-cache.json` and the in-memory
@@ -8112,25 +8108,26 @@ pub async fn fetch_client_models_for_ui_with_refresh(
         cache.get_or_fetch_aihot(&base_url, switch_state.bypass_system_proxy, force_refresh)
     );
 
+    let upstream_list = cache.get_or_fetch_models_list(
+        is_v1beta,
+        &base_url,
+        switch_state.bypass_system_proxy,
+        &credential,
+        force_refresh,
+    );
     let (json_body, pricing) = match unified_outcome {
+        UnifiedCatalogOutcome::Hit(mut snap) if is_v1beta => {
+            let listing = upstream_list.await?;
+            add_antigravity_catalog_media(&snap.raw_body, &mut snap.parsed);
+            (listing, snap.parsed)
+        }
         UnifiedCatalogOutcome::Hit(snap) => {
-            let synth = if is_v1beta {
-                synthesize_v1beta_models_from_unified_catalog(&snap.raw_body, &snap.parsed)
-            } else {
-                synthesize_v1_models_from_unified_catalog(&snap.raw_body)
-            };
-            (synth, snap.parsed)
+            (synthesize_v1_models_from_unified_catalog(&snap.raw_body), snap.parsed)
         }
         UnifiedCatalogOutcome::Unauthorized(err) => return Err(err),
         UnifiedCatalogOutcome::Unavailable => {
             let (models_res, pricing_res) = tokio::join!(
-                cache.get_or_fetch_models_list(
-                    is_v1beta,
-                    &base_url,
-                    switch_state.bypass_system_proxy,
-                    &credential,
-                    force_refresh,
-                ),
+                upstream_list,
                 cache.get_or_fetch_pricing(
                     &base_url,
                     switch_state.bypass_system_proxy,
@@ -9667,7 +9664,7 @@ async fn handle_request(
                     false
                 };
                 if needs_listing {
-                    let response = handle_models_list(Arc::clone(&state), "/v1beta/models?client=agy", &incoming_headers).await;
+                    let response = handle_models_list(Arc::clone(&state), AGY_MODELS_PATH, &incoming_headers).await;
                     if !response.status().is_success() {
                         return Ok(response);
                     }
@@ -10464,27 +10461,38 @@ mod tests {
         assert_eq!(spec.effort_levels, ["off", "minimal", "medium", "xhigh", "max"]);
     }
 
+    type AgyMetadataLog = Arc<Mutex<Vec<(String, hyper::HeaderMap)>>>;
+
     async fn mock_agy_upstream(
         server_catalog: Arc<RwLock<Value>>,
         server_listing: Arc<RwLock<Value>>,
         server_calls: Arc<Mutex<Vec<(String, Value)>>>,
-    ) -> (String, tokio::task::JoinHandle<()>) {
+    ) -> (String, tokio::task::JoinHandle<()>, AgyMetadataLog) {
         let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", backend.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let metadata = Arc::clone(&requests);
         let server = tokio::spawn(async move {
             while let Ok((stream, _)) = backend.accept().await {
                 let snapshot = Arc::clone(&server_catalog);
                 let listing = Arc::clone(&server_listing);
                 let captured = Arc::clone(&server_calls);
+                let metadata = Arc::clone(&metadata);
                 tokio::spawn(async move {
                     let service = service_fn(move |req: Request<Incoming>| {
                         let snapshot = Arc::clone(&snapshot);
                         let listing = Arc::clone(&listing);
                         let captured = Arc::clone(&captured);
+                        let metadata = Arc::clone(&metadata);
                         async move {
+                            let is_listing = req.uri().path() == "/v1beta/models";
+                            if is_listing || matches!(req.uri().path(), "/api/catalog" | "/api/catalog/me") {
+                                metadata.lock().await.push((req.uri().to_string(), req.headers().clone()));
+                            }
                             let response = match req.uri().path() {
                                 "/api/catalog" | "/api/catalog/me" => snapshot.read().await.clone(),
                                 "/v1beta/models" => listing.read().await.clone(),
+                                "/api/perf-metrics/summary" | "/api/pricing/aihot-leaderboard" | "/api/pricing" => json!({}),
                                 _ => {
                                     let uri = req.uri().to_string();
                                     let data = req.into_body().collect().await.unwrap().to_bytes();
@@ -10493,7 +10501,12 @@ mod tests {
                                     json!({"ok":true})
                                 }
                             };
-                            Ok::<_, Infallible>(Response::builder().header("content-type", "application/json")
+                            let status = match (response.is_null(), is_listing) {
+                                (true, true) => StatusCode::FORBIDDEN,
+                                (true, false) => StatusCode::SERVICE_UNAVAILABLE,
+                                (false, _) => StatusCode::OK,
+                            };
+                            Ok::<_, Infallible>(Response::builder().status(status).header("content-type", "application/json")
                                 .body(full_body(response.to_string())).unwrap())
                         }
                     });
@@ -10501,7 +10514,97 @@ mod tests {
                 });
             }
         });
-        (base, server)
+        (base, server, requests)
+    }
+
+    #[tokio::test]
+    async fn antigravity_ui_intersects_live_listing_on_cold_cached_open_and_revoked_reads() {
+        let ids = ["gemini-ready", "gemini-pending", "orbit-pending"];
+        let models = ids.map(|id| json!({
+            "id": id, "vendor": "Google", "capability": "chat",
+            "antigravity_native": true, "supported_clients": ["antigravity"],
+            "reasoning_levels": ["low", "high", "xhigh"]
+        }));
+        let catalog = json!({
+            "schema_version": 2, "etag": "ui-1", "models": models,
+            "client_presets": {"desktop": {"antigravity": {
+                "recommended_models": ids, "featured_models": ids,
+                "extra_allowed_models": ["orbit-pending"], "pinned_models": ["orbit-pending"]
+            }}}
+        });
+        let ready = json!({"name":"models/gemini-ready", "supportedEffortLevels":["low", "high"]});
+        let listing = Arc::new(RwLock::new(json!({"models": [ready]})));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let catalog = Arc::new(RwLock::new(catalog));
+        let (base, server, requests) = mock_agy_upstream(
+            Arc::clone(&catalog), Arc::clone(&listing), Arc::clone(&calls),
+        ).await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        crate::config::save_switch_auth(&paths, Some("main-placeholder"), None, Some("manual_key")).unwrap();
+        let mut state = read_switch_state(&paths);
+        state.base_url = base;
+        state.agy_api_key = Some("agy-placeholder".into());
+        crate::config::save_switch_state(&paths, &state).unwrap();
+
+        for (phase, refresh, expected_hits) in [
+            ("cold", false, 1), ("cached", false, 1), ("opened", true, 2), ("revoked", true, 3),
+        ] {
+            let mut expected = vec![("gemini-ready", vec!["low", "high"])];
+            if phase == "opened" {
+                *listing.write().await = json!({"models": [ready,
+                    {"name":"models/gemini-pending", "supportedEffortLevels":["high"]},
+                    {"name":"models/orbit-pending", "supportedEffortLevels":["medium", "xhigh"]}
+                ]});
+                expected.extend([("gemini-pending", vec!["high"]), ("orbit-pending", vec!["xhigh"])]);
+            } else if phase == "revoked" {
+                *listing.write().await = json!({"models": [ready]});
+            }
+            let picker = fetch_client_models_for_ui_with_refresh(&paths, AppId::Antigravity, refresh)
+                .await.unwrap();
+            let mut actual: Vec<_> = picker.models.iter().map(|model| {
+                assert!(model.visible && model.recommended, "{phase}: {}", model.id);
+                assert_eq!(model.antigravity_custom_slots, Some(0));
+                (model.id.as_str(), model.effort_levels.iter().map(String::as_str).collect::<Vec<_>>())
+            }).collect();
+            actual.sort();
+            expected.sort();
+            assert_eq!(actual, expected, "{phase}");
+            let seen = requests.lock().await;
+            assert_eq!(seen.len(), 2 * expected_hits, "{phase}");
+            assert_eq!(seen.iter().filter(|(uri, headers)| uri == "/api/catalog/me"
+                && headers.get("authorization").is_some_and(|value| value == "Bearer agy-placeholder")
+            ).count(), expected_hits, "{phase} catalog");
+            assert_eq!(seen.iter().filter(|(uri, headers)| uri == "/v1beta/models?client=agy"
+                && headers.get("x-goog-api-key").is_some_and(|value| value == "agy-placeholder")
+            ).count(), expected_hits, "{phase} listing");
+        }
+        *listing.write().await = Value::Null;
+        for refresh in [true, false] {
+            let err = fetch_client_models_for_ui_with_refresh(&paths, AppId::Antigravity, refresh)
+                .await.err().unwrap();
+            assert!(err.contains("403"), "{err}");
+        }
+
+        *listing.write().await = json!({"models": []});
+        catalog.write().await["models"].as_array_mut().unwrap().push(json!({
+            "id": "future-image", "capability": "image", "supported_clients": ["antigravity"]
+        }));
+        let media = fetch_client_models_for_ui_with_refresh(&paths, AppId::Antigravity, true)
+            .await.unwrap();
+        assert_eq!(media.models.len(), 1);
+        assert_eq!(media.models[0].id, "future-image");
+        assert!(media.models[0].effort_levels.is_empty());
+
+        *catalog.write().await = Value::Null;
+        *listing.write().await = json!({"models": [ready]});
+        let legacy = fetch_client_models_for_ui_with_refresh(&paths, AppId::Antigravity, true)
+            .await.unwrap();
+        assert_eq!(legacy.models.len(), 1);
+        assert_eq!(legacy.models[0].id, "gemini-ready");
+        assert_eq!(legacy.models[0].effort_levels, ["low", "high"]);
+        assert!(calls.lock().await.is_empty());
+        server.abort();
     }
 
     #[tokio::test]
@@ -10530,7 +10633,7 @@ mod tests {
             );
             let listing = Arc::new(RwLock::new(initial.clone()));
             let calls = Arc::new(Mutex::new(Vec::new()));
-            let (base, server) = mock_agy_upstream(
+            let (base, server, _) = mock_agy_upstream(
                 Arc::new(RwLock::new(catalog)), Arc::clone(&listing), Arc::clone(&calls),
             ).await;
             let tmp = tempfile::TempDir::new().unwrap();
@@ -10602,7 +10705,7 @@ mod tests {
             "supportedEffortLevels":["low","medium","high","xhigh"]
         }]})));
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let (base, server) = mock_agy_upstream(Arc::clone(&catalog), listing, Arc::clone(&calls)).await;
+        let (base, server, _) = mock_agy_upstream(Arc::clone(&catalog), listing, Arc::clone(&calls)).await;
         let tmp = tempfile::TempDir::new().unwrap();
         let paths = AppPaths::for_test(tmp.path());
         let mut state = read_switch_state(&paths);
@@ -10679,6 +10782,9 @@ mod tests {
         let option = options.models.iter().find(|option| option.id == name).unwrap();
         assert_eq!(option.display_name, "Future Model");
         assert_eq!(option.effort_levels, ["low", "high", "xhigh"]);
+        assert_eq!(option.antigravity_custom_slots, Some(0));
+        assert!(options.models.iter().filter(|model| model.id != name)
+            .all(|model| model.antigravity_custom_slots == Some(1)));
         let (menu, routes) = expand_models_catalog(listing.clone(), &pricing);
         assert_eq!(menu["models"].as_array().unwrap().len(), 32 + 3);
         assert!(resolve_synthetic_route("gemini-future-test-medium", &routes, &pricing).is_none());
@@ -10704,7 +10810,7 @@ mod tests {
         }]});
         let pricing = parse_pricing_metadata(&catalog);
         assert_eq!(simple_mode_roster_for_app(AppId::Antigravity, &pricing), ["gemini-helium"]);
-        let upstream = synthesize_v1beta_models_from_unified_catalog(&catalog, &pricing);
+        let upstream = json!({"models": [{"name": "models/gemini-helium"}]});
         for metadata in [&pricing, &PricingCache::default()] {
             let (expanded, routes) = expand_models_catalog(upstream.clone(), metadata);
             let variants: Vec<_> = expanded["models"].as_array().unwrap().iter()
@@ -14848,7 +14954,11 @@ mod tests {
         let pricing = parse_pricing_metadata(&unified_body);
         let perf = HashMap::new();
         let v1_synth = synthesize_v1_models_from_unified_catalog(&unified_body);
-        let v1beta_synth = synthesize_v1beta_models_from_unified_catalog(&unified_body, &pricing);
+        let upstream = json!({"models": [
+            {"name": "models/gemini-4-hydrogen"},
+            {"name": "models/deepseek-v4.1-flash"},
+            {"name": "models/future-agy-only-1"}
+        ]});
 
         // 1. Gemini ("吉米") now appears in ALL 4 desktop clients (Claude, Codex, WorkBuddy, Antigravity).
         let claude_cat = build_claude_models_catalog(&v1_synth, &pricing);
@@ -14888,7 +14998,7 @@ mod tests {
 
         // 2. Antigravity includes gemini-4-hydrogen and future-agy-only-1, and excludes deepseek-v4.1-flash.
         let agy_opts = build_antigravity_model_options(
-            &v1beta_synth,
+            &upstream,
             &pricing,
             &perf,
             &ClientModelFilter::default_antigravity(),

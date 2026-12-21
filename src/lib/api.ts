@@ -528,6 +528,7 @@ export interface ClientModelOption {
   recommended: boolean;
   visible: boolean;
   effortLevels: string[];
+  antigravityCustomSlots?: number;
   reasoningDeclared?: boolean;
   defaultReasoningLevel?: string;
   isFree: boolean;
