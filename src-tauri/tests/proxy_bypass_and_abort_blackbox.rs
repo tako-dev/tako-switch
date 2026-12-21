@@ -396,6 +396,71 @@ async fn check_live_proxy_toggle(paths: AppPaths, proxy_listener: TcpListener) {
 }
 
 #[test]
+fn helium_proxy_only_forwards_efforts_advertised_by_the_latest_list() {
+    let lock = ENV_LOCK.blocking_lock();
+    let (_tmp, paths) = setup_sandbox();
+    let environment = ProxyEnvGuard::new(lock);
+    environment.run(async move {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut state = read_switch_state(&paths);
+        state.base_url = format!("http://{}", upstream.local_addr().unwrap());
+        save_switch_state(&paths, &state).unwrap();
+        let mut tasks = JoinSet::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        tasks.spawn(async move {
+            let mut lists = [json!(["high"]), json!(["off"])].into_iter();
+            loop {
+                let (stream, _) = upstream.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let (line, headers) = read_http_headers(&mut stream).await.unwrap();
+                let body = if line.starts_with("GET /v1beta/models?") {
+                    json!({"models": [{
+                        "name": "models/gemini-helium", "supportedEffortLevels": lists.next().unwrap()
+                    }]})
+                } else if line.starts_with("POST ") {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    let bytes = read_chunked_or_fixed_body(&mut stream, &headers, None).await.unwrap();
+                    let request: Value = serde_json::from_slice(&bytes).unwrap();
+                    json!({"line": line, "effort": request["generationConfig"]["thinkingConfig"]["thinkingLevel"]})
+                } else {
+                    json!({"schema_version": 2, "models": [{
+                        "id": "gemini-helium", "supported_clients": ["antigravity"],
+                        "reasoning_levels": ["minimal", "low", "medium", "high", "xhigh"]
+                    }]})
+                };
+                write_mock_response(&mut stream, StatusCode::OK, "application/json", &body.to_string()).await;
+            }
+        });
+        let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let models = format!("http://{}/v1beta/models", gateway.local_addr().unwrap());
+        tasks.spawn(async move { serve_proxy_on_listener(gateway, paths).await.unwrap() });
+        let client = loopback_client();
+        for (name, levels) in [("gemini-helium-high", json!(["high"])), ("gemini-helium", json!([]))] {
+            let response = client.get(format!("{models}?client=agy")).send().await.unwrap();
+            let menu: Value = response.json().await.unwrap();
+            assert_eq!(menu["models"].as_array().unwrap().len(), 1);
+            assert_eq!(menu["models"][0]["name"], format!("models/{name}"));
+            assert_eq!(menu["models"][0]["supportedEffortLevels"], levels);
+            for action in ["generateContent", "streamGenerateContent?alt=sse"] {
+                for effort in ["low", "high"] {
+                    let response = client.post(format!("{models}/gemini-helium-{effort}:{action}"))
+                        .json(&json!({})).send().await.unwrap();
+                    if name == "gemini-helium-high" && effort == "high" {
+                        let forwarded: Value = response.json().await.unwrap();
+                        assert_eq!(forwarded["line"], format!("POST /v1beta/models/gemini-helium:{action} HTTP/1.1"));
+                        assert_eq!(forwarded["effort"], "HIGH");
+                    } else {
+                        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                    }
+                }
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    });
+}
+
+#[test]
 fn downstream_disconnect_immediately_aborts_hanging_upstream_and_streams_large_body() {
     let lock = ENV_LOCK.blocking_lock();
     let (_tmp, paths) = setup_sandbox();

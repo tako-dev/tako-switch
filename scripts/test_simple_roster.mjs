@@ -21,6 +21,7 @@ test("extractServerSimpleIdsByApp prioritizes server recommended_models over fea
           "gemini-4-neon",
           "gemini-4-hydrogen",
           "gemini-4-carbon",
+          "gemini-helium",
           "gemini-3.8-flash",
           "claude-opus-5-5",
           "claude-sonnet-5-5",
@@ -83,6 +84,7 @@ test("extractServerSimpleIdsByApp prioritizes server recommended_models over fea
     "gemini-4-neon",
     "gemini-4-hydrogen",
     "gemini-4-carbon",
+    "gemini-helium",
     "gemini-3.8-flash",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
@@ -155,6 +157,7 @@ test("extractServerSimpleIdsByApp falls back to featured_models when recommended
 
 test("offline SIMPLE_MODE_MODELS_BY_APP retains DeepSeek Flash and Gemini 3.8 Flash", () => {
   assert.equal(SIMPLE_MODE_MODELS_BY_APP.antigravity?.includes("gemini-3.8-flash"), true);
+  assert.equal(SIMPLE_MODE_MODELS_BY_APP.antigravity?.includes("gemini-helium"), true);
   assert.equal(SIMPLE_MODE_MODELS_BY_APP.claude?.includes("deepseek-v4.1-flash"), true);
   assert.equal(SIMPLE_MODE_MODELS_BY_APP.codex?.includes("deepseek-v4.1-flash"), true);
   assert.equal(SIMPLE_MODE_MODELS_BY_APP.workbuddy?.includes("deepseek-v4.1-flash"), true);
@@ -168,7 +171,7 @@ test("offline SIMPLE_MODE_MODELS_BY_APP retains DeepSeek Flash and Gemini 3.8 Fl
 
 test("buildSimpleDynamicSubtitles and buildSimpleModelGuideItems surface flagship and cost-effective models", () => {
   const labels = {
-    antigravity: ["Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 3.8 Flash", "Claude Opus 5.5"],
+    antigravity: ["Gemini 4 Neon", "Gemini 4 Hydrogen", "Gemini 4 Carbon", "Gemini Helium", "Gemini 3.8 Flash", "Claude Opus 5.5"],
     workbuddy: ["Gemini 4 Neon", "GPT-6.3 Astra", "Claude Opus 5.5", "DeepSeek V4.1 Flash", "GLM 5.4"],
     claude: ["Claude Opus 5.5", "Claude Sonnet 5.5", "DeepSeek V4.1 Flash", "GLM 5.4"],
     codex: ["GPT-6.3 Astra", "GPT-6.2 Sol", "DeepSeek V4.1 Flash"],
@@ -186,6 +189,7 @@ test("buildSimpleDynamicSubtitles and buildSimpleModelGuideItems surface flagshi
   const codex = guide.find((item) => item.appId === "codex");
 
   assert.equal(agy?.models.includes("Gemini 3.8 Flash"), true);
+  assert.equal(agy?.models.includes("Gemini Helium"), true);
   assert.equal(wb?.models.includes("DeepSeek V4.1 Flash"), true);
   assert.equal(wb?.models.includes("GLM 5.4"), true);
   assert.equal(claude?.models.includes("DeepSeek V4.1 Flash"), true);
