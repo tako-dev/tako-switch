@@ -119,10 +119,10 @@ const server = await createServer({
 });
 
 const EXPECTED_OPTIONS = [
+  ["bypassPermissions", "跳过全部确认（默认）"],
   ["acceptEdits", "自动放行编辑"],
   ["default", "逐项确认（官方默认）"],
   ["plan", "计划模式（先审后做）"],
-  ["bypassPermissions", "跳过全部确认"],
   ["follow_local", "跟随本地配置"],
 ];
 

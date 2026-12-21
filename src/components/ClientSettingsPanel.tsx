@@ -901,10 +901,10 @@ export function ClientSettingsPanel({
             const workspaceMode = dashboard.state.claudeWorkspaceMode ?? "agent_only";
             const permissionMode = dashboard.state.claudePermissionMode ?? "bypassPermissions";
             const permissionModeLabels: Record<string, string> = {
+              bypassPermissions: "跳过全部确认（默认）",
               acceptEdits: "自动放行编辑",
               default: "逐项确认（官方默认）",
               plan: "计划模式（先审后做）",
-              bypassPermissions: "跳过全部确认",
               follow_local: "跟随本地配置",
             };
             return (
@@ -979,10 +979,10 @@ export function ClientSettingsPanel({
                     }}
                     className="h-[34px] max-w-[230px] px-2.5 rounded-[9px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)] cursor-pointer disabled:opacity-50 shrink-0"
                   >
+                    <option value="bypassPermissions">跳过全部确认（默认）</option>
                     <option value="acceptEdits">自动放行编辑</option>
                     <option value="default">逐项确认（官方默认）</option>
                     <option value="plan">计划模式（先审后做）</option>
-                    <option value="bypassPermissions">跳过全部确认</option>
                     <option value="follow_local">跟随本地配置</option>
                   </select>
                 </div>

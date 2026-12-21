@@ -908,6 +908,23 @@ impl ClaudeAdapter {
         Self::sync_claude_chinese_locale(paths, enable)
     }
 
+    /// Converge `~/.claude/settings.json` `permissions.defaultMode` for users who manage
+    /// only the Claude Code CLI through Tako (Desktop in Official mode or not installed).
+    /// `ensure_tako_profile_up_to_date` returns early in exactly that situation, so without
+    /// this hook a CLI-only install would migrate its preference (e.g. the
+    /// `acceptEdits` → `bypassPermissions` default upgrade) without ever writing it to
+    /// disk. Uses the background (non-force) sync: user hand-edits are never overwritten.
+    pub fn ensure_claude_code_cli_permission_mode_up_to_date(paths: &AppPaths) -> Result<bool, String> {
+        if crate::cli_tools::read_claude_cli_mode(paths) != AppMode::Tako {
+            return Ok(false);
+        }
+        if Self::is_claude_code_permission_mode_synced(paths) {
+            return Ok(false);
+        }
+        Self::sync_claude_code_permission_mode(paths, true)?;
+        Ok(true)
+    }
+
     /// Upgrade an existing Tako 3p profile in place when workspace/agent policy fields
     /// are missing or out of sync with `SwitchState::claude_workspace_mode`.
     /// No-op when Claude is in Official mode or not logged into Tako.
@@ -2967,7 +2984,7 @@ mod tests {
         fs::create_dir_all(paths.state_path().parent().unwrap()).unwrap();
         fs::write(paths.state_path(), serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
 
-        // First read resolves bypassPermissions (v2.5 default) and persists it.
+        // First read resolves bypassPermissions (the all-allow default) and persists it.
         assert_eq!(
             read_switch_state(&paths).claude_permission_mode,
             crate::config::ClaudePermissionMode::BypassPermissions
@@ -3355,7 +3372,7 @@ mod tests {
         let paths = AppPaths::for_test(tmp.path());
         save_switch_auth(&paths, Some("cr_claude_secret"), Some("2"), Some("oauth")).unwrap();
 
-        // Legacy install from before v2.5: the persisted preference is exactly the old
+        // Legacy install from before the all-allow default release: the persisted preference is exactly the old
         // default acceptEdits, Tako owns the matching defaultMode on disk, and the
         // one-shot upgrade marker is absent.
         let mut raw = serde_json::to_value(crate::config::SwitchState::default_for(&paths)).unwrap();
@@ -3476,5 +3493,120 @@ mod tests {
             // The marker still records the upgrade as done for this install.
             assert!(read_switch_state(&paths2).claude_permission_mode_bypass_upgraded);
         }
+    }
+
+    #[test]
+    fn cli_only_install_converges_permission_mode_on_ensure_hook() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_claude_secret"), Some("2"), Some("oauth")).unwrap();
+
+        // CLI-only legacy install: the desktop app is not Tako-managed, but the CLI points
+        // at the local gateway, Tako owns the old acceptEdits defaultMode, and the state
+        // file still carries the legacy persisted preference.
+        let mut raw = serde_json::to_value(crate::config::SwitchState::default_for(&paths)).unwrap();
+        let obj = raw.as_object_mut().unwrap();
+        obj.insert("claudePermissionMode".to_string(), Value::String("acceptEdits".to_string()));
+        obj.remove("claudePermissionModeBypassUpgraded");
+        fs::create_dir_all(paths.state_path().parent().unwrap()).unwrap();
+        fs::write(paths.state_path(), serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+        let cc_settings = ClaudeAdapter::claude_code_settings_path(&paths);
+        fs::create_dir_all(cc_settings.parent().unwrap()).unwrap();
+        fs::write(
+            &cc_settings,
+            br#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:18419/claude"},"permissions":{"defaultMode":"acceptEdits"}}"#,
+        )
+        .unwrap();
+        ClaudeAdapter::write_claude_permission_mode_meta(
+            &paths,
+            &ClaudePermissionModeMeta {
+                managed_value: Some("acceptEdits".to_string()),
+                preexisting_value: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(crate::cli_tools::read_claude_cli_mode(&paths), AppMode::Tako);
+
+        // The migration flips the preference in the state file...
+        assert_eq!(
+            read_switch_state(&paths).claude_permission_mode,
+            crate::config::ClaudePermissionMode::BypassPermissions
+        );
+        // ...but the desktop profile repair is a no-op for CLI-only installs, so without
+        // the hook the settings.json would stay on acceptEdits forever.
+        assert!(!ClaudeAdapter::is_claude_code_permission_mode_synced(&paths));
+        assert!(ClaudeAdapter::ensure_claude_code_cli_permission_mode_up_to_date(&paths).unwrap());
+        let cc = read_json_object_or_empty(&cc_settings).unwrap();
+        assert_eq!(
+            cc.get("permissions").and_then(|p| p.get("defaultMode")).and_then(Value::as_str),
+            Some("bypassPermissions"),
+            "CLI-only install must converge to the upgraded default"
+        );
+        assert!(ClaudeAdapter::is_claude_code_permission_mode_synced(&paths));
+        // Converged: the hook is a no-op from here on.
+        assert!(!ClaudeAdapter::ensure_claude_code_cli_permission_mode_up_to_date(&paths).unwrap());
+    }
+
+    #[test]
+    fn cli_only_ensure_hook_never_overwrites_user_hand_edit() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_claude_secret"), Some("2"), Some("oauth")).unwrap();
+
+        // CLI-only install where the user hand-edited the managed defaultMode to plan:
+        // even though the state preference upgraded to bypassPermissions, the hook must
+        // leave the user's value untouched and release stale ownership.
+        let mut state = read_switch_state(&paths);
+        state.claude_permission_mode = crate::config::ClaudePermissionMode::BypassPermissions;
+        state.claude_permission_mode_bypass_upgraded = true;
+        save_switch_state(&paths, &state).unwrap();
+        let cc_settings = ClaudeAdapter::claude_code_settings_path(&paths);
+        fs::create_dir_all(cc_settings.parent().unwrap()).unwrap();
+        fs::write(
+            &cc_settings,
+            br#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:18419/claude"},"permissions":{"defaultMode":"plan"}}"#,
+        )
+        .unwrap();
+        ClaudeAdapter::write_claude_permission_mode_meta(
+            &paths,
+            &ClaudePermissionModeMeta {
+                managed_value: Some("acceptEdits".to_string()),
+                preexisting_value: None,
+            },
+        )
+        .unwrap();
+
+        assert!(ClaudeAdapter::ensure_claude_code_cli_permission_mode_up_to_date(&paths).unwrap());
+        let cc = read_json_object_or_empty(&cc_settings).unwrap();
+        assert_eq!(
+            cc.get("permissions").and_then(|p| p.get("defaultMode")).and_then(Value::as_str),
+            Some("plan"),
+            "user hand-edited defaultMode must survive the CLI ensure hook"
+        );
+        assert!(!ClaudeAdapter::claude_permission_mode_meta_path(&paths).exists(),
+            "stale ownership must be released after respecting the hand-edit");
+        // Ownership released: converged, no further action.
+        assert!(ClaudeAdapter::is_claude_code_permission_mode_synced(&paths));
+        assert!(!ClaudeAdapter::ensure_claude_code_cli_permission_mode_up_to_date(&paths).unwrap());
+    }
+
+    #[test]
+    fn cli_only_ensure_hook_noop_for_official_cli() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_claude_secret"), Some("2"), Some("oauth")).unwrap();
+
+        // CLI in Official mode (no gateway base URL): the hook must not touch anything.
+        let cc_settings = ClaudeAdapter::claude_code_settings_path(&paths);
+        fs::create_dir_all(cc_settings.parent().unwrap()).unwrap();
+        fs::write(&cc_settings, br#"{"permissions":{"defaultMode":"acceptEdits"}}"#).unwrap();
+        assert_eq!(crate::cli_tools::read_claude_cli_mode(&paths), AppMode::Official);
+        assert!(!ClaudeAdapter::ensure_claude_code_cli_permission_mode_up_to_date(&paths).unwrap());
+        let cc = read_json_object_or_empty(&cc_settings).unwrap();
+        assert_eq!(
+            cc.get("permissions").and_then(|p| p.get("defaultMode")).and_then(Value::as_str),
+            Some("acceptEdits"),
+            "Official-mode CLI config must never be touched"
+        );
     }
 }

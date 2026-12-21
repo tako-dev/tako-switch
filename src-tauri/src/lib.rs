@@ -2016,6 +2016,9 @@ async fn check_node_runtime() -> Result<adapters::NodeRuntimeInfo, String> {
 
 fn sync_legacy_edgeone_mcp_for_tako_clients(paths: &AppPaths) {
     let _ = adapters::claude::ClaudeAdapter::ensure_tako_profile_up_to_date(paths);
+    // CLI-only Tako installs (Desktop in Official mode or absent) never pass through the
+    // profile repair above, so converge their permission-mode default here instead.
+    let _ = adapters::claude::ClaudeAdapter::ensure_claude_code_cli_permission_mode_up_to_date(paths);
     if config::read_main_api_key(paths).is_some() {
         let codex = adapters::codex::CodexAdapter;
         let legacy_managed = codex.read_mode(paths) == AppMode::Tako
