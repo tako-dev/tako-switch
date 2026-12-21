@@ -2131,38 +2131,12 @@ pub fn parse_pricing_metadata(body: &Value) -> PricingCache {
         }
     }
     if let Some(presets) = body.get("client_presets").filter(|v| v.is_object()) {
-        let mut extra_agy = extract_preset_string_list(
+        cache.extra_antigravity_models = extract_preset_string_list(
             presets,
             "desktop",
             "antigravity",
             "extra_allowed_models",
         );
-        let available_lower: HashSet<String> = body
-            .get("models")
-            .and_then(Value::as_array)
-            .or_else(|| body.get("data").and_then(Value::as_array))
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|it| {
-                        it.get("id")
-                            .or_else(|| it.get("model_name"))
-                            .and_then(Value::as_str)
-                            .map(|s| s.trim().to_ascii_lowercase())
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        for field in ["pinned_models", "featured_models", "recommended_models"] {
-            for candidate in extract_preset_string_list(presets, "desktop", "antigravity", field) {
-                let lower = candidate.to_ascii_lowercase();
-                if (available_lower.is_empty() || available_lower.contains(&lower))
-                    && !extra_agy.iter().any(|e| e.eq_ignore_ascii_case(&candidate))
-                {
-                    extra_agy.push(candidate);
-                }
-            }
-        }
-        cache.extra_antigravity_models = extra_agy;
         cache.client_presets = Some(presets.clone());
     }
 
@@ -2736,7 +2710,11 @@ fn agy_allowed(base: &str, pricing: &PricingCache) -> bool {
 fn agy_google_chat(base: &str, pricing: &PricingCache) -> bool {
     let lower = base.to_ascii_lowercase();
     let info = pricing.prices.get(&lower);
-    if info.and_then(|entry| entry.primary_capability.as_deref()).is_some_and(|cap| cap != "chat") {
+    if let Some(capability) = info.and_then(|entry| entry.primary_capability.as_deref()) {
+        if capability != "chat" {
+            return false;
+        }
+    } else if matches!(lower.as_str(), "gemini-3.1-flash-image" | "gemini-3-pro-image") {
         return false;
     }
     info.and_then(|entry| entry.vendor_name.as_deref())
@@ -2920,6 +2898,7 @@ fn antigravity_model_sort_key(id: &str) -> (u16, String, u8) {
 }
 
 struct AgyBaseCandidate {
+    upstream_listed: bool,
     base_id: String,
     variant_prefix: String,
     display_name: String,
@@ -2994,6 +2973,7 @@ fn collect_antigravity_base_candidates(body: &Value, pricing: &PricingCache) -> 
         let variant_prefix = crate::config::legacy_agy_alias(base_id).unwrap_or(base_id).to_string();
 
         candidates.push(AgyBaseCandidate {
+            upstream_listed: true,
             base_id: base_id.to_string(),
             variant_prefix,
             display_name,
@@ -3002,16 +2982,27 @@ fn collect_antigravity_base_candidates(body: &Value, pricing: &PricingCache) -> 
         });
     }
 
-    let extra_agy_models: Vec<String> = if !pricing.extra_antigravity_models.is_empty() {
-        pricing.extra_antigravity_models.clone()
-    } else if pricing.has_flash_image {
-        vec!["gemini-3.1-flash-image".to_string()]
-    } else {
-        Vec::new()
-    };
+    let mut extra_agy_models = pricing.extra_antigravity_models.clone();
+    if let Some(presets) = pricing.client_presets.as_ref() {
+        for field in ["pinned_models", "featured_models", "recommended_models"] {
+            for id in extract_preset_string_list(presets, "desktop", "antigravity", field) {
+                let info = pricing.prices.get(&id.to_ascii_lowercase());
+                let legacy = pricing.schema_version < 2 && (pricing.prices.is_empty() || info.is_some());
+                if legacy || info.is_some_and(|entry| is_media_only_capabilities(&entry.capabilities)) {
+                    extra_agy_models.push(id);
+                }
+            }
+        }
+    }
+    if extra_agy_models.is_empty() && pricing.has_flash_image {
+        extra_agy_models.push("gemini-3.1-flash-image".to_string());
+    }
     for extra_id in extra_agy_models {
         let lower_extra = extra_id.trim().to_ascii_lowercase();
-        if lower_extra.is_empty() || (lower_extra == "gemini-3.1-flash-image" && has_flash_image_entry) {
+        if lower_extra.is_empty()
+            || (lower_extra == "gemini-3.1-flash-image" && has_flash_image_entry)
+            || (pricing.schema_version >= 2 && agy_google_chat(&extra_id, pricing))
+        {
             continue;
         }
         if agy_allowed(&extra_id, pricing) && seen_base.insert(lower_extra) {
@@ -3025,6 +3016,7 @@ fn collect_antigravity_base_candidates(body: &Value, pricing: &PricingCache) -> 
             });
             if let Some(raw_obj) = raw_val.as_object() {
                 candidates.push(AgyBaseCandidate {
+                    upstream_listed: false,
                     base_id: extra_id.clone(),
                     variant_prefix: extra_id,
                     display_name: disp,
@@ -3103,8 +3095,10 @@ pub fn expand_models_catalog_with_filter(
     let mut seen_ids = HashSet::new();
 
     for cand in candidates {
-        routes.listed.insert(cand.base_id.clone());
-        routes.listed.insert(cand.variant_prefix.clone());
+        if cand.upstream_listed {
+            routes.listed.insert(cand.base_id.clone());
+            routes.listed.insert(cand.variant_prefix.clone());
+        }
         if pricing.reasoning_levels.contains_key(&cand.base_id) {
             routes.catalog_bound.insert(cand.base_id.clone());
         }
@@ -3240,6 +3234,11 @@ pub fn resolve_synthetic_route(
         base
     };
     if !agy_allowed(target_base, pricing) {
+        return None;
+    }
+    if pricing.schema_version >= 2 && agy_google_chat(target_base, pricing)
+        && (cached.is_none() || !routes.listed.contains(target_base))
+    {
         return None;
     }
     let declared = pricing.reasoning_levels.contains_key(target_base);
@@ -10465,36 +10464,27 @@ mod tests {
         assert_eq!(spec.effort_levels, ["off", "minimal", "medium", "xhigh", "max"]);
     }
 
-    #[tokio::test]
-    async fn antigravity_future_catalog_hot_reload_through_gateway() {
+    async fn mock_agy_upstream(
+        server_catalog: Arc<RwLock<Value>>,
+        server_listing: Arc<RwLock<Value>>,
+        server_calls: Arc<Mutex<Vec<(String, Value)>>>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
         let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", backend.local_addr().unwrap());
-        let catalog = Arc::new(RwLock::new(json!({
-            "schema_version": 2, "etag": "future-1",
-            "models": [{
-                "id": "gemini-future-test", "vendor": "Google", "capability": "chat",
-                "display_name": "Gemini Future Test", "supported_clients": ["antigravity"],
-                "reasoning_levels": ["xhigh", "low", "high", "high"]
-            }]
-        })));
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let server_catalog = Arc::clone(&catalog);
-        let server_calls = Arc::clone(&calls);
         let server = tokio::spawn(async move {
             while let Ok((stream, _)) = backend.accept().await {
                 let snapshot = Arc::clone(&server_catalog);
+                let listing = Arc::clone(&server_listing);
                 let captured = Arc::clone(&server_calls);
                 tokio::spawn(async move {
                     let service = service_fn(move |req: Request<Incoming>| {
                         let snapshot = Arc::clone(&snapshot);
+                        let listing = Arc::clone(&listing);
                         let captured = Arc::clone(&captured);
                         async move {
                             let response = match req.uri().path() {
                                 "/api/catalog" | "/api/catalog/me" => snapshot.read().await.clone(),
-                                "/v1beta/models" => json!({"models": [{
-                                    "name":"models/gemini-future-test",
-                                    "supportedEffortLevels":["low","medium","high","xhigh"]
-                                }]}),
+                                "/v1beta/models" => listing.read().await.clone(),
                                 _ => {
                                     let uri = req.uri().to_string();
                                     let data = req.into_body().collect().await.unwrap().to_bytes();
@@ -10511,6 +10501,108 @@ mod tests {
                 });
             }
         });
+        (base, server)
+    }
+
+    #[tokio::test]
+    async fn antigravity_presets_cannot_grant_google_routes() {
+        for pending in ["gemini-pending", "orbit-pending"] {
+            let ids = ["gemini-ready", pending];
+            let models: Vec<_> = ids.iter().map(|id| json!({
+                "id": id, "vendor": "Google", "capability": "chat",
+                "antigravity_native": true, "supported_clients": ["antigravity"],
+                "reasoning_levels": ["low", "high", "xhigh"]
+            })).collect();
+            let mut presets = json!({"recommended_models": ids, "featured_models": ids});
+            if !pending.starts_with("gemini-") {
+                presets["extra_allowed_models"] = json!([pending]);
+                presets["pinned_models"] = json!([pending]);
+            }
+            let catalog = json!({
+                "schema_version": 2, "etag": "presets-1", "models": models,
+                "client_presets": {"desktop": {"antigravity": presets}}
+            });
+            let ready = json!({"name":"models/gemini-ready", "supportedEffortLevels":["low", "high"]});
+            let initial = json!({"models": [ready]});
+            let pricing = parse_pricing_metadata(&catalog);
+            let picker = build_antigravity_model_options(
+                &initial, &pricing, &HashMap::new(), &ClientModelFilter::default_antigravity(),
+            );
+            let listing = Arc::new(RwLock::new(initial.clone()));
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let (base, server) = mock_agy_upstream(
+                Arc::new(RwLock::new(catalog)), Arc::clone(&listing), Arc::clone(&calls),
+            ).await;
+            let tmp = tempfile::TempDir::new().unwrap();
+            let paths = AppPaths::for_test(tmp.path());
+            let mut state = read_switch_state(&paths);
+            state.base_url = base;
+            crate::config::save_switch_state(&paths, &state).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/v1beta/models", listener.local_addr().unwrap());
+            let proxy = tokio::spawn(serve_proxy_on_listener(listener, paths));
+            let client = Client::builder().no_proxy().build().unwrap();
+            let generate = async |id: &str| {
+                client.post(format!("{url}/{id}:generateContent")).json(&json!({}))
+                    .send().await.unwrap().status()
+            };
+            let menu = async || {
+                let body = client.get(&url).send().await.unwrap().json::<Value>().await.unwrap();
+                body["models"].as_array().unwrap().iter()
+                    .map(|model| model["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+            };
+            let slug = format!("{pending}-high");
+            let expected = ["models/gemini-ready-low", "models/gemini-ready-high"];
+            assert_eq!(generate(&slug).await, StatusCode::BAD_REQUEST, "cold {pending}");
+            assert_eq!(menu().await, expected);
+            assert_eq!(generate(&slug).await, StatusCode::BAD_REQUEST, "warm {pending}");
+            assert_eq!(generate("gemini-ready-xhigh").await, StatusCode::BAD_REQUEST);
+            assert_eq!(generate("gemini-ready-medium").await, StatusCode::BAD_REQUEST);
+            assert!(calls.lock().await.is_empty());
+            assert_eq!(picker.models.len(), 1);
+            assert_eq!(picker.models[0].id, "gemini-ready");
+            assert_eq!(picker.models[0].effort_levels, ["low", "high"]);
+            assert!(picker.models[0].recommended);
+            assert_eq!(generate("gemini-ready-high").await, StatusCode::OK);
+
+            *listing.write().await = json!({"models": [ready, {
+                "name": format!("models/{pending}"), "supportedEffortLevels": ["high"]
+            }]});
+            let opened = menu().await;
+            assert_eq!(opened.len(), 3, "{opened:?}");
+            assert!(opened.contains(&format!("models/{slug}")));
+            assert_eq!(generate(&slug).await, StatusCode::OK);
+            assert_eq!(generate(&format!("{pending}-low")).await, StatusCode::BAD_REQUEST);
+            *listing.write().await = initial;
+            assert_eq!(menu().await, expected);
+            assert_eq!(generate(&slug).await, StatusCode::BAD_REQUEST, "revoked {pending}");
+            let captured = calls.lock().await;
+            assert_eq!(captured.len(), 2, "{captured:?}");
+            for ((uri, body), id) in captured.iter().zip(ids) {
+                assert_eq!(uri, &format!("/v1beta/models/{id}:generateContent"));
+                assert_eq!(body["generationConfig"]["thinkingConfig"]["thinkingLevel"], "HIGH");
+            }
+            proxy.abort();
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn antigravity_future_catalog_hot_reload_through_gateway() {
+        let catalog = Arc::new(RwLock::new(json!({
+            "schema_version": 2, "etag": "future-1",
+            "models": [{
+                "id": "gemini-future-test", "vendor": "Google", "capability": "chat",
+                "display_name": "Gemini Future Test", "supported_clients": ["antigravity"],
+                "reasoning_levels": ["xhigh", "low", "high", "high"]
+            }]
+        })));
+        let listing = Arc::new(RwLock::new(json!({"models": [{
+            "name":"models/gemini-future-test",
+            "supportedEffortLevels":["low","medium","high","xhigh"]
+        }]})));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (base, server) = mock_agy_upstream(Arc::clone(&catalog), listing, Arc::clone(&calls)).await;
         let tmp = tempfile::TempDir::new().unwrap();
         let paths = AppPaths::for_test(tmp.path());
         let mut state = read_switch_state(&paths);
