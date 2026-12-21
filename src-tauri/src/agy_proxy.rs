@@ -39,7 +39,7 @@ pub const AGY_PROXY_URL: &str = "http://127.0.0.1:18419";
 pub const AGY_PROXY_HEALTH_PATH: &str = "/__tako_proxy_health";
 /// Bump whenever the local gateway adds wire-level behavior (e.g. model alias decoding,
 /// live model picker pricing descriptions) that older running daemon processes cannot serve safely.
-pub const GATEWAY_PROTOCOL_REV: u32 = 6;
+pub const GATEWAY_PROTOCOL_REV: u32 = 7;
 const GATEWAY_CAPABILITY_CLAUDE_WIRE_ALIAS: &str = "claude_wire_alias";
 
 pub const LOCAL_GATEWAY_PORT: u16 = AGY_PROXY_PORT;
@@ -92,7 +92,7 @@ const PERF_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const AIHOT_FETCH_TIMEOUT: Duration = Duration::from_secs(6);
 const MODELS_FETCH_TIMEOUT: Duration = Duration::from_secs(12);
 const ALLOWED_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
-const AGY_HELIUM_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
+const AGY_GOOGLE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
 const AGY_MAX_CUSTOM_PLACEHOLDERS: usize = 32;
 pub const OFFICIAL_PRICE_RATIO_BASE: f64 = 20.4;
 pub const GEMINI_4_PROMO_CUTOFF: &str = "2026-11-30";
@@ -125,6 +125,8 @@ pub struct ModelChannelPrice {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ModelPricingInfo {
+    pub antigravity_native: Option<bool>,
+    pub display_name: Option<String>,
     pub is_free: bool,
     pub is_dynamic_pricing: bool,
     pub standard_load_usd_per_m: Option<f64>,
@@ -169,6 +171,7 @@ pub struct ModelPerfInfo {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PricingCache {
     pub schema_version: u32,
+    pub access_denied: bool,
     pub etag: Option<String>,
     pub capability_defs: Vec<CatalogCapabilityDef>,
     pub capability_tag_defs: Vec<CatalogCapabilityTagDef>,
@@ -189,7 +192,9 @@ pub struct SyntheticRoute {
 #[derive(Debug, Default)]
 pub struct SyntheticRoutes {
     by_id: HashMap<String, SyntheticRoute>,
-    helium_listed: bool,
+    listed: HashSet<String>,
+    catalog_bound: HashSet<String>,
+    scope: Option<(String, String)>,
 }
 
 impl SyntheticRoutes {
@@ -197,10 +202,6 @@ impl SyntheticRoutes {
         self.by_id.get(model)
     }
 
-    fn fallback_parts<'a>(&self, model: &'a str) -> Option<(&'a str, &'a str)> {
-        let (base, effort) = split_synthetic_model_id(model)?;
-        (base != "gemini-helium" || !self.helium_listed).then_some((base, effort))
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -745,7 +746,7 @@ impl SharedCatalogCache {
                         let is_unified = raw_body.get("models").and_then(Value::as_array).is_some();
                         if is_unified {
                             let parsed = parse_pricing_metadata(&raw_body);
-                            if !parsed.prices.is_empty() {
+                            if !parsed.prices.is_empty() || parsed.schema_version >= 2 {
                                 if require_active_main_match {
                                     let (Some(p), Some(key)) = (paths, trimmed_cred) else {
                                         return UnifiedCatalogOutcome::Unavailable;
@@ -2201,9 +2202,9 @@ pub fn parse_pricing_metadata(body: &Value) -> PricingCache {
                 .descriptions
                 .insert(model_name.to_string(), desc.to_string());
         }
-        if let Some(raw_levels) = item.get("reasoning_levels").and_then(Value::as_array) {
+        if let Some(raw_levels) = item.get("reasoning_levels").filter(|value| !value.is_null()) {
             let mut present = HashSet::new();
-            for lvl in raw_levels {
+            for lvl in raw_levels.as_array().into_iter().flatten() {
                 if let Some(s) = lvl.as_str() {
                     let norm = s.trim().to_ascii_lowercase();
                     if ALLOWED_EFFORTS.contains(&norm.as_str()) {
@@ -2216,9 +2217,7 @@ pub fn parse_pricing_metadata(body: &Value) -> PricingCache {
                 .filter(|eff| present.contains(**eff))
                 .map(|eff| (*eff).to_string())
                 .collect();
-            if !ordered.is_empty() || model_name == "gemini-helium" {
-                cache.reasoning_levels.insert(model_name.to_string(), ordered);
-            }
+            cache.reasoning_levels.insert(model_name.to_string(), ordered);
         }
 
         let item_group_ratio = item.get("group_ratio").and_then(Value::as_object);
@@ -2619,6 +2618,8 @@ pub fn parse_pricing_metadata(body: &Value) -> PricingCache {
         cache.prices.insert(
             model_name.to_ascii_lowercase(),
             ModelPricingInfo {
+                antigravity_native: item.get("antigravity_native").and_then(Value::as_bool),
+                display_name: item.get("display_name").and_then(Value::as_str).map(str::to_owned),
                 is_free,
                 is_dynamic_pricing,
                 standard_load_usd_per_m,
@@ -2714,24 +2715,76 @@ pub fn effective_effort_levels(base_id: &str, pricing: &PricingCache) -> Option<
     None
 }
 
+fn agy_allowed(base: &str, pricing: &PricingCache) -> bool {
+    if pricing.access_denied {
+        return false;
+    }
+    let Some(info) = pricing.prices.get(&base.to_ascii_lowercase()) else {
+        return pricing.schema_version < 2 || !base.to_ascii_lowercase().starts_with("gemini-");
+    };
+    if info.supported_clients.as_ref().is_some_and(|clients| {
+        !clients.iter().any(|client| client_id_matches_app(client, AppId::Antigravity))
+    }) {
+        return false;
+    }
+    let Some(overrides) = info.client_overrides.as_ref() else { return true };
+    overrides.pointer("/antigravity/visible").and_then(Value::as_bool) != Some(false)
+        && !overrides.get("unsupported_clients").and_then(Value::as_array).is_some_and(|clients| {
+            clients.iter().filter_map(Value::as_str).any(|client| client_id_matches_app(client, AppId::Antigravity))
+        })
+}
+
+fn agy_google_chat(base: &str, pricing: &PricingCache) -> bool {
+    let lower = base.to_ascii_lowercase();
+    let info = pricing.prices.get(&lower);
+    if info.and_then(|entry| entry.primary_capability.as_deref()).is_some_and(|cap| cap != "chat") {
+        return false;
+    }
+    info.and_then(|entry| entry.vendor_name.as_deref())
+        .map_or_else(|| lower.starts_with("gemini-"), |vendor| vendor.eq_ignore_ascii_case("google"))
+}
+
+fn agy_native(base: &str, pricing: &PricingCache) -> bool {
+    agy_google_chat(base, pricing)
+        && pricing.prices.get(&base.to_ascii_lowercase())
+            .and_then(|info| info.antigravity_native).unwrap_or(true)
+}
+
 fn antigravity_effort_levels(
     base_id: &str,
     pricing: &PricingCache,
     supported_efforts: Option<&Value>,
 ) -> Option<Vec<String>> {
-    if base_id != "gemini-helium" {
+    if !agy_allowed(base_id, pricing) || split_synthetic_model_id(base_id).is_some() {
+        return None;
+    }
+    if !agy_google_chat(base_id, pricing) {
         return effective_effort_levels(base_id, pricing);
     }
     let catalog = pricing.reasoning_levels.get(base_id);
-    let listed = supported_efforts.and_then(Value::as_array);
+    let listed = supported_efforts.filter(|value| !value.is_null());
+    if catalog.is_none() && pricing.schema_version >= 2 {
+        return Some(Vec::new());
+    }
+    if catalog.is_none() && listed.is_none() {
+        if pricing.schema_version < 2 && pricing.prices.is_empty() {
+            if let Some((_, levels)) = crate::config::OFFLINE_AGY_GOOGLE_LEVELS.iter()
+                .find(|(name, _)| *name == base_id)
+            {
+                return Some(levels.iter().map(|level| (*level).to_string()).collect());
+            }
+        }
+        return effective_effort_levels(base_id, pricing);
+    }
     Some(
-        AGY_HELIUM_EFFORTS
+        AGY_GOOGLE_EFFORTS
             .iter()
             .copied()
             .filter(|level| catalog.is_none_or(|levels| levels.iter().any(|item| item == level)))
             .filter(|level| {
                 listed.is_none_or(|levels| {
-                    levels.iter().filter_map(Value::as_str).any(|item| item.trim().eq_ignore_ascii_case(level))
+                    levels.as_array().into_iter().flatten().filter_map(Value::as_str)
+                        .any(|item| item.trim().eq_ignore_ascii_case(level))
                 })
             })
             .map(str::to_string)
@@ -2755,11 +2808,6 @@ fn strip_effort_display_suffix(raw: &str) -> String {
 pub fn display_base_name(base_id: &str, orig_display: Option<&str>) -> String {
     let lower = base_id.trim().to_ascii_lowercase();
     match lower.as_str() {
-        "gemini-4-argon" => "Gemini 4 Argon".to_string(),
-        "gemini-4-carbon" => "Gemini 4 Carbon".to_string(),
-        "gemini-4-hydrogen" => "Gemini 4 Hydrogen".to_string(),
-        "gemini-4-neon" => "Gemini 4 Neon".to_string(),
-        "gemini-helium" => "Gemini Helium".to_string(),
         "gemini-3.8-flash" => "Gemini 3.8 Flash".to_string(),
         "gemini-3.7-flash" => "Gemini 3.7 Flash".to_string(),
         "gemini-3.6-flash" => "Gemini 3.6 Flash".to_string(),
@@ -2822,17 +2870,6 @@ pub fn is_antigravity_builtin_model(id: &str) -> bool {
             | "gemini-3.8-flash-low"
             | "gemini-3.8-flash-medium"
             | "gemini-3.8-flash-high"
-            | "gemini-4-carbon-low"
-            | "gemini-4-carbon-medium"
-            | "gemini-4-carbon-high"
-            | "gemini-4-hydrogen-low"
-            | "gemini-4-hydrogen-medium"
-            | "gemini-4-hydrogen-high"
-            | "gemini-4-hydrogen-xhigh"
-            | "gemini-helium-low"
-            | "gemini-helium-medium"
-            | "gemini-helium-high"
-            | "gemini-helium-xhigh"
     )
 }
 
@@ -2850,14 +2887,10 @@ fn split_effort_slug(id: &str) -> (&str, u8) {
     (lower, 0)
 }
 
-fn antigravity_model_sort_key(id: &str) -> (u16, u8, String) {
+fn antigravity_model_sort_key(id: &str) -> (u16, String, u8) {
     let lower_id = id.trim().to_ascii_lowercase();
     let (base, eff_rank) = split_effort_slug(&lower_id);
     let family_prio: u16 = match base {
-        "gemini-4-neon" => 10,
-        "gemini-4-hydrogen" => 11,
-        "gemini-4-carbon" => 12,
-        "gemini-helium" => 13,
         "gemini-3.8-flash" => 14,
         "gemini-3.7-flash" => 15,
         "gemini-3.6-flash" => 16,
@@ -2905,12 +2938,13 @@ fn antigravity_model_sort_key(id: &str) -> (u16, u8, String) {
         "gemma-4-31b-it" => 90,
         "tako-auto" => 91,
         "gemini-3.1-flash-image" | "gemini-3-pro-image" => 98,
+        _ if base.starts_with("gemini-") => 10,
         _ if base.starts_with("claude-") => 45,
         _ if base.starts_with("gpt-") => 58,
         _ if base.starts_with("deepseek-") => 63,
         _ => 94,
     };
-    (family_prio, eff_rank, base.to_string())
+    (family_prio, base.to_string(), eff_rank)
 }
 
 struct AgyBaseCandidate {
@@ -2961,14 +2995,8 @@ fn collect_antigravity_base_candidates(body: &Value, pricing: &PricingCache) -> 
         {
             continue;
         }
-        if let Some(sup) = pricing
-            .prices
-            .get(&lower_base)
-            .and_then(|p| p.supported_clients.as_ref())
-        {
-            if !sup.iter().any(|c| client_id_matches_app(c, AppId::Antigravity)) {
-                continue;
-            }
+        if !agy_allowed(base_id, pricing) {
+            continue;
         }
         if lower_base == "gemini-3.1-flash-image" {
             has_flash_image_entry = true;
@@ -2977,18 +3005,19 @@ fn collect_antigravity_base_candidates(body: &Value, pricing: &PricingCache) -> 
             continue;
         }
 
-        let effort_levels = antigravity_effort_levels(base_id, pricing, obj.get("supportedEffortLevels"))
-            .unwrap_or_default();
+        let levels = antigravity_effort_levels(base_id, pricing, obj.get("supportedEffortLevels"));
         let mut raw_obj = obj.clone();
-        if base_id == "gemini-helium" {
-            raw_obj.insert("supportedEffortLevels".to_string(), json!(effort_levels));
-            if effort_levels.is_empty() {
+        if let Some(efforts) = &levels {
+            raw_obj.insert("supportedEffortLevels".to_string(), json!(efforts));
+            if efforts.is_empty() {
                 raw_obj.remove("thinking");
             }
         }
+        let effort_levels = levels.unwrap_or_default();
         let display_name = display_base_name(
             base_id,
-            obj.get("displayName").and_then(Value::as_str),
+            pricing.prices.get(&base_id.to_ascii_lowercase()).and_then(|info| info.display_name.as_deref())
+                .or_else(|| obj.get("displayName").and_then(Value::as_str)),
         );
         // Emit Antigravity's built-in slug `gemini-3.1-pro-{low,high}` for
         // `gemini-3.1-pro-preview` so it takes 0 custom placeholder slots.
@@ -3019,8 +3048,10 @@ fn collect_antigravity_base_candidates(body: &Value, pricing: &PricingCache) -> 
         if lower_extra.is_empty() || (lower_extra == "gemini-3.1-flash-image" && has_flash_image_entry) {
             continue;
         }
-        if seen_base.insert(lower_extra) {
-            let disp = display_base_name(&extra_id, None);
+        if agy_allowed(&extra_id, pricing) && seen_base.insert(lower_extra) {
+            let disp = display_base_name(&extra_id, pricing.prices.get(&extra_id.to_ascii_lowercase())
+                .and_then(|info| info.display_name.as_deref()));
+            let effort_levels = antigravity_effort_levels(&extra_id, pricing, None).unwrap_or_default();
             let raw_val = json!({
                 "name": format!("models/{extra_id}"),
                 "displayName": disp,
@@ -3031,7 +3062,7 @@ fn collect_antigravity_base_candidates(body: &Value, pricing: &PricingCache) -> 
                     base_id: extra_id.clone(),
                     variant_prefix: extra_id,
                     display_name: disp,
-                    effort_levels: Vec::new(),
+                    effort_levels,
                     raw_obj: raw_obj.clone(),
                 });
             }
@@ -3065,7 +3096,7 @@ fn resolve_antigravity_selected_base_ids(
     };
     let mut selected: HashSet<String> = candidates
         .iter()
-        .filter(|c| antigravity_candidate_matches(c, &allowed))
+        .filter(|cand| antigravity_candidate_matches(cand, &allowed))
         .map(|c| c.base_id.to_ascii_lowercase())
         .collect();
     if selected.is_empty() && !candidates.is_empty() {
@@ -3106,7 +3137,11 @@ pub fn expand_models_catalog_with_filter(
     let mut seen_ids = HashSet::new();
 
     for cand in candidates {
-        routes.helium_listed |= cand.base_id == "gemini-helium";
+        routes.listed.insert(cand.base_id.clone());
+        routes.listed.insert(cand.variant_prefix.clone());
+        if pricing.reasoning_levels.contains_key(&cand.base_id) {
+            routes.catalog_bound.insert(cand.base_id.clone());
+        }
         let keep_candidate = selected_set
             .as_ref()
             .map(|set| set.contains(&cand.base_id.to_ascii_lowercase()))
@@ -3148,7 +3183,7 @@ pub fn expand_models_catalog_with_filter(
                         }
                     }
                     entries.push(ExpandedEntry {
-                        builtin: is_antigravity_builtin_model(&synth_id),
+                        builtin: agy_native(&cand.base_id, pricing) || is_antigravity_builtin_model(&synth_id),
                         id: synth_id,
                         value: Value::Object(variant),
                     });
@@ -3212,7 +3247,8 @@ pub fn parse_gemini_action_path(path: &str) -> Option<(String, String)> {
 
 fn split_synthetic_model_id(model: &str) -> Option<(&str, &str)> {
     let (base, effort) = model.rsplit_once('-')?;
-    (!base.is_empty() && ALLOWED_EFFORTS.contains(&effort)).then_some((base, effort))
+    (!base.is_empty() && (ALLOWED_EFFORTS.contains(&effort) || matches!(effort, "minimal" | "off")))
+        .then_some((base, effort))
 }
 
 pub fn resolve_synthetic_route(
@@ -3220,23 +3256,33 @@ pub fn resolve_synthetic_route(
     routes: &SyntheticRoutes,
     pricing: &PricingCache,
 ) -> Option<SyntheticRoute> {
-    if let Some(hit) = routes.get(model) {
-        return Some(hit.clone());
-    }
-    let (base, effort) = routes.fallback_parts(model)?;
-    if !antigravity_effort_levels(base, pricing, None)?
-        .iter()
-        .any(|level| level == effort)
-    {
+    let (base, effort) = split_synthetic_model_id(model)?;
+    if routes.listed.contains(model) || pricing.prices.contains_key(&model.to_ascii_lowercase()) {
         return None;
     }
-
-    let target_base =
-        if base == "gemini-3.1-pro" && !pricing.descriptions.contains_key("gemini-3.1-pro") {
+    let cached = routes.get(model);
+    if cached.is_none() && routes.listed.contains(base) {
+        return None;
+    }
+    let target_base = if let Some(hit) = cached {
+        hit.base_model.as_str()
+    } else if base == "gemini-3.1-pro" && !pricing.prices.contains_key(base) {
             "gemini-3.1-pro-preview"
         } else {
             base
         };
+    if !agy_allowed(target_base, pricing) {
+        return None;
+    }
+    let declared = pricing.reasoning_levels.contains_key(target_base);
+    if pricing.schema_version >= 2 && (!pricing.prices.contains_key(&target_base.to_ascii_lowercase())
+        || (!declared && routes.catalog_bound.contains(target_base))) {
+        return None;
+    }
+    if (cached.is_none() || declared) && !antigravity_effort_levels(target_base, pricing, None)?
+        .iter().any(|level| level == effort) {
+        return None;
+    }
     Some(SyntheticRoute {
         base_model: target_base.to_string(),
         effort: effort.to_string(),
@@ -3588,11 +3634,21 @@ pub fn simple_mode_roster_for_app(app_id: AppId, pricing: &PricingCache) -> Vec<
         }
         available.insert(lower);
     }
-    crate::config::derive_simple_roster_with_presets(
+    let mut roster = crate::config::derive_simple_roster_with_presets(
         app_id,
         &available,
         pricing.client_presets.as_ref(),
-    )
+    );
+    if app_id == AppId::Antigravity {
+        roster.retain(|id| agy_allowed(id, pricing));
+        let mut native: Vec<_> = available.into_iter().filter(|id| {
+            agy_native(id, pricing) && !roster.contains(id)
+                && antigravity_effort_levels(id, pricing, None).is_some_and(|levels| !levels.is_empty())
+        }).collect();
+        native.sort();
+        roster.extend(native);
+    }
+    roster
 }
 
 /// Convenience wrapper for callers that only hold a persisted catalog body
@@ -4009,9 +4065,6 @@ fn third_party_family_order(id: &str) -> (i64, String) {
     }
     if lower.starts_with("gemini-") || lower.starts_with("gemma-") {
         let sub = match lower.as_str() {
-            "gemini-4-neon" => 0,
-            "gemini-4-hydrogen" => 1,
-            "gemini-4-carbon" => 2,
             "gemini-3.1-pro-preview" | "gemini-3.1-pro" => 5,
             "gemini-3.8-flash" => 6,
             "gemini-3.5-flash-lite" => 7,
@@ -6894,7 +6947,7 @@ async fn get_pricing_cache_with_cache(
         .await
     {
         UnifiedCatalogOutcome::Hit(snap) => return snap.parsed,
-        UnifiedCatalogOutcome::Unauthorized(_) => return PricingCache::default(),
+        UnifiedCatalogOutcome::Unauthorized(_) => return PricingCache { access_denied: true, ..Default::default() },
         UnifiedCatalogOutcome::Unavailable => {}
     }
     cache
@@ -7386,7 +7439,8 @@ pub fn build_antigravity_model_options(
         .into_iter()
         .map(|cand| {
             let visible = selected.contains(&cand.base_id.to_ascii_lowercase());
-            let recommended = is_recommended_model_with_presets(
+            let recommended = (!cand.effort_levels.is_empty() && agy_native(&cand.base_id, pricing))
+                || is_recommended_model_with_presets(
                 AppId::Antigravity,
                 &cand.base_id,
                 pricing.client_presets.as_ref(),
@@ -7524,10 +7578,6 @@ fn is_plaza_recommended(id: &str, client_presets: Option<&Value>) -> bool {
         || is_recommended_model_with_presets(AppId::Claude, id, client_presets)
         || is_recommended_model_with_presets(AppId::Antigravity, id, client_presets)
         || is_recommended_model_with_presets(AppId::WorkBuddy, id, client_presets)
-        || matches!(
-            id.trim().to_ascii_lowercase().as_str(),
-            "gemini-4-carbon"
-        )
 }
 
 fn plaza_sort_key(m: &ClientModelOption) -> (u8, u16, String) {
@@ -8251,12 +8301,13 @@ async fn handle_models_list(
                     pricing.client_presets.as_ref(),
                     Some(&agy_roster),
                 );
-                let (expanded_body, routes) = expand_models_catalog_with_filter(
+                let (expanded_body, mut routes) = expand_models_catalog_with_filter(
                     json_body,
                     &pricing,
                     Some(&agy_filter),
                 );
                 {
+                    routes.scope = Some((base_url.clone(), credential_fingerprint(agy_key.as_deref().unwrap_or_default())));
                     let mut guard = state.synthetic_routes.write().await;
                     *guard = routes;
                 }
@@ -9676,25 +9727,32 @@ async fn handle_request(
         } else {
             let mut next_path = path_and_query;
             let mut rewrite_effort: Option<String> = None;
-            if let Some((model, action)) = parse_gemini_action_path(&path) {
-                let (cached_route, can_fallback) = {
-                    let routes = state.synthetic_routes.read().await;
-                    (routes.get(&model).cloned(), routes.fallback_parts(&model).is_some())
-                };
-                let route = match cached_route {
-                    Some(hit) => Some(hit),
-                    // Native models must not wait for an unrelated pricing fetch.
-                    None if can_fallback => {
-                        let agy_key = effective_agy_api_key(&state.paths);
-                        let pricing =
-                            get_pricing_cache(&state, &base_url, bypass_proxy, agy_key.as_deref())
-                                .await;
-                        let routes = state.synthetic_routes.read().await;
-                        resolve_synthetic_route(&model, &routes, &pricing)
+            if let Some((model, action)) = parse_gemini_action_path(&path)
+                .filter(|(id, _)| split_synthetic_model_id(id).is_some())
+            {
+                let agy_key = effective_agy_api_key(&state.paths);
+                let pricing = get_pricing_cache(&state, &base_url, bypass_proxy, agy_key.as_deref()).await;
+                let scope = (base_url.clone(), credential_fingerprint(agy_key.as_deref().unwrap_or_default()));
+                if pricing.access_denied {
+                    return Ok(json_error_response(StatusCode::FORBIDDEN, "无权读取模型目录"));
+                }
+                let needs_listing = pricing.schema_version >= 2
+                    && split_synthetic_model_id(&model).is_some_and(|(base, _)| agy_google_chat(base, &pricing))
+                    && !pricing.prices.contains_key(&model.to_ascii_lowercase())
+                    && state.synthetic_routes.read().await.scope.as_ref() != Some(&scope);
+                if needs_listing {
+                    let response = handle_models_list(Arc::clone(&state), "/v1beta/models?client=agy", &incoming_headers).await;
+                    if !response.status().is_success() {
+                        return Ok(response);
                     }
-                    None => None,
-                };
-
+                }
+                let guard = state.synthetic_routes.read().await;
+                let empty = SyntheticRoutes::default();
+                let routes = if guard.scope.as_ref() == Some(&scope) { &*guard } else { &empty };
+                if needs_listing && !routes.by_id.contains_key(&model) {
+                    return Ok(json_error_response(StatusCode::BAD_REQUEST, "模型未声明所选推理档位"));
+                }
+                let route = resolve_synthetic_route(&model, routes, &pricing);
                 if let Some(route) = route {
                     next_path = match query.as_deref() {
                         Some(q) if !q.is_empty() => {
@@ -9705,10 +9763,12 @@ async fn handle_request(
                     if action == "generateContent" || action == "streamGenerateContent" {
                         rewrite_effort = Some(route.effort);
                     }
-                } else if model.strip_prefix("gemini-helium-").is_some_and(|effort| {
-                    ALLOWED_EFFORTS.contains(&effort) || matches!(effort, "off" | "minimal")
-                }) {
-                    return Ok(json_error_response(StatusCode::BAD_REQUEST, "Gemini Helium 不支持所选推理档位"));
+                } else if !routes.listed.contains(&model) && !pricing.prices.contains_key(&model.to_ascii_lowercase())
+                    && split_synthetic_model_id(&model).is_some_and(|(base, _)| {
+                        agy_google_chat(base, &pricing) || routes.listed.contains(base)
+                            || pricing.reasoning_levels.contains_key(base)
+                    }) {
+                    return Ok(json_error_response(StatusCode::BAD_REQUEST, "模型不支持所选推理档位"));
                 }
             }
 
@@ -10445,6 +10505,134 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn antigravity_future_catalog_hot_reload_through_gateway() {
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", backend.local_addr().unwrap());
+        let catalog = Arc::new(RwLock::new(json!({
+            "schema_version": 2, "etag": "future-1",
+            "models": [{
+                "id": "gemini-future-test", "vendor": "Google", "capability": "chat",
+                "display_name": "Gemini Future Test", "supported_clients": ["antigravity"],
+                "reasoning_levels": ["xhigh", "low", "high", "high"]
+            }]
+        })));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let server_catalog = Arc::clone(&catalog);
+        let server_calls = Arc::clone(&calls);
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = backend.accept().await {
+                let snapshot = Arc::clone(&server_catalog);
+                let captured = Arc::clone(&server_calls);
+                tokio::spawn(async move {
+                    let service = service_fn(move |req: Request<Incoming>| {
+                        let snapshot = Arc::clone(&snapshot);
+                        let captured = Arc::clone(&captured);
+                        async move {
+                            let response = match req.uri().path() {
+                                "/api/catalog" | "/api/catalog/me" => snapshot.read().await.clone(),
+                                "/v1beta/models" => json!({"models": [{
+                                    "name":"models/gemini-future-test",
+                                    "supportedEffortLevels":["low","medium","high","xhigh"]
+                                }]}),
+                                _ => {
+                                    let uri = req.uri().to_string();
+                                    let data = req.into_body().collect().await.unwrap().to_bytes();
+                                    let body: Value = serde_json::from_slice(&data).unwrap();
+                                    captured.lock().await.push((uri, body));
+                                    json!({"ok":true})
+                                }
+                            };
+                            Ok::<_, Infallible>(Response::builder().header("content-type", "application/json")
+                                .body(full_body(response.to_string())).unwrap())
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), service).await;
+                });
+            }
+        });
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let mut state = read_switch_state(&paths);
+        state.base_url = base.clone();
+        crate::config::save_switch_state(&paths, &state).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1beta/models", listener.local_addr().unwrap());
+        let proxy = tokio::spawn(serve_proxy_on_listener(listener, paths.clone()));
+        let client = Client::builder().no_proxy().build().unwrap();
+        let cold = client.post(format!("{url}/gemini-future-test-medium:generateContent"))
+            .json(&json!({})).send().await.unwrap();
+        assert_eq!(cold.status(), StatusCode::BAD_REQUEST);
+        assert!(calls.lock().await.is_empty());
+        let menu = client.get(&url).send().await.unwrap().json::<Value>().await.unwrap();
+        let variants = menu["models"].as_array().unwrap();
+        assert_eq!(variants.len(), 3, "{menu}");
+        for (variant, effort) in variants.iter().zip(["low", "high", "xhigh"]) {
+            let slug = format!("gemini-future-test-{effort}");
+            assert_eq!(variant["name"], format!("models/{slug}"));
+            assert_eq!(variant["displayName"], format!("Gemini Future Test ({})", effort_label(effort)));
+            let result = client.post(format!("{url}/{slug}:streamGenerateContent?alt=sse"))
+                .json(&json!({"generationConfig":{"thinkingConfig":{"thinkingBudget":1024}}}))
+                .send().await.unwrap();
+            assert_eq!(result.status(), StatusCode::OK);
+            let captured = calls.lock().await;
+            let (uri, body) = captured.last().unwrap();
+            assert_eq!(uri, "/v1beta/models/gemini-future-test:streamGenerateContent?alt=sse");
+            let thinking = &body["generationConfig"]["thinkingConfig"];
+            assert_eq!(thinking["thinkingLevel"], effort.to_ascii_uppercase());
+            assert!(thinking.get("thinkingBudget").is_none());
+        }
+        for blocked in ["medium", "max", "minimal", "off"] {
+            let response = client.post(format!("{url}/gemini-future-test-{blocked}:generateContent"))
+                .json(&json!({})).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{blocked}");
+        }
+        catalog.write().await["models"][0]["reasoning_levels"] = json!(["low"]);
+        let refresh = shared_catalog_cache().get_or_fetch_unified_catalog(Some(&paths), &base, true, None, true).await;
+        assert!(matches!(refresh, UnifiedCatalogOutcome::Hit(_)));
+        let stale = client.post(format!("{url}/gemini-future-test-xhigh:generateContent"))
+            .json(&json!({})).send().await.unwrap();
+        assert_eq!(stale.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(calls.lock().await.len(), 3);
+        let menu = client.get(&url).send().await.unwrap().json::<Value>().await.unwrap();
+        assert_eq!(menu["models"].as_array().unwrap().len(), 1);
+        assert_eq!(menu["models"][0]["name"], "models/gemini-future-test-low");
+        proxy.abort();
+        server.abort();
+    }
+
+    #[test]
+    fn future_google_levels_follow_listing_and_do_not_take_custom_slots() {
+        let name = "gemini-future-test";
+        let catalog = json!({"schema_version":2,"models":[{
+            "id":name,"vendor":"Google","supported_clients":["antigravity"],
+            "reasoning_levels":["low","medium","high","xhigh"],"display_name":"Future Model"
+        }]});
+        let pricing = parse_pricing_metadata(&catalog);
+        let mut upstream: Vec<Value> = (0..35).map(|index| json!({"name":format!("models/custom-{index}")})).collect();
+        upstream.push(json!({"name":name,"supportedEffortLevels":["XHIGH","low","high"]}));
+        let listing = json!({"models":upstream});
+        let options = build_antigravity_model_options(&listing, &pricing, &HashMap::new(),
+            &ClientModelFilter { mode: ModelFilterMode::All, enabled_ids: vec![] });
+        let option = options.models.iter().find(|option| option.id == name).unwrap();
+        assert_eq!(option.display_name, "Future Model");
+        assert_eq!(option.effort_levels, ["low", "high", "xhigh"]);
+        let (menu, routes) = expand_models_catalog(listing.clone(), &pricing);
+        assert_eq!(menu["models"].as_array().unwrap().len(), 32 + 3);
+        assert!(resolve_synthetic_route("gemini-future-test-medium", &routes, &pricing).is_none());
+        for override_value in [json!({"supported_clients":["codex"]}), json!({"reasoning_levels":[]}),
+            json!({"reasoning_levels":["off"]}), json!({"client_overrides":{"antigravity":{"visible":false}}})] {
+            let mut changed = catalog.clone();
+            changed["models"][0].as_object_mut().unwrap().extend(override_value.as_object().unwrap().clone());
+            let restricted = parse_pricing_metadata(&changed);
+            for cache in [&routes, &SyntheticRoutes::default()] {
+                assert!(resolve_synthetic_route("gemini-future-test-low", cache, &restricted).is_none());
+            }
+            let (updated, _) = expand_models_catalog(listing.clone(), &restricted);
+            assert!(!updated.to_string().contains("gemini-future-test-low"));
+        }
+    }
+
     #[test]
     fn antigravity_helium_has_four_native_variants_and_routes_even_without_pricing() {
         let levels = ["low", "medium", "high", "xhigh"];
@@ -10466,7 +10654,7 @@ mod tests {
                 assert_eq!(variant["name"], format!("models/{id}"));
                 assert_eq!(variant["displayName"], format!("Gemini Helium ({label})"));
                 assert_eq!(variant["supportedEffortLevels"], json!(levels));
-                assert!(is_antigravity_builtin_model(&id));
+                assert!(agy_native("gemini-helium", metadata));
                 let route = resolve_synthetic_route(&id, &SyntheticRoutes::default(), metadata).unwrap();
                 assert_eq!(route.base_model, "gemini-helium");
                 assert_eq!(route.effort, effort);
@@ -10480,7 +10668,7 @@ mod tests {
     fn antigravity_helium_intersects_list_and_catalog_for_menu_and_cached_routes() {
         let generic = json!(["minimal", "low", "medium", "high", "xhigh"]);
         for (listed, catalog, expected) in [
-            (Value::Null, Value::Null, AGY_HELIUM_EFFORTS),
+            (Value::Null, Value::Null, &[] as &[&str]),
             (json!(["high"]), Value::Null, &["high"]),
             (json!([" HIGH ", "high"]), generic.clone(), &["high"]),
             (Value::Null, json!(["xhigh", "low"]), &["low", "xhigh"]),
@@ -10511,9 +10699,11 @@ mod tests {
                     |level| format!("models/gemini-helium-{level}"),
                 );
                 assert_eq!(model["name"], name, "{case}");
-                assert_eq!(model["supportedEffortLevels"], json!(expected), "{case}");
+                if !listed.is_null() || !catalog.is_null() {
+                    assert_eq!(model["supportedEffortLevels"], json!(expected), "{case}");
+                }
             }
-            for effort in AGY_HELIUM_EFFORTS {
+            for effort in AGY_GOOGLE_EFFORTS {
                 let id = format!("gemini-helium-{effort}");
                 let allowed = expected.contains(effort);
                 assert_eq!(routes.get(&id).is_some(), allowed, "{case}: {id}");
@@ -10531,7 +10721,7 @@ mod tests {
             let pricing = parse_pricing_metadata(&json!({"models": [{
                 "id": "gemini-helium", "reasoning_levels": [level]
             }]}));
-            for effort in AGY_HELIUM_EFFORTS {
+            for effort in AGY_GOOGLE_EFFORTS {
                 let id = format!("gemini-helium-{effort}");
                 let route = resolve_synthetic_route(&id, &Default::default(), &pricing);
                 assert_eq!(route.is_some(), level == *effort, "{level}: {id}");
@@ -10606,7 +10796,7 @@ mod tests {
 
         let custom_count = names
             .iter()
-            .filter(|n| !is_antigravity_builtin_model(n.strip_prefix("models/").unwrap_or(n)))
+            .filter(|name| !name.starts_with("models/gemini-"))
             .count();
         assert!(
             custom_count <= AGY_MAX_CUSTOM_PLACEHOLDERS,

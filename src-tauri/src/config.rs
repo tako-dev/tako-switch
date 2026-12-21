@@ -95,6 +95,12 @@ pub const SIMPLE_MODE_ANTIGRAVITY_MODELS: &[&str] = &[
     "claude-sonnet-5-5",
     "gemini-3.1-flash-image",
 ];
+pub const OFFLINE_AGY_GOOGLE_LEVELS: &[(&str, &[&str])] = &[
+    ("gemini-4-neon", &["low", "medium", "high", "xhigh"]),
+    ("gemini-4-hydrogen", &["low", "medium", "high", "xhigh"]),
+    ("gemini-4-carbon", &["low", "medium", "high"]),
+    ("gemini-helium", &["low", "medium", "high", "xhigh"]),
+];
 pub const SIMPLE_MODE_CLAUDE_MODELS: &[&str] = &[
     "claude-opus-5-5",
     "claude-sonnet-5-5",
@@ -1119,12 +1125,6 @@ pub fn derive_latest_simple_roster(
             if !out.iter().any(|id: &String| id.eq_ignore_ascii_case(&candidate.3)) {
                 out.push(candidate.3.clone());
             }
-        }
-        if app_id == AppId::Antigravity
-            && *family == SimpleModelFamily::Gemini
-            && available_ids.contains("gemini-helium")
-        {
-            out.push("gemini-helium".to_string());
         }
     }
     out

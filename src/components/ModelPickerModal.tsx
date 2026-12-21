@@ -921,7 +921,7 @@ const ModelRow = memo(function ModelRow({
                 )}
                 {ctxLabel && <span>上下文 {ctxLabel}</span>}
                 {model.effortLevels.length > 0 && (
-                  <span>推理 {model.effortLevels.length} 档</span>
+                  <span>推理 {model.effortLevels.length} 档 · {model.effortLevels.join(" / ")}</span>
                 )}
                 {model.avgLatencyMs != null && model.avgLatencyMs > 0 && (
                   <span>耗时 {(model.avgLatencyMs / 1000).toFixed(1)}s</span>
