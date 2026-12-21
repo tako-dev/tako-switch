@@ -95,6 +95,26 @@ pub const SIMPLE_MODE_ANTIGRAVITY_MODELS: &[&str] = &[
     "claude-sonnet-5-5",
     "gemini-3.1-flash-image",
 ];
+pub const OFFLINE_AGY_GOOGLE_LEVELS: &[(&str, &[&str])] = &[
+    ("gemini-3.1-pro-preview", &["low", "high"]),
+    ("gemini-4-neon", &["low", "medium", "high", "xhigh"]),
+    ("gemini-4-hydrogen", &["low", "medium", "high", "xhigh"]),
+    ("gemini-4-carbon", &["low", "medium", "high"]),
+    ("gemini-helium", &["low", "medium", "high", "xhigh"]),
+];
+pub const OFFLINE_AGY_BUILTINS: &[&str] = &[
+    "gemini-3.1-pro-preview", "gemini-3.1-pro-preview-customtools",
+    "gemini-3.1-flash-lite-preview", "gemini-3.1-flash-image", "gemini-3-pro-image",
+];
+const LEGACY_AGY_ALIASES: &[(&str, &str)] = &[("gemini-3.1-pro-preview", "gemini-3.1-pro")];
+
+pub fn legacy_agy_alias(base: &str) -> Option<&'static str> {
+    LEGACY_AGY_ALIASES.iter().find(|entry| entry.0 == base).map(|entry| entry.1)
+}
+
+pub fn legacy_agy_base(alias: &str) -> Option<&'static str> {
+    LEGACY_AGY_ALIASES.iter().find(|entry| entry.1 == alias).map(|entry| entry.0)
+}
 pub const SIMPLE_MODE_CLAUDE_MODELS: &[&str] = &[
     "claude-opus-5-5",
     "claude-sonnet-5-5",
@@ -1119,12 +1139,6 @@ pub fn derive_latest_simple_roster(
             if !out.iter().any(|id: &String| id.eq_ignore_ascii_case(&candidate.3)) {
                 out.push(candidate.3.clone());
             }
-        }
-        if app_id == AppId::Antigravity
-            && *family == SimpleModelFamily::Gemini
-            && available_ids.contains("gemini-helium")
-        {
-            out.push("gemini-helium".to_string());
         }
     }
     out

@@ -1,5 +1,5 @@
 /**
- * Codex desktop picker folding for the astra / sol / terra / luna series.
+ * Codex desktop picker folding for versioned model families.
  *
  * Default view keeps only the highest version of each series. Older versions
  * stay selectable behind an expand control, and a version the user already
@@ -8,9 +8,9 @@
  * 6.3 without a hardcoded bump.
  */
 
-export const CODEX_FOLDABLE_SERIES = ["astra", "sol", "terra", "luna"] as const;
+const SERIES_ORDER = ["astra", "sol", "terra", "luna"];
 
-export type CodexFoldableSeries = (typeof CODEX_FOLDABLE_SERIES)[number];
+export type CodexFoldableSeries = string;
 
 export interface CodexSeriesVersion {
   series: CodexFoldableSeries;
@@ -45,9 +45,12 @@ export function parseCodexSeriesVersion(id: string): CodexSeriesVersion | null {
   const base = stripDatedSnapshot(bare);
   if (!base.startsWith("gpt-")) return null;
   const rest = base.slice(4);
-  const series = CODEX_FOLDABLE_SERIES.find((name) => rest.endsWith(`-${name}`));
-  if (!series) return null;
-  const versionText = rest.slice(0, -(series.length + 1));
+  const separator = rest.indexOf("-");
+  if (separator < 1) return null;
+  const series = rest.slice(separator + 1);
+  if (!/^[a-z][a-z0-9]*$/.test(series) ||
+    ["pro", "mini", "nano", "codex", "chat", "preview", "latest", "turbo"].includes(series)) return null;
+  const versionText = rest.slice(0, separator);
   if (
     !versionText ||
     versionText.startsWith(".") ||
@@ -58,7 +61,7 @@ export function parseCodexSeriesVersion(id: string): CodexSeriesVersion | null {
     return null;
   }
   const version = versionText.split(".").map((part) => Number(part));
-  if (version.some((part) => !Number.isInteger(part))) return null;
+  if (version.some((part) => !Number.isInteger(part) || part > 0xffffffff)) return null;
   return { series, version };
 }
 
@@ -84,7 +87,8 @@ export function foldCodexSeries(ids: readonly string[]): CodexSeriesFold {
     }
   }
 
-  const latestIds = CODEX_FOLDABLE_SERIES.flatMap((series) => {
+  const seriesOrder = new Set([...SERIES_ORDER, ...best.keys()]);
+  const latestIds = [...seriesOrder].flatMap((series) => {
     const winner = best.get(series);
     return winner ? [winner.id] : [];
   });
@@ -94,7 +98,7 @@ export function foldCodexSeries(ids: readonly string[]): CodexSeriesFold {
     .map((row) => row.id);
 
   const olderByLatest: Record<string, string[]> = {};
-  for (const series of CODEX_FOLDABLE_SERIES) {
+  for (const series of seriesOrder) {
     const winner = best.get(series);
     if (!winner) continue;
     olderByLatest[winner.id.toLowerCase()] = ordered

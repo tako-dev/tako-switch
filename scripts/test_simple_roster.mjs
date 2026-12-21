@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { foldCodexSeries } from "../src/lib/codex-series.ts";
+import { traexEfforts, traexModelPatch } from "../src/lib/traex-efforts.ts";
 import {
   SIMPLE_MODE_MODELS_BY_APP,
   buildSimpleDynamicSubtitles,
@@ -11,6 +13,20 @@ import {
   resolveVisibleSimpleAppIds,
   resolveSimpleModeUnionIds,
 } from "../src/lib/simple-roster.ts";
+
+test("unknown Codex generations fold numerically without hiding model variants", () => {
+  const result = foldCodexSeries(["gpt-9.2-orbit", "gpt-9.10-orbit", "gpt-10-mini", "gpt-9.2-orbit-pro"]);
+  assert.deepEqual(result.latestIds, ["gpt-9.10-orbit"]);
+  assert.deepEqual(result.foldedIds, ["gpt-9.2-orbit"]);
+});
+
+test("TraeX follows newly published levels, defaults and withdrawal", () => {
+  const model = { id: "future-traex", reasoningDeclared: true, effortLevels: ["off", "none", "minimal", "high", "max"], defaultReasoningLevel: "minimal" };
+  assert.deepEqual(traexEfforts(model).map((option) => option.id), ["none", "minimal", "high", "max"]);
+  assert.deepEqual(traexModelPatch(model, "medium"), { model: model.id, effort: "minimal" });
+  assert.deepEqual(traexEfforts({ ...model, effortLevels: [] }), []);
+  assert.equal(traexEfforts().length, 4);
+});
 
 test("extractServerSimpleIdsByApp prioritizes server recommended_models over featured_models and keeps cost-effective models", () => {
   const presets = {
