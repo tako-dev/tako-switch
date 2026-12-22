@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-22T19:52:03Z",
+  "generatedAt": "2026-12-22T20:00:22Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -51,18 +51,22 @@
       "compatibilityNote": "已通过 macOS arm64 与 Windows 双端沙盒三门禁验收（TestBench run-20261222-036 / run-20261222-037，2026-12-22T18:40Z，6/6 PASS，cleaned=true）及 macOS 跨版本解包差分审核（run-20261222-038，cleaned=true）。Windows overall=warn 仅因 owlAppIni AppVersion 26.1201.41126→26.1215.22330 版本跟进，无新增异常。Windows MSIX Identity 26.1215.2850.0 与内嵌 AppVersion 26.1215.22330 错位，属上游编号惯例不阻塞。codex 不在打补丁名单，realPatch 按设计不执行，汉化以 localeOverride 锚点与 zh-CN pak 静态门禁为准。win11 Hyper-V 母盘未就位期间 Gate 4 冷启动按既定口径不阻塞。macOS 国内加速镜像待合入后由 mirror-pinned 流水线补齐。",
       "platforms": {
         "macos-arm64": {
-          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1218.42203.zip",
+          "url": "https://dl.lven.asia/apps/codex/macos-arm64/26.1218.42203/ChatGPT-darwin-arm64-26.1218.42203.zip",
           "version": "26.1218.42203",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 746923703
+          "size": 746923703,
+          "sha256": "c29daddbbfee77613fb01fd17740d09a851e10795064a6216086036274f81f6b",
+          "fallbackUrl": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1218.42203.zip"
         },
         "macos-x64": {
-          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1218.42203.zip",
+          "url": "https://dl.lven.asia/apps/codex/macos-x64/26.1218.42203/ChatGPT-darwin-x64-26.1218.42203.zip",
           "version": "26.1218.42203",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 763580048
+          "size": 763580048,
+          "sha256": "2ef8c4773408f034ad8f0bbc935502ab2c07e4a7be261a90093ab370d1117767",
+          "fallbackUrl": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1218.42203.zip"
         },
         "windows-x64": {
           "url": "https://dl.lven.asia/apps/codex/windows-x64/26.1215.2850.0/ChatGPT-x64.msix",
