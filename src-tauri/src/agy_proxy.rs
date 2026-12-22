@@ -3092,6 +3092,32 @@ fn resolve_antigravity_selected_base_ids(
     selected
 }
 
+fn resolve_antigravity_input_token_limit(
+    base_id: &str,
+    upstream_limit: Option<u64>,
+    pricing: &PricingCache,
+    user_pref: Option<u64>,
+) -> Option<u64> {
+    let lower = base_id.to_ascii_lowercase();
+    let info = pricing.prices.get(&lower);
+    let server_ctx = info
+        .filter(|entry| entry.context_window_from_server)
+        .and_then(|entry| entry.context_window)
+        .filter(|&n| n >= 1_000);
+    let upstream_ctx = upstream_limit.filter(|&n| n >= 1_000);
+    let base_ctx = server_ctx.or(upstream_ctx)?;
+    let physical_cap = info
+        .and_then(|entry| entry.max_context_window)
+        .filter(|&n| n >= 1_000)
+        .or_else(|| Some(base_ctx.max(upstream_ctx.unwrap_or(0))));
+    Some(apply_user_max_context_window(
+        base_id,
+        base_ctx,
+        physical_cap,
+        user_pref,
+    ))
+}
+
 pub fn expand_models_catalog(
     body: Value,
     pricing: &PricingCache,
@@ -3100,10 +3126,22 @@ pub fn expand_models_catalog(
 }
 
 pub fn expand_models_catalog_with_filter(
-    mut body: Value,
+    body: Value,
     pricing: &PricingCache,
     filter: Option<&ClientModelFilter>,
 ) -> (Value, SyntheticRoutes) {
+    expand_models_catalog_with_context(body, pricing, filter, |_| None)
+}
+
+pub fn expand_models_catalog_with_context<F>(
+    mut body: Value,
+    pricing: &PricingCache,
+    filter: Option<&ClientModelFilter>,
+    context_pref: F,
+) -> (Value, SyntheticRoutes)
+where
+    F: Fn(&str) -> Option<u64>,
+{
     let mut routes = SyntheticRoutes::default();
     if body.get("models").and_then(Value::as_array).is_none() {
         return (body, routes);
@@ -3133,16 +3171,17 @@ pub fn expand_models_catalog_with_filter(
             .as_ref()
             .map(|set| set.contains(&cand.base_id.to_ascii_lowercase()))
             .unwrap_or(true);
-        let fallback_input_token_limit = pricing
-            .prices
-            .get(&cand.base_id.to_ascii_lowercase())
-            .filter(|info| info.context_window_from_server)
-            .and_then(|info| info.context_window);
-        let has_upstream_input_limit = cand
+        let upstream_input_limit = cand
             .raw_obj
             .get("inputTokenLimit")
             .and_then(Value::as_u64)
-            .is_some_and(|n| n > 0);
+            .filter(|&n| n > 0);
+        let resolved_input_token_limit = resolve_antigravity_input_token_limit(
+            &cand.base_id,
+            upstream_input_limit,
+            pricing,
+            context_pref(&cand.base_id),
+        );
 
         let builtin = cand.is_builtin(pricing);
         if !cand.effort_levels.is_empty() {
@@ -3165,10 +3204,8 @@ pub fn expand_models_catalog_with_filter(
                         Value::String(format!("{} ({})", cand.display_name, effort_label(&effort))),
                     );
                     variant.insert("thinking".to_string(), Value::Bool(true));
-                    if !has_upstream_input_limit {
-                        if let Some(limit) = fallback_input_token_limit {
-                            variant.insert("inputTokenLimit".to_string(), json!(limit));
-                        }
+                    if let Some(limit) = resolved_input_token_limit {
+                        variant.insert("inputTokenLimit".to_string(), json!(limit));
                     }
                     entries.push(ExpandedEntry {
                         builtin,
@@ -3180,10 +3217,8 @@ pub fn expand_models_catalog_with_filter(
         } else if keep_candidate && seen_ids.insert(cand.base_id.clone()) {
             let mut next_obj = cand.raw_obj;
             next_obj.insert("displayName".to_string(), Value::String(cand.display_name));
-            if !has_upstream_input_limit {
-                if let Some(limit) = fallback_input_token_limit {
-                    next_obj.insert("inputTokenLimit".to_string(), json!(limit));
-                }
+            if let Some(limit) = resolved_input_token_limit {
+                next_obj.insert("inputTokenLimit".to_string(), json!(limit));
             }
             entries.push(ExpandedEntry {
                 builtin,
@@ -3231,6 +3266,15 @@ pub fn parse_gemini_action_path(path: &str) -> Option<(String, String)> {
         return None;
     }
     Some((model.to_string(), action.to_string()))
+}
+
+fn parse_gemini_model_info_path(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/v1beta/models/")?.trim();
+    let rest = rest.trim_end_matches('/');
+    if rest.is_empty() || rest.contains(':') || rest.contains('/') {
+        return None;
+    }
+    Some(rest.to_string())
 }
 
 fn split_synthetic_model_id(model: &str) -> Option<(&str, &str)> {
@@ -8179,6 +8223,12 @@ struct AgyListing {
     ui_mode: UiMode,
     filter: ClientModelFilter,
     bypass_proxy: bool,
+    #[serde(default)]
+    max_context_window: Option<u64>,
+    #[serde(default)]
+    series_overrides: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
+    model_overrides: std::collections::BTreeMap<String, u64>,
 }
 
 fn agy_listing_path(paths: &AppPaths, base_url: &str, tag: &str) -> std::path::PathBuf {
@@ -8235,7 +8285,11 @@ async fn handle_models_list(
     let cached = cache_path.as_ref().and_then(|path| {
         serde_json::from_slice::<AgyListing>(&fs::read(path).ok()?).ok()
     }).filter(|listing| listing.ui_mode == switch_state.ui_mode
-        && listing.bypass_proxy == bypass_proxy && has_agy_models(&listing.body));
+        && listing.bypass_proxy == bypass_proxy
+        && listing.max_context_window == switch_state.max_context_window
+        && listing.series_overrides == switch_state.series_overrides
+        && listing.model_overrides == switch_state.model_overrides
+        && has_agy_models(&listing.body));
     let timeout = if cached.is_some() { Duration::from_secs(3) } else { MODELS_FETCH_TIMEOUT };
     let (upstream, pricing) = tokio::join!(
         async {
@@ -8270,9 +8324,21 @@ async fn handle_models_list(
         Ok((StatusCode::OK, _, Ok(bytes))) => serde_json::from_slice::<Value>(bytes).ok()
             .filter(|body| body["models"].is_array())
             .map(|body| {
-                let (body, routes) = expand_models_catalog_with_filter(body, &pricing, Some(&filter));
+                let (body, routes) = expand_models_catalog_with_context(
+                    body,
+                    &pricing,
+                    Some(&filter),
+                    |id| switch_state.context_preference(id),
+                );
                 AgyListing {
-                    body, routes, ui_mode: switch_state.ui_mode, filter: filter.clone(), bypass_proxy,
+                    body,
+                    routes,
+                    ui_mode: switch_state.ui_mode,
+                    filter: filter.clone(),
+                    bypass_proxy,
+                    max_context_window: switch_state.max_context_window,
+                    series_overrides: switch_state.series_overrides.clone(),
+                    model_overrides: switch_state.model_overrides.clone(),
                 }
             }),
         _ => None,
@@ -8305,6 +8371,138 @@ async fn handle_models_list(
         }
         _ => json_error_response(StatusCode::BAD_GATEWAY, "Antigravity 上游模型目录不可用"),
     }
+}
+
+async fn handle_model_info(
+    state: Arc<ProxyState>,
+    requested_model: &str,
+    query: Option<&str>,
+    incoming_headers: &hyper::HeaderMap,
+) -> Response<ProxyBody> {
+    let switch_state = read_switch_state(&state.paths);
+    let base_url = switch_state.normalized_base_url();
+    let bypass_proxy = switch_state.bypass_system_proxy;
+    let agy_key = effective_agy_api_key(&state.paths);
+    let pricing = get_pricing_cache(&state, &base_url, bypass_proxy, agy_key.as_deref()).await;
+    if pricing.access_denied {
+        return json_error_response(StatusCode::FORBIDDEN, "无权读取模型目录");
+    }
+
+    let mut target_model = requested_model.to_string();
+    let mut synthetic_effort: Option<String> = None;
+    if split_synthetic_model_id(requested_model).is_some() {
+        let scope = (
+            base_url.clone(),
+            credential_fingerprint(agy_key.as_deref().unwrap_or_default()),
+        );
+        let needs_listing = if pricing.schema_version >= 2
+            && !pricing
+                .prices
+                .contains_key(&requested_model.to_ascii_lowercase())
+        {
+            let routes = state.synthetic_routes.read().await;
+            split_synthetic_model_id(requested_model).is_some_and(|(base, _)| {
+                agy_google_chat(base, &pricing)
+                    && (routes.scope.as_ref() != Some(&scope) || !routes.listed.contains(base))
+            })
+        } else {
+            false
+        };
+        if needs_listing {
+            let response =
+                handle_models_list(Arc::clone(&state), AGY_MODELS_PATH, incoming_headers).await;
+            if !response.status().is_success() {
+                return response;
+            }
+        }
+        let guard = state.synthetic_routes.read().await;
+        let empty = SyntheticRoutes::default();
+        let routes = if guard.scope.as_ref() == Some(&scope) {
+            &*guard
+        } else {
+            &empty
+        };
+        if let Some(route) = resolve_synthetic_route(requested_model, routes, &pricing) {
+            target_model = route.base_model;
+            synthetic_effort = Some(route.effort);
+        }
+    }
+
+    let upstream_path = match query {
+        Some(q) if !q.is_empty() => format!("/v1beta/models/{target_model}?{q}"),
+        _ => format!("/v1beta/models/{target_model}"),
+    };
+    let target_url = format!("{base_url}{upstream_path}");
+    let headers = build_upstream_headers(&state.paths, incoming_headers, ClientKind::Antigravity);
+    let client = state.upstream_client(bypass_proxy);
+
+    let resp = match client
+        .get(&target_url)
+        .headers(headers)
+        .timeout(MODELS_FETCH_TIMEOUT)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return json_error_response(StatusCode::BAD_GATEWAY, "Antigravity 上游模型信息不可用"),
+    };
+    let status = resp.status();
+    let resp_headers = resp.headers().clone();
+    let bytes = match resp.bytes().await {
+        Ok(b) => b,
+        Err(_) => return json_error_response(StatusCode::BAD_GATEWAY, "读取上游模型信息失败"),
+    };
+    if !status.is_success() {
+        return copy_response_headers(&resp_headers, Response::builder().status(status))
+            .body(full_body(bytes))
+            .unwrap();
+    }
+
+    let Ok(mut body) = serde_json::from_slice::<Value>(&bytes) else {
+        return copy_response_headers(&resp_headers, Response::builder().status(status))
+            .body(full_body(bytes))
+            .unwrap();
+    };
+    if let Some(obj) = body.as_object_mut() {
+        let base_id = target_model.as_str();
+        let upstream_limit = obj
+            .get("inputTokenLimit")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0);
+        if let Some(limit) = resolve_antigravity_input_token_limit(
+            base_id,
+            upstream_limit,
+            &pricing,
+            switch_state.context_preference(base_id),
+        ) {
+            obj.insert("inputTokenLimit".to_string(), json!(limit));
+        }
+        if let Some(effort) = synthetic_effort {
+            obj.insert(
+                "name".to_string(),
+                Value::String(format!("models/{requested_model}")),
+            );
+            obj.insert("thinking".to_string(), Value::Bool(true));
+            obj.remove("supportedEffortLevels");
+            let base_display = obj
+                .get("displayName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(base_id)
+                .to_string();
+            obj.insert(
+                "displayName".to_string(),
+                Value::String(format!("{base_display} ({})", effort_label(&effort))),
+            );
+        }
+    }
+
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json; charset=utf-8")
+        .body(full_body(body.to_string()))
+        .unwrap()
 }
 
 async fn handle_codex_models(
@@ -9452,6 +9650,12 @@ async fn handle_request(
     if *req.method() == hyper::Method::GET && (path == "/v1beta/models" || path == "/v1beta/models/")
     {
         return Ok(handle_models_list(state, &path_and_query, req.headers()).await);
+    }
+
+    if *req.method() == hyper::Method::GET {
+        if let Some(model_id) = parse_gemini_model_info_path(&path) {
+            return Ok(handle_model_info(state, &model_id, query.as_deref(), req.headers()).await);
+        }
     }
 
     if *req.method() == hyper::Method::GET && (path == "/codex/models" || path == "/codex/models/")
@@ -15824,13 +16028,25 @@ mod tests {
             128_000
         );
 
-        // Gemini 4 family is hard-capped at 400K even if server max or user asks higher.
+        // Verified Gemini 4 models (neon / hydrogen) allow up to 650K; unverified Gemini 4 stays at 400K.
         assert_eq!(
             apply_user_max_context_window("gemini-4-neon", 400_000, Some(1_048_576), Some(1_000_000)),
-            400_000
+            650_000
+        );
+        assert_eq!(
+            apply_user_max_context_window("gemini-4-neon", 600_000, Some(600_000), None),
+            600_000
         );
         assert_eq!(
             apply_user_max_context_window("models/gemini-4-hydrogen", 400_000, Some(400_000), Some(600_000)),
+            400_000
+        );
+        assert_eq!(
+            apply_user_max_context_window("models/gemini-4-hydrogen", 600_000, Some(650_000), Some(1_000_000)),
+            650_000
+        );
+        assert_eq!(
+            apply_user_max_context_window("gemini-4-carbon", 400_000, Some(1_048_576), Some(1_000_000)),
             400_000
         );
         assert_eq!(
@@ -16140,6 +16356,235 @@ mod tests {
             Some("opus"),
             "cross-tier override must never steal opus tier from claude-opus-5-5"
         );
+    }
+
+    #[test]
+    fn expand_models_catalog_with_context_aligns_gemini4_and_user_preferences() {
+        let pricing = parse_pricing_metadata(&json!({
+            "schema_version": 2,
+            "models": [
+                {
+                    "id": "gemini-4-neon",
+                    "capability": "chat",
+                    "vendor_name": "Google",
+                    "context_window": 600_000,
+                    "max_context_window": 650_000,
+                    "reasoning_levels": ["low", "medium", "high", "xhigh"],
+                    "supported_clients": ["antigravity"]
+                },
+                {
+                    "id": "gemini-4-carbon",
+                    "capability": "chat",
+                    "vendor_name": "Google",
+                    "context_window": 400_000,
+                    "max_context_window": 1_000_000,
+                    "reasoning_levels": ["low", "medium", "high"],
+                    "supported_clients": ["antigravity"]
+                }
+            ]
+        }));
+        let upstream = json!({
+            "models": [
+                {
+                    "name": "models/gemini-4-neon",
+                    "displayName": "Gemini 4 Neon",
+                    "inputTokenLimit": 32_768
+                },
+                {
+                    "name": "models/gemini-4-carbon",
+                    "displayName": "Gemini 4 Carbon"
+                }
+            ]
+        });
+
+        // Default (no user override): server catalog wins over stale/short or missing upstream limit.
+        let (expanded, _) = expand_models_catalog_with_context(upstream.clone(), &pricing, None, |_| None);
+        let models = expanded["models"].as_array().unwrap();
+        for name in ["models/gemini-4-neon-high", "models/gemini-4-neon-xhigh"] {
+            let entry = models
+                .iter()
+                .find(|m| m["name"].as_str() == Some(name))
+                .unwrap();
+            assert_eq!(entry["inputTokenLimit"].as_u64(), Some(600_000));
+        }
+        let carbon_high = models
+            .iter()
+            .find(|m| m["name"].as_str() == Some("models/gemini-4-carbon-high"))
+            .unwrap();
+        assert_eq!(carbon_high["inputTokenLimit"].as_u64(), Some(400_000));
+
+        // Explicit user override lowers gemini-4-neon to 200K.
+        let (lowered, _) = expand_models_catalog_with_context(
+            upstream.clone(),
+            &pricing,
+            None,
+            |id| (id == "gemini-4-neon").then_some(200_000),
+        );
+        let neon_lowered = lowered["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"].as_str() == Some("models/gemini-4-neon-high"))
+            .unwrap();
+        assert_eq!(neon_lowered["inputTokenLimit"].as_u64(), Some(200_000));
+
+        // Explicit 1M preference clamps verified gemini-4-neon at 650K and unverified gemini-4-carbon at 400K.
+        let (raised, _) = expand_models_catalog_with_context(
+            upstream,
+            &pricing,
+            None,
+            |_| Some(1_000_000),
+        );
+        let raised_models = raised["models"].as_array().unwrap();
+        assert_eq!(
+            raised_models
+                .iter()
+                .find(|m| m["name"].as_str() == Some("models/gemini-4-neon-high"))
+                .unwrap()["inputTokenLimit"]
+                .as_u64(),
+            Some(650_000)
+        );
+        assert_eq!(
+            raised_models
+                .iter()
+                .find(|m| m["name"].as_str() == Some("models/gemini-4-carbon-high"))
+                .unwrap()["inputTokenLimit"]
+                .as_u64(),
+            Some(400_000)
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_model_info_rewrites_synthetic_effort_and_aligns_input_token_limit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(dir.path());
+        let seen_paths = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let seen_clone = Arc::clone(&seen_paths);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen = Arc::clone(&seen_clone);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let seen = Arc::clone(&seen);
+                        async move {
+                            let uri = req.uri().to_string();
+                            let path = req.uri().path().to_string();
+                            seen.lock().await.push(uri);
+                            let (status, body) = match path.as_str() {
+                                "/api/catalog/me" | "/api/catalog" => (
+                                    StatusCode::OK,
+                                    json!({
+                                        "schema_version": 2,
+                                        "models": [{
+                                            "id": "gemini-4-neon",
+                                            "capability": "chat",
+                                            "vendor_name": "Google",
+                                            "context_window": 600_000,
+                                            "max_context_window": 650_000,
+                                            "reasoning_levels": ["low", "medium", "high", "xhigh"],
+                                            "supported_clients": ["antigravity"]
+                                        }]
+                                    })
+                                    .to_string(),
+                                ),
+                                "/v1beta/models" => (
+                                    StatusCode::OK,
+                                    json!({
+                                        "models": [{
+                                            "name": "models/gemini-4-neon",
+                                            "displayName": "Gemini 4 Neon",
+                                            "inputTokenLimit": 400_000
+                                        }]
+                                    })
+                                    .to_string(),
+                                ),
+                                "/v1beta/models/gemini-4-neon" => (
+                                    StatusCode::OK,
+                                    json!({
+                                        "name": "models/gemini-4-neon",
+                                        "displayName": "Gemini 4 Neon",
+                                        "inputTokenLimit": 400_000,
+                                        "supportedEffortLevels": ["low", "medium", "high", "xhigh"]
+                                    })
+                                    .to_string(),
+                                ),
+                                _ => (
+                                    StatusCode::NOT_FOUND,
+                                    json!({"error": {"code": 404, "status": "NOT_FOUND"}}).to_string(),
+                                ),
+                            };
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(status)
+                                    .header("content-type", "application/json")
+                                    .body(full_body(body))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let base_url = format!("http://{addr}");
+        let mut st = read_switch_state(&paths);
+        st.base_url = base_url.clone();
+        st.agy_api_key = Some("sk-test-agy".to_string());
+        crate::config::save_switch_state(&paths, &st).unwrap();
+
+        let state = Arc::new(ProxyState {
+            paths: paths.clone(),
+            direct_client: Client::builder().no_proxy().build().unwrap(),
+            system_proxy_client: Client::builder().build().unwrap(),
+            synthetic_routes: RwLock::default(),
+            codex_model_messages: RwLock::new(None),
+        });
+        let headers = hyper::HeaderMap::new();
+
+        // Synthetic effort retrieve rewrites to base model on upstream and aligns inputTokenLimit to 600K.
+        let resp = handle_model_info(Arc::clone(&state), "gemini-4-neon-high", None, &headers).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let payload: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["name"].as_str(), Some("models/gemini-4-neon-high"));
+        assert_eq!(payload["inputTokenLimit"].as_u64(), Some(600_000));
+        assert_eq!(payload["thinking"].as_bool(), Some(true));
+        assert!(payload.get("supportedEffortLevels").is_none());
+
+        // User context preference (e.g. 256K) is also respected on both list and retrieve.
+        st.model_overrides.insert("gemini-4-neon".to_string(), 256_000);
+        crate::config::save_switch_state(&paths, &st).unwrap();
+        let resp_pref =
+            handle_model_info(Arc::clone(&state), "gemini-4-neon-xhigh", None, &headers).await;
+        assert_eq!(resp_pref.status(), StatusCode::OK);
+        let payload_pref: Value =
+            serde_json::from_slice(&resp_pref.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(payload_pref["name"].as_str(), Some("models/gemini-4-neon-xhigh"));
+        assert_eq!(payload_pref["inputTokenLimit"].as_u64(), Some(256_000));
+
+        let list_resp = handle_models_list(Arc::clone(&state), "/v1beta/models?pageSize=1000", &headers).await;
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_payload: Value =
+            serde_json::from_slice(&list_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let list_high = list_payload["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"].as_str() == Some("models/gemini-4-neon-high"))
+            .unwrap();
+        assert_eq!(list_high["inputTokenLimit"].as_u64(), Some(256_000));
+
+        server_handle.abort();
     }
 
 }
