@@ -39,7 +39,7 @@ pub const AGY_PROXY_URL: &str = "http://127.0.0.1:18419";
 pub const AGY_PROXY_HEALTH_PATH: &str = "/__tako_proxy_health";
 /// Bump whenever the local gateway adds wire-level behavior (e.g. model alias decoding,
 /// live model picker pricing descriptions) that older running daemon processes cannot serve safely.
-pub const GATEWAY_PROTOCOL_REV: u32 = 7;
+pub const GATEWAY_PROTOCOL_REV: u32 = 8;
 const GATEWAY_CAPABILITY_CLAUDE_WIRE_ALIAS: &str = "claude_wire_alias";
 
 pub const LOCAL_GATEWAY_PORT: u16 = AGY_PROXY_PORT;
@@ -185,17 +185,18 @@ pub struct PricingCache {
     pub prices: HashMap<String, ModelPricingInfo>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct SyntheticRoute {
     pub base_model: String,
     pub effort: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, serde::Deserialize)]
 pub struct SyntheticRoutes {
     by_id: HashMap<String, SyntheticRoute>,
     listed: HashSet<String>,
     catalog_bound: HashSet<String>,
+    #[serde(skip)]
     scope: Option<(String, String)>,
 }
 
@@ -528,11 +529,15 @@ impl SharedCatalogCache {
         }
         if let Some(p) = paths {
             let _ = remove_persisted_catalog_bucket(p, norm_base_url, cred_tag);
+            let _ = fs::remove_file(agy_listing_path(p, norm_base_url, cred_tag));
         }
     }
 
     async fn prune_for_paths(&self, paths: &AppPaths, extra_evict_keys: &[&str]) {
         let removed_disk = prune_orphan_catalog_buckets(paths, extra_evict_keys);
+        for (base, tag) in &removed_disk {
+            let _ = fs::remove_file(agy_listing_path(paths, base, tag));
+        }
         let auth = read_switch_auth(paths);
         let state = read_switch_state(paths);
         let norm_base = state.normalized_base_url();
@@ -8167,6 +8172,48 @@ pub async fn fetch_client_models_for_ui_with_refresh(
     Ok(resp)
 }
 
+#[derive(Serialize, serde::Deserialize)]
+struct AgyListing {
+    body: Value,
+    routes: SyntheticRoutes,
+    ui_mode: UiMode,
+    filter: ClientModelFilter,
+    bypass_proxy: bool,
+}
+
+fn agy_listing_path(paths: &AppPaths, base_url: &str, tag: &str) -> std::path::PathBuf {
+    let bucket = crate::config::catalog_bucket_key(base_url, tag);
+    paths.switch_dir().join(format!("agy-models-{bucket}.json"))
+}
+
+fn has_agy_models(body: &Value) -> bool {
+    body["models"].as_array().is_some_and(|models| {
+        models.iter().any(|model| model["name"].as_str().is_some_and(|name| !name.is_empty()))
+    })
+}
+
+fn agy_discovery_path(paths: &AppPaths) -> std::path::PathBuf {
+    paths.switch_dir().join("agy-discovery-ms")
+}
+
+pub(crate) fn last_agy_discovery_ms(paths: &AppPaths) -> Option<u64> {
+    fs::read_to_string(agy_discovery_path(paths)).ok()?.trim().parse().ok()
+}
+
+pub(crate) async fn prepare_agy_discovery(paths: &AppPaths) -> Result<(), String> {
+    ensure_gateway_service(paths)?;
+    let response = shared_metadata_client(true)?
+        .get(format!("{LOCAL_GATEWAY_URL}{AGY_MODELS_PATH}"))
+        .timeout(MODELS_FETCH_TIMEOUT + Duration::from_secs(1))
+        .send().await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|err| format!("Antigravity 模型目录暂不可用，请检查网关和密钥后重试：{err}"))?;
+    if !response.json::<Value>().await.is_ok_and(|body| has_agy_models(&body)) {
+        return Err("Antigravity 模型目录为空，请稍后重试".into());
+    }
+    Ok(())
+}
+
 async fn handle_models_list(
     state: Arc<ProxyState>,
     path_and_query: &str,
@@ -8180,70 +8227,84 @@ async fn handle_models_list(
     let client = state.upstream_client(bypass_proxy);
     let agy_key = effective_agy_api_key(&state.paths);
 
-    let (upstream_res, pricing) = tokio::join!(
-        client.get(&target_url).headers(headers).send(),
-        get_pricing_cache(&state, &base_url, bypass_proxy, agy_key.as_deref())
+    let tag = credential_fingerprint(agy_key.as_deref().unwrap_or_default());
+    let query = path_and_query.split_once('?').map_or("", |(_, query)| query);
+    let discovery = matches!(query, "" | "pageSize=1000");
+    let cache_path = (agy_key.is_some() && (discovery || path_and_query == AGY_MODELS_PATH))
+        .then(|| agy_listing_path(&state.paths, &base_url, &tag));
+    let cached = cache_path.as_ref().and_then(|path| {
+        serde_json::from_slice::<AgyListing>(&fs::read(path).ok()?).ok()
+    }).filter(|listing| listing.ui_mode == switch_state.ui_mode
+        && listing.bypass_proxy == bypass_proxy && has_agy_models(&listing.body));
+    let timeout = if cached.is_some() { Duration::from_secs(3) } else { MODELS_FETCH_TIMEOUT };
+    let (upstream, pricing) = tokio::join!(
+        async {
+            let response = client.get(&target_url).headers(headers).timeout(timeout).send().await?;
+            let status = response.status();
+            let headers = response.headers().clone();
+            Ok::<_, reqwest::Error>((status, headers, response.bytes().await))
+        },
+        tokio::time::timeout(timeout, get_pricing_cache(&state, &base_url, bypass_proxy, agy_key.as_deref()))
     );
-
-    let resp = match upstream_res {
-        Ok(r) => r,
-        Err(err) => {
-            return json_error_response(
-                StatusCode::BAD_GATEWAY,
-                &format!("上游模型列表请求失败: {err}"),
-            );
+    let pricing = pricing.unwrap_or_else(|_| {
+        read_persisted_catalog_bucket(&state.paths, &base_url, &tag)
+            .map(|bucket| parse_pricing_metadata(&bucket.body))
+            .unwrap_or_default()
+    });
+    let denied = pricing.access_denied || matches!(upstream,
+        Ok((StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, _, _)));
+    if denied {
+        if let Some(path) = &cache_path {
+            let _ = fs::remove_file(path);
         }
-    };
-
-    let status = StatusCode::from_u16(resp.status().as_u16())
-        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let resp_headers = resp.headers().clone();
-    let bytes = match resp.bytes().await {
-        Ok(b) => b,
-        Err(err) => {
-            return json_error_response(
-                StatusCode::BAD_GATEWAY,
-                &format!("读取上游模型列表失败: {err}"),
-            );
-        }
-    };
-
-    if status == StatusCode::OK {
-        if let Ok(json_body) = serde_json::from_slice::<Value>(&bytes) {
-            if json_body.get("models").and_then(Value::as_array).is_some() {
-                let agy_roster = simple_mode_roster_for_app(AppId::Antigravity, &pricing);
-                let agy_filter = switch_state.effective_model_filter_with_catalog(
-                    AppId::Antigravity,
-                    pricing.client_presets.as_ref(),
-                    Some(&agy_roster),
-                );
-                let (expanded_body, mut routes) = expand_models_catalog_with_filter(
-                    json_body,
-                    &pricing,
-                    Some(&agy_filter),
-                );
-                {
-                    routes.scope = Some((base_url.clone(), credential_fingerprint(agy_key.as_deref().unwrap_or_default())));
-                    let mut guard = state.synthetic_routes.write().await;
-                    *guard = routes;
-                }
-                if let Ok(out_bytes) = serde_json::to_vec(&expanded_body) {
-                    return Response::builder()
-                        .status(StatusCode::OK)
-                        .header("content-type", "application/json; charset=utf-8")
-                        .body(full_body(out_bytes))
-                        .unwrap_or_else(|_| {
-                            json_error_response(StatusCode::INTERNAL_SERVER_ERROR, "build response failed")
-                        });
-                }
-            }
+        *state.synthetic_routes.write().await = SyntheticRoutes::default();
+        if pricing.access_denied {
+            return json_error_response(StatusCode::FORBIDDEN, "无权读取模型目录");
         }
     }
-
-    let builder = copy_response_headers(&resp_headers, Response::builder().status(status));
-    builder
-        .body(full_body(bytes))
-        .unwrap_or_else(|_| json_error_response(StatusCode::INTERNAL_SERVER_ERROR, "build response failed"))
+    let roster = simple_mode_roster_for_app(AppId::Antigravity, &pricing);
+    let filter = switch_state.effective_model_filter_with_catalog(
+        AppId::Antigravity, pricing.client_presets.as_ref(), Some(&roster),
+    );
+    let mut listing = match &upstream {
+        Ok((StatusCode::OK, _, Ok(bytes))) => serde_json::from_slice::<Value>(bytes).ok()
+            .filter(|body| body["models"].is_array())
+            .map(|body| {
+                let (body, routes) = expand_models_catalog_with_filter(body, &pricing, Some(&filter));
+                AgyListing {
+                    body, routes, ui_mode: switch_state.ui_mode, filter: filter.clone(), bypass_proxy,
+                }
+            }),
+        _ => None,
+    };
+    if let Some(fresh) = listing.as_ref().filter(|fresh| has_agy_models(&fresh.body)) {
+        if let Some(path) = &cache_path {
+            if let Ok(bytes) = serde_json::to_vec(fresh) {
+                let _ = write_atomic(path, &bytes, true);
+            }
+        }
+    } else if let Some(previous) = cached.filter(|previous| !denied && previous.filter == filter) {
+        listing = Some(previous);
+    }
+    if let Some(mut listing) = listing {
+        listing.routes.scope = Some((base_url, tag));
+        *state.synthetic_routes.write().await = listing.routes;
+        if discovery && has_agy_models(&listing.body) {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            let _ = write_atomic(&agy_discovery_path(&state.paths), now.as_millis().to_string().as_bytes(), true);
+        }
+        return Response::builder()
+            .header("content-type", "application/json; charset=utf-8")
+            .body(full_body(listing.body.to_string()))
+            .unwrap();
+    }
+    match upstream {
+        Ok((status, headers, Ok(bytes))) if !status.is_success() => {
+            copy_response_headers(&headers, Response::builder().status(status))
+                .body(full_body(bytes)).unwrap()
+        }
+        _ => json_error_response(StatusCode::BAD_GATEWAY, "Antigravity 上游模型目录不可用"),
+    }
 }
 
 async fn handle_codex_models(
@@ -10052,7 +10113,8 @@ fn health_matches_current_binary(http_text: &str, expected_exe_mtime: Option<u64
     let Some(json) = parse_health_json(http_text) else {
         return false;
     };
-    if json.get("service").and_then(Value::as_str) != Some("tako-switch-gateway") {
+    if json.get("ok").and_then(Value::as_bool) != Some(true)
+        || json.get("service").and_then(Value::as_str) != Some("tako-switch-gateway") {
         return false;
     }
     if json.get("version").and_then(Value::as_str) != Some(env!("CARGO_PKG_VERSION")) {
@@ -10191,6 +10253,17 @@ fn apply_macos_gateway_launch_agent(plist_path: &std::path::Path) {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn wait_for_gateway(mut ready: impl FnMut() -> bool, interval: Duration) -> Result<(), String> {
+    for _ in 0..15 {
+        if ready() {
+            return Ok(());
+        }
+        std::thread::sleep(interval);
+    }
+    Err("Tako 本地网关未就绪，请检查端口占用并稍后重试".into())
+}
+
 /// Ensures the shared local gateway daemon (macOS LaunchAgent / Windows in-process server) is running.
 pub fn ensure_gateway_service(paths: &AppPaths) -> Result<(), String> {
     #[cfg(not(target_os = "windows"))]
@@ -10222,23 +10295,17 @@ pub fn ensure_gateway_service(paths: &AppPaths) -> Result<(), String> {
                 }
                 std::thread::sleep(Duration::from_millis(150));
             }
-            ensure_in_process_proxy_running();
         }
-        Ok(())
     }
-    #[cfg(target_os = "windows")]
-    {
-        if !paths.is_test {
-            ensure_in_process_proxy_running();
-            for _ in 0..15 {
-                if is_proxy_healthy(LOCAL_GATEWAY_PORT) {
-                    return Ok(());
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        }
-        Ok(())
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if !paths.is_test {
+        ensure_in_process_proxy_running();
+        return wait_for_gateway(
+            || is_proxy_healthy_current_version(LOCAL_GATEWAY_PORT),
+            Duration::from_millis(100),
+        );
     }
+    Ok(())
 }
 
 /// Stops the local gateway daemon only when all gateway-backed desktop apps and IDE plugins have returned to Official mode.
@@ -10502,6 +10569,7 @@ mod tests {
                                 }
                             };
                             let status = match (response.is_null(), is_listing) {
+                                (false, true) if response == 503 => StatusCode::SERVICE_UNAVAILABLE,
                                 (true, true) => StatusCode::FORBIDDEN,
                                 (true, false) => StatusCode::SERVICE_UNAVAILABLE,
                                 (false, _) => StatusCode::OK,
@@ -10515,6 +10583,82 @@ mod tests {
             }
         });
         (base, server, requests)
+    }
+
+    #[test]
+    fn gateway_readiness_requires_a_successful_probe() {
+        assert!(wait_for_gateway(|| false, Duration::ZERO).is_err());
+        let mut attempts = 0;
+        wait_for_gateway(|| { attempts += 1; attempts == 3 }, Duration::ZERO).unwrap();
+        assert_eq!(attempts, 3);
+    }
+
+    #[tokio::test]
+    async fn antigravity_discovery_recovers_persisted_listing_and_routes_but_not_revoked_access() {
+        let catalog = json!({
+            "schema_version": 2, "etag": "agy-discovery",
+            "models": [{"id": "gemini-ready", "vendor": "Google", "capability": "chat",
+                "antigravity_native": true, "supported_clients": ["antigravity"],
+                "reasoning_levels": ["low", "high"]}],
+            "client_presets": {"desktop": {"antigravity": {"recommended_models": ["gemini-ready"]}}}
+        });
+        let listing = Arc::new(RwLock::new(json!(503)));
+        let (base, server, _) = mock_agy_upstream(
+            Arc::new(RwLock::new(catalog)), Arc::clone(&listing), Arc::default(),
+        ).await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let mut settings = read_switch_state(&paths);
+        settings.base_url = base;
+        settings.ui_mode = UiMode::Simple;
+        settings.agy_api_key = Some("agy-placeholder".into());
+        crate::config::save_switch_state(&paths, &settings).unwrap();
+        let gateway = || Arc::new(ProxyState {
+            paths: paths.clone(),
+            direct_client: build_metadata_client(true).unwrap(),
+            system_proxy_client: build_metadata_client(false).unwrap(),
+            synthetic_routes: RwLock::default(),
+            codex_model_messages: RwLock::new(None),
+        });
+        let headers = hyper::HeaderMap::new();
+        let discover = async |proxy| handle_models_list(proxy, "/v1beta/models?pageSize=1000", &headers).await;
+        assert_eq!(discover(gateway()).await.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(last_agy_discovery_ms(&paths), None);
+        *listing.write().await = json!({"models": [{
+            "name":"models/gemini-ready", "supportedEffortLevels":["low", "high"]
+        }]});
+        let warmup = handle_models_list(gateway(), AGY_MODELS_PATH, &headers).await;
+        assert_eq!(warmup.status(), StatusCode::OK);
+        let expected = warmup.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(last_agy_discovery_ms(&paths), None);
+        for bad in [json!(503), json!({"models": []}), json!({"error":"broken"})] {
+            *listing.write().await = bad;
+            let restarted = gateway();
+            let response = discover(Arc::clone(&restarted)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.into_body().collect().await.unwrap().to_bytes(), expected);
+            let routes = restarted.synthetic_routes.read().await;
+            assert_eq!(routes.get("gemini-ready-high").unwrap().effort, "high");
+            assert!(routes.scope.is_some());
+            assert!(last_agy_discovery_ms(&paths).is_some());
+        }
+        let last_success = last_agy_discovery_ms(&paths);
+        *listing.write().await = json!(503);
+        settings.agy_api_key = Some("different-placeholder".into());
+        crate::config::save_switch_state(&paths, &settings).unwrap();
+        assert_eq!(discover(gateway()).await.status(), StatusCode::SERVICE_UNAVAILABLE);
+        settings.agy_api_key = Some("agy-placeholder".into());
+        settings.ui_mode = UiMode::Developer;
+        crate::config::save_switch_state(&paths, &settings).unwrap();
+        assert_eq!(discover(gateway()).await.status(), StatusCode::SERVICE_UNAVAILABLE);
+        settings.ui_mode = UiMode::Simple;
+        crate::config::save_switch_state(&paths, &settings).unwrap();
+        *listing.write().await = Value::Null;
+        assert_eq!(discover(gateway()).await.status(), StatusCode::FORBIDDEN);
+        *listing.write().await = json!(503);
+        assert_eq!(discover(gateway()).await.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(last_agy_discovery_ms(&paths), last_success);
+        server.abort();
     }
 
     #[tokio::test]

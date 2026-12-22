@@ -56,7 +56,7 @@ import {
   isAnnouncementPublished,
   isAnnouncementRead,
 } from "./components/AnnouncementCenter";
-import { ClientSettingsPanel } from "./components/ClientSettingsPanel";
+import { ClientRestartConfirm, ClientSettingsPanel } from "./components/ClientSettingsPanel";
 import { CliToolDetailPanel } from "./components/CliToolDetailPanel";
 import { FeedbackModal } from "./components/FeedbackModal";
 import { GeneralSettingsPanel } from "./components/GeneralSettingsPanel";
@@ -340,6 +340,7 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [busyApps, setBusyApps] = useState<Partial<Record<AppId, boolean>>>({});
+  const [agyRecoveryStart, setAgyRecoveryStart] = useState<number | null>(null);
   const busyAppsRef = useRef<Partial<Record<AppId, boolean>>>({});
   const [cancellingApps, setCancellingApps] = useState<Partial<Record<AppId, boolean>>>({});
   const installProgressRef = useRef<Partial<Record<AppId, InstallProgressEvent>>>({});
@@ -1707,13 +1708,13 @@ export default function App() {
     }
   };
 
-  const handleLaunchApp = async (appId: AppId) => {
+  const handleLaunchApp = async (appId: AppId, recoverAgySince?: number) => {
     if (busyAppsRef.current[appId]) return;
     setAppBusy(appId, true);
     setErrorMsg(null);
     const prevMode = dashboard?.apps.find((a) => a.id === appId)?.mode;
     try {
-      const updated = await api.launchApp(appId);
+      const updated = await api.launchApp(appId, recoverAgySince);
       setNeedsRestart((prev) => ({ ...prev, [appId]: false }));
       setDashboard((prev) =>
         prev
@@ -2525,10 +2526,21 @@ export default function App() {
         await handleInstallOrUpgrade(appId);
         return;
       }
-      const targetMode = resolveSimpleLaunchTargetMode(appId, app.mode);
-      if (targetMode && !app.running) {
+      const targetMode = resolveSimpleLaunchTargetMode(appId, app.mode, app.running);
+      if (targetMode) {
         const ok = await handleSetMode(app, targetMode);
         if (!ok) return;
+      } else if (appId === "antigravity" && app.mode === "tako") {
+        try {
+          const started = await api.antigravityRecoveryStart();
+          if (started != null) {
+            setAgyRecoveryStart(started);
+            return;
+          }
+        } catch (err) {
+          setErrorMsg(String(err));
+          return;
+        }
       }
       await handleLaunchApp(appId);
     },
@@ -3756,6 +3768,20 @@ export default function App() {
         </div>
       )}
 
+      {agyRecoveryStart !== null && (
+        <ClientRestartConfirm
+          title="重启 Antigravity 以重新加载模型？"
+          body="没有检测到本次启动成功加载 Tako 模型目录。重启会中断当前会话，请先保存工作。"
+          steps={["先检查本地网关和模型目录，检查失败时不退出。", "检查通过后重新启动 Antigravity。"]}
+          confirmLabel="检查并重启"
+          busy={Boolean(busyApps.antigravity)}
+          onCancel={() => setAgyRecoveryStart(null)}
+          onConfirm={() => {
+            setAgyRecoveryStart(null);
+            void handleLaunchApp("antigravity", agyRecoveryStart);
+          }}
+        />
+      )}
       {/* Confirm Remove Saved Key Modal */}
       {pendingRemoveKey && (() => {
         const isRemoving = switchingKeyId === pendingRemoveKey.id;

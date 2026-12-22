@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { foldCodexSeries } from "../src/lib/codex-series.ts";
+import { resolveSimpleLaunchTargetMode } from "../src/lib/install-progress.ts";
 import { traexEfforts, traexModelPatch } from "../src/lib/traex-efforts.ts";
 import {
   SIMPLE_MODE_MODELS_BY_APP,
@@ -26,6 +27,14 @@ test("TraeX follows newly published levels, defaults and withdrawal", () => {
   assert.deepEqual(traexModelPatch(model, "medium"), { model: model.id, effort: "minimal" });
   assert.deepEqual(traexEfforts({ ...model, effortLevels: [] }), []);
   assert.equal(traexEfforts().length, 4);
+});
+
+test("Simple Mode never auto-switches a running official session", () => {
+  for (const id of ["antigravity", "codex", "claude", "workbuddy"]) {
+    assert.equal(resolveSimpleLaunchTargetMode(id, "official", true), null);
+    assert.equal(resolveSimpleLaunchTargetMode(id, "official", false), "tako");
+    assert.equal(resolveSimpleLaunchTargetMode(id, "tako", true), null);
+  }
 });
 
 test("extractServerSimpleIdsByApp prioritizes server recommended_models over featured_models and keeps cost-effective models", () => {

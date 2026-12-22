@@ -3445,8 +3445,57 @@ fn close_app(app_id: AppId) -> Result<AppSnapshot, String> {
     Ok(snapshot_app(&paths, app_id))
 }
 
+fn missed_agy_discovery(
+    ui_mode: config::UiMode,
+    mode: AppMode,
+    started_ms: Option<u64>,
+    discovered_ms: Option<u64>,
+    now_ms: u64,
+) -> Option<u64> {
+    let started = started_ms?;
+    (ui_mode == config::UiMode::Simple
+        && mode == AppMode::Tako
+        && now_ms.saturating_sub(started) >= 15_000
+        && discovered_ms.is_none_or(|last| last < started))
+        .then_some(started)
+}
+
+#[test]
+fn only_stale_running_simple_tako_antigravity_needs_recovery() {
+    use config::UiMode::{Developer, Simple};
+    let start = Some(50_000);
+    assert_eq!(missed_agy_discovery(Simple, AppMode::Tako, start, None, 70_000), start);
+    assert_eq!(missed_agy_discovery(Simple, AppMode::Tako, start, Some(49_999), 70_000), start);
+    for (ui, mode, since, last, now) in [
+        (Simple, AppMode::Tako, start, Some(50_000), 70_000),
+        (Simple, AppMode::Tako, start, Some(51_000), 70_000),
+        (Simple, AppMode::Tako, start, None, 53_000),
+        (Simple, AppMode::Tako, None, None, 70_000),
+        (Simple, AppMode::Official, start, None, 70_000),
+        (Developer, AppMode::Tako, start, None, 70_000),
+    ] {
+        assert_eq!(missed_agy_discovery(ui, mode, since, last, now), None);
+    }
+}
+
+fn agy_recovery_candidate(paths: &AppPaths) -> Option<u64> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
+    missed_agy_discovery(
+        read_switch_state(paths).ui_mode,
+        get_adapter(AppId::Antigravity).read_mode(paths),
+        adapters::antigravity::running_since_ms(),
+        agy_proxy::last_agy_discovery_ms(paths),
+        now.as_millis() as u64,
+    )
+}
+
 #[tauri::command]
-async fn launch_app(app: AppHandle, app_id: AppId) -> Result<AppSnapshot, String> {
+async fn antigravity_recovery_start() -> Result<Option<u64>, String> {
+    Ok(agy_recovery_candidate(&AppPaths::detect()?))
+}
+
+#[tauri::command]
+async fn launch_app(app: AppHandle, app_id: AppId, recover_agy_since: Option<u64>) -> Result<AppSnapshot, String> {
     let paths = AppPaths::detect()?;
     let was_running = get_adapter(app_id).is_running(&paths);
     // Only apply lazy default Tako switch when the client is NOT currently running,
@@ -3456,6 +3505,24 @@ async fn launch_app(app: AppHandle, app_id: AppId) -> Result<AppSnapshot, String
     } else {
         false
     };
+    if app_id == AppId::Antigravity {
+        let adapter = adapters::antigravity::AntigravityAdapter;
+        if !was_running && adapter.read_mode(&paths) == AppMode::Tako
+            && read_switch_state(&paths).ui_mode == config::UiMode::Simple
+        {
+            agy_proxy::prepare_agy_discovery(&paths).await?;
+        } else if let Some(confirmed_start) = recover_agy_since.filter(|start| {
+            was_running && agy_recovery_candidate(&paths) == Some(*start)
+        }) {
+            agy_proxy::prepare_agy_discovery(&paths).await?;
+            if agy_recovery_candidate(&paths) == Some(confirmed_start) {
+                adapter.quit_app(&paths)?;
+                if adapter.is_running(&paths) {
+                    return Err("Antigravity 尚未完全退出，请保存工作并退出后重试".into());
+                }
+            }
+        }
+    }
     if !was_running && app_id == AppId::Claude {
         let _ = adapters::claude::ClaudeAdapter::ensure_tako_profile_up_to_date(&paths);
     }
@@ -4334,6 +4401,7 @@ pub fn run() {
             codex_recover_official_auth,
             set_app_mode,
             restart_app,
+            antigravity_recovery_start,
             close_app,
             launch_app,
             diagnose_app,

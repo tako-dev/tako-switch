@@ -54,6 +54,37 @@ const AGY_FEEDBACK_BACKUP_NAME: &str = "GEMINI.md";
 
 pub struct AntigravityAdapter;
 
+#[cfg(target_os = "macos")]
+pub(crate) fn running_since_ms() -> Option<u64> {
+    let info = std::process::Command::new("/usr/bin/lsappinfo")
+        .args(["info", "-only", "pid", "-app", AGY_MACOS_BUNDLE_ID])
+        .output().ok()?;
+    let pid = std::str::from_utf8(&info.stdout).ok()?.trim()
+        .strip_prefix("\"pid\"=")?.parse::<u32>().ok()?;
+    let start = std::process::Command::new("/bin/ps")
+        .env("LC_ALL", "C").env("TZ", "UTC")
+        .args(["-p", &pid.to_string(), "-o", "lstart="])
+        .output().ok()?;
+    let date = std::process::Command::new("/bin/date")
+        .env("LC_ALL", "C")
+        .args(["-j", "-u", "-f", "%a %b %e %T %Y", std::str::from_utf8(&start.stdout).ok()?.trim(), "+%s"])
+        .output().ok()?;
+    std::str::from_utf8(&date.stdout).ok()?.trim().parse::<u64>().ok()?.checked_mul(1000)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn running_since_ms() -> Option<u64> {
+    ps_hidden("$process = Get-Process -Name Antigravity -ErrorAction SilentlyContinue | \
+        Where-Object { $_.SessionId -eq (Get-Process -Id $PID).SessionId -and $_.StartTime } | \
+        Sort-Object StartTime | Select-Object -First 1; \
+        if ($process) { ([DateTimeOffset]$process.StartTime).ToUnixTimeMilliseconds() }")?.parse().ok()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub(crate) fn running_since_ms() -> Option<u64> {
+    None
+}
+
 impl AntigravityAdapter {
     fn mcp_path(paths: &AppPaths) -> PathBuf {
         paths.agy_gemini_config_dir.join("mcp_config.json")
@@ -440,7 +471,7 @@ impl DesktopAppAdapter for AntigravityAdapter {
             // inheriting duplicate/legacy hardcoded model lists from a parent shell.
             let gw_env = Self::read_gateway_env(paths);
             if gw_env.contains_key("AGY_LLM_GATEWAY_URL") {
-                let _ = ensure_gateway_service(paths);
+                ensure_gateway_service(paths)?;
             }
             let app_path = find_macos_app(paths, &["Antigravity.app"], AGY_MACOS_BUNDLE_ID);
             launch_macos_antigravity_clean(app_path.as_deref(), &gw_env)
@@ -981,7 +1012,7 @@ fn launch_windows_antigravity(paths: &AppPaths) -> Result<(), String> {
     if let Some((_, exe)) = detect_windows_antigravity(paths) {
         let gw_env = AntigravityAdapter::read_gateway_env(paths);
         if gw_env.contains_key("AGY_LLM_GATEWAY_URL") {
-            let _ = ensure_gateway_service(paths);
+            ensure_gateway_service(paths)?;
         }
         let mut cmd = std::process::Command::new(exe);
         #[cfg(windows)]

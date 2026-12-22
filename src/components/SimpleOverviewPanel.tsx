@@ -652,6 +652,7 @@ export function SimpleOverviewPanel({
             const isBusy = Boolean(busyApps[app.id]);
             const isCancelling = Boolean(cancellingApps[app.id]);
             const restartRequired = Boolean(needsRestart[app.id]);
+            const canReopenAgy = app.id === "antigravity" && app.mode === "tako" && loggedIn;
             const update = updatesMap[app.id];
             const progress = installProgress[app.id];
             const hasUpdate = Boolean(app.install.installed && update?.hasUpdate);
@@ -826,21 +827,36 @@ export function SimpleOverviewPanel({
                       ) : app.install.installed &&
                         app.running &&
                         onCloseApp ? (
-                        <button
-                          type="button"
-                          data-testid={`simple-close-${app.id}`}
-                          disabled={isBusy}
-                          onClick={() => onCloseApp(app.id)}
-                          title={`关闭 ${displayName}`}
-                          className="w-full tako-ctrl-h rounded-[9px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] text-[12px] font-medium inline-flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-60 whitespace-nowrap"
-                        >
-                          {isBusy ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
-                          ) : (
-                            <Power className="h-3.5 w-3.5 text-[var(--text-secondary)] shrink-0" />
+                        <>
+                          {canReopenAgy && (
+                            <button
+                              type="button"
+                              data-testid={meta.launchTestId}
+                              disabled={isBusy}
+                              onClick={handleLaunchClick}
+                              title={`打开 ${displayName}`}
+                              className="tako-ctrl-h flex-1 mr-1.5 rounded-[9px] text-[12px] font-medium bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white cursor-pointer disabled:opacity-60"
+                            >
+                              打开
+                            </button>
                           )}
-                          <span>{isBusy ? "关闭中" : "关闭"}</span>
-                        </button>
+                          <button
+                            type="button"
+                            data-testid={`simple-close-${app.id}`}
+                            disabled={isBusy}
+                            onClick={() => onCloseApp(app.id)}
+                            title={`关闭 ${displayName}`}
+                            aria-label={canReopenAgy ? `关闭 ${displayName}` : undefined}
+                            className={`${canReopenAgy ? "w-8" : "w-full"} tako-ctrl-h rounded-[9px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] text-[12px] font-medium inline-flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-60 whitespace-nowrap`}
+                          >
+                            {isBusy ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                            ) : (
+                              <Power className="h-3.5 w-3.5 text-[var(--text-secondary)] shrink-0" />
+                            )}
+                            {!canReopenAgy && <span>{isBusy ? "关闭中" : "关闭"}</span>}
+                          </button>
+                        </>
                       ) : (
                         <button
                           type="button"
