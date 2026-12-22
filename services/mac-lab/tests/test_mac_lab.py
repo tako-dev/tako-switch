@@ -356,6 +356,11 @@ class TestMacLabCore(unittest.TestCase):
         self.assertEqual(status, "pass")
         self.assertIn("无异常新增项", findings[0])
 
+    def test_workbuddy_bundle_id_matches_adapter(self) -> None:
+        from mac_lab.gates import EXPECTED_BUNDLE_IDS
+
+        self.assertEqual(EXPECTED_BUNDLE_IDS["workbuddy"], "com.tencent.workbuddy.mac")
+
 
 if __name__ == "__main__":
     unittest.main()
