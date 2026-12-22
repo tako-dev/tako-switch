@@ -1,6 +1,6 @@
 {
   "version": "1.6.2",
-  "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.2-5702762789470208/windows-x64/cli_windows_x64.exe",
+  "url": "https://dl.lven.asia/apps/agy-cli/windows_amd64/1.6.2/cli_windows_x64.exe",
   "sha512": "21c225dd4ffa6f7981768bc51deb5cb16dfb9a99487077776e4c52a67a0b5274ddc849c3e2fa99400a620a5122fed90e446c48ec9ec84004c42c6722668424f2",
   "size": 332987400,
   "minSupportedVersion": "1.5.17",
@@ -9,5 +9,6 @@
     "1.6.2"
   ],
   "channel": "tako-managed",
-  "approvedAt": "2026-12-22T19:15:52Z"
+  "approvedAt": "2026-12-22T19:15:52Z",
+  "fallbackUrl": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.2-5702762789470208/windows-x64/cli_windows_x64.exe"
 }
