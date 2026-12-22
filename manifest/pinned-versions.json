@@ -9,7 +9,7 @@
     ],
     "notes": "所有桌面客户端与受控 CLI 工具（如 agy）版本由此锁文件统一管控。上线新版前须先拉取官方 changelog 分析并通过对应门禁验收（Desktop 三门禁 + Win-Lab；agy 须先在隔离测试台完成全平台真实 SHA-512 校验，并实测现役 Tako 网关模式与云端坐席代理模式），再由人工 promote 更新此文件并渲染 manifest/manifest.json 与 manifest/agy-cli/manifests/*.json。旧自研 agy-gateway 已退役，不再作为 agy 验收前置。"
   },
-  "updatedAt": "2026-12-22T19:15:52Z",
+  "updatedAt": "2026-12-22T19:52:03Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -60,10 +60,10 @@
     },
     "codex": {
       "displayName": "Codex Desktop",
-      "version": "26.1215.61830",
+      "version": "26.1218.42203",
       "status": "approved",
-      "approvedAt": "2026-12-22T14:39:22Z",
-      "changelogSummary": "26.1215.61830: Sparkle appcast 无正文更新日志，以双平台沙盒三门禁实测放行。macOS arm64 三门禁 pass（TestBench run-20261222-005，2026-12-22T14:36Z，exit 0，checks 3/3，sha256 84d8e11a6dace2518e60f03845df37f9f998aaef3629c532264940330c425142，746241968 bytes，Developer ID Application: OpenAI OpCo, LLC (2DC432GLL2)，与 macOS 基线档案对比零异常新增项）。Windows MSIX 三门禁 pass（run-20261222-006，2026-12-22T14:37Z，exit 0，checks 3/3，overall=warn 仅因 owlAppIni AppVersion 26.1201.41126→26.1215.22330 版本跟进，无新增异常；sha256 c784cd8f3c195f21e593a54f6b918727a4b257af7b148655e08d5ada595d0bf4，781693486 bytes，Authenticode Valid / Microsoft Marketplace CA G 027）。Windows MSIX Identity=OpenAI.Codex v26.1215.2850.0 与内嵌 AppVersion 26.1215.22330 错位，属上游编号惯例，放行记录显式保留该错位。Windows 检出 zh-CN 全套语言资源 pak，双端 app.asar 均保留 desktop.localeOverride 锚点，model_catalog_url / default_tools_approval_mode / approval_mode 注入锚点完整，config.toml 隔离沙箱干跑校验通过。codex 不在打补丁名单，realPatch 按设计不执行为空，汉化以 localeOverride 锚点与 zh-CN pak 静态门禁为准。中间版本 26.1212.41xxx / 26.1215.22330 / 26.1215.40051 / 26.1215.41732 已被新版覆盖跳过。",
+      "approvedAt": "2026-12-22T18:48:02Z",
+      "changelogSummary": "26.1218.42203: Sparkle appcast 无正文更新日志，以双平台沙盒三门禁及解包差分实测放行。macOS arm64 三门禁 pass（TestBench run-20261222-036，2026-12-22T18:40Z，exit 0，checks 3/3，sha256 c29daddbbfee77613fb01fd17740d09a851e10795064a6216086036274f81f6b，746923703 bytes，Developer ID Application: OpenAI OpCo, LLC (2DC432GLL2)，与 macOS 基线档案对比零异常新增项，cleaned=true）。macOS 26.1215.61830→26.1218.42203 解包差分（run-20261222-038，cleaned=true）：CFBundleVersion 46709→47485，隐私权限键与顶层资源零增减，app.asar 文件数 806→806（+86/-86 Vite chunk 哈希变更、~89 常规文件更新、=631 不变），全部配置与网关锚点计数一致。Windows MSIX 三门禁 pass（run-20261222-037，2026-12-22T18:40Z，exit 0，checks 3/3，overall=warn 仅因 owlAppIni AppVersion 26.1201.41126→26.1215.22330 版本跟进，无新增异常；sha256 c784cd8f3c195f21e593a54f6b918727a4b257af7b148655e08d5ada595d0bf4，781693486 bytes，Authenticode Valid / Microsoft Marketplace CA G 027，cleaned=true）。Windows 端上游仍为 MSIX Identity=OpenAI.Codex v26.1215.2850.0（内嵌 AppVersion 26.1215.22330，错位属上游编号惯例），检出 zh-CN 全套语言资源 pak，双端 app.asar 均保留 desktop.localeOverride 锚点，model_catalog_url / default_tools_approval_mode / approval_mode 注入锚点完整，config.toml 隔离沙箱干跑校验通过。codex 不在打补丁名单，realPatch 按设计不执行为空，汉化以 localeOverride 锚点与 zh-CN pak 静态门禁为准。win11 Hyper-V 母盘未就位，Gate 4 冷启动按既定口径不阻塞。",
       "gates": {
         "localization": "pass",
         "injection": "pass",
@@ -76,18 +76,18 @@
       },
       "platforms": {
         "macos-arm64": {
-          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1215.61830.zip",
-          "version": "26.1215.61830",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1218.42203.zip",
+          "version": "26.1218.42203",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 746241968
+          "size": 746923703
         },
         "macos-x64": {
-          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1215.61830.zip",
-          "version": "26.1215.61830",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1218.42203.zip",
+          "version": "26.1218.42203",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 763540676
+          "size": 763580048
         },
         "windows-x64": {
           "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix",
@@ -97,15 +97,15 @@
           "size": 781693486
         }
       },
-      "releaseNotes": "Codex Desktop 26.1215.61830（macOS）/ 26.1215.2850.0（Windows MSIX，内嵌 AppVersion 26.1215.22330，与 MSIX Identity 错位属上游编号惯例），双平台三门禁实测通过，保留 Tako 网关配置与简体中文汉化。",
+      "releaseNotes": "Codex Desktop 26.1218.42203（macOS）/ 26.1215.2850.0（Windows MSIX，内嵌 AppVersion 26.1215.22330，与 MSIX Identity 错位属上游编号惯例），双平台三门禁与解包差分审核通过，保留 Tako 网关配置与简体中文汉化。",
       "highlights": [
         "macOS arm64 与 Windows 双端沙盒三门禁全过：localeOverride 汉化锚点与网关注入锚点逐项完整，异常审计零新增",
-        "Windows 检出 zh-CN 全套语言资源 pak，双端 app.asar 保留 desktop.localeOverride 汉化锚点",
-        "保留原有 Tako 网关配置与账号登录态，平滑升级"
+        "macOS 26.1215.61830→26.1218.42203 解包差分确认权限项、顶层资源与核心锚点零异常变更（app.asar 806→806，常规构建包更新）",
+        "Windows 端维持 26.1215.2850.0，检出 zh-CN 全套语言资源 pak，保留原有 Tako 网关配置与账号登录态平滑升级"
       ],
-      "publishedAt": "2026-12-21T13:27:08Z",
+      "publishedAt": "2026-12-22T16:42:45Z",
       "changelogUrl": "https://github.com/openai/codex/releases",
-      "compatibilityNote": "已通过 macOS arm64 与 Windows 双端沙盒三门禁验收（TestBench run-20261222-005 / run-20261222-006，2026-12-22T14:37Z，6/6 PASS，cleaned=true）。Windows overall=warn 仅因 owlAppIni AppVersion 26.1201.41126→26.1215.22330 版本跟进，无新增异常。Windows MSIX Identity 26.1215.2850.0 与内嵌 AppVersion 26.1215.22330 错位，属上游编号惯例不阻塞。codex 不在打补丁名单，realPatch 按设计不执行，汉化以 localeOverride 锚点与 zh-CN pak 静态门禁为准。中间版本 26.1212.41xxx / 26.1215.22330 / 26.1215.40051 / 26.1215.41732 已被新版覆盖跳过。国内加速镜像待合入后由 mirror-pinned 流水线补齐。"
+      "compatibilityNote": "已通过 macOS arm64 与 Windows 双端沙盒三门禁验收（TestBench run-20261222-036 / run-20261222-037，2026-12-22T18:40Z，6/6 PASS，cleaned=true）及 macOS 跨版本解包差分审核（run-20261222-038，cleaned=true）。Windows overall=warn 仅因 owlAppIni AppVersion 26.1201.41126→26.1215.22330 版本跟进，无新增异常。Windows MSIX Identity 26.1215.2850.0 与内嵌 AppVersion 26.1215.22330 错位，属上游编号惯例不阻塞。codex 不在打补丁名单，realPatch 按设计不执行，汉化以 localeOverride 锚点与 zh-CN pak 静态门禁为准。win11 Hyper-V 母盘未就位期间 Gate 4 冷启动按既定口径不阻塞。macOS 国内加速镜像待合入后由 mirror-pinned 流水线补齐。"
     },
     "claude": {
       "displayName": "Claude Desktop",
