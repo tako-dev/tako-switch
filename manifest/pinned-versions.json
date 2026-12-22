@@ -9,7 +9,7 @@
     ],
     "notes": "所有桌面客户端与受控 CLI 工具（如 agy）版本由此锁文件统一管控。上线新版前须先拉取官方 changelog 分析并通过对应门禁验收（Desktop 三门禁 + Win-Lab；agy 须先通过 agy-gateway Gate 5 并扩窗），再由人工 promote 更新此文件并渲染 manifest/manifest.json 与 manifest/agy-cli/manifests/*.json。"
   },
-  "updatedAt": "2026-12-22T14:39:22Z",
+  "updatedAt": "2026-12-22T15:59:38Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -109,73 +109,74 @@
     },
     "claude": {
       "displayName": "Claude Desktop",
-      "version": "19.9903.1",
+      "version": "19.39161.7",
       "status": "approved",
-      "approvedAt": "2026-12-11T01:55:00Z",
-      "changelogSummary": "Claude Desktop 19.9903.1（内嵌 Claude Code CLI 2.1.341→2.1.345，embedded manifest commit 7167d167、buildDate 2026-12-10T17:13Z，须同步升级 companionArtifacts 并在合入后重镜像伴随二进制）。上游 RELEASES 无正文；风险词 auth_region/packaging_runtime/config_mcp 均来自 claude-code 2.1.345 发布说明关键词误报。双平台 app.asar 对齐解包差分：en-US.json 两版逐字节一致（2344/2344 键），登录/地区/地域语句级字面量集合零差异；managedConfigSchemas 仅新增 autoModeServerChecksOff 弃用元数据（2027-01-06 起告警），3P 五项契约字段门禁通过；macOS Info.plist 仅版本号变化，Windows net45 目录与 exe 清单完全一致。macOS/Windows 三门禁已过（testbench run-20261211-001 / run-20261211-002，双端真汉化 realPatch.ok=true、cleaned=true）。",
+      "approvedAt": "2026-12-22T15:59:38Z",
+      "changelogSummary": "Claude Desktop 19.39161.7（内嵌 Claude Code CLI 2.1.345→2.1.354，embedded manifest commit 953b9dcc1f3e9f855ae1ace54305cac95e733823、buildDate 2026-12-21T04:16:01Z，须同步升级 companionArtifacts 并在合入后重镜像伴随二进制）。上游 RELEASES 无正文，无高危风险词命中。macOS/Windows 双平台沙盒三门禁与真汉化实测通过（TestBench run-20261222-007 / run-20261222-008，2026-12-22T15:51Z，exit 0，双端 i18n 覆盖 2474/2477=99.9%，ion-dist.asar 6590 chunk 白名单通过，realPatch.ok=true，patchVersion=3.ec5921fe，macOS codesign=True，cleaned=true）。双端跨版本解包差分（19.9903.1→19.39161.7，run-20261222-016 / run-20261222-017 / run-20261222-022）：en-US.json 2344→2477 键（sha256 faa0b15f…，现役词典已覆盖 2474/2477=99.9%，仅 3 条未译）；managedConfigSchemas 仅例行文案与 SSH/标签规则演进，3P 五项契约字段完整无破坏；登录/地区/MCP 字面量差分无新增地区拦截或 3P 鉴权限制；macOS Info.plist（bundleId/urlSchemes/loginItems/entitlements/keys/minSystem）零变化，Frameworks 新增 libPointerGuard.dylib 且补丁重签通过；Windows net45 可执行文件清单数量一致（claude.exe 250943824 不变）。注：19.39161.7 内嵌 claude-code-releases baseUrl 改为 .../claude-code-releases/rc/953b9dcc...（与标准发布路径产物 ETag/size 一致），不阻塞放行，后续可在 claude_i18n.rs 扩展匹配 /rc/<sha> 以恢复 3P 走国内镜像加速。",
       "gates": {
         "localization": "pass",
         "injection": "pass",
         "anomalyAudit": "warn",
+        "runtimeSmoke": "skipped",
         "dualPlatform": true,
         "macosStatus": "pass",
         "windowsStatus": "pass",
-        "macosI18nCoveragePct": 99.91,
-        "windowsI18nCoveragePct": 99.91
+        "macosI18nCoveragePct": 99.88,
+        "windowsI18nCoveragePct": 99.88
       },
       "platforms": {
         "macos-universal": {
-          "url": "https://downloads.claude.ai/releases/darwin/universal/19.9903.1/Claude-f254c3e77c997354f53c20415f7be138de1bcb8e.zip",
-          "version": "19.9903.1",
+          "url": "https://downloads.claude.ai/releases/darwin/universal/19.39161.7/Claude-8886f361d995f1da5d3c7526d77094a0002371a4.zip",
+          "version": "19.39161.7",
           "installType": "zip",
           "appBundleName": "Claude.app",
-          "size": 437771589,
-          "sha256": "169aa653f368f3f78ca702d4d77f421a368f614d5b2c6caaeecfa2651c66f46e"
+          "size": 441629485,
+          "sha256": "5265b8b87b72ee58b4412ead3fb6dcd438b27dece71f0cb2b9d71ce5fe4a866f"
         },
         "windows-x64": {
-          "url": "https://downloads.claude.ai/releases/win32/x64/19.9903.1/Claude-f254c3e77c997354f53c20415f7be138de1bcb8e.exe",
-          "version": "19.9903.1",
+          "url": "https://downloads.claude.ai/releases/win32/x64/19.39161.7/Claude-8886f361d995f1da5d3c7526d77094a0002371a4.exe",
+          "version": "19.39161.7",
           "installType": "exe",
           "silentArgs": [
             "--silent"
           ],
-          "size": 298848416,
-          "sha256": "c52a69008ba59870ccfd2dd04f85b129ce88ed9e87fb9a8c95c50f4e71c4569f"
+          "size": 297687200,
+          "sha256": "02b453a87187ef5a3ef0d542022804f584d848ef576f74c03c21f6dcf70a546e"
         }
       },
       "companionArtifacts": {
         "claude-code": {
-          "version": "2.1.345",
-          "notes": "Claude Desktop 19.9903.1 Code 模式内嵌要求的 Claude Code CLI 2.1.345。macOS 在 hostPolicy 未开启时走 <platform>/claude.app.tar.zst（bundle 校验和），Windows 走 win32-x64/claude.exe.zst。sha256/size 取自 19.9903.1 安装包内嵌 claude-code-releases 清单（commit 7167d16771ed74eb835d477bdd63ccb1682ae2d5，buildDate 2026-12-10T17:13:16Z）；darwin 用 bundle 口径，win32 用 binary 口径。",
+          "version": "2.1.354",
+          "notes": "Claude Desktop 19.39161.7 Code 模式内嵌要求的 Claude Code CLI 2.1.354。macOS 在 hostPolicy 未开启时走 <platform>/claude.app.tar.zst（bundle 校验和），Windows 走 win32-x64/claude.exe.zst。sha256/size 取自 19.39161.7 安装包内嵌 claude-code-releases 清单（commit 953b9dcc1f3e9f855ae1ace54305cac95e733823，buildDate 2026-12-21T04:16:01Z）；darwin 用 bundle 口径，win32 用 binary 口径，均已通过官方发布路径 Content-Length/ETag 复核一致。",
           "platforms": {
             "darwin-arm64": {
-              "url": "https://downloads.claude.ai/claude-code-releases/2.1.345/darwin-arm64/claude.app.tar.zst",
-              "sha256": "e2e7c90ab5e33e385a6e52695f339a3e63273c2f8744299901258f61b3d7296e",
-              "size": 111792091
+              "url": "https://downloads.claude.ai/claude-code-releases/2.1.354/darwin-arm64/claude.app.tar.zst",
+              "sha256": "b8afcb8ba8716f0b7a743747088b3715735c8fbff08da877e0b441d30d606db7",
+              "size": 120487424
             },
             "darwin-x64": {
-              "url": "https://downloads.claude.ai/claude-code-releases/2.1.345/darwin-x64/claude.app.tar.zst",
-              "sha256": "f7373d06f680815009006a00aac832c0237bec79ea98492a57bbd21dd8989168",
-              "size": 116040395
+              "url": "https://downloads.claude.ai/claude-code-releases/2.1.354/darwin-x64/claude.app.tar.zst",
+              "sha256": "e9252094c5327342be74e1919fc117a1356b27fcfde7285e7babc87876f9048d",
+              "size": 125037605
             },
             "win32-x64": {
-              "url": "https://downloads.claude.ai/claude-code-releases/2.1.345/win32-x64/claude.exe.zst",
-              "sha256": "a93061786b48b09eeb048e562cc7605749b0c47dfffbf43ee4e28479e84a84f2",
-              "size": 124502681
+              "url": "https://downloads.claude.ai/claude-code-releases/2.1.354/win32-x64/claude.exe.zst",
+              "sha256": "3c0bcad9fa80dc5c31343815bd265e524e1b0e1287d127e1da342611ee663047",
+              "size": 133244463
             }
           }
         }
       },
-      "gateNotes": "双平台三门禁全 pass（仅 anomalyAudit warn）：macOS run-20261211-001 汉化 2342/2344=99.9%、真汉化 codesign=True、patchVersion=2.ec5921fe；Windows run-20261211-002 同口径通过。injection 五项 3P 契约字段完整，内嵌 claude-code 2.1.345。macOS anomalyAudit warn 为 claudeCodeVersion 2.1.335（基线）→2.1.345 预期变化；Windows warn 仅因尚无 claude.windows.json 基线档案。对齐解包差分（19.9903.0→19.9903.1，run-20261211-013/014）：en-US.json 逐字节一致（2344 键，sha256 054bad12… 双平台一致）；登录/地区语句级字面量集合零差异（Auth 225/225、Login 43/43、OAuth 76/76、region 43/43、geo 33/33、country 2/2 全部 +0/-0）；managedConfigSchemas 干净字符串集合仅 +6/-0，全部为 autoModeServerChecksOff 弃用警告元数据（warnFrom 2027-01-06，只影响 autoModeEnabled 旧键，2027-02-16 前向后兼容）；macOS Info.plist 仅 CFBundleShortVersionString/Version 变化，entitlements/urlSchemes/keys 完全一致；Windows net45 条目、exe 清单（claude.exe 250943824、ExecutionStub、github-mcp-server 等 size 逐项一致）无差别；新增字面量仅 api_error:oauth_org_not_allowed / authentication_failed 错误枚举与 mcp_sign_in_failed（CLI 2.1.341→2.1.345 携带），无行为拦截。伴随包 companionArtifacts 升级至 2.1.345，镜像分发待合入后 mirror-pinned 执行。",
-      "releaseNotes": "Claude Desktop 19.9903.1，内置 Claude Code CLI 2.1.345，已通过 macOS/Windows 双平台三门禁验收，登录地区、打包入口和 MCP/客户端配置默认值均无行为变化。",
+      "gateNotes": "双平台三门禁全 pass（仅 anomalyAudit warn）：macOS run-20261222-007 汉化 2474/2477=99.9%（3 条未译）、ion-dist.asar 6590 chunk 通过、真汉化 realPatch.ok=true（patchVersion=3.ec5921fe，codesign=True）；Windows run-20261222-008 同口径通过（Claude.exe fuse=True, integrity_slot=False）。injection 五项 3P 契约字段完整，内嵌 claude-code 2.1.354。macOS anomalyAudit warn 为 claudeCodeVersion 2.1.335（基线）→2.1.354 预期变化；Windows warn 仅因尚无 claude.windows.json 基线档案。win11 Hyper-V 母盘未就位期间 Gate 4 冷启动按既定口径不阻塞。双端跨版本解包差分（19.9903.1→19.39161.7，run-20261222-016 / run-20261222-017 / run-20261222-022）：en-US.json 2344→2477 键（sha256 faa0b15f…）；managedConfigSchemas 仅例行文案与 SSH/标签规则更新，3P 模式行为无破坏；登录/地区/MCP 字面量无新增地域限制；macOS Info.plist 零差异（Frameworks 新增 libPointerGuard.dylib，补丁重签正常）；Windows net45 可执行文件清单数量一致（claude.exe 250943824 不变）。伴随包 companionArtifacts 升级至 2.1.354，国内加速镜像待合入后由 mirror-pinned 流水线补齐。",
+      "releaseNotes": "Claude Desktop 19.39161.7，内置 Claude Code CLI 2.1.354，已通过 macOS/Windows 双平台三门禁与真汉化实测，词典覆盖率 99.9%，3P 网关与 MCP 五项注入契约完整。",
       "highlights": [
-        "登录地区判断、地区相关语句与 en-US.json 两版逐字节一致，无新增地区限制",
-        "网关、MCP、模型目录和禁止自动更新五个注入点全部保持，配置 schema 仅新增一条旧键弃用警告元数据",
-        "内嵌 Claude Code 升级到 2.1.345，伴随二进制校验和已同步更新，合入后按既有流程镜像"
+        "macOS 与 Windows 双端三门禁及真汉化实测通过，界面汉化词典覆盖 2474/2477（99.9%）",
+        "网关、MCP、模型目录与禁自更新五项 3P 注入契约完整，跨版本解包差分无新增登录地区限制",
+        "内嵌 Claude Code 升级至 2.1.354，伴随二进制校验和已同步更新，合入后由镜像流水线同步国内加速源"
       ],
-      "publishedAt": "2026-12-10T23:37:47.614Z",
+      "publishedAt": "2026-12-21T05:34:22.490Z",
       "changelogUrl": "https://github.com/anthropics/claude-code/releases",
-      "compatibilityNote": "2026-12-11 TestBench macos-sandbox run-20261211-001 与 win11-sandbox run-20261211-002 双平台三门禁通过，真汉化 realPatch.ok=true（patchVersion=2.ec5921fe），清理回执 cleaned=true。i18n 覆盖 2342/2344（99.9%）。对齐解包差分确认登录地区、打包入口与 MCP/配置默认值三项风险词均无行为差异。"
+      "compatibilityNote": "2026-12-22 TestBench macos-sandbox run-20261222-007 与 win11-sandbox run-20261222-008 双平台三门禁通过，真汉化 realPatch.ok=true（patchVersion=3.ec5921fe，macOS codesign=True），清理回执 cleaned=true。i18n 覆盖 2474/2477（99.9%）。双端解包差分（run-20261222-016/017/022）确认无新增登录地区限制或 3P 注入破坏。国内加速镜像待合入后由 mirror-pinned 流水线补齐。"
     },
     "antigravity": {
       "displayName": "Google Antigravity",
