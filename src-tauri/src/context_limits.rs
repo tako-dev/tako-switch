@@ -28,10 +28,21 @@ pub(crate) fn series(id: &str) -> &'static str {
     }
 }
 
+fn is_verified_gemini_4(name: &str) -> bool {
+    ["gemini-4-neon", "gemini-4-hydrogen"].iter().any(|prefix| {
+        name == *prefix
+            || name
+                .strip_prefix(prefix)
+                .is_some_and(|suffix| suffix.starts_with('-'))
+    })
+}
+
 pub(crate) fn safety_cap(id: &str) -> u64 {
     let lower = id.trim().to_ascii_lowercase();
     let name = family_name(&lower);
-    if name.starts_with("gemini-4") {
+    if is_verified_gemini_4(name) {
+        650_000
+    } else if name.starts_with("gemini-4") {
         400_000
     } else if ["gpt-5.4", "gpt-5.5", "gpt-5.6"].iter().any(|prefix| {
         name.strip_prefix(prefix)
@@ -213,6 +224,10 @@ mod tests {
     fn limits_apply_to_auto_and_explicit_preferences_including_catalog_aliases() {
         for (model, cap) in [
             ("models/Gemini-4-pro", 400_000),
+            ("models/Gemini-4-carbon", 400_000),
+            ("gemini-4-neon", 650_000),
+            ("models/gemini-4-neon-high", 650_000),
+            ("gemini-4-hydrogen", 650_000),
             ("GPT-5.4", 272_000),
             ("openai/gpt-5.5-codex", 272_000),
             ("gpt-5.6-mini", 272_000),
