@@ -48,7 +48,8 @@ const AGY_CHINESE_AGENTS_BODY: &str = "\
 const AGY_FEEDBACK_PRESET_BODY: &str = "\
 - 默认使用简体中文回复。\n\
 - 动手前先用一两句话说明接下来要做什么。\n\
-- 不要逐步汇报。仅在有新发现、需要换方向、卡住或报错，或连续执行了 4 到 5 步时，用一两句话同步当前进展。";
+- 不要逐步汇报。仅在有新发现、需要换方向、卡住或报错，或连续执行了 4 到 5 步时，用一两句话同步当前进展。\n\
+- 在授权范围内尽量一口气把任务全部做完并完成验证；除非遇到高危不可逆操作、缺少必要凭据或需求存在根本歧义，不要在读完文件、列完计划或改到一半时停下来让用户回复「继续」。";
 
 const AGY_FEEDBACK_BACKUP_NAME: &str = "GEMINI.md";
 
@@ -1261,6 +1262,7 @@ mod tests {
         assert!(first.contains("默认使用简体中文回复"));
         assert!(first.contains("动手前先用一两句话说明接下来要做什么"));
         assert!(first.contains("连续执行了 4 到 5 步"));
+        assert!(first.contains("一口气把任务全部做完"));
         assert_eq!(first.matches(TAKO_AGY_FEEDBACK_BLOCK_START).count(), 1);
         assert!(adapter
             .diagnose(&paths)
