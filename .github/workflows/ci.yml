@@ -39,6 +39,9 @@ jobs:
       - name: Claude permission mode browser regression
         run: npm run test:claude-permission-ui
 
+      - name: Antigravity startup recovery browser regression
+        run: node scripts/test_dual_modes_ui.mjs --agy-recovery-only
+
       - name: Validate manifest sync, release gates, and win-lab unit tests
         run: |
           python3 -m unittest -v scripts/test_sync_manifest.py

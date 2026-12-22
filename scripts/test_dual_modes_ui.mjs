@@ -1084,6 +1084,8 @@ function installDualModesMock(config) {
           if (app) app.mode = args.mode;
           return clone(app);
         }
+        case "antigravity_recovery_start":
+          return config.agyRecoveryStart ?? null;
         case "launch_app": {
           const app = apps.find((a) => a.id === args.appId);
           if (app) app.running = true;
@@ -1272,7 +1274,7 @@ const server = await createServer({
 });
 
 let browser;
-try {
+async function runBrowserCases() {
   await server.listen();
   const address = server.httpServer.address();
   const port = typeof address === "object" && address ? address.port : 1420;
@@ -1293,6 +1295,37 @@ try {
     await page.goto(url, { waitUntil: "networkidle" });
     return { context, page, pageErrors };
   }
+
+  for (const started of [null, 1700000000000]) {
+    const { context, page, pageErrors } = await openPage({
+      uiMode: "simple", uiModeSelected: true, theme: "light",
+      initialAgyMode: "tako", agyRunning: true, agyRecoveryStart: started,
+    });
+    const launch = page.getByTestId("simple-launch-gemini");
+    await page.getByTestId("simple-close-antigravity").waitFor({ state: "visible" });
+    await launch.click();
+    const appActions = () => page.evaluate(() => window.__TAKO_TEST__.calls.filter(
+      ({ command }) => ["launch_app", "restart_app", "close_app", "set_app_mode"].includes(command),
+    ));
+    if (started !== null) {
+      const confirm = page.getByRole("button", { name: "检查并重启" });
+      await confirm.waitFor({ state: "visible" });
+      await page.getByRole("button", { name: "取消", exact: true }).click();
+      await confirm.waitFor({ state: "hidden" });
+      assert.deepEqual(await appActions(), []);
+      await launch.click();
+      await confirm.click();
+    }
+    await page.waitForFunction(() => window.__TAKO_TEST__.calls.some(({ command }) => command === "launch_app"));
+    const actions = await appActions();
+    assert.equal(actions.length, 1);
+    assert.equal(actions[0].args.appId, "antigravity");
+    assert.equal(actions[0].args.recoverAgySince ?? null, started);
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+  }
+  console.log("PASS: Simple Mode Antigravity focus, cancellation and confirmed recovery");
+  if (process.argv.includes("--agy-recovery-only")) return;
 
   // 1. First-run Mode Onboarding Modal (Light & Dark)
   {
@@ -2637,6 +2670,10 @@ try {
   }
 
   console.log("PASS: All Dual-Mode + Tako CLI + Full-Page Model Square + Pareto Board + WebPage Menu + Concurrent Download + 820/720 Narrow Layout & Icons E2E checks succeeded!");
+}
+
+try {
+  await runBrowserCases();
 } finally {
   if (browser) await browser.close();
   await server.close();
