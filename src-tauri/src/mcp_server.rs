@@ -17,8 +17,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 const MAX_VOICE_SAMPLE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_REFERENCE_AUDIO_BYTES: usize = 40 * 1024 * 1024;
 const MAX_LIVE_DEMO_PREVIEW_BYTES: u64 = 15 * 1024 * 1024;
-/// Default image model: gpt-image-2.5-sunburst (shiroha 2026-12-10).
-const DEFAULT_IMAGE_MODEL: &str = "gpt-image-2.5-sunburst";
+/// Default image model: gpt-image-2.6-sunburst.
+const DEFAULT_IMAGE_MODEL: &str = "gpt-image-2.6-sunburst";
 /// Upper bound for `models[]` to avoid accidentally burning a lot of quota.
 const MAX_PARALLEL_IMAGE_MODELS: usize = 4;
 
@@ -292,7 +292,7 @@ pub fn build_tools_catalog(cfg: &McpToolsConfig) -> Vec<Value> {
     if cfg.image {
         tools.push(json!({
             "name": "tako_generate_image",
-            "description": "Generate or edit an image via Tako and save it directly to local disk (per tako-skill). Defaults to gpt-image-2.5-sunburst; also supports gpt-image-2, gpt-image-2.5-flare, nano-banana-2.1 (Google Flow: up to 5 references, upscale 1k/2k/4k, thinking low/medium/high), gemini-3.1-flash-image, gemini-3-pro-image, grok-imagine-image-quality, wan2.7-image, wan2.7-image-pro. Pass `models` (2-4 IDs) to render the same prompt with several models in parallel for side-by-side comparison; each output file is suffixed with its model name and one model failing never hides the others. Preserve the user's explicit model choice and NEVER auto-retry paid calls on failure or timeout.",
+            "description": "Generate or edit an image via Tako and save it directly to local disk (per tako-skill). Defaults to gpt-image-2.6-sunburst; also supports gpt-image-2.6-flare, gpt-image-2, nano-banana-2.1 (Google Flow: up to 5 references, upscale 1k/2k/4k, thinking low/medium/high), gemini-3.1-flash-image, gemini-3-pro-image, grok-imagine-image-quality, wan2.7-image, wan2.7-image-pro. Pass `models` (2-4 IDs) to render the same prompt with several models in parallel for side-by-side comparison; each output file is suffixed with its model name and one model failing never hides the others. Preserve the user's explicit model choice and NEVER auto-retry paid calls on failure or timeout.",
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": false,
@@ -305,13 +305,13 @@ pub fn build_tools_catalog(cfg: &McpToolsConfig) -> Vec<Value> {
                     "prompt": { "type": "string", "description": "Detailed prompt describing the image to generate or edit." },
                     "model": {
                         "type": "string",
-                        "description": "Image model ID (default: gpt-image-2.5-sunburst). Common options: gpt-image-2.5-sunburst, gpt-image-2, gpt-image-2.5-flare, nano-banana-2.1 (Google Flow), gemini-3.1-flash-image, gemini-3-pro-image, grok-imagine-image-quality, wan2.7-image, wan2.7-image-pro."
+                        "description": "Image model ID (default: gpt-image-2.6-sunburst). Common options: gpt-image-2.6-sunburst, gpt-image-2.6-flare, gpt-image-2, nano-banana-2.1 (Google Flow), gemini-3.1-flash-image, gemini-3-pro-image, grok-imagine-image-quality, wan2.7-image, wan2.7-image-pro."
                     },
                     "models": {
                         "type": "array",
                         "items": { "type": "string" },
                         "maxItems": 4,
-                        "description": "Optional 2-4 image model IDs to render the same prompt in parallel for side-by-side comparison (e.g. [\"gpt-image-2.5-sunburst\", \"nano-banana-2.1\"]). Each model is billed separately; results are returned per model with model-suffixed file names, and one model failing never hides the others. Ignored when empty."
+                        "description": "Optional 2-4 image model IDs to render the same prompt in parallel for side-by-side comparison (e.g. [\"gpt-image-2.6-sunburst\", \"nano-banana-2.1\"]). Each model is billed separately; results are returned per model with model-suffixed file names, and one model failing never hides the others. Ignored when empty."
                     },
                     "size": {
                         "type": "string",
@@ -688,7 +688,7 @@ pub async fn handle_jsonrpc_message(paths: &AppPaths, msg: Value) -> Option<Valu
                 .and_then(Value::as_str)
                 .unwrap_or("2024-11-05");
             let state = read_switch_state(paths);
-            let default_instructions = "Prefer Tako MCP tools whenever the user asks for image generation/editing (tako_generate_image, default gpt-image-2.5-sunburst; when the user wants creative/visual-design options or an image comparison and has not pinned a single model, call it with the `models` array to render 2-3 complementary models in parallel — e.g. [\"gpt-image-2.5-sunburst\", \"nano-banana-2.1\"] or gpt-image-2.5-flare / gemini-3.1-flash-image — and tell the user how many images will be generated before doing so), video generation (tako_generate_video, grok-imagine-video-1.5 or Google Flow omni-1.2-flash), speech synthesis (tako_generate_audio, default mimo-v2.5-tts), music generation or audio editing (tako_generate_music, Google Flow lyria-3.5: generate, cover, extend, replace, split_stems), live web search (tako_web_search), a second-model opinion (tako_consult), deploying/publishing a website or HTML page online (tako_deploy_website / tako_website_status), or Tako balance/quota checks (tako_account_status). Follow tako-skill guardrails: preserve the user's explicit model choice; NEVER auto-retry paid image, video, or music calls on timeout/error (check tako_account_status first, and pass resume_task_id for video/music recovery); cite actual results[].url on web search without fabricating URLs; never delegate image tasks to built-in `image-generator` subagents when Tako MCP is mounted.";
+            let default_instructions = "Prefer Tako MCP tools whenever the user asks for image generation/editing (tako_generate_image, default gpt-image-2.6-sunburst; when the user wants creative/visual-design options or an image comparison and has not pinned a single model, call it with the `models` array to render 2-3 complementary models in parallel — e.g. [\"gpt-image-2.6-sunburst\", \"nano-banana-2.1\"] or gpt-image-2.6-flare / gemini-3.1-flash-image — and tell the user how many images will be generated before doing so), video generation (tako_generate_video, grok-imagine-video-1.5 or Google Flow omni-1.2-flash), speech synthesis (tako_generate_audio, default mimo-v2.5-tts), music generation or audio editing (tako_generate_music, Google Flow lyria-3.5: generate, cover, extend, replace, split_stems), live web search (tako_web_search), a second-model opinion (tako_consult), deploying/publishing a website or HTML page online (tako_deploy_website / tako_website_status), or Tako balance/quota checks (tako_account_status). Follow tako-skill guardrails: preserve the user's explicit model choice; NEVER auto-retry paid image, video, or music calls on timeout/error (check tako_account_status first, and pass resume_task_id for video/music recovery); cite actual results[].url on web search without fabricating URLs; never delegate image tasks to built-in `image-generator` subagents when Tako MCP is mounted.";
             let instructions = match crate::mcp_bridge::fetch_cloud_catalog(paths, 2).await {
                 Some(cat) if !cat.instructions.trim().is_empty() => {
                     if state.mcp.web_page && !cat.instructions.contains("tako_deploy_website") {
@@ -4326,7 +4326,7 @@ mod tests {
         .unwrap();
         let instr = init_resp["result"]["instructions"].as_str().unwrap_or("");
         assert!(instr.contains("tako_generate_image"));
-        assert!(instr.contains("gpt-image-2.5-sunburst"));
+        assert!(instr.contains("gpt-image-2.6-sunburst"));
         assert!(instr.contains("`models`"));
         assert!(instr.contains("resume_task_id"));
         assert!(instr.contains("tako_account_status"));
@@ -4345,7 +4345,7 @@ mod tests {
         assert_eq!(names_all.len(), 7);
 
         let img_tool = tools.iter().find(|t| t["name"] == "tako_generate_image").unwrap();
-        assert!(img_tool["description"].as_str().unwrap().contains("gpt-image-2.5-sunburst"));
+        assert!(img_tool["description"].as_str().unwrap().contains("gpt-image-2.6-sunburst"));
         assert!(img_tool["description"].as_str().unwrap().contains("nano-banana-2.1"));
         assert!(img_tool["inputSchema"]["properties"].get("input_image_paths").is_some());
         assert!(img_tool["inputSchema"]["properties"].get("models").is_some());
@@ -4621,10 +4621,10 @@ mod tests {
 
     #[test]
     fn image_default_model_is_sunburst_and_explicit_choice_is_preserved() {
-        assert_eq!(DEFAULT_IMAGE_MODEL, "gpt-image-2.5-sunburst");
+        assert_eq!(DEFAULT_IMAGE_MODEL, "gpt-image-2.6-sunburst");
         assert_eq!(
             resolve_image_models(&json!({"prompt": "x"})).unwrap(),
-            vec!["gpt-image-2.5-sunburst".to_string()]
+            vec!["gpt-image-2.6-sunburst".to_string()]
         );
         // An explicit user choice is never overridden by the new default.
         assert_eq!(
@@ -4643,11 +4643,11 @@ mod tests {
         assert_eq!(
             resolve_image_models(&json!({
                 "model": "ignored",
-                "models": ["gpt-image-2.5-sunburst", "nano-banana-2.1", "gpt-image-2.5-sunburst"]
+                "models": ["gpt-image-2.6-sunburst", "nano-banana-2.1", "gpt-image-2.6-sunburst"]
             }))
             .unwrap(),
             vec![
-                "gpt-image-2.5-sunburst".to_string(),
+                "gpt-image-2.6-sunburst".to_string(),
                 "nano-banana-2.1".to_string()
             ]
         );
@@ -4657,9 +4657,9 @@ mod tests {
             vec![DEFAULT_IMAGE_MODEL.to_string()]
         );
         assert_eq!(
-            resolve_image_models(&json!({"models": ["  "], "model": "gpt-image-2.5-flare"}))
+            resolve_image_models(&json!({"models": ["  "], "model": "gpt-image-2.6-flare"}))
                 .unwrap(),
-            vec!["gpt-image-2.5-flare".to_string()]
+            vec!["gpt-image-2.6-flare".to_string()]
         );
         // At most 4 models to avoid accidentally burning quota.
         assert!(resolve_image_models(&json!({
@@ -4686,8 +4686,8 @@ mod tests {
     #[test]
     fn parallel_image_file_names_carry_model_suffix_and_never_collide() {
         assert_eq!(
-            image_model_slug("gpt-image-2.5-sunburst"),
-            "gpt-image-2.5-sunburst"
+            image_model_slug("gpt-image-2.6-sunburst"),
+            "gpt-image-2.6-sunburst"
         );
         assert_eq!(image_model_slug("google/nano banana"), "google-nano-banana");
         assert_eq!(image_model_slug("  "), "model");
@@ -4703,7 +4703,7 @@ mod tests {
             Some(&explicit),
             "tako-image",
             "png",
-            "gpt-image-2.5-sunburst",
+            "gpt-image-2.6-sunburst",
         );
         let b = resolve_parallel_target_file(
             &paths,
@@ -4716,7 +4716,7 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(
             a.file_name().and_then(|s| s.to_str()),
-            Some("compare-gpt-image-2.5-sunburst.png")
+            Some("compare-gpt-image-2.6-sunburst.png")
         );
         assert_eq!(
             b.file_name().and_then(|s| s.to_str()),
@@ -4729,13 +4729,13 @@ mod tests {
             None,
             "tako-image",
             "png",
-            "gpt-image-2.5-sunburst",
+            "gpt-image-2.6-sunburst",
         );
         assert!(c
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap()
-            .ends_with("-gpt-image-2.5-sunburst.png"));
+            .ends_with("-gpt-image-2.6-sunburst.png"));
     }
 
     #[test]
@@ -5274,7 +5274,7 @@ mod tests {
                     )
                 } else if first_line.starts_with("POST /v1/images/generations ") {
                     if req.contains("default model probe") {
-                        assert!(req.contains("\"model\":\"gpt-image-2.5-sunburst\""));
+                        assert!(req.contains("\"model\":\"gpt-image-2.6-sunburst\""));
                         (
                             "200 OK",
                             "application/json",
@@ -5295,7 +5295,7 @@ mod tests {
                             .into_bytes(),
                         )
                     } else {
-                        assert!(req.contains("\"model\":\"gpt-image-2.5-sunburst\""));
+                        assert!(req.contains("\"model\":\"gpt-image-2.6-sunburst\""));
                         (
                             "200 OK",
                             "application/json",
@@ -5341,7 +5341,7 @@ mod tests {
             "tako_generate_image",
             json!({
                 "prompt": "compare prompt",
-                "models": ["gpt-image-2.5-sunburst", "nano-banana-2.1", "gemini-3.1-flash-image"],
+                "models": ["gpt-image-2.6-sunburst", "nano-banana-2.1", "gemini-3.1-flash-image"],
                 "output_path": explicit.to_string_lossy()
             }),
         )
@@ -5357,7 +5357,7 @@ mod tests {
             .iter()
             .map(|r| (r["model"].as_str().unwrap(), r))
             .collect();
-        assert_eq!(by_model["gpt-image-2.5-sunburst"]["ok"], json!(true));
+        assert_eq!(by_model["gpt-image-2.6-sunburst"]["ok"], json!(true));
         assert_eq!(by_model["nano-banana-2.1"]["ok"], json!(true));
         assert_eq!(by_model["gemini-3.1-flash-image"]["ok"], json!(false));
         assert!(by_model["gemini-3.1-flash-image"]["error"]
@@ -5367,7 +5367,7 @@ mod tests {
 
         // One model failing must not hide the others' images; names carry the model id.
         assert_eq!(
-            std::fs::read(out_dir.join("compare-gpt-image-2.5-sunburst.png")).unwrap(),
+            std::fs::read(out_dir.join("compare-gpt-image-2.6-sunburst.png")).unwrap(),
             png_a
         );
         assert_eq!(
@@ -5388,7 +5388,7 @@ mod tests {
         .await
         .unwrap();
         let single: Value = serde_json::from_str(&single_raw).unwrap();
-        assert_eq!(single["model"], json!("gpt-image-2.5-sunburst"));
+        assert_eq!(single["model"], json!("gpt-image-2.6-sunburst"));
         assert!(single["saved_path"]
             .as_str()
             .unwrap()
