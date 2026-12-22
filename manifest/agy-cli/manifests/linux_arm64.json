@@ -1,14 +1,13 @@
 {
-  "version": "1.5.17",
-  "url": "https://dl.lven.asia/apps/agy-cli/linux_arm64/1.5.17/cli_linux_arm64.tar.gz",
-  "sha512": "e4f086d0730b325cfd438ea90396ee78eb23a3110ef7f792824c8817b8d0432462b7b5f91b3d933fc1932a6f4ba73de505e2e96f44448c9fb2427292ead716f7",
-  "size": 93662528,
-  "minSupportedVersion": "1.5.16",
+  "version": "1.6.2",
+  "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.2-5702762789470208/linux-arm/cli_linux_arm64.tar.gz",
+  "sha512": "5c5bdf9015fb5df32726e4e79d87ff19739288135281958f8c79291e2b14421283a454c3933600cc11dc0e4bc905bc62103d09df5b53046604afea968a35d05d",
+  "size": 121331161,
+  "minSupportedVersion": "1.5.17",
   "supportedVersions": [
-    "1.5.16",
-    "1.5.17"
+    "1.5.17",
+    "1.6.2"
   ],
   "channel": "tako-managed",
-  "approvedAt": "2026-11-25T16:00:00Z",
-  "fallbackUrl": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.17-4823843970351104/linux-arm/cli_linux_arm64.tar.gz"
+  "approvedAt": "2026-12-22T19:15:52Z"
 }

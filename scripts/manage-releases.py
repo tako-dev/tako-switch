@@ -499,9 +499,9 @@ def build_check_report(
             f"| {c['displayName']} (`{app_id}`) | `{c['pinnedVersion']}` | `{c['upstreamVersion']}` | {status_label} | {tier_label} | {hint_str} |"
         )
     for cli_id, c in cli_comparison.items():
-        status_label = "🆕 发现上游新版（待 Gate 5 验收）" if c["hasUpstreamUpdate"] else "✅ 与锁定版本一致"
+        status_label = "🆕 发现上游新版（待现役双链路验收）" if c["hasUpstreamUpdate"] else "✅ 与锁定版本一致"
         lines.append(
-            f"| {c['displayName']} (`cli:{cli_id}`) | `{c['pinnedVersion']}` | `{c['upstreamVersion'] or '?'}` | {status_label} | 🟡 L1 窗口审核 | 需先扩 agy-gateway 窗口 |"
+            f"| {c['displayName']} (`cli:{cli_id}`) | `{c['pinnedVersion']}` | `{c['upstreamVersion'] or '?'}` | {status_label} | 🟡 L1 现役链路实测 | 需校验全平台 SHA-512 + TestBench 网关/坐席双链路冒烟 |"
         )
 
     lines.append("")
@@ -550,7 +550,7 @@ def build_check_report(
     lines.append("## 下一步审批流程")
     lines.append("")
     lines.append("1. **Desktop 客户端**：阅读更新日志 → 跑 `verify-macos` / `verify-windows` → `promote --app <app>` → 手动触发 `mirror-pinned` workflow。")
-    lines.append("2. **Antigravity CLI (`agy`) 独立更新**：先在 `agy-gateway` 跑 Gate 5 并扩窗 → `verify-agy-cli` → `promote-agy-cli` → 手动触发 `mirror-agy-cli` workflow（无需发新版 `tako-cli`）。")
+    lines.append("2. **Antigravity CLI (`agy`) 独立更新**：在 TestBench（`macos-sandbox` + `win11-sandbox`）完成真实二进制 SHA-512 与现役双链路（Tako LLM 网关 + 云端坐席代理）冒烟 → `verify-agy-cli --smoke-report <report.json>` → `promote-agy-cli` → 手动触发 `mirror-agy-cli` workflow（无需发新版 `tako-cli`；旧 `agy-gateway` 已永久退役）。")
     lines.append("")
     return report_json, "\n".join(lines)
 
@@ -1352,17 +1352,15 @@ def write_agy_cli_manifests(manifests: dict[str, dict], out_dir: Path) -> list[P
 
 def verify_agy_cli_candidate(
     candidate_report: dict,
-    gateway_lock: dict | None = None,
-    diff_report: dict | None = None,
-    require_gateway_lock: bool = False,
+    smoke_report: dict | None = None,
+    require_smoke_report: bool = False,
 ) -> dict:
     """Verify an Antigravity CLI (`agy`) candidate before independent promotion.
 
-    Gates:
+    Gates (replaces retired agy-gateway Gate 5 lock/capture-diff coupling):
       1. `checksumVerify`: all required platforms present, HTTPS URLs, valid 128-hex SHA-512, consistent version.
-      2. `gatewayLock`   : when `gateway_lock` (`agy-gateway/profiles/lock.json`) is supplied, verifies that
-                           `families.cli.versions[ver]` is already registered and inside `supported_window`.
-      3. `protocolDiff`  : when `diff_report` (`agy-gateway capture-diff --gate`) is supplied, verifies 0 blocking diffs.
+      2. `cliSmoke`      : real active-path TestBench smoke report covering Tako LLM Gateway mode
+                           (`activePath1Gateway`) and Cloud Seat bridge mode (`activePath2SeatBridge`).
     """
     cli_entry = ((candidate_report.get("cliTools") or {}).get("agy")) or {}
     upstream = cli_entry.get("upstreamEntry") if "upstreamEntry" in cli_entry else cli_entry
@@ -1398,57 +1396,84 @@ def verify_agy_cli_candidate(
     if ck_status == "pass":
         ck_details.append(f"已校验 {len(platforms)} 个平台（含 5 个必选平台），版本 {version} 与 SHA-512 格式均合法")
 
-    # Gate 2: agy-gateway lock window check (backend-first invariant)
-    gw_status = "pass"
-    gw_details: list[str] = []
-    if gateway_lock is None:
-        if require_gateway_lock:
-            gw_status = "fail"
-            gw_details.append("未提供 --gateway-lock (agy-gateway/profiles/lock.json)")
+    # Gate 2: Active-path TestBench CLI smoke verification (Tako LLM Gateway + Cloud Seat bridge)
+    smoke_status = "pass"
+    smoke_details: list[str] = []
+    if smoke_report is None:
+        if require_smoke_report:
+            smoke_status = "fail"
+            smoke_details.append("未提供 --smoke-report（须在 TestBench 隔离环境完成现役双链路真包实测）")
         else:
-            gw_status = "warn"
-            gw_details.append("未传入 --gateway-lock；请人工确认 agy-gateway 已扩窗支持该版本")
+            smoke_status = "warn"
+            smoke_details.append("未传入 --smoke-report；请先在 TestBench 完成现役网关与云端坐席双链路真包实测")
     else:
-        cli_fam = ((gateway_lock.get("families") or {}).get("cli")) or {}
-        window = [str(v) for v in (cli_fam.get("supported_window") or [])]
-        ver_entry = (cli_fam.get("versions") or {}).get(version)
-        if not isinstance(ver_entry, dict):
-            gw_status = "fail"
-            gw_details.append(f"agy-gateway profiles/lock.json 尚未登记 cli/{version}（须先扩窗再放行客户端）")
-        else:
-            v_status = str(ver_entry.get("status") or "").lower()
-            if v_status not in ("approved", "supported"):
-                gw_status = "fail"
-                gw_details.append(f"cli/{version} 在网关锁中的状态为 '{v_status}'（须为 approved/supported）")
-            if version not in window:
-                gw_status = "fail"
-                gw_details.append(f"cli/{version} 不在网关 supported_window ({', '.join(window)}) 内")
-            if gw_status == "pass":
-                gw_details.append(
-                    f"agy-gateway 已登记 cli/{version} (status={v_status}, window={','.join(window)})"
-                )
+        s_tool = str(smoke_report.get("toolId") or "").strip()
+        if s_tool != "agy":
+            smoke_status = "fail"
+            smoke_details.append(f"smoke report toolId 缺失或不匹配: 期望 agy，实际 {s_tool or '<missing>'}")
+        s_ver = str(smoke_report.get("version") or "").strip()
+        if version and s_ver != version:
+            smoke_status = "fail"
+            smoke_details.append(f"smoke report 版本缺失或不匹配: {s_ver or '<missing>'} != {version}")
+        s_overall = str(smoke_report.get("overall") or "").strip().lower()
+        if s_overall not in ("pass", "ok"):
+            smoke_status = "fail"
+            smoke_details.append(f"smoke report 综合结论未通过 (overall={s_overall or '<missing>'})")
 
-    # Gate 3: Gate 5 protocol capture-diff check
-    diff_status = "pass"
-    diff_details: list[str] = []
-    if diff_report is None:
-        diff_status = "warn"
-        diff_details.append("未传入 --diff-report；建议附带 agy-gateway capture-diff --gate 报告")
-    else:
-        passed = diff_report.get("passed")
-        fail_count = diff_report.get("fail_count")
-        blocking = diff_report.get("blocking_diffs")
-        if passed is False or (isinstance(fail_count, int) and fail_count > 0) or (
-            isinstance(blocking, list) and len(blocking) > 0
-        ):
-            diff_status = "fail"
-            diff_details.append(
-                f"Gate 5 协议字段级 diff 未通过 (passed={passed}, fail_count={fail_count})"
-            )
-        else:
-            diff_details.append("Gate 5 协议字段级 diff 通过（无阻断性差异）")
+        raw_platforms = smoke_report.get("platforms")
+        plat_entries: dict[str, dict] = {}
+        if isinstance(raw_platforms, dict) and raw_platforms:
+            for k, v in sorted(raw_platforms.items()):
+                if isinstance(v, dict):
+                    plat_entries[str(k)] = v
+        elif "activePath1Gateway" in smoke_report or "activePath2SeatBridge" in smoke_report:
+            host_label = str(smoke_report.get("hostPlatform") or "single")
+            plat_entries[host_label] = smoke_report
 
-    statuses = (ck_status, gw_status, diff_status)
+        if not plat_entries:
+            smoke_status = "fail"
+            smoke_details.append("smoke report 缺少 platforms 或 activePath1Gateway/activePath2SeatBridge 实测记录")
+        else:
+            passed_plats: list[str] = []
+            run_ids: list[str] = []
+            for p_name, entry in plat_entries.items():
+                p_overall = str(entry.get("overall") or "").strip().lower()
+                p1 = entry.get("activePath1Gateway")
+                p2 = entry.get("activePath2SeatBridge")
+                p1_ok = isinstance(p1, dict) and p1.get("ok") is True
+                p2_ok = isinstance(p2, dict) and p2.get("ok") is True
+                rid = str(entry.get("runId") or "").strip()
+                if rid:
+                    run_ids.append(f"{p_name}:{rid}")
+                if p_overall not in ("pass", "ok") or not p1_ok or not p2_ok:
+                    smoke_status = "fail"
+                    smoke_details.append(
+                        f"{p_name} 现役双链路冒烟未通过 (overall={p_overall or '<missing>'}, "
+                        f"gateway={p1_ok}, seatBridge={p2_ok})"
+                    )
+                else:
+                    passed_plats.append(p_name)
+
+            if smoke_status == "pass":
+                has_mac = any("mac" in p.lower() or "darwin" in p.lower() for p in passed_plats)
+                has_win = any("win" in p.lower() for p in passed_plats)
+                rid_suffix = f" ({', '.join(run_ids)})" if run_ids else ""
+                if has_mac and has_win:
+                    smoke_details.append(
+                        f"macOS + Windows 双端现役网关与云端坐席代理冒烟全部通过{rid_suffix}"
+                    )
+                elif require_smoke_report:
+                    smoke_status = "fail"
+                    smoke_details.append(
+                        f"现役双链路冒烟未覆盖 macOS + Windows（已通过: {', '.join(passed_plats) or '无'}）{rid_suffix}"
+                    )
+                else:
+                    smoke_status = "warn"
+                    smoke_details.append(
+                        f"仅完成单端冒烟 ({', '.join(passed_plats)}){rid_suffix}；建议补齐 macOS + Windows 双端实测"
+                    )
+
+    statuses = (ck_status, smoke_status)
     overall = "fail" if "fail" in statuses else ("warn" if "warn" in statuses else "pass")
     return {
         "toolId": "agy",
@@ -1457,8 +1482,7 @@ def verify_agy_cli_candidate(
         "overall": overall,
         "gates": {
             "checksumVerify": {"status": ck_status, "details": ck_details},
-            "gatewayLock": {"status": gw_status, "details": gw_details},
-            "protocolDiff": {"status": diff_status, "details": diff_details},
+            "cliSmoke": {"status": smoke_status, "details": smoke_details},
         },
     }
 
@@ -1490,8 +1514,10 @@ def promote_agy_cli_candidate(
             raise ValueError(
                 f"Gate report version {gate_report['version']} does not match candidate version {new_version}"
             )
-        if gate_report.get("overall") == "fail":
-            raise ValueError(f"Refusing to promote agy-cli {new_version}: gate verification FAILED")
+        if gate_report.get("overall") != "pass":
+            raise ValueError(
+                f"Refusing to promote agy-cli {new_version}: gate overall is {gate_report.get('overall')!r}, want pass"
+            )
         gate_summary = {
             k: v.get("status", "unknown") for k, v in (gate_report.get("gates") or {}).items()
         }
@@ -1500,8 +1526,7 @@ def promote_agy_cli_candidate(
             raise ValueError("--force-skip-gate requires a non-empty --reason")
         gate_summary = {
             "checksumVerify": "skipped",
-            "gatewayLock": "skipped",
-            "protocolDiff": "skipped",
+            "cliSmoke": "skipped",
             "skipReason": reason.strip(),
         }
 
@@ -1540,7 +1565,7 @@ def promote_agy_cli_candidate(
     updated_entry["channel"] = str(existing.get("channel") or "tako-managed")
     updated_entry["changelogSummary"] = (
         changelog_summary.strip()
-        or f"Promoted Antigravity CLI (agy) {new_version} after Gate 5 & checksum verification."
+        or f"Promoted Antigravity CLI (agy) {new_version} after checksum & active-path CLI smoke verification."
     )
     updated_entry["gates"] = gate_summary
     updated_entry["platforms"] = clean_platforms
@@ -2487,17 +2512,13 @@ def cmd_verify_agy_cli(args: argparse.Namespace) -> int:
     else:
         upstream = fetch_upstream_agy_cli_manifests(base_url=args.upstream_base)
         candidate = {"cliTools": {"agy": {"upstreamEntry": upstream}}}
-    gateway_lock = (
-        json.loads(Path(args.gateway_lock).read_text(encoding="utf-8")) if args.gateway_lock else None
-    )
-    diff_report = (
-        json.loads(Path(args.diff_report).read_text(encoding="utf-8")) if args.diff_report else None
+    smoke_report = (
+        json.loads(Path(args.smoke_report).read_text(encoding="utf-8")) if args.smoke_report else None
     )
     res = verify_agy_cli_candidate(
         candidate_report=candidate,
-        gateway_lock=gateway_lock,
-        diff_report=diff_report,
-        require_gateway_lock=args.require_gateway_lock,
+        smoke_report=smoke_report,
+        require_smoke_report=args.require_smoke,
     )
     if args.out_json:
         out_p = Path(args.out_json)
@@ -2647,13 +2668,12 @@ def main(argv: list[str] | None = None) -> int:
 
     p_verify_cli = sub.add_parser(
         "verify-agy-cli",
-        help="Verify Antigravity CLI (agy) candidate against checksums, agy-gateway lock, and Gate 5 diff report",
+        help="Verify Antigravity CLI (agy) candidate against platform SHA-512 manifests and active-path TestBench CLI smoke report",
     )
     p_verify_cli.add_argument("--candidate", default="", help="JSON output from `check --out-json` (fetches live upstream if omitted)")
     p_verify_cli.add_argument("--upstream-base", default=AGY_CLI_UPSTREAM_BASE)
-    p_verify_cli.add_argument("--gateway-lock", default="", help="Path to agy-gateway profiles/lock.json")
-    p_verify_cli.add_argument("--diff-report", default="", help="Path to agy-gateway capture-diff --gate JSON report")
-    p_verify_cli.add_argument("--require-gateway-lock", action="store_true")
+    p_verify_cli.add_argument("--smoke-report", default="", help="Path to TestBench active-path CLI smoke JSON report")
+    p_verify_cli.add_argument("--require-smoke", action="store_true", help="Fail if --smoke-report is not supplied")
     p_verify_cli.add_argument("--out-json", default="")
     p_verify_cli.set_defaults(func=cmd_verify_agy_cli)
 

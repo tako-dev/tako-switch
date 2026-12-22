@@ -85,26 +85,31 @@ python3 scripts/manage-releases.py verify-windows --app codex --update-baseline
 python3 scripts/manage-releases.py verify-windows --app codex --smoke --hold-seconds 15
 ```
 
-## Antigravity CLI (`agy`) 独立受控发版与 Gate 5 联动
+## Antigravity CLI (`agy`) 独立受控发版与现役双链路验收
 
-为避免 `tako-cli` 硬编码锁定旧版（导致每次升 `agy` 都要重发 `tako-cli`），同时阻止上游 Google 自动更新绕过 `agy-gateway` 协议门禁，`agy` CLI 的版本同样由 [`manifest/pinned-versions.json`](../manifest/pinned-versions.json) 的 `cliTools.agy` 独立管控，并通过 `manifest/agy-cli/manifests/<platform>.json` 发布到国内 CDN（`https://dl.lven.asia/tako-switch/agy-cli/manifests/<platform>.json`，备源 GitHub raw）。
+为避免 `tako-cli` 硬编码锁定旧版（导致每次升 `agy` 都要重发 `tako-cli`），同时阻止上游自动更新未经实测直接流向用户，`agy` CLI 的版本同样由 [`manifest/pinned-versions.json`](../manifest/pinned-versions.json) 的 `cliTools.agy` 独立管控，并通过 `manifest/agy-cli/manifests/<platform>.json` 发布到国内 CDN（`https://dl.lven.asia/tako-switch/agy-cli/manifests/<platform>.json`，备源 GitHub raw）。
 
-### 标准 4 步独立推进流程（先网关扩窗，再放行客户端）
+> 注：旧版自研 `agy-gateway` 已永久退役，不再作为 `cli:agy` 验收前置；现行门禁统一以全平台真实 SHA-512 校验 + TestBench 现役双链路（Tako LLM 网关模式 + 云端坐席代理模式）真包实测为准。
 
-1. **只读巡检上游候选版本**（同时检查 Desktop 5 款客户端与 `agy-cli` 8 个平台）：
+### 标准 4 步独立推进流程
+
+1. **只读巡检上游候选版本**（同时检查 Desktop 5 款客户端与 `agy-cli` 各平台清单）：
    ```bash
    python3 scripts/manage-releases.py check \
      --out-json /tmp/upstream-candidates.json \
      --out-md /tmp/upstream-candidates.md
    ```
-2. **先在 `agy-gateway` 完成 Gate 5 抓包并扩窗**：
-   在 `agy-gateway` 运行连续多轮 `capture-diff --gate` 产出 `/tmp/agy-diff-gate.json`，确认 0 字段级 diff 后把新版本写入 `agy-gateway/profiles/lock.json` 的滑动 `supported_window` 并灰度验证。
+2. **在 TestBench 隔离沙盒完成真包 SHA-512 与现役双链路实测**（`macos-sandbox` + `win11-sandbox`，复用 `$LAB_CACHE`，零宿主机污染）：
+   - 下载官方平台安装包并校验真实 SHA-512 与官方清单逐字节一致；
+   - **现役链路 1（Tako LLM 网关模式）**：验证 `agy --version` 版本解析、接受 `tako-cli` 环境变量 + `--dangerously-skip-permissions` + `--settings <json-file>`（含 `trustedWorkspaces`、`allowNonWorkspaceAccess`、`toolPermission`、`statusLine`）、向本地沙盒模拟 OpenAI 网关发出合法请求并遵守 `AGY_CLI_DISABLE_AUTO_UPDATE=1`；
+   - **现役链路 2（云端坐席代理模式）**：在隔离 `HOME` 下验证 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`、`HTTPS_PROXY`、`SSL_CERT_FILE` / `AGY_CA_CERT` / `AGY_LLM_GATEWAY_CA_CERT`、清除 `ALL_PROXY` 及占位 OAuth token 文件能够通过本地模拟 TLS 代理发出携带占位 token 的请求，无钥匙串/凭据管理器弹窗与 TLS 失败；
+   - 汇总产出 `/tmp/agy-cli-smoke.json`（含双端 TestBench run ID 与两项链路结果）。
 3. **跑 CLI 门禁验收并单独 Promote `agy-cli`（不动任何 Desktop 版本）**：
    ```bash
    python3 scripts/manage-releases.py verify-agy-cli \
      --candidate /tmp/upstream-candidates.json \
-     --gateway-lock /path/to/agy-gateway/profiles/lock.json \
-     --diff-report /tmp/agy-diff-gate.json \
+     --smoke-report /tmp/agy-cli-smoke.json \
+     --require-smoke \
      --out-json /tmp/gate-agy-cli.json
 
    python3 scripts/manage-releases.py promote-agy-cli \

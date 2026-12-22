@@ -275,81 +275,223 @@ class ManageReleasesTests(unittest.TestCase):
             srv.server_close()
 
     def test_render_agy_cli_manifests_from_pinned_compatible_with_official_schema(self) -> None:
-        pinned = json.loads(self.mod.DEFAULT_PINNED_PATH.read_text(encoding="utf-8"))
-        files = self.mod.render_agy_cli_manifests_from_pinned(pinned, generated_at="2026-11-26T10:00:00Z")
+        sha = "b" * 128
+        fixture_pinned = {
+            "schemaVersion": 1,
+            "cliTools": {
+                "agy": {
+                    "displayName": "Antigravity CLI (agy)",
+                    "version": "1.6.2",
+                    "status": "approved",
+                    "approvedAt": "2026-12-22T17:00:00Z",
+                    "minSupportedVersion": "1.5.17",
+                    "supportedVersions": ["1.5.17", "1.6.2"],
+                    "channel": "tako-managed",
+                    "platforms": {
+                        "darwin_arm64": {
+                            "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.2/darwin-arm/cli_mac_arm64.tar.gz",
+                            "sha512": sha,
+                            "size": 85000000,
+                        },
+                        "windows_amd64": {
+                            "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.2/windows-x64/cli_windows_x64.exe",
+                            "sha512": sha,
+                            "size": 240000000,
+                        },
+                        "windows_arm64": {
+                            "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.2/windows-arm/cli_windows_arm64.exe",
+                            "sha512": sha,
+                            "size": 230000000,
+                        },
+                    },
+                }
+            },
+        }
+        files = self.mod.render_agy_cli_manifests_from_pinned(fixture_pinned, generated_at="2026-12-22T17:00:00Z")
         self.assertIn("darwin_arm64.json", files)
         self.assertIn("windows_amd64.json", files)
+        self.assertIn("windows_arm64.json", files)
         self.assertIn("index.json", files)
         mac = files["darwin_arm64.json"]
-        self.assertEqual(mac["version"], "1.5.17")
+        self.assertEqual(mac["version"], "1.6.2")
         self.assertTrue(mac["url"].startswith("https://"))
         self.assertEqual(len(mac["sha512"]), 128)
-        self.assertEqual(mac["minSupportedVersion"], "1.5.16")
-        self.assertEqual(mac["supportedVersions"], ["1.5.16", "1.5.17"])
+        self.assertEqual(mac["minSupportedVersion"], "1.5.17")
+        self.assertEqual(mac["supportedVersions"], ["1.5.17", "1.6.2"])
         self.assertEqual(mac["channel"], "tako-managed")
-        self.assertEqual(files["index.json"]["version"], "1.5.17")
+        self.assertEqual(files["index.json"]["version"], "1.6.2")
+        self.assertIn("windows_arm64", files["index.json"]["platforms"])
 
-    def test_verify_and_promote_agy_cli_independently_enforces_gateway_lock(self) -> None:
+    def test_verify_and_promote_agy_cli_independently_enforces_cli_smoke(self) -> None:
         sha = "a" * 128
         platforms = {
             plat: {
-                "version": "1.5.18",
-                "url": f"https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.18/{plat}.tar.gz",
+                "version": "1.6.2",
+                "url": f"https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.2/{plat}.tar.gz",
                 "sha512": sha,
             }
-            for plat in self.mod.AGY_CLI_REQUIRED_PLATFORMS
+            for plat in (*self.mod.AGY_CLI_REQUIRED_PLATFORMS, "windows_arm64")
         }
         candidate = {
             "cliTools": {
                 "agy": {
                     "upstreamEntry": {
-                        "version": "1.5.18",
+                        "version": "1.6.2",
                         "platforms": platforms,
                     }
                 }
             }
         }
-        gw_lock_missing = {
-            "families": {
-                "cli": {
-                    "supported_window": ["1.5.16", "1.5.17"],
-                    "versions": {"1.5.17": {"status": "approved"}},
-                }
-            }
+        # Missing smoke report fails when require_smoke_report=True
+        missing_smoke = self.mod.verify_agy_cli_candidate(
+            candidate, smoke_report=None, require_smoke_report=True
+        )
+        self.assertEqual(missing_smoke["overall"], "fail")
+        self.assertEqual(missing_smoke["gates"]["cliSmoke"]["status"], "fail")
+
+        # Failed active path blocks promotion
+        smoke_failed = {
+            "toolId": "agy",
+            "version": "1.6.2",
+            "overall": "fail",
+            "platforms": {
+                "macos": {
+                    "runId": "run-mac-1",
+                    "overall": "pass",
+                    "activePath1Gateway": {"ok": True},
+                    "activePath2SeatBridge": {"ok": True},
+                },
+                "windows": {
+                    "runId": "run-win-1",
+                    "overall": "fail",
+                    "activePath1Gateway": {"ok": True},
+                    "activePath2SeatBridge": {"ok": False},
+                },
+            },
         }
         failed = self.mod.verify_agy_cli_candidate(
-            candidate, gateway_lock=gw_lock_missing, diff_report={"passed": True, "fail_count": 0}
+            candidate, smoke_report=smoke_failed, require_smoke_report=True
         )
         self.assertEqual(failed["overall"], "fail")
-        self.assertEqual(failed["gates"]["gatewayLock"]["status"], "fail")
+        self.assertEqual(failed["gates"]["cliSmoke"]["status"], "fail")
 
-        pinned = json.loads(self.mod.DEFAULT_PINNED_PATH.read_text(encoding="utf-8"))
+        mac_only = {
+            "toolId": "agy",
+            "version": "1.6.2",
+            "overall": "pass",
+            "platforms": {
+                "macos": smoke_failed["platforms"]["macos"],
+            },
+        }
+        mac_only_result = self.mod.verify_agy_cli_candidate(
+            candidate, smoke_report=mac_only, require_smoke_report=True
+        )
+        self.assertEqual(mac_only_result["overall"], "fail")
+        self.assertEqual(mac_only_result["gates"]["cliSmoke"]["status"], "fail")
+
+        pinned = {
+            "schemaVersion": 1,
+            "updatedAt": "2026-12-22T00:00:00Z",
+            "apps": {
+                "claude": {"version": "19.39161.7", "status": "approved"},
+            },
+            "cliTools": {
+                "agy": {
+                    "displayName": "Antigravity CLI (agy)",
+                    "version": "1.5.17",
+                    "status": "approved",
+                    "minSupportedVersion": "1.5.16",
+                    "supportedVersions": ["1.5.16", "1.5.17"],
+                    "channel": "tako-managed",
+                    "platforms": {},
+                }
+            },
+        }
         original_apps = json.loads(json.dumps(pinned["apps"]))
         with self.assertRaises(ValueError):
             self.mod.promote_agy_cli_candidate(pinned, candidate, failed)
+        with self.assertRaises(ValueError):
+            self.mod.promote_agy_cli_candidate(pinned, candidate, mac_only_result)
 
-        gw_lock_ready = {
-            "families": {
-                "cli": {
-                    "supported_window": ["1.5.17", "1.5.18"],
-                    "versions": {
-                        "1.5.17": {"status": "supported"},
-                        "1.5.18": {"status": "approved"},
-                    },
-                }
-            }
+        # Dual-platform passing active-path smoke report passes and promotes cleanly
+        smoke_ready = {
+            "toolId": "agy",
+            "version": "1.6.2",
+            "overall": "pass",
+            "platforms": {
+                "macos": {
+                    "runId": "run-mac-2",
+                    "overall": "pass",
+                    "activePath1Gateway": {"ok": True},
+                    "activePath2SeatBridge": {"ok": True},
+                },
+                "windows": {
+                    "runId": "run-win-2",
+                    "overall": "pass",
+                    "activePath1Gateway": {"ok": True},
+                    "activePath2SeatBridge": {"ok": True},
+                },
+            },
         }
+
+        # Missing toolId, missing version, or non-pass overall must fail verification
+        missing_tool = json.loads(json.dumps(smoke_ready))
+        missing_tool.pop("toolId")
+        missing_tool_res = self.mod.verify_agy_cli_candidate(
+            candidate, smoke_report=missing_tool, require_smoke_report=True
+        )
+        self.assertEqual(missing_tool_res["overall"], "fail")
+        self.assertEqual(missing_tool_res["gates"]["cliSmoke"]["status"], "fail")
+
+        missing_version = json.loads(json.dumps(smoke_ready))
+        missing_version.pop("version")
+        missing_version_res = self.mod.verify_agy_cli_candidate(
+            candidate, smoke_report=missing_version, require_smoke_report=True
+        )
+        self.assertEqual(missing_version_res["overall"], "fail")
+        self.assertEqual(missing_version_res["gates"]["cliSmoke"]["status"], "fail")
+
+        warn_overall = json.loads(json.dumps(smoke_ready))
+        warn_overall["overall"] = "warn"
+        warn_overall_res = self.mod.verify_agy_cli_candidate(
+            candidate, smoke_report=warn_overall, require_smoke_report=True
+        )
+        self.assertEqual(warn_overall_res["overall"], "fail")
+        self.assertEqual(warn_overall_res["gates"]["cliSmoke"]["status"], "fail")
+
+        unknown_plat_overall = json.loads(json.dumps(smoke_ready))
+        unknown_plat_overall["platforms"]["windows"]["overall"] = "unknown"
+        unknown_plat_res = self.mod.verify_agy_cli_candidate(
+            candidate, smoke_report=unknown_plat_overall, require_smoke_report=True
+        )
+        self.assertEqual(unknown_plat_res["overall"], "fail")
+        self.assertEqual(unknown_plat_res["gates"]["cliSmoke"]["status"], "fail")
+
         passed = self.mod.verify_agy_cli_candidate(
-            candidate, gateway_lock=gw_lock_ready, diff_report={"passed": True, "fail_count": 0}
+            candidate, smoke_report=smoke_ready, require_smoke_report=True
         )
         self.assertEqual(passed["overall"], "pass")
+        self.assertEqual(passed["gates"]["checksumVerify"]["status"], "pass")
+        self.assertEqual(passed["gates"]["cliSmoke"]["status"], "pass")
 
         updated = self.mod.promote_agy_cli_candidate(pinned, candidate, passed)
-        self.assertEqual(updated["cliTools"]["agy"]["version"], "1.5.18")
-        self.assertEqual(updated["cliTools"]["agy"]["supportedVersions"], ["1.5.17", "1.5.18"])
+        self.assertEqual(updated["cliTools"]["agy"]["version"], "1.6.2")
+        self.assertEqual(updated["cliTools"]["agy"]["supportedVersions"], ["1.5.17", "1.6.2"])
         self.assertEqual(updated["cliTools"]["agy"]["minSupportedVersion"], "1.5.17")
+        self.assertIn("windows_arm64", updated["cliTools"]["agy"]["platforms"])
         # Independent promotion must never mutate Desktop app pins
         self.assertEqual(updated["apps"], original_apps)
+
+        # build_check_report cites active-path TestBench smoke instead of retired agy-gateway Gate 5
+        report_json, md = self.mod.build_check_report(
+            pinned={"schemaVersion": 1, "apps": {}, "cliTools": {"agy": {"version": "1.5.17", "status": "approved"}}},
+            upstream_manifest={"apps": {}},
+            changelogs={},
+            upstream_cli_tools={"agy": {"displayName": "Antigravity CLI (agy)", "version": "1.6.2", "platforms": platforms}},
+        )
+        self.assertTrue(report_json["cliTools"]["agy"]["hasUpstreamUpdate"])
+        self.assertIn("现役双链路", md)
+        self.assertNotIn("Gate 5", md)
 
     def test_verify_dual_concurrent_orchestration_markdown_and_hq(self) -> None:
         calls: list[tuple[str, str, str]] = []
