@@ -1196,7 +1196,7 @@ export function ClientSettingsPanel({
       </section>
 
       {isCodex && recoverOpen && (
-        <CodexConfirm
+        <ClientRestartConfirm
           title="找回官方 ChatGPT 账号"
           body="会把备份里的官方登录写回 Codex，然后进入融合模式。当前文件会先另存一份。"
           steps={[
@@ -1214,7 +1214,7 @@ export function ClientSettingsPanel({
         />
       )}
       {isCodex && officialOpen && (
-        <CodexConfirm
+        <ClientRestartConfirm
           title="切回官方 Codex？"
           body="会把 Codex 的供应商恢复到 Tako 接管前，只用你的 ChatGPT 账号，Codex 里不再出现 [Tako] 前缀模型。现在的官方登录如果有效，不会被备份覆盖。"
           steps={["需要先退出 Codex。", "随时可以再切回融合或 Tako 全托管。"]}
@@ -1375,7 +1375,7 @@ function CodexNotice({
   );
 }
 
-function CodexConfirm({
+export function ClientRestartConfirm({
   title,
   body,
   steps,

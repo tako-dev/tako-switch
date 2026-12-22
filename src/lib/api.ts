@@ -1585,7 +1585,9 @@ export const api = {
     invoke<AppSnapshot>("set_app_mode", { appId, mode, autoRestart }),
   restartApp: (appId: AppId) => invoke<AppSnapshot>("restart_app", { appId }),
   closeApp: (appId: AppId) => invoke<AppSnapshot>("close_app", { appId }),
-  launchApp: (appId: AppId) => invoke<AppSnapshot>("launch_app", { appId }),
+  antigravityRecoveryStart: () => invoke<number | null>("antigravity_recovery_start"),
+  launchApp: (appId: AppId, recoverAgySince?: number) =>
+    invoke<AppSnapshot>("launch_app", { appId, recoverAgySince }),
   diagnoseApp: (appId: AppId) => invoke<DiagnosticResult>("diagnose_app", { appId }),
   listClientModels: (appId: AppId, forceRefresh = false) =>
     invoke<ClientModelsResponse>("list_client_models", { appId, forceRefresh }),

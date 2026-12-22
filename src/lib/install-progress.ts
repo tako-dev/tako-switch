@@ -38,23 +38,12 @@ export function shouldApplyInstallProgressEvent(
 export function resolveSimpleLaunchTargetMode(
   appId: AppId,
   currentMode: AppMode,
+  running = false,
 ): AppMode | null {
-  if (appId === "dsh-tako" || currentMode !== "official") {
+  if (running || appId === "dsh-tako" || currentMode !== "official") {
     return null;
   }
   return "tako";
-}
-
-/**
- * A running official client must be restarted after Simple Mode applies its
- * automatic Tako configuration; otherwise it keeps the old environment and
- * can fall back to its built-in model list.
- */
-export function shouldRestartSimpleLaunch(
-  appRunning: boolean,
-  targetMode: AppMode | null,
-): boolean {
-  return appRunning && targetMode !== null;
 }
 
 /**
