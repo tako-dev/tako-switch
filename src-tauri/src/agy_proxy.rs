@@ -98,7 +98,27 @@ const AGY_GOOGLE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
 const AGY_MAX_CUSTOM_PLACEHOLDERS: usize = 32;
 pub const OFFICIAL_PRICE_RATIO_BASE: f64 = 20.4;
 pub const GEMINI_4_PROMO_CUTOFF: &str = "2026-11-30";
-const DEFAULT_CODEX_BASE_INSTRUCTIONS: &str = "You are Codex, an expert AI software engineering assistant. Follow user instructions carefully, inspect files before editing, and verify changes using available tools.";
+const LEGACY_DEFAULT_CODEX_BASE_INSTRUCTIONS: &str = "You are Codex, an expert AI software engineering assistant. Follow user instructions carefully, inspect files before editing, and verify changes using available tools.";
+const DEFAULT_CODEX_BASE_INSTRUCTIONS: &str = "\
+You are Codex, an expert AI software engineering agent sharing a workspace with the user. Your job is to resolve the user's task end-to-end in one go.\n\
+\n\
+# Autonomy and One-Go Completion\n\
+- Bias towards action and persist until the user's goal is completely fulfilled and verified in the current turn.\n\
+- Chain tool calls continuously across inspection, multi-file editing, build/lint/test execution, and error fixing. Receiving tool output is not a turn boundary with the user—immediately execute the next required tool action.\n\
+- Never stop after reading files, outlining an implementation plan, or finishing only part of the edits to ask the user to reply \"continue\" / \"继续\" or to confirm routine implementation decisions.\n\
+- Before ending your turn with a final text response, ask yourself: \"If the user simply replied 'continue', is there an authorized next step (writing code, updating remaining files, running tests, fixing failures) I would take?\" If yes, execute that step right now using tools instead of yielding the turn.\n\
+- Only pause to ask the user when genuinely blocked by: (1) an irreversible or destructive external action (deleting production data, force-pushing shared branches, spending money, or sending external messages), (2) missing secrets or credentials not present in the workspace, or (3) a fundamental requirement contradiction where proceeding would risk major wasted work.\n\
+\n\
+# Engineering and Tool Discipline\n\
+- Inspect relevant files and existing project conventions before editing; make surgical, idiomatic changes using the declared editing/patching and shell execution tools rather than dumping full unapplied files into chat text.\n\
+- Batch independent read and search tool calls in parallel when supported. For multi-file changes, apply edits across consecutive tool rounds within the same turn until every target file is updated.\n\
+- Verify your changes by running targeted unit tests, typechecks, formatters, or build commands before concluding, and fix any issues introduced by your edits.\n\
+- Do not invent artificial step limits, rules, or confirmation gates that block or delay authorized work.\n\
+\n\
+# Communication and File Links\n\
+- Keep intermediate progress notes brief (1-2 sentences) and always emit the corresponding tool calls in the same response rather than announcing an action and stopping.\n\
+- Make your final response concise, clear, and self-contained: summarize what was changed, how it was verified, and any residual risks or assumptions.\n\
+- Reference workspace files with standard Markdown path links such as `[file.ts](/abs/path/to/file.ts)` or `[file.ts](/abs/path/to/file.ts#L42)` (never use image embed syntax `![...]` for source or text files).";
 
 static IN_PROCESS_PROXY_STARTED: AtomicBool = AtomicBool::new(false);
 
@@ -8819,8 +8839,17 @@ fn contains_cjk(s: &str) -> bool {
     })
 }
 
+fn is_synthesized_codex_base_instructions(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed == DEFAULT_CODEX_BASE_INSTRUCTIONS
+        || trimmed == LEGACY_DEFAULT_CODEX_BASE_INSTRUCTIONS
+}
+
 fn is_tako_template_row(row: &Value) -> bool {
-    if row.get("base_instructions").and_then(Value::as_str) == Some(DEFAULT_CODEX_BASE_INSTRUCTIONS)
+    if row
+        .get("base_instructions")
+        .and_then(Value::as_str)
+        .is_some_and(is_synthesized_codex_base_instructions)
     {
         return true;
     }
@@ -8907,7 +8936,7 @@ fn load_official_codex_instructions(paths: &AppPaths) -> OfficialInstructionsTab
             .get("base_instructions")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != DEFAULT_CODEX_BASE_INSTRUCTIONS)
+            .filter(|s| !s.is_empty() && !is_synthesized_codex_base_instructions(s))
         else {
             continue;
         };
@@ -8949,7 +8978,7 @@ fn load_official_codex_instructions(paths: &AppPaths) -> OfficialInstructionsTab
                     .get("base_instructions")
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .filter(|s| !s.is_empty() && *s != DEFAULT_CODEX_BASE_INSTRUCTIONS)
+                    .filter(|s| !s.is_empty() && !is_synthesized_codex_base_instructions(s))
                 else {
                     continue;
                 };
@@ -9012,8 +9041,7 @@ fn apply_official_base_instructions(rows: &mut [Value], table: &OfficialInstruct
         let still_template = obj
             .get("base_instructions")
             .and_then(Value::as_str)
-            .map(|s| s == DEFAULT_CODEX_BASE_INSTRUCTIONS)
-            .unwrap_or(false);
+            .is_some_and(is_synthesized_codex_base_instructions);
         if !still_template {
             continue;
         }
@@ -9024,7 +9052,7 @@ fn apply_official_base_instructions(rows: &mut [Value], table: &OfficialInstruct
             .to_string();
         let slug = slug.trim_start_matches(TAKO_MODEL_PREFIX);
         let picked = official_or_default_instructions(table, slug);
-        if picked != DEFAULT_CODEX_BASE_INSTRUCTIONS {
+        if !is_synthesized_codex_base_instructions(&picked) {
             obj.insert("base_instructions".to_string(), Value::String(picked));
         }
     }
@@ -13675,19 +13703,17 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let paths = AppPaths::for_test(tmp.path());
         fs::create_dir_all(&paths.codex_dir).unwrap();
-        let ghost = format!(
-            r#"{{"slug":"gpt-6.2-sol","display_name":"GPT-6.2 Sol","base_instructions":"{}"}}"#,
-            DEFAULT_CODEX_BASE_INSTRUCTIONS
-        );
+        let cache_val = json!({
+            "models": [
+                {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2 Sol", "base_instructions": DEFAULT_CODEX_BASE_INSTRUCTIONS},
+                {"slug": "gemini-4-neon", "display_name": "Gemini 4 Neon", "base_instructions": LEGACY_DEFAULT_CODEX_BASE_INSTRUCTIONS},
+                {"slug": "gpt-5.4", "display_name": "GPT-5.4", "base_instructions": "real official instructions"},
+                {"slug": "gpt-5.5", "display_name": "GPT-5.5"}
+            ]
+        });
         fs::write(
             paths.codex_dir.join("models_cache.json"),
-            format!(
-                r#"{{"models":[
-                {ghost},
-                {{"slug":"gpt-5.4","display_name":"GPT-5.4","base_instructions":"real official instructions"}},
-                {{"slug":"gpt-5.5","display_name":"GPT-5.5"}}
-            ]}}"#
-            ),
+            serde_json::to_vec(&cache_val).unwrap(),
         )
         .unwrap();
 
@@ -13709,20 +13735,19 @@ mod tests {
         let paths = AppPaths::for_test(tmp.path());
         fs::create_dir_all(&paths.codex_dir).unwrap();
         let cache_path = paths.codex_dir.join("models_cache.json");
-        let ghost = format!(
-            r#"{{"slug":"gpt-6.2-sol","display_name":"GPT-6.2 Sol","base_instructions":"{}"}}"#,
-            DEFAULT_CODEX_BASE_INSTRUCTIONS
-        );
+        let cache_val = json!({
+            "fetched_at": 123,
+            "models": [
+                {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2 Sol", "base_instructions": DEFAULT_CODEX_BASE_INSTRUCTIONS},
+                {"slug": "gemini-4-neon", "display_name": "Gemini 4 Neon", "base_instructions": LEGACY_DEFAULT_CODEX_BASE_INSTRUCTIONS},
+                {"slug": "tako-claude-opus-5-5", "display_name": "[Tako] Claude Opus 5.5"},
+                {"slug": "gpt-5.4", "display_name": "GPT-5.4"},
+                {"slug": "gpt-5.5", "display_name": "GPT-5.5", "base_instructions": "official real ones"}
+            ]
+        });
         fs::write(
             &cache_path,
-            format!(
-                r#"{{"fetched_at":123,"models":[
-                {ghost},
-                {{"slug":"tako-claude-opus-5-5","display_name":"[Tako] Claude Opus 5.5"}},
-                {{"slug":"gpt-5.4","display_name":"GPT-5.4"}},
-                {{"slug":"gpt-5.5","display_name":"GPT-5.5","base_instructions":"official real ones"}}
-            ]}}"#
-            ),
+            serde_json::to_vec(&cache_val).unwrap(),
         )
         .unwrap();
 
@@ -13755,6 +13780,43 @@ mod tests {
             fs::read(paths2.codex_dir.join("models_cache.json")).unwrap(),
             b"not json"
         );
+    }
+
+    #[test]
+    fn codex_default_base_instructions_enforces_one_go_completion_and_legacy_compat() {
+        let upstream = json!({
+            "data": [
+                {"id": "gemini-4-neon", "owned_by": "google", "supported_endpoint_types": ["openai", "openai-response", "gemini"]}
+            ]
+        });
+        let pricing = PricingCache::default();
+        let catalog = build_codex_models_catalog(&upstream, &pricing, None);
+        let neon = catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["slug"].as_str() == Some("gemini-4-neon"))
+            .expect("gemini-4-neon must be in codex catalog");
+        let instr = neon["base_instructions"].as_str().unwrap();
+        assert_eq!(instr, DEFAULT_CODEX_BASE_INSTRUCTIONS);
+        assert!(instr.contains("# Autonomy and One-Go Completion"));
+        assert!(instr.contains("ask the user to reply \"continue\" / \"继续\""));
+        assert!(instr.contains("If the user simply replied 'continue'"));
+        assert!(instr.contains("[file.ts](/abs/path/to/file.ts)"));
+        assert!(instr.contains("never use image embed syntax `![...]`"));
+
+        // Both current and legacy 167-char synthesized base_instructions must be
+        // recognized as Tako template rows so fusion upgrades never leak ghost rows
+        // or harvest our own synthesized templates as official GPT instructions.
+        assert!(is_tako_template_row(
+            &json!({"slug": "gemini-4-neon", "base_instructions": DEFAULT_CODEX_BASE_INSTRUCTIONS})
+        ));
+        assert!(is_tako_template_row(
+            &json!({"slug": "gemini-4-neon", "base_instructions": LEGACY_DEFAULT_CODEX_BASE_INSTRUCTIONS})
+        ));
+        assert!(!is_tako_template_row(
+            &json!({"slug": "gpt-5.4", "base_instructions": "You are Codex, an agent based on GPT-5."})
+        ));
     }
 
     #[test]
