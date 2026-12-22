@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-22T19:28:32Z",
+  "generatedAt": "2026-12-22T19:52:03Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -39,34 +39,30 @@
     },
     "codex": {
       "displayName": "Codex Desktop",
-      "version": "26.1215.61830",
-      "releaseNotes": "Codex Desktop 26.1215.61830（macOS）/ 26.1215.2850.0（Windows MSIX，内嵌 AppVersion 26.1215.22330，与 MSIX Identity 错位属上游编号惯例），双平台三门禁实测通过，保留 Tako 网关配置与简体中文汉化。",
+      "version": "26.1218.42203",
+      "releaseNotes": "Codex Desktop 26.1218.42203（macOS）/ 26.1215.2850.0（Windows MSIX，内嵌 AppVersion 26.1215.22330，与 MSIX Identity 错位属上游编号惯例），双平台三门禁与解包差分审核通过，保留 Tako 网关配置与简体中文汉化。",
       "highlights": [
         "macOS arm64 与 Windows 双端沙盒三门禁全过：localeOverride 汉化锚点与网关注入锚点逐项完整，异常审计零新增",
-        "Windows 检出 zh-CN 全套语言资源 pak，双端 app.asar 保留 desktop.localeOverride 汉化锚点",
-        "保留原有 Tako 网关配置与账号登录态，平滑升级"
+        "macOS 26.1215.61830→26.1218.42203 解包差分确认权限项、顶层资源与核心锚点零异常变更（app.asar 806→806，常规构建包更新）",
+        "Windows 端维持 26.1215.2850.0，检出 zh-CN 全套语言资源 pak，保留原有 Tako 网关配置与账号登录态平滑升级"
       ],
-      "publishedAt": "2026-12-21T13:27:08Z",
+      "publishedAt": "2026-12-22T16:42:45Z",
       "changelogUrl": "https://github.com/openai/codex/releases",
-      "compatibilityNote": "已通过 macOS arm64 与 Windows 双端沙盒三门禁验收（TestBench run-20261222-005 / run-20261222-006，2026-12-22T14:37Z，6/6 PASS，cleaned=true）。Windows overall=warn 仅因 owlAppIni AppVersion 26.1201.41126→26.1215.22330 版本跟进，无新增异常。Windows MSIX Identity 26.1215.2850.0 与内嵌 AppVersion 26.1215.22330 错位，属上游编号惯例不阻塞。codex 不在打补丁名单，realPatch 按设计不执行，汉化以 localeOverride 锚点与 zh-CN pak 静态门禁为准。中间版本 26.1212.41xxx / 26.1215.22330 / 26.1215.40051 / 26.1215.41732 已被新版覆盖跳过。国内加速镜像待合入后由 mirror-pinned 流水线补齐。",
+      "compatibilityNote": "已通过 macOS arm64 与 Windows 双端沙盒三门禁验收（TestBench run-20261222-036 / run-20261222-037，2026-12-22T18:40Z，6/6 PASS，cleaned=true）及 macOS 跨版本解包差分审核（run-20261222-038，cleaned=true）。Windows overall=warn 仅因 owlAppIni AppVersion 26.1201.41126→26.1215.22330 版本跟进，无新增异常。Windows MSIX Identity 26.1215.2850.0 与内嵌 AppVersion 26.1215.22330 错位，属上游编号惯例不阻塞。codex 不在打补丁名单，realPatch 按设计不执行，汉化以 localeOverride 锚点与 zh-CN pak 静态门禁为准。win11 Hyper-V 母盘未就位期间 Gate 4 冷启动按既定口径不阻塞。macOS 国内加速镜像待合入后由 mirror-pinned 流水线补齐。",
       "platforms": {
         "macos-arm64": {
-          "url": "https://dl.lven.asia/apps/codex/macos-arm64/26.1215.61830/ChatGPT-darwin-arm64-26.1215.61830.zip",
-          "version": "26.1215.61830",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1218.42203.zip",
+          "version": "26.1218.42203",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 746241968,
-          "sha256": "84d8e11a6dace2518e60f03845df37f9f998aaef3629c532264940330c425142",
-          "fallbackUrl": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1215.61830.zip"
+          "size": 746923703
         },
         "macos-x64": {
-          "url": "https://dl.lven.asia/apps/codex/macos-x64/26.1215.61830/ChatGPT-darwin-x64-26.1215.61830.zip",
-          "version": "26.1215.61830",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1218.42203.zip",
+          "version": "26.1218.42203",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 763540676,
-          "sha256": "1004b75b6dce90d93d1e9a3ccdd426089e2738637381ae718a64213dcfaba28b",
-          "fallbackUrl": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1215.61830.zip"
+          "size": 763580048
         },
         "windows-x64": {
           "url": "https://dl.lven.asia/apps/codex/windows-x64/26.1215.2850.0/ChatGPT-x64.msix",
