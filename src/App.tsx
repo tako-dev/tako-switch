@@ -44,6 +44,7 @@ import {
   isExternalInstallerHandoffError,
   isTerminalInstallStage,
   resolveSimpleLaunchTargetMode,
+  shouldRestartSimpleLaunch,
   shouldApplyInstallProgressEvent,
 } from "./lib/install-progress";
 import {
@@ -2526,13 +2527,24 @@ export default function App() {
         return;
       }
       const targetMode = resolveSimpleLaunchTargetMode(appId, app.mode);
-      if (targetMode && !app.running) {
+      if (targetMode) {
         const ok = await handleSetMode(app, targetMode);
         if (!ok) return;
+        if (shouldRestartSimpleLaunch(app.running, targetMode)) {
+          await handleRestartApp(appId);
+          return;
+        }
       }
       await handleLaunchApp(appId);
     },
-    [dashboard, handleOAuthLogin, handleInstallOrUpgrade, handleSetMode, handleLaunchApp],
+    [
+      dashboard,
+      handleOAuthLogin,
+      handleInstallOrUpgrade,
+      handleSetMode,
+      handleRestartApp,
+      handleLaunchApp,
+    ],
   );
 
   const handleLaunchSimpleModelClient = useCallback(

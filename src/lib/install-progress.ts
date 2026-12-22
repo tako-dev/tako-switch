@@ -46,6 +46,18 @@ export function resolveSimpleLaunchTargetMode(
 }
 
 /**
+ * A running official client must be restarted after Simple Mode applies its
+ * automatic Tako configuration; otherwise it keeps the old environment and
+ * can fall back to its built-in model list.
+ */
+export function shouldRestartSimpleLaunch(
+  appRunning: boolean,
+  targetMode: AppMode | null,
+): boolean {
+  return appRunning && targetMode !== null;
+}
+
+/**
  * Detect Windows MSIX installer failures that automatically handed off to
  * Microsoft's native App Installer GUI (or retained the package for manual
  * install), so returning focus to Tako Switch refreshes install status.
