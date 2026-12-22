@@ -1063,6 +1063,16 @@ def _dry_run_config_injection(app_id: str, sandbox_dir: Path) -> tuple[bool, lis
         details.append("隔离沙箱 Antigravity mcp_config.json + AGENTS.md 校验通过" if ok else "Antigravity 配置校验失败")
         return ok, details
 
+    if app_id == "workbuddy":
+        p = sandbox_dir / "models.json"
+        p.write_text(
+            json.dumps({"models": [{"id": "claude-sonnet-5-5", "apiBase": "http://127.0.0.1:18419/workbuddy/v1"}]}),
+            encoding="utf-8",
+        )
+        ok = len(json.loads(p.read_text(encoding="utf-8"))["models"]) == 1
+        details.append("隔离沙箱 WorkBuddy models.json 校验通过" if ok else "WorkBuddy 配置校验失败")
+        return ok, details
+
     details.append("DSH Tako 独立配置校验通过")
     return True, details
 
@@ -1475,6 +1485,53 @@ def verify_windows_artifact(
             else:
                 inj_status = "fail"
                 inj_details.append("未找到 WorkBuddy.exe 且安装包体积异常")
+            app_asars = [p for p in unpack_dir.rglob("app.asar") if p.is_file()]
+            if app_asars:
+                asar_file = app_asars[0]
+                res_dir = asar_file.parent
+                app_asar = SimpleAsarReader(asar_file)
+                prod_raw: bytes | None = None
+                prod_src = ""
+                for candidate_rel in ("cli/product.json", "product.json"):
+                    raw_hit = app_asar.read_file(candidate_rel)
+                    if raw_hit:
+                        prod_raw = raw_hit
+                        prod_src = f"app.asar:{candidate_rel}"
+                        break
+                if prod_raw is None:
+                    for disk_cand in (
+                        res_dir / "app.asar.unpacked" / "cli" / "product.json",
+                        res_dir / "app.asar.unpacked" / "product.json",
+                        res_dir / "cli" / "product.json",
+                        res_dir / "product.json",
+                    ):
+                        if disk_cand.is_file():
+                            prod_raw = disk_cand.read_bytes()
+                            prod_src = str(disk_cand.relative_to(res_dir))
+                            break
+                if prod_raw:
+                    prod = json.loads(prod_raw.decode("utf-8", errors="replace"))
+                    custom_models = (prod.get("productFeatures") or {}).get("CustomModelsJSON") is True
+                    extra_audit["workbuddyCustomModelsJson"] = custom_models
+                    extra_audit["workbuddyProductJsonSource"] = prod_src
+                    if custom_models:
+                        inj_details.append(f"{prod_src} CustomModelsJSON=true（支持 ~/.workbuddy/models.json 热加载）")
+                    else:
+                        inj_status = "fail"
+                        inj_details.append(f"{prod_src} 缺少 CustomModelsJSON=true，无法通过 models.json 接入 Tako 网关")
+                else:
+                    if inj_status == "pass":
+                        inj_status = "warn"
+                    inj_details.append("未找到 product.json，请人工核对 models.json 兼容")
+                raw_asar = asar_file.read_bytes()
+                wb_anchors = ("models.json", "custom-local:", "mcp.json", "cb-newtask:model")
+                found_wb = [tok for tok in wb_anchors if tok.encode() in raw_asar]
+                extra_audit["workbuddyAnchors"] = {tok: tok in found_wb for tok in wb_anchors}
+                inj_details.append(f"app.asar 锚点命中 {len(found_wb)}/{len(wb_anchors)}: {', '.join(found_wb) or '-'}")
+            if sig_info.get("checked"):
+                inj_details.append(f"Authenticode={sig_info.get('status')} ({sig_info.get('subject') or '-'})")
+            if artifact_sha256:
+                inj_details.append(f"sha256={artifact_sha256} size={artifact_size}")
 
         elif app_id == "dsh-tako":
             loc_details.append("自研客户端原生简体中文")

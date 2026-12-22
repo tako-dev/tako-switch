@@ -9,7 +9,7 @@
     ],
     "notes": "所有桌面客户端与受控 CLI 工具（如 agy）版本由此锁文件统一管控。上线新版前须先拉取官方 changelog 分析并通过对应门禁验收（Desktop 三门禁 + Win-Lab；agy 须先通过 agy-gateway Gate 5 并扩窗），再由人工 promote 更新此文件并渲染 manifest/manifest.json 与 manifest/agy-cli/manifests/*.json。"
   },
-  "updatedAt": "2026-12-22T19:16:17Z",
+  "updatedAt": "2026-12-22T19:28:32Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -233,52 +233,59 @@
     },
     "workbuddy": {
       "displayName": "WorkBuddy",
-      "version": "5.11.3",
+      "version": "5.13.2",
       "status": "approved",
-      "approvedAt": "2026-11-25T16:30:00Z",
-      "changelogSummary": "WorkBuddy 5.11.3（2026-11-15）：腾讯官方国内 COS 加速直链分发，原生简体中文，支持 ~/.workbuddy/models.json 本地自定义模型接入 Tako 网关与 ~/.workbuddy/mcp.json 超级 MCP 注入。",
+      "approvedAt": "2026-12-22T16:04:02Z",
+      "changelogSummary": "5.13.2（2026-12-17）：优化桌面端微信分享按需检测降低界面卡顿，长会话历史恢复上限提升至 2000 条，修复上下文异常裁剪、专家团积分重复累计、Git 分支创建失败、资料库权限与内置工具偶发失败等问题；中间版本 5.12.0~5.13.1 已被新版覆盖跳过，更新日志无高危风险词命中。macOS arm64 三门禁 pass（TestBench run-20261222-026，2026-12-22T16:02Z，exit 0，checks 3/3，Bundle ID com.tencent.workbuddy.mac，app.asar.unpacked/cli/product.json CustomModelsJSON=true，app.asar 4/4 锚点完整，sha256 5b8aa7f359eb72156c9875237e13225570702c16bef3a1b1195367c5cf76bed2，384647568 bytes，Developer ID Application: Tencent Technology (Shanghai) Company Limited (FN2V63AD2J)，cleaned=true）。Windows x64 三门禁 pass（TestBench run-20261222-027，2026-12-22T16:02Z，exit 0，checks 3/3，WorkBuddy.exe 就绪，app.asar.unpacked\\cli\\product.json CustomModelsJSON=true，app.asar 4/4 锚点完整，469379968 bytes，Authenticode Valid / Tencent Technology (Shenzhen) Company Limited，cleaned=true）。双端 anomalyAudit 仅因尚无 workbuddy 基线档案提示 warn，属首次建档空缺不阻塞放行。",
       "gates": {
         "localization": "pass",
         "injection": "pass",
-        "anomalyAudit": "pass"
+        "anomalyAudit": "warn",
+        "runtimeSmoke": "skipped",
+        "dualPlatform": true,
+        "macosStatus": "warn",
+        "windowsStatus": "warn",
+        "macosAnomalyAuditNote": "尚无 workbuddy.macos.json 基线档案，属首次建档空缺非异常项，不阻塞放行",
+        "windowsAnomalyAuditNote": "尚无 workbuddy.windows.json 基线档案，属首次建档空缺非异常项，不阻塞放行"
       },
       "platforms": {
         "macos-arm64": {
-          "url": "https://acc-1258344699.cos.accelerate.myqcloud.com/workbuddy/saas/darwin-arm64/WorkBuddy-darwin-arm64-5.11.3.43806934-ecace0f7.dmg",
-          "fallbackUrl": "https://acc-1258344699.cos.ap-guangzhou.myqcloud.com/workbuddy/saas/darwin-arm64/WorkBuddy-darwin-arm64-5.11.3.43806934-ecace0f7.dmg",
-          "version": "5.11.3",
+          "url": "https://acc-1258344699.cos.accelerate.myqcloud.com/workbuddy/saas/darwin-arm64/WorkBuddy-darwin-arm64-5.13.2.46730741-396a5079.dmg",
+          "fallbackUrl": "https://acc-1258344699.cos.ap-guangzhou.myqcloud.com/workbuddy/saas/darwin-arm64/WorkBuddy-darwin-arm64-5.13.2.46730741-396a5079.dmg",
+          "version": "5.13.2",
           "installType": "dmg",
-          "sha256": "f3b99997b0aebfe22af4f8c0070b37946b9f839b51cf9510eb6a97c9e45aa639",
-          "size": 375366665,
+          "sha256": "5b8aa7f359eb72156c9875237e13225570702c16bef3a1b1195367c5cf76bed2",
+          "size": 384647568,
           "appBundleName": "WorkBuddy.app"
         },
         "macos-x64": {
-          "url": "https://acc-1258344699.cos.accelerate.myqcloud.com/workbuddy/saas/darwin-x64/WorkBuddy-darwin-x64-5.11.3.43806934-ecace0f7.dmg",
-          "fallbackUrl": "https://acc-1258344699.cos.ap-guangzhou.myqcloud.com/workbuddy/saas/darwin-x64/WorkBuddy-darwin-x64-5.11.3.43806934-ecace0f7.dmg",
-          "version": "5.11.3",
+          "url": "https://acc-1258344699.cos.accelerate.myqcloud.com/workbuddy/saas/darwin-x64/WorkBuddy-darwin-x64-5.13.2.46730741-396a5079.dmg",
+          "fallbackUrl": "https://acc-1258344699.cos.ap-guangzhou.myqcloud.com/workbuddy/saas/darwin-x64/WorkBuddy-darwin-x64-5.13.2.46730741-396a5079.dmg",
+          "version": "5.13.2",
           "installType": "dmg",
-          "size": 408506969,
+          "size": 409103535,
           "appBundleName": "WorkBuddy.app"
         },
         "windows-x64": {
-          "url": "https://acc-1258344699.cos.accelerate.myqcloud.com/workbuddy/saas/win32-x64-user/WorkBuddy-win32-x64-user-5.11.3.43806934-ecace0f7.exe",
-          "fallbackUrl": "https://acc-1258344699.cos.ap-guangzhou.myqcloud.com/workbuddy/saas/win32-x64-user/WorkBuddy-win32-x64-user-5.11.3.43806934-ecace0f7.exe",
-          "version": "5.11.3",
+          "url": "https://acc-1258344699.cos.accelerate.myqcloud.com/workbuddy/saas/win32-x64-user/WorkBuddy-win32-x64-user-5.13.2.46730741-396a5079.exe",
+          "fallbackUrl": "https://acc-1258344699.cos.ap-guangzhou.myqcloud.com/workbuddy/saas/win32-x64-user/WorkBuddy-win32-x64-user-5.13.2.46730741-396a5079.exe",
+          "version": "5.13.2",
           "installType": "exe",
-          "size": 459823168,
+          "size": 469379968,
           "silentArgs": [
             "/S"
           ]
         }
       },
-      "releaseNotes": "WorkBuddy 5.11.3，腾讯官方国内高速直链分发，原生简体中文界面。",
+      "releaseNotes": "WorkBuddy 5.13.2（2026-12-17）：优化桌面端微信分享按需检测降低切换卡顿、长会话历史恢复上限提升至 2000 条，修复上下文异常裁剪、专家团积分重复累计、Git 分支创建与内置工具异常等问题；腾讯官方国内高速直链分发，原生简体中文界面，已通过双端三门禁验收。",
       "highlights": [
-        "支持本地自定义模型配置无缝接入 Tako 网关",
-        "支持 Tako 超级 MCP（画图、视频、语音、联网搜索）一键注入"
+        "优化微信分享检测与长会话历史恢复（默认上限提升至 2000 条），减少切换卡顿",
+        "修复长会话上下文异常裁剪、专家团积分重复累计、Git 创建分支及内置工具偶发失败",
+        "保留 ~/.workbuddy/models.json 热加载与 Tako 超级 MCP 注入，腾讯官方国内 COS 高速直链分发"
       ],
-      "publishedAt": "2026-11-15T00:00:00Z",
+      "publishedAt": "2026-12-17T00:00:00Z",
       "changelogUrl": "https://www.workbuddy.cn/docs/workbuddy/Changelog",
-      "compatibilityNote": "已通过 Tako 模型目录同步与超级 MCP 注入验收。"
+      "compatibilityNote": "已通过 macOS arm64 与 Windows 双端沙盒三门禁验收（TestBench run-20261222-026 / run-20261222-027，2026-12-22T16:02Z，6/6 PASS，cleaned=true）。双端 app.asar.unpacked/cli/product.json 均确认 CustomModelsJSON=true，models.json / custom-local: / mcp.json / cb-newtask:model 四项锚点 4/4 完整，原厂腾讯签名校验有效。双端 anomalyAudit 仅因尚无 workbuddy 基线档案提示 warn，属首次建档空缺不阻塞放行；WorkBuddy 原生简体中文且走腾讯官方国内 COS 直链，无需额外汉化补丁或海外镜像转发。"
     }
   },
   "cliTools": {

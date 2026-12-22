@@ -51,7 +51,7 @@ EXPECTED_BUNDLE_IDS: dict[str, str] = {
     "codex": "com.openai.codex",
     "claude": "com.anthropic.claudefordesktop",
     "antigravity": "com.google.antigravity",
-    "workbuddy": "com.tencent.workbuddy",
+    "workbuddy": "com.tencent.workbuddy.mac",
 }
 
 _DOWNLOAD_ATTEMPTS = 10
@@ -820,6 +820,54 @@ def verify_macos_artifact(
             else:
                 inj_status = "fail"
                 inj_details.append("Contents/MacOS 下缺少可执行文件")
+            asar_path = resources / "app.asar"
+            if asar_path.is_file():
+                asar = SimpleAsarReader(asar_path)
+                prod_raw: bytes | None = None
+                prod_src = ""
+                for candidate_rel in ("cli/product.json", "product.json"):
+                    raw_hit = asar.read_file(candidate_rel)
+                    if raw_hit:
+                        prod_raw = raw_hit
+                        prod_src = f"app.asar:{candidate_rel}"
+                        break
+                if prod_raw is None:
+                    for disk_cand in (
+                        resources / "app.asar.unpacked" / "cli" / "product.json",
+                        resources / "app.asar.unpacked" / "product.json",
+                        resources / "cli" / "product.json",
+                        resources / "product.json",
+                    ):
+                        if disk_cand.is_file():
+                            prod_raw = disk_cand.read_bytes()
+                            prod_src = str(disk_cand.relative_to(resources))
+                            break
+                if prod_raw:
+                    prod = json.loads(prod_raw.decode("utf-8", errors="replace"))
+                    custom_models = (prod.get("productFeatures") or {}).get("CustomModelsJSON") is True
+                    extra_audit["workbuddyCustomModelsJson"] = custom_models
+                    extra_audit["workbuddyProductJsonSource"] = prod_src
+                    if custom_models:
+                        inj_details.append(f"{prod_src} CustomModelsJSON=true（支持 ~/.workbuddy/models.json 热加载）")
+                    else:
+                        inj_status = "fail"
+                        inj_details.append(f"{prod_src} 缺少 CustomModelsJSON=true，无法通过 models.json 接入 Tako 网关")
+                else:
+                    if inj_status == "pass":
+                        inj_status = "warn"
+                    inj_details.append("未找到 product.json，请人工核对 models.json 兼容")
+                raw_asar = asar_path.read_bytes()
+                wb_anchors = ("models.json", "custom-local:", "mcp.json", "cb-newtask:model")
+                found_wb = [tok for tok in wb_anchors if tok.encode() in raw_asar]
+                extra_audit["workbuddyAnchors"] = {tok: tok in found_wb for tok in wb_anchors}
+                inj_details.append(f"app.asar 锚点命中 {len(found_wb)}/{len(wb_anchors)}: {', '.join(found_wb) or '-'}")
+            else:
+                inj_status = "fail"
+                inj_details.append("Resources 下缺少 app.asar")
+            if profile.get("codesignAuthority"):
+                inj_details.append(f"签名={profile['codesignAuthority']}")
+            if artifact_sha256:
+                inj_details.append(f"sha256={artifact_sha256} size={artifact_size}")
 
         elif app_id == "dsh-tako":
             loc_details.append("自研客户端原生简体中文")

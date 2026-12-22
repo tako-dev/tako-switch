@@ -987,6 +987,14 @@ class TestWinLabCore(unittest.TestCase):
         self.assertIsNotNone(parsed)
         self.assertEqual(parsed["version"], "2.1.334")
 
+    def test_workbuddy_windows_config_dryrun(self) -> None:
+        dry_dir = self.tmp / "wb_dry"
+        dry_dir.mkdir(parents=True, exist_ok=True)
+        ok, details = gates._dry_run_config_injection("workbuddy", dry_dir)
+        self.assertTrue(ok)
+        self.assertTrue(any("WorkBuddy models.json" in d for d in details))
+        self.assertTrue((dry_dir / "models.json").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
