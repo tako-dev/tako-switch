@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-22T15:59:38Z",
+  "generatedAt": "2026-12-22T19:00:39Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -93,22 +93,24 @@
       "compatibilityNote": "2026-12-22 TestBench macos-sandbox run-20261222-007 与 win11-sandbox run-20261222-008 双平台三门禁通过，真汉化 realPatch.ok=true（patchVersion=3.ec5921fe，macOS codesign=True），清理回执 cleaned=true。i18n 覆盖 2474/2477（99.9%）。双端解包差分（run-20261222-016/017/022）确认无新增登录地区限制或 3P 注入破坏。国内加速镜像待合入后由 mirror-pinned 流水线补齐。",
       "platforms": {
         "macos-universal": {
-          "url": "https://downloads.claude.ai/releases/darwin/universal/19.39161.7/Claude-8886f361d995f1da5d3c7526d77094a0002371a4.zip",
+          "url": "https://dl.lven.asia/apps/claude/macos-universal/19.39161.7/Claude-8886f361d995f1da5d3c7526d77094a0002371a4.zip",
           "version": "19.39161.7",
           "installType": "zip",
           "appBundleName": "Claude.app",
           "size": 441629485,
-          "sha256": "5265b8b87b72ee58b4412ead3fb6dcd438b27dece71f0cb2b9d71ce5fe4a866f"
+          "sha256": "5265b8b87b72ee58b4412ead3fb6dcd438b27dece71f0cb2b9d71ce5fe4a866f",
+          "fallbackUrl": "https://downloads.claude.ai/releases/darwin/universal/19.39161.7/Claude-8886f361d995f1da5d3c7526d77094a0002371a4.zip"
         },
         "windows-x64": {
-          "url": "https://downloads.claude.ai/releases/win32/x64/19.39161.7/Claude-8886f361d995f1da5d3c7526d77094a0002371a4.exe",
+          "url": "https://dl.lven.asia/apps/claude/windows-x64/19.39161.7/Claude-8886f361d995f1da5d3c7526d77094a0002371a4.exe",
           "version": "19.39161.7",
           "installType": "exe",
           "silentArgs": [
             "--silent"
           ],
           "size": 297687200,
-          "sha256": "02b453a87187ef5a3ef0d542022804f584d848ef576f74c03c21f6dcf70a546e"
+          "sha256": "02b453a87187ef5a3ef0d542022804f584d848ef576f74c03c21f6dcf70a546e",
+          "fallbackUrl": "https://downloads.claude.ai/releases/win32/x64/19.39161.7/Claude-8886f361d995f1da5d3c7526d77094a0002371a4.exe"
         }
       }
     },
