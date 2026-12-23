@@ -846,5 +846,55 @@ class ManifestCdnRefreshTests(unittest.TestCase):
             )
 
 
+class SyncManifestWorkflowTests(unittest.TestCase):
+    def test_china_oss_mirror_jobs_use_cdn_sync_runner_and_sufficient_timeout(self) -> None:
+        workflow_path = (
+            Path(__file__).resolve().parent.parent
+            / ".github"
+            / "workflows"
+            / "sync-manifest.yml"
+        )
+        lines = workflow_path.read_text(encoding="utf-8").splitlines()
+        job_runs_on: dict[str, str] = {}
+        job_timeouts: dict[str, int] = {}
+        current_job: str | None = None
+        in_jobs = False
+        for line in lines:
+            if line == "jobs:":
+                in_jobs = True
+                continue
+            if not in_jobs:
+                continue
+            if line and not line.startswith(" "):
+                break
+            if line.startswith("  ") and not line.startswith("    ") and line.rstrip().endswith(":"):
+                current_job = line.strip()[:-1]
+                continue
+            if current_job and line.startswith("    runs-on:"):
+                job_runs_on[current_job] = line.split(":", 1)[1].strip()
+            elif current_job and line.startswith("    timeout-minutes:"):
+                job_timeouts[current_job] = int(line.split(":", 1)[1].strip())
+
+        expected_runner = "${{ vars.CDN_SYNC_RUNNER || 'tako-cdn-sync' }}"
+        for job_name in (
+            "mirror-pinned",
+            "mirror-canary",
+            "mirror-agy-cli",
+            "approve-agy-cli",
+            "approve-antigravity-desktop",
+            "approve-all",
+        ):
+            self.assertEqual(
+                job_runs_on.get(job_name),
+                expected_runner,
+                f"job {job_name!r} uploads to China OSS and must run on {expected_runner}",
+            )
+            self.assertGreaterEqual(
+                job_timeouts.get(job_name, 0),
+                90,
+                f"job {job_name!r} needs >=90m for full multi-platform R2+COS mirroring on hk4-cdn-sync",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

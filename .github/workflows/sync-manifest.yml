@@ -69,7 +69,7 @@ jobs:
     name: Mirror Approved Pinned Versions & Companion Binaries
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'mirror-pinned'
     runs-on: ${{ vars.CDN_SYNC_RUNNER || 'tako-cdn-sync' }}
-    timeout-minutes: 25
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
@@ -135,7 +135,7 @@ jobs:
     name: Mirror Canary Pre-Release Channel (manifest-canary.json)
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'mirror-canary'
     runs-on: ${{ vars.CDN_SYNC_RUNNER || 'tako-cdn-sync' }}
-    timeout-minutes: 25
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
@@ -195,7 +195,7 @@ jobs:
     name: Mirror & Publish Approved Antigravity CLI (agy) Independently
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'mirror-agy-cli'
     runs-on: ${{ vars.CDN_SYNC_RUNNER || 'tako-cdn-sync' }}
-    timeout-minutes: 25
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
@@ -248,7 +248,7 @@ jobs:
     name: One-Click Direct Approve & Mirror Antigravity CLI (agy)
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'approve-agy-cli'
     runs-on: ${{ vars.CDN_SYNC_RUNNER || 'tako-cdn-sync' }}
-    timeout-minutes: 25
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
@@ -311,7 +311,7 @@ jobs:
     name: One-Click Direct Approve & Mirror Antigravity Desktop
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'approve-antigravity-desktop'
     runs-on: ${{ vars.CDN_SYNC_RUNNER || 'tako-cdn-sync' }}
-    timeout-minutes: 25
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
@@ -379,7 +379,7 @@ jobs:
     name: One-Click Merged Approve & Mirror Antigravity CLI + Desktop
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'approve-all'
     runs-on: ${{ vars.CDN_SYNC_RUNNER || 'tako-cdn-sync' }}
-    timeout-minutes: 25
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
