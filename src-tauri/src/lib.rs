@@ -3387,6 +3387,12 @@ async fn set_app_mode(
     if mode != AppMode::Official {
         let _ = refresh_active_client(&paths, app_id).await;
     }
+    if app_id == AppId::Claude && mode == AppMode::Tako {
+        adapters::claude_code_seed::spawn_background_claude_code_seed(
+            paths.clone(),
+            Some(app.clone()),
+        );
+    }
     let adapter = get_adapter(app_id);
     if adapter.read_mode(&paths) != mode {
         return Ok(snapshot_app(&paths, app_id));
@@ -3418,6 +3424,10 @@ async fn restart_app(app: AppHandle, app_id: AppId) -> Result<AppSnapshot, Strin
     let switched = ensure_default_tako_mode_before_launch(&paths, app_id).await?;
     if app_id == AppId::Claude {
         let _ = adapters::claude::ClaudeAdapter::ensure_tako_profile_up_to_date(&paths);
+        adapters::claude_code_seed::spawn_background_claude_code_seed(
+            paths.clone(),
+            Some(app.clone()),
+        );
     }
     if app_id == AppId::WorkBuddy {
         let _ = adapters::workbuddy::WorkBuddyAdapter::flush_after_stop_or_before_launch(&paths);
@@ -3525,6 +3535,12 @@ async fn launch_app(app: AppHandle, app_id: AppId, recover_agy_since: Option<u64
     }
     if !was_running && app_id == AppId::Claude {
         let _ = adapters::claude::ClaudeAdapter::ensure_tako_profile_up_to_date(&paths);
+    }
+    if app_id == AppId::Claude {
+        adapters::claude_code_seed::spawn_background_claude_code_seed(
+            paths.clone(),
+            Some(app.clone()),
+        );
     }
     if !was_running && app_id == AppId::WorkBuddy {
         let _ = adapters::workbuddy::WorkBuddyAdapter::flush_after_stop_or_before_launch(&paths);
@@ -4028,6 +4044,12 @@ async fn install_or_upgrade_app(
             .await;
         }
         refresh_tray(&app, &paths);
+        if app_id == AppId::Claude {
+            adapters::claude_code_seed::spawn_background_claude_code_seed(
+                paths.clone(),
+                Some(app.clone()),
+            );
+        }
         Ok(outcome)
     }
     .await;
@@ -4214,6 +4236,12 @@ pub fn run() {
                                     }),
                                 );
                                 refresh_tray(app, &paths);
+                                if app_id == AppId::Claude && mode == AppMode::Tako {
+                                    adapters::claude_code_seed::spawn_background_claude_code_seed(
+                                        paths.clone(),
+                                        Some(app.clone()),
+                                    );
+                                }
                                 let _ = app.emit("state-changed", ());
                             }
                         }
@@ -4251,6 +4279,10 @@ pub fn run() {
             if any_gateway {
                 let _ = agy_proxy::ensure_gateway_service(&paths);
             }
+            adapters::claude_code_seed::spawn_background_claude_code_seed(
+                paths.clone(),
+                Some(app.handle().clone()),
+            );
             sync_legacy_edgeone_mcp_for_tako_clients(&paths);
 
             // Silently pre-warm EdgeOne status cache in the background when credentials exist

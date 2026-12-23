@@ -39,7 +39,7 @@ pub const AGY_PROXY_URL: &str = "http://127.0.0.1:18419";
 pub const AGY_PROXY_HEALTH_PATH: &str = "/__tako_proxy_health";
 /// Bump whenever the local gateway adds wire-level behavior (e.g. model alias decoding,
 /// live model picker pricing descriptions) that older running daemon processes cannot serve safely.
-pub const GATEWAY_PROTOCOL_REV: u32 = 8;
+pub const GATEWAY_PROTOCOL_REV: u32 = 9;
 const GATEWAY_CAPABILITY_CLAUDE_WIRE_ALIAS: &str = "claude_wire_alias";
 
 pub const LOCAL_GATEWAY_PORT: u16 = AGY_PROXY_PORT;
@@ -10137,6 +10137,42 @@ fn sanitize_claude_code_rel_path(path: &str) -> Option<&str> {
     Some(rel)
 }
 
+fn is_semver_like_segment(seg: &str) -> bool {
+    let mut parts = seg.split('.');
+    let Some(major) = parts.next() else { return false };
+    let Some(minor) = parts.next() else { return false };
+    let Some(patch) = parts.next() else { return false };
+    !major.is_empty()
+        && major.bytes().all(|b| b.is_ascii_digit())
+        && !minor.is_empty()
+        && minor.bytes().all(|b| b.is_ascii_digit())
+        && patch.bytes().next().is_some_and(|b| b.is_ascii_digit())
+}
+
+/// Maps channel/commit-scoped Claude Code release paths (such as Claude Desktop 19.39161.7's
+/// `rc/<40-hex-sha>/<version>/<platform>/<filename>` or `beta/<version>/<platform>/<filename>`)
+/// to the canonical China CDN mirror layout `<version>/<platform>/<filename>` first, falling
+/// back to the exact relative path on the mirror.
+fn claude_code_mirror_rel_candidates(rel: &str) -> Vec<String> {
+    let segs: Vec<&str> = rel.split('/').collect();
+    if !segs.is_empty() && !is_semver_like_segment(segs[0]) {
+        if let Some(ver_idx) = segs
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find_map(|(idx, seg)| {
+                (is_semver_like_segment(seg) && segs.len() - idx >= 2).then_some(idx)
+            })
+        {
+            let canonical = segs[ver_idx..].join("/");
+            if canonical != rel {
+                return vec![canonical, rel.to_string()];
+            }
+        }
+    }
+    vec![rel.to_string()]
+}
+
 async fn handle_claude_code_releases_proxy(
     state: Arc<ProxyState>,
     method: hyper::Method,
@@ -10163,7 +10199,6 @@ async fn handle_claude_code_releases_proxy(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| CLAUDE_CODE_UPSTREAM_BASE_URL.to_string());
 
-    let mirror_url = format!("{mirror_base}/{rel}");
     let upstream_url = format!("{upstream_base}/{rel}");
     let mirror_client = if switch_state.bypass_system_proxy {
         &state.direct_client
@@ -10185,25 +10220,32 @@ async fn handle_claude_code_releases_proxy(
         req.send()
     };
 
-    let chosen = match send_attempt(mirror_client, &mirror_url).await {
-        Ok(resp)
+    let mut chosen: Option<reqwest::Response> = None;
+    for mirror_rel in claude_code_mirror_rel_candidates(rel) {
+        let mirror_url = format!("{mirror_base}/{mirror_rel}");
+        if let Ok(resp) = send_attempt(mirror_client, &mirror_url).await {
             if resp.status().is_success()
                 || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
-                || resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE =>
-        {
-            Ok(resp)
+                || resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+                || resp.status() == reqwest::StatusCode::NOT_MODIFIED
+            {
+                chosen = Some(resp);
+                break;
+            }
         }
-        _ => send_attempt(&state.system_proxy_client, &upstream_url).await,
-    };
+    }
 
     let resp = match chosen {
-        Ok(r) => r,
-        Err(err) => {
-            return json_error_response(
-                StatusCode::BAD_GATEWAY,
-                &format!("拉取 Claude Code 资源失败: {err}"),
-            );
-        }
+        Some(r) => r,
+        None => match send_attempt(&state.system_proxy_client, &upstream_url).await {
+            Ok(r) => r,
+            Err(err) => {
+                return json_error_response(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("拉取 Claude Code 资源失败: {err}"),
+                );
+            }
+        },
     };
 
     let status = StatusCode::from_u16(resp.status().as_u16())
@@ -12994,6 +13036,33 @@ mod tests {
             sanitize_claude_code_rel_path("/claude-code-releases/foo?bar=1"),
             None
         );
+        assert_eq!(
+            sanitize_claude_code_rel_path(
+                "/claude-code-releases/rc/953b9dcc1f3e9f855ae1ace54305cac95e733823/2.1.354/win32-x64/claude.exe.zst"
+            ),
+            Some("rc/953b9dcc1f3e9f855ae1ace54305cac95e733823/2.1.354/win32-x64/claude.exe.zst")
+        );
+        assert_eq!(
+            claude_code_mirror_rel_candidates(
+                "rc/953b9dcc1f3e9f855ae1ace54305cac95e733823/2.1.354/win32-x64/claude.exe.zst"
+            ),
+            vec![
+                "2.1.354/win32-x64/claude.exe.zst".to_string(),
+                "rc/953b9dcc1f3e9f855ae1ace54305cac95e733823/2.1.354/win32-x64/claude.exe.zst"
+                    .to_string(),
+            ]
+        );
+        assert_eq!(
+            claude_code_mirror_rel_candidates("beta/2.1.354/win32-x64/claude.exe.zst"),
+            vec![
+                "2.1.354/win32-x64/claude.exe.zst".to_string(),
+                "beta/2.1.354/win32-x64/claude.exe.zst".to_string(),
+            ]
+        );
+        assert_eq!(
+            claude_code_mirror_rel_candidates("2.1.354/darwin-arm64/claude.app.tar.zst"),
+            vec!["2.1.354/darwin-arm64/claude.app.tar.zst".to_string()]
+        );
     }
 
     #[tokio::test]
@@ -13031,6 +13100,18 @@ mod tests {
                                         .body(full_body("0123MIRROR"))
                                         .unwrap()
                                 }
+                            }
+                            "/mirror/2.1.354/darwin-arm64/claude.app.tar.zst" => Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-length", "13")
+                                .body(full_body("MIRROR_RC_MAC"))
+                                .unwrap(),
+                            "/upstream/rc/953b9dcc1f3e9f855ae1ace54305cac95e733823/2.1.999/win32-x64/claude.exe.zst" => {
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-length", "11")
+                                    .body(full_body("UPSTREAM_RC"))
+                                    .unwrap()
                             }
                             "/upstream/2.1.999/win32-x64/claude.exe.zst" => Response::builder()
                                 .status(StatusCode::OK)
@@ -13095,7 +13176,29 @@ mod tests {
         assert_eq!(r2.status(), reqwest::StatusCode::OK);
         assert_eq!(r2.text().await.unwrap(), "UPSTREAM");
 
-        // 3. Traversal path rejected with 400
+        // 3. RC commit-scoped path (Claude Desktop 19.39161.7) maps to canonical China CDN mirror
+        let r_rc_mirror = client
+            .get(format!(
+                "http://{proxy_addr}/claude-code-releases/rc/953b9dcc1f3e9f855ae1ace54305cac95e733823/2.1.354/darwin-arm64/claude.app.tar.zst"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_rc_mirror.status(), reqwest::StatusCode::OK);
+        assert_eq!(r_rc_mirror.text().await.unwrap(), "MIRROR_RC_MAC");
+
+        // 4. RC commit-scoped path missing from mirror falls back to upstream with exact RC path
+        let r_rc_upstream = client
+            .get(format!(
+                "http://{proxy_addr}/claude-code-releases/rc/953b9dcc1f3e9f855ae1ace54305cac95e733823/2.1.999/win32-x64/claude.exe.zst"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_rc_upstream.status(), reqwest::StatusCode::OK);
+        assert_eq!(r_rc_upstream.text().await.unwrap(), "UPSTREAM_RC");
+
+        // 5. Traversal path rejected with 400
         let r3 = client
             .get(format!(
                 "http://{proxy_addr}/claude-code-releases/..%2Fsecret"

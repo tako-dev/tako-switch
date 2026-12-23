@@ -618,15 +618,21 @@ def extract_claude_code_manifest_from_bytes(js_bytes: bytes) -> dict | None:
         pos = js_bytes.find(b"127.0.0.1:18419/claude-code-releases")
     if pos == -1:
         return None
-    start = js_bytes.rfind(b"JSON.parse('", max(0, pos - 8192), pos)
-    end = js_bytes.find(b"')}", pos, pos + 1024)
+    start = js_bytes.rfind(b"JSON.parse('", max(0, pos - 20000), pos)
+    end = js_bytes.find(b"')}", pos, pos + 4096)
     if start == -1 or end == -1:
         return None
     raw = js_bytes[start + len(b"JSON.parse('") : end].decode("utf-8", errors="replace")
-    # If already patched with dynamic 3p expression, restore URL for JSON parsing.
+    # If already patched with dynamic 3p expression(s), restore original upstream URL(s) for JSON parsing.
+    def _restore_base_url(match: re.Match[str]) -> str:
+        snippet = match.group(0)
+        fallback = re.search(r'catch\{return"(https://[^"]+)"\}', snippet)
+        url = fallback.group(1) if fallback else "https://downloads.claude.ai/claude-code-releases"
+        return f'"baseUrl":"{url}"'
+
     raw = re.sub(
         r'"baseUrl":"\'\+\(\(\(\)=>.*?\)\(\)\)\+\'"',
-        '"baseUrl":"https://downloads.claude.ai/claude-code-releases"',
+        _restore_base_url,
         raw,
     )
     try:

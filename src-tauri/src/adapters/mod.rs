@@ -2,6 +2,7 @@ pub mod antigravity;
 pub mod antigravity_i18n;
 pub mod asar_patch;
 pub mod claude;
+pub mod claude_code_seed;
 pub mod claude_i18n;
 pub mod codex;
 pub mod dsh_tako;

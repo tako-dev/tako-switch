@@ -130,13 +130,20 @@ def extract_full_cli_manifest(raw: bytes):  # -> dict | None (py<3.10 compatible
     if idx < 0:
         return None
     start = raw.rfind(b"JSON.parse('", max(0, idx - 20000), idx)
-    end = raw.find(b"')", idx, min(len(raw), idx + 2048))
+    end = raw.find(b"')", idx, min(len(raw), idx + 4096))
     if start == -1 or end == -1:
         return None
     js_obj = raw[start + len(b"JSON.parse('"): end].decode("utf-8", errors="replace")
+
+    def _restore_base_url(match):
+        snippet = match.group(0)
+        fallback = re.search(r'catch\{return"(https://[^"]+)"\}', snippet)
+        url = fallback.group(1) if fallback else "https://downloads.claude.ai/claude-code-releases"
+        return f'"baseUrl":"{url}"'
+
     js_obj = re.sub(
         r'"baseUrl":"\'\+\(\(\(\)=>.*?\)\(\)\)\+\'"',
-        '"baseUrl":"https://downloads.claude.ai/claude-code-releases"',
+        _restore_base_url,
         js_obj,
     )
     try:
