@@ -75,18 +75,19 @@ pub fn claude_code_install_dir(
     paths: &AppPaths,
     spec: &EmbeddedClaudeCodeSpec,
 ) -> Option<PathBuf> {
-    if spec.version.is_empty()
+    let v = &spec.version;
+    if v.is_empty()
+        || v == "."
+        || v.contains('/')
+        || v.contains('\\')
+        || v.contains("..")
         || spec.checksum.len() != 64
         || !spec.checksum.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return None;
     }
     let short_hash = spec.checksum[..12].to_ascii_lowercase();
-    Some(
-        claude_code_storage_dir(paths)
-            .join(&spec.version)
-            .join(short_hash),
-    )
+    Some(claude_code_storage_dir(paths).join(v).join(short_hash))
 }
 
 pub fn claude_code_binary_path(
@@ -100,17 +101,14 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 
@@ -172,6 +170,8 @@ pub fn inspect_claude_code_seed_status(paths: &AppPaths) -> Option<ClaudeCodeSee
     }
 }
 
+const MAX_CLAUDE_CODE_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+
 async fn download_and_verify_zst(
     client: &Client,
     url: &str,
@@ -192,6 +192,11 @@ async fn download_and_verify_zst(
         fs::create_dir_all(parent)
             .map_err(|e| format!("创建临时目录 {} 失败: {e}", parent.display()))?;
     }
+    let max_bytes = if expected_size > 0 {
+        expected_size
+    } else {
+        MAX_CLAUDE_CODE_ARCHIVE_BYTES
+    };
     let mut file = File::create(dest_path)
         .map_err(|e| format!("创建临时文件 {} 失败: {e}", dest_path.display()))?;
     let mut hasher = Sha256::new();
@@ -206,13 +211,21 @@ async fn download_and_verify_zst(
                 return Err(format!("读取下载流失败 ({url}): {e}"));
             }
         };
+        let next_total = downloaded.saturating_add(chunk.len() as u64);
+        if next_total > max_bytes {
+            drop(file);
+            let _ = fs::remove_file(dest_path);
+            return Err(format!(
+                "下载体积超出上限 ({url}): 已接收 {next_total}B, 上限 {max_bytes}B"
+            ));
+        }
         if let Err(e) = file.write_all(&chunk) {
             drop(file);
             let _ = fs::remove_file(dest_path);
             return Err(format!("写入临时文件失败: {e}"));
         }
         hasher.update(&chunk);
-        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        downloaded = next_total;
     }
     if let Err(e) = file.flush() {
         drop(file);
@@ -379,6 +392,16 @@ fn extract_verified_zst_to_install_dir(
         return Err(err);
     }
 
+    // Write `.verified` into `stage_dir` before renaming so publication is a single atomic rename.
+    if let Err(err) = write_atomic(
+        &stage_dir.join(".verified"),
+        spec.checksum.to_ascii_lowercase().as_bytes(),
+        false,
+    ) {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(err);
+    }
+
     if install_dir.exists() {
         let verified_ok = fs::read_to_string(install_dir.join(".verified"))
             .map(|m| m.trim().eq_ignore_ascii_case(&spec.checksum))
@@ -398,13 +421,6 @@ fn extract_verified_zst_to_install_dir(
             install_dir.display()
         ));
     }
-
-    // Write `.verified` LAST — identical atomic publication protocol to Claude Desktop's `Fmo`.
-    write_atomic(
-        &install_dir.join(".verified"),
-        spec.checksum.to_ascii_lowercase().as_bytes(),
-        false,
-    )?;
 
     Ok(install_dir.join(&spec.binary_rel_path))
 }
@@ -915,6 +931,76 @@ mod tests {
         fs::write(install_dir.join("claude.exe"), raw_exe).unwrap();
         fs::remove_file(install_dir.join(".verified")).unwrap();
         assert!(!is_claude_code_seeded(&paths, &spec));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rejects_path_traversal_version_and_aborts_oversized_download_stream() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let valid_sha = "a".repeat(64);
+        let mk_spec = |ver: &str| EmbeddedClaudeCodeSpec {
+            version: ver.to_string(),
+            base_url: "http://127.0.0.1:1/upstream".to_string(),
+            platform: "win32-x64".to_string(),
+            use_bundle: false,
+            checksum: valid_sha.clone(),
+            size: 32,
+            archive_filename: "claude.exe.zst".to_string(),
+            binary_rel_path: "claude.exe".to_string(),
+        };
+
+        for bad_ver in ["", ".", "..", "../evil", "2.1.354/sub", r"2.1.354\sub"] {
+            assert!(
+                claude_code_install_dir(&paths, &mk_spec(bad_ver)).is_none(),
+                "version {bad_ver:?} must be rejected"
+            );
+        }
+        assert!(claude_code_install_dir(&paths, &mk_spec("2.1.354")).is_some());
+
+        // Oversized stream from a misbehaving proxy must abort before checksum/extract and clean temp file.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |_req: Request<Incoming>| async move {
+                        let oversized = vec![b'X'; 4096];
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from(oversized)))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let spec = EmbeddedClaudeCodeSpec {
+            base_url: format!("http://{addr}/upstream"),
+            ..mk_spec("2.1.356")
+        };
+        let mirror_base = format!("http://{addr}/mirror");
+        let err = seed_claude_code_for_spec(&paths, &spec, Some(&mirror_base), None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("体积超出上限"), "unexpected error: {err}");
+        assert!(!is_claude_code_seeded(&paths, &spec));
+        let version_dir = claude_code_storage_dir(&paths).join("2.1.356");
+        if version_dir.exists() {
+            let leftovers: Vec<_> = fs::read_dir(&version_dir)
+                .unwrap()
+                .flatten()
+                .collect();
+            assert!(leftovers.is_empty(), "temp file leaked: {leftovers:?}");
+        }
 
         server.abort();
     }

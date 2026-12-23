@@ -988,14 +988,16 @@ fn restore_patched_base_url_for_json(raw_json: &str) -> String {
 }
 
 fn find_single_quoted_json_parse_end(raw_js: &str, json_start: usize) -> Option<usize> {
+    const INJ_OPEN: &str = "'+((()=>{";
+    const INJ_CLOSE: &str = "})())+'";
     let mut i = json_start;
     let bytes = raw_js.as_bytes();
     let max_end = (json_start + 64 * 1024).min(bytes.len());
     while i < max_end {
-        if raw_js[i..].starts_with("'+((()=>{") {
-            let after = i + "'+((()=>{".len();
-            let close_rel = raw_js[after..].find("})())+'")?;
-            i = after + close_rel + "})())+'".len();
+        if bytes[i..].starts_with(INJ_OPEN.as_bytes()) {
+            let after = i + INJ_OPEN.len();
+            let close_rel = raw_js[after..].find(INJ_CLOSE)?;
+            i = after + close_rel + INJ_CLOSE.len();
             continue;
         }
         match bytes[i] {
@@ -3405,6 +3407,34 @@ mod tests {
             let spec = parse_embedded_claude_code_spec_from_js(src, "win32-x64", false)
                 .expect("must skip decoy and parse real manifest");
             assert_eq!(spec.version, "2.1.354");
+            assert_eq!(
+                spec.base_url,
+                "https://downloads.claude.ai/claude-code-releases/rc/953b9dcc1f3e9f855ae1ace54305cac95e733823"
+            );
+        }
+    }
+
+    #[test]
+    fn embedded_claude_code_parser_handles_multibyte_utf8_inside_json_parse() {
+        // 1) Unrelated preceding JSON.parse('...') containing multi-byte UTF-8 right before a decoy
+        //    "claude-code-releases" mention, PLUS multi-byte UTF-8 inside the real manifest itself.
+        let js = concat!(
+            r#"const i18n=JSON.parse('{"msg":"中文—✓","tip":"不能连接"}');"#,
+            r#"const decoy="claude-code-releases";"#,
+            r#"const cfg=JSON.parse('{"note":"内置镜像—中文✓","version":"2.1.354","manifest":{"version":"2.1.354","platforms":{"win32-x64":{"binary":"claude.exe.zst","checksum":"3c0bcad9fa80dc5c31343815bd265e524e1b0e1287d127e1da342611ee663047","size":133244463}},"baseUrl":"https://downloads.claude.ai/claude-code-releases/rc/953b9dcc1f3e9f855ae1ace54305cac95e733823"},"baseUrl":"https://downloads.claude.ai/claude-code-releases/rc/953b9dcc1f3e9f855ae1ace54305cac95e733823","tail":"完成—✓"}');"#,
+        );
+
+        let (patched, changed) = patch_claude_code_mirror_base_url(js);
+        assert!(changed);
+
+        for src in [js, patched.as_str()] {
+            let spec = parse_embedded_claude_code_spec_from_js(src, "win32-x64", false)
+                .expect("must not panic on multi-byte UTF-8 inside JSON.parse('...')");
+            assert_eq!(spec.version, "2.1.354");
+            assert_eq!(
+                spec.checksum,
+                "3c0bcad9fa80dc5c31343815bd265e524e1b0e1287d127e1da342611ee663047"
+            );
             assert_eq!(
                 spec.base_url,
                 "https://downloads.claude.ai/claude-code-releases/rc/953b9dcc1f3e9f855ae1ace54305cac95e733823"
