@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-23T00:49:12Z",
+  "generatedAt": "2026-12-23T00:53:22Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -116,47 +116,41 @@
     },
     "antigravity": {
       "displayName": "Google Antigravity",
-      "version": "2.42.0",
-      "releaseNotes": "Google Antigravity 2.42.0 跟进上游正式版本例行晋级；上游未附更新说明。解包差分无权限、登录地区或自动更新端点变化，计算机使用与桌面辅助模块更新并移除旧版 browserEngine/独立平台驱动。",
+      "version": "2.43.0",
+      "releaseNotes": "Google Antigravity 2.43.0 跟进上游正式版本例行晋级；上游未附更新说明。解包差分无隐私权限、登录地区或自动更新端点变化，新增 hubWindowSpace 模块并对计算机使用执行器与桌面辅助模块例行更新。",
       "highlights": [
-        "跟进上游 Antigravity 2.42.0 正式版",
-        "重构计算机使用与桌面辅助驱动（desktopHelperDriver / intentMediator / scriptJailLockdown），清理旧 browserEngine 与平台分立驱动",
+        "跟进上游 Antigravity 2.43.0 正式版",
+        "计算机使用执行器与桌面辅助模块常规迭代（新增 dist/computer/hubWindowSpace.js，常规变更 29 项）",
         "国内镜像高速分发，保留 Tako 网关接入与简体中文汉化配置"
       ],
-      "publishedAt": "2026-12-22T15:58:01Z",
-      "compatibilityNote": "已通过 macOS 与 Windows 双端沙箱三门禁验收（TestBench run-20261222-009 / run-20261222-011，2026-12-22T15:52Z），真汉化实测 realPatch.ok=true（macOS codesign=true，patchVersion=2.73bd0e27），清理回执 cleaned=true；解包差分（run-20261222-013 / run-20261222-020）无权限/登录地区/自动更新端点变化。Windows anomalyAudit 仅因尚无 antigravity.windows.json 基线档案提示 warn，属首次建档空缺，按 2026-12-07 统一放行口径不构成阻塞；win11 Hyper-V 母盘缺位，实机冷启动冒烟不阻塞放行。国内加速镜像待合入后由 mirror-pinned 流水线补齐。",
+      "publishedAt": "2026-12-23T00:33:45Z",
+      "compatibilityNote": "已通过 macOS 与 Windows 双端沙箱三门禁验收（TestBench run-20261223-001 / run-20261223-004，2026-12-23T00:29Z），真汉化实测 realPatch.ok=true（macOS codesign=true，patchVersion=2.73bd0e27），清理回执 cleaned=true；解包差分（run-20261223-006）无隐私权限/登录地区/自动更新端点变化。Windows anomalyAudit 仅因尚无 antigravity.windows.json 基线档案提示 warn，属首次建档空缺，按 2026-12-07 统一放行口径不构成阻塞；win11 Hyper-V 母盘缺位，实机冷启动冒烟不阻塞放行。国内加速镜像待合入后由 mirror-pinned 流水线补齐。",
       "platforms": {
         "macos-arm64": {
-          "url": "https://dl.lven.asia/apps/antigravity/macos-arm64/2.42.0/Antigravity.zip",
-          "version": "2.42.0",
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.43.0-5263520628080640/darwin-arm/Antigravity.zip",
+          "version": "2.43.0",
           "installType": "zip",
-          "sha512": "4133072401895268acbefa1150c7e2ecf8c02d02a7c66c0c7269598ba88332747b535bc96b3d848a1b06fe0cd6d32b498b7bde10d11e242e7e4ba1cbf66611e5",
-          "size": 238396360,
-          "appBundleName": "Antigravity.app",
-          "sha256": "2c3162c30067bccf52af6ccfbb71488fadf3edb3b118576128154c57b07a4a2f",
-          "fallbackUrl": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.42.0-6194469217894400/darwin-arm/Antigravity.zip"
+          "sha512": "52391ebced8dffe012f4f952749826e6e2b0271f5b7bbc0456a78bc68fdc0f3fb7952168c4d648b1696386208d34a6fac718a9831ceed7da6b53c8fe1950a1f4",
+          "size": 241389207,
+          "appBundleName": "Antigravity.app"
         },
         "macos-x64": {
-          "url": "https://dl.lven.asia/apps/antigravity/macos-x64/2.42.0/Antigravity.zip",
-          "version": "2.42.0",
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.43.0-5263520628080640/darwin-x64/Antigravity.zip",
+          "version": "2.43.0",
           "installType": "zip",
-          "sha512": "2017c2a2e230f2ebcebb0a9d71f6b306302508f6987ccc5080cb5d1674ea39f0b96c134f69d11332ffd7227498d5153e509ef6b3debbb73938b280e41bcb7e6e",
-          "size": 243812562,
-          "appBundleName": "Antigravity.app",
-          "sha256": "b450eba36c6a52be2c0fbc14dbf3a901439067daa003b675bfa424f8c144ce3e",
-          "fallbackUrl": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.42.0-6194469217894400/darwin-x64/Antigravity.zip"
+          "sha512": "92b58093f5cc826463802ab71411680346e3add653d9d06a1d7d76e3bc17054760c41acfca1efc2f337d06dfd731bf2d776983f68ebf9c3bd50d922112861711",
+          "size": 247151586,
+          "appBundleName": "Antigravity.app"
         },
         "windows-x64": {
-          "url": "https://dl.lven.asia/apps/antigravity/windows-x64/2.42.0/Antigravity-x64.exe",
-          "version": "2.42.0",
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.43.0-5263520628080640/windows-x64/Antigravity-x64.exe",
+          "version": "2.43.0",
           "installType": "exe",
-          "sha512": "30413ec1902e64c485654226ff832545498b48692b65572769b31b130618332e9835ed54331432eb9157f1e9c4b35948c2fbe33e91e230c76d282c1f01a82554",
-          "size": 194475608,
+          "sha512": "3f63ecfd340b94f336ba698cd2f676d89d85d58ea5cb96c18084f64c944e91b1e285eb889e3c9f960eb84676910af0a093f8b14abb661b72981ecb1aee9f5c96",
+          "size": 195979688,
           "silentArgs": [
             "/S"
-          ],
-          "sha256": "6f166f858139d01d7bcc1bd42a495e0279dcca3837d1bee5853347f22798e587",
-          "fallbackUrl": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.42.0-6194469217894400/windows-x64/Antigravity-x64.exe"
+          ]
         }
       }
     },
