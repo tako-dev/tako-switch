@@ -160,11 +160,18 @@ pub(crate) async fn rank_fastest_download_urls(urls: Vec<String>) -> Vec<(String
         return urls.into_iter().map(|u| (u, None)).collect();
     }
 
-    let Ok(probe_client) = Client::builder()
-        .connect_timeout(Duration::from_millis(2500))
-        .timeout(Duration::from_millis(3800))
-        .build()
-    else {
+    let probe_builder = || {
+        Client::builder()
+            .connect_timeout(Duration::from_millis(2500))
+            .timeout(Duration::from_millis(3800))
+    };
+    let probe_client = match AppPaths::detect() {
+        Ok(paths) => crate::network::build_http_client_for_paths(&paths, probe_builder(), &urls[0])
+            .await
+            .or_else(|_| probe_builder().no_proxy().build().map_err(|e| e.to_string())),
+        Err(_) => probe_builder().no_proxy().build().map_err(|e| e.to_string()),
+    };
+    let Ok(probe_client) = probe_client else {
         return urls.into_iter().map(|u| (u, None)).collect();
     };
 
@@ -228,11 +235,18 @@ async fn download_artifact_with_progress(
             .unwrap_or(false)
     };
 
-    let client = Client::builder()
-        .connect_timeout(Duration::from_secs(12))
-        .timeout(Duration::from_secs(600))
-        .build()
-        .map_err(|e| format!("创建下载客户端失败: {e}"))?;
+    let dl_builder = || {
+        Client::builder()
+            .connect_timeout(Duration::from_secs(12))
+            .timeout(Duration::from_secs(600))
+    };
+    let client = match AppPaths::detect() {
+        Ok(paths) => crate::network::build_http_client_for_paths(&paths, dl_builder(), &artifact.url)
+            .await
+            .or_else(|_| dl_builder().no_proxy().build().map_err(|e| e.to_string())),
+        Err(_) => dl_builder().no_proxy().build().map_err(|e| e.to_string()),
+    }
+    .map_err(|e| format!("创建下载客户端失败: {e}"))?;
 
     let mut raw_urls = vec![artifact.url.clone()];
     if let Some(fb) = artifact

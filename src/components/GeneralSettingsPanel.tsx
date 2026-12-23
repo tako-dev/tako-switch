@@ -40,6 +40,7 @@ import {
 } from "../lib/growth";
 import { AppBrandIcon } from "./BrandIcons";
 import { MaxContextLengthCard } from "./MaxContextLengthCard";
+import { NetworkDiagnosticsCard } from "./NetworkDiagnosticsCard";
 import {
   APP_DISPLAY_NAMES,
   CLIENT_ORDER,
@@ -698,13 +699,21 @@ export function GeneralSettingsPanel({
         </div>
       </section>
 
+      {/* Full-width Network Connection Mode & One-Click Diagnostics Card */}
+      <NetworkDiagnosticsCard
+        proxyMode={dashboard?.state.proxyMode}
+        bypassSystemProxy={dashboard?.state.bypassSystemProxy}
+        savingSettings={savingSettings || !dashboard}
+        onSavePatch={onSavePatch}
+      />
+
       {/* Two-Column Global Cards (stacks cleanly on narrow windows) */}
       <div className="grid grid-cols-1 min-[700px]:grid-cols-2 gap-[var(--density-section-gap)]">
         {/* Card 1: Gateway & Network */}
         <section className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] overflow-hidden flex flex-col">
           <div className="tako-panel-head border-b border-[var(--border)]">
             <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-              网关与网络
+              本地网关与标识
             </h2>
           </div>
           <div className="divide-y divide-[var(--border)] tako-panel-body flex-1">
@@ -731,29 +740,6 @@ export function GeneralSettingsPanel({
                   {fixingGateway ? "修复中..." : "立即启动"}
                 </button>
               )}
-            </div>
-
-            <div className="tako-setting-row flex items-center justify-between gap-3">
-              <div className="min-w-0">
-                <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
-                  直连 Tako 网关（绕过系统代理）
-                </div>
-                <div className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug">
-                  避免全局代理拖慢大请求上传与流式输出。
-                </div>
-              </div>
-              <ToggleSwitch
-                checked={dashboard?.state.bypassSystemProxy ?? true}
-                disabled={savingSettings || !dashboard}
-                ariaLabel="直连 Tako 网关（绕过系统代理）"
-                data-testid="settings-bypass-system-proxy-toggle"
-                onChange={(next) =>
-                  void onSavePatch(
-                    { bypassSystemProxy: next },
-                    next ? "已开启绕过系统代理直连网关" : "已切换为遵循系统代理",
-                  )
-                }
-              />
             </div>
 
             <div className="py-3 flex flex-col gap-1.5">

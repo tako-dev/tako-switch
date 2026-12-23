@@ -311,7 +311,8 @@ pub async fn fetch_cloud_catalog(paths: &AppPaths, timeout_secs: u64) -> Option<
         .and_then(|m| m.catalog)
         .or_else(|| read_disk_cache(paths, &base_url, &api_key));
 
-    let client = build_proxy_aware_client(timeout_secs.max(1), state.bypass_system_proxy).ok()?;
+    let bypass = crate::network::resolve_bypass_for_state(paths, &state).await;
+    let client = build_proxy_aware_client(timeout_secs.max(1), bypass).ok()?;
     let mut req = client
         .get(format!("{base_url}/v1/mcp/capabilities"))
         .header("Authorization", format!("Bearer {api_key}"))
@@ -1018,7 +1019,8 @@ pub async fn execute_cloud_tool(
         return handled_error("未配置 Tako 网关地址");
     }
 
-    let api_client = match build_proxy_aware_client(180, state.bypass_system_proxy) {
+    let bypass = crate::network::resolve_bypass_for_state(paths, &state).await;
+    let api_client = match build_proxy_aware_client(180, bypass) {
         Ok(c) => c,
         Err(e) => return handled_error(e),
     };

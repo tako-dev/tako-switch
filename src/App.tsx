@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { AlertCircle, ExternalLink, FileText, Globe, MessageSquare, Trash2, X } from "lucide-react";
+import { AlertCircle, ExternalLink, FileText, Globe, MessageSquare, Trash2, Wifi, X } from "lucide-react";
 import packageJson from "../package.json";
 import {
   api,
@@ -71,6 +71,7 @@ import {
   type ModelSquareTarget,
 } from "./components/ModelPickerModal";
 import { ModeOnboardingModal } from "./components/ModeOnboardingModal";
+import { NetworkDiagnosticsModal } from "./components/NetworkDiagnosticsModal";
 import { OverviewPanel } from "./components/OverviewPanel";
 import {
   SimpleOverviewPanel,
@@ -469,6 +470,7 @@ export default function App() {
   const [cliLoading, setCliLoading] = useState(false);
   const [busyCliKey, setBusyCliKey] = useState<string | null>(null);
   const [showModeGuide, setShowModeGuide] = useState(false);
+  const [showNetworkDiagModal, setShowNetworkDiagModal] = useState(false);
   const [dismissedInitialGuide, setDismissedInitialGuide] = useState(false);
   const layoutSaveSeqRef = useRef(0);
   const extensionNavigationGuardRef = useRef<ExtensionNavigationGuard | null>(null);
@@ -3586,6 +3588,16 @@ export default function App() {
           )}
           <button
             type="button"
+            data-testid="statusbar-network-diag"
+            onClick={() => setShowNetworkDiagModal(true)}
+            className="inline-flex items-center gap-1 text-[var(--text-muted)] hover:text-[var(--accent)] transition cursor-pointer"
+          >
+            <Wifi className="h-3 w-3" />
+            <span>网络诊断</span>
+          </button>
+          <span className="h-3 w-px bg-[var(--border)]" />
+          <button
+            type="button"
             onClick={() => setShowChangelogModal(true)}
             className="text-[var(--text-muted)] hover:text-[var(--text-primary)] transition cursor-pointer"
           >
@@ -3642,6 +3654,15 @@ export default function App() {
           </div>
         </div>
       )}
+
+      <NetworkDiagnosticsModal
+        open={showNetworkDiagModal}
+        onClose={() => setShowNetworkDiagModal(false)}
+        proxyMode={dashboard?.state.proxyMode}
+        bypassSystemProxy={dashboard?.state.bypassSystemProxy}
+        savingSettings={savingSettings || !dashboard}
+        onSavePatch={handleSaveSettingsPatch}
+      />
 
       {/* Register Tako account Modal */}
       {showRegisterModal && (

@@ -405,6 +405,7 @@ pub fn build_sanitized_diagnostics(paths: &AppPaths) -> serde_json::Value {
         "localGatewayHealthy": local_gateway_healthy,
         "preferChineseUi": state.prefer_chinese_ui,
         "bypassSystemProxy": state.bypass_system_proxy,
+        "proxyMode": state.proxy_mode,
         "autoCheckUpdates": state.auto_check_updates,
         "telemetryEnabled": state.telemetry_enabled,
         "loggedIn": logged_in,
@@ -426,18 +427,32 @@ pub(crate) fn telemetry_allowed(paths: &AppPaths) -> bool {
     !paths.is_test && config::read_switch_state(paths).telemetry_enabled
 }
 
-fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(timeout_secs.min(4)))
-        .timeout(Duration::from_secs(timeout_secs))
-        .user_agent(concat!("tako-switch/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| format!("创建网络客户端失败: {e}"))
+fn build_http_client(timeout_secs: u64, bypass_system_proxy: bool) -> Result<reqwest::Client, String> {
+    config::apply_proxy_policy(
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(timeout_secs.min(4)))
+            .timeout(Duration::from_secs(timeout_secs))
+            .user_agent(concat!("tako-switch/", env!("CARGO_PKG_VERSION"))),
+        bypass_system_proxy,
+    )
+    .build()
+    .map_err(|e| format!("创建网络客户端失败: {e}"))
+}
+
+fn resolve_telemetry_bypass(paths: Option<&AppPaths>) -> bool {
+    match paths {
+        Some(p) => crate::network::effective_bypass_for_state(&config::read_switch_state(p)),
+        None => AppPaths::detect()
+            .ok()
+            .map(|p| crate::network::effective_bypass_for_state(&config::read_switch_state(&p)))
+            .unwrap_or(true),
+    }
 }
 
 fn spawn_fire_and_forget(url: String, payload: serde_json::Value) {
+    let bypass = resolve_telemetry_bypass(None);
     let task = async move {
-        let Ok(client) = build_http_client(TELEMETRY_HTTP_TIMEOUT_SECS) else {
+        let Ok(client) = build_http_client(TELEMETRY_HTTP_TIMEOUT_SECS, bypass) else {
             return;
         };
         let _ = client.post(&url).json(&payload).send().await;
@@ -687,7 +702,7 @@ pub fn install_panic_hook() {
                             .build()
                         {
                             rt.block_on(async move {
-                                if let Ok(client) = build_http_client(2) {
+                                if let Ok(client) = build_http_client(2, resolve_telemetry_bypass(None)) {
                                     let _ = client.post(&url).json(&payload).send().await;
                                 }
                             });
@@ -747,8 +762,12 @@ pub(crate) async fn submit_feedback_to_url(
         "diagnostics": diagnostics,
     });
 
-    let client = build_http_client(FEEDBACK_HTTP_TIMEOUT_SECS)?;
     let url = format!("{}/v1/feedback", base_url.trim_end_matches('/'));
+    let builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(FEEDBACK_HTTP_TIMEOUT_SECS.min(4)))
+        .timeout(Duration::from_secs(FEEDBACK_HTTP_TIMEOUT_SECS))
+        .user_agent(concat!("tako-switch/", env!("CARGO_PKG_VERSION")));
+    let client = crate::network::build_http_client_for_paths(paths, builder, &url).await?;
     let resp = client
         .post(&url)
         .json(&payload)
@@ -782,7 +801,7 @@ pub(crate) async fn post_event_to_url(
     props: serde_json::Value,
 ) -> Result<u16, String> {
     let payload = build_event_envelope(paths, event_name, target_app, ok, duration_ms, props);
-    let client = build_http_client(TELEMETRY_HTTP_TIMEOUT_SECS)?;
+    let client = build_http_client(TELEMETRY_HTTP_TIMEOUT_SECS, resolve_telemetry_bypass(Some(paths)))?;
     let url = format!("{}/v1/events", base_url.trim_end_matches('/'));
     let resp = client
         .post(&url)
@@ -800,7 +819,7 @@ pub(crate) async fn post_error_to_url(
     report: ErrorReport<'_>,
 ) -> Result<u16, String> {
     let payload = build_error_envelope(paths, &report);
-    let client = build_http_client(TELEMETRY_HTTP_TIMEOUT_SECS)?;
+    let client = build_http_client(TELEMETRY_HTTP_TIMEOUT_SECS, resolve_telemetry_bypass(Some(paths)))?;
     let url = format!("{}/v1/errors", base_url.trim_end_matches('/'));
     let resp = client
         .post(&url)

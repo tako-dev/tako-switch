@@ -381,9 +381,10 @@ pub async fn fetch_manifest(paths: &AppPaths) -> Result<(String, Manifest), Stri
         }
     }
     let state = read_switch_state(paths);
+    let bypass = crate::network::resolve_bypass_for_state(paths, &state).await;
     let client = apply_proxy_policy(
         Client::builder().timeout(Duration::from_secs(12)),
-        state.bypass_system_proxy,
+        bypass,
     )
     .build()
     .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;

@@ -2217,7 +2217,7 @@ fn cli_http_client(paths: &AppPaths) -> Result<reqwest::Client, String> {
     let state = read_switch_state(paths);
     apply_proxy_policy(
         reqwest::Client::builder().timeout(Duration::from_secs(10)),
-        state.bypass_system_proxy,
+        crate::network::effective_bypass_for_state(&state),
     )
     .build()
     .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))

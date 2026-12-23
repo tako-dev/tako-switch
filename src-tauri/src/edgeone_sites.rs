@@ -483,13 +483,14 @@ pub fn create_sample_site(paths: &AppPaths) -> Result<EdgeOneSourceInspection, S
 
 pub async fn check_sites_health(paths: &AppPaths, urls: Vec<String>) -> Vec<EdgeOneSiteHealth> {
     let state = read_switch_state(paths);
+    let bypass = crate::network::resolve_bypass_for_state(paths, &state).await;
     let client = match apply_proxy_policy(
         Client::builder()
             .connect_timeout(Duration::from_secs(HEALTH_CHECK_TIMEOUT_SECS))
             .timeout(Duration::from_secs(HEALTH_CHECK_TIMEOUT_SECS))
             .redirect(reqwest::redirect::Policy::limited(5))
             .user_agent(concat!("tako-switch/", env!("CARGO_PKG_VERSION"))),
-        state.bypass_system_proxy,
+        bypass,
     )
     .build()
     {
