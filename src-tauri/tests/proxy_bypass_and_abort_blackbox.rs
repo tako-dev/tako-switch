@@ -1001,7 +1001,8 @@ fn auto_fallback_retry_aborts_promptly_when_downstream_disconnects() {
         );
         raw_client.write_all(req.as_bytes()).await.unwrap();
 
-        tokio::time::timeout(Duration::from_secs(2), arrived_rx)
+        // Windows TCP stack retries SYN on refused loopback ports for ~2.05s before returning ECONNREFUSED.
+        tokio::time::timeout(Duration::from_secs(6), arrived_rx)
             .await
             .expect("Auto fallback should reach hanging proxy upstream")
             .unwrap();
