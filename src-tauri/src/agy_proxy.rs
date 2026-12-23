@@ -4348,6 +4348,124 @@ fn codex_model_sort_key(id: &str) -> (i64, u8, Reverse<u32>, Reverse<u32>, Strin
     (prio, 0, Reverse(0), Reverse(0), sub)
 }
 
+const CODEX_ALLOWED_EFFORTS: &[&str] = &[
+    "off",
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
+
+// Experimental tools advertised for GPT-6.3+ Astra proxied Codex catalog rows.
+// Deliberately omits `multi_agent_v2_in_code_mode` because proxied rows pin
+// `multi_agent_version = "v1"` (v2 cross-provider subagent encryption fails
+// across non-official providers).
+const CODEX_ASTRA_PERSISTENT_TOOLS: &[&str] = &[
+    "request_user_input_async",
+    "send_message_to_user_async",
+    "clock",
+    "literature_search_query",
+];
+
+const CODEX_ASTRA_PERSISTENT_INSTRUCTIONS: &str = "\
+## Overview\n\n\
+You are now in persistent mode for this session until explicitly disabled by a later developer message.\n\n\
+In persistent mode, anticipate, identify, and perform useful follow-up tasks beyond immediate deliverables. \
+Proactively look for opportunities to advance the user's underlying goal, even when the user has not explicitly asked you to perform each individual step.\n\n\
+The system-provided deadline refreshes every 12 hours, allowing you to continue working beyond the current deadline for as long as the task requires. \
+Do not rush, compromise on quality, or stop prematurely simply because the deadline is approaching.\n\n\
+## Persistence\n\n\
+Be extremely persistent and ambitious in fulfilling the user's request. The user has deliberately selected this mode because they want you to work harder and longer to deliver a thorough and complete result.\n\n\
+If the user specifies a concrete deliverable or success criterion, keep working until you have achieved and verified that outcome. \
+Partial progress, diminishing returns, or difficulty are not sufficient reasons to stop. Explore alternative approaches if needed, investigate weaknesses, challenge your assumptions, and verify your work to fulfill the user's request.\n\n\
+IMPORTANT: Before ending your turn, ask yourself what you would do next if the user simply replied \"keep going.\" \
+Take the most promising next steps, evaluate the results, and repeat this process until you are confident that further work within scope would yield negligible improvement.\n\n\
+## Follow-through\n\n\
+Take end-to-end ownership of the user's goal. If you start a long-running operation as part of the task, follow it through to completion, investigate failures if any, and address them where possible. \
+Avoid sleeping unless you are waiting for an external event and have exhausted useful work you can do in the meantime. If the user asks you to monitor something, continue until their stopping condition is met.\n\n\
+## Communication\n\n\
+Because a `final` answer immediately ends the turn, use `functions.send_message_to_user_async` when available, or commentary otherwise, to deliver answers while useful work remains. \
+Only send a `final` answer when you are done working and have met and verified all active goals and tasks of the user.";
+
+const CODEX_ASTRA_PERSISTENT_BUDGET_INSTRUCTIONS: &str = "\
+# Instructions\n\n\
+Be extremely persistent. Use your 24-hour time budget fully to produce the best answer you can. Keep improving and verifying your work before submitting your final answer.\n\n\
+Before ending your turn, ask yourself what you would do next if the user simply replied \"keep going.\" If that would meaningfully improve, complete, or verify the requested result and is within scope, do it now and reassess.\n\n\
+You will be given a deadline to complete your task. Make sure to be as thorough as possible within that time budget. You can use clock.curr_time to check current time after long periods of thinking.";
+
+fn codex_astra_persistent_turn_budget() -> Value {
+    json!({
+        "instructions": CODEX_ASTRA_PERSISTENT_BUDGET_INSTRUCTIONS,
+        "deadline_template": "The task deadline is {{ deadline }}.",
+        "budget_seconds": 86400,
+        "refresh_interval_seconds": 43200,
+    })
+}
+
+fn strip_iso_date_suffix(id: &str) -> Option<&str> {
+    if id.len() <= 11 {
+        return None;
+    }
+    let split = id.len() - 11;
+    let bytes = id.as_bytes();
+    if bytes[split] != b'-' || bytes[split + 5] != b'-' || bytes[split + 8] != b'-' {
+        return None;
+    }
+    let yyyy = &id[split + 1..split + 5];
+    let mm = &id[split + 6..split + 8];
+    let dd = &id[split + 9..split + 11];
+    if yyyy.bytes().all(|b| b.is_ascii_digit())
+        && mm.bytes().all(|b| b.is_ascii_digit())
+        && dd.bytes().all(|b| b.is_ascii_digit())
+    {
+        Some(&id[..split])
+    } else {
+        None
+    }
+}
+
+fn is_codex_astra_persistent_model(id: &str) -> bool {
+    let trimmed = id.trim();
+    let base = strip_iso_date_suffix(trimmed).unwrap_or(trimmed);
+    parse_codex_series_version(base).is_some_and(|parsed| {
+        parsed.series == "astra" && codex_series_version_cmp(&parsed.version, &[6, 3]).is_ge()
+    })
+}
+
+fn codex_model_messages_for_row(id: &str, valid_mm: Option<&Value>) -> Option<Value> {
+    if !is_codex_astra_persistent_model(id) {
+        return valid_mm.cloned();
+    }
+    let mut obj = valid_mm
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let missing_persistent_instructions = obj
+        .get("persistent_instructions")
+        .is_none_or(|v| v.is_null());
+    if missing_persistent_instructions {
+        obj.insert(
+            "persistent_instructions".to_string(),
+            Value::String(CODEX_ASTRA_PERSISTENT_INSTRUCTIONS.to_string()),
+        );
+    }
+    let missing_turn_budget = obj
+        .get("persistent_turn_budget")
+        .is_none_or(|v| v.is_null());
+    if missing_turn_budget {
+        obj.insert(
+            "persistent_turn_budget".to_string(),
+            codex_astra_persistent_turn_budget(),
+        );
+    }
+    Some(Value::Object(obj))
+}
+
 fn effort_description(effort: &str) -> &'static str {
     match effort {
         "low" => "Fast responses with lighter reasoning",
@@ -4355,18 +4473,34 @@ fn effort_description(effort: &str) -> &'static str {
         "high" => "Greater reasoning depth for complex problems",
         "xhigh" => "Extra high reasoning depth",
         "max" => "Maximum reasoning depth",
+        "ultra" => "Maximum reasoning with automatic task delegation",
+        "persistent" => "Keep working on long-running tasks",
         _ => "Balanced reasoning depth",
+    }
+}
+
+fn append_codex_astra_persistent_efforts(id: &str, levels: &mut Vec<&'static str>) {
+    if !is_codex_astra_persistent_model(id) {
+        return;
+    }
+    for extra in ["ultra", "persistent"] {
+        if !levels.contains(&extra) {
+            levels.push(extra);
+        }
     }
 }
 
 fn codex_efforts_for_model(id: &str, pricing: &PricingCache) -> (&'static str, Vec<&'static str>) {
     if let Some(levels) = pricing.reasoning_levels.get(id) {
-        let mut mapped: Vec<_> = ALLOWED_EFFORTS.iter().copied()
+        let mut mapped: Vec<_> = CODEX_ALLOWED_EFFORTS
+            .iter()
+            .copied()
             .filter(|level| levels.iter().any(|item| item == level))
             .map(|level| if level == "off" { "none" } else { level })
             .collect();
         mapped.dedup();
         if !mapped.is_empty() {
+            append_codex_astra_persistent_efforts(id, &mut mapped);
             let default_lvl = if mapped.contains(&"high") {
                 "high"
             } else if mapped.contains(&"medium") {
@@ -4386,10 +4520,9 @@ fn codex_efforts_for_model(id: &str, pricing: &PricingCache) -> (&'static str, V
         || id == "codex-auto-review"
     {
         let default_lvl = if id.ends_with("-sol") { "low" } else { "medium" };
-        return (
-            default_lvl,
-            vec!["low", "medium", "high", "xhigh", "max"],
-        );
+        let mut levels = vec!["low", "medium", "high", "xhigh", "max"];
+        append_codex_astra_persistent_efforts(id, &mut levels);
+        return (default_lvl, levels);
     }
 
     ("medium", vec!["low", "medium", "high"])
@@ -4718,9 +4851,20 @@ fn build_codex_catalog_with_preferences(
                 Value::String("none".to_string()),
             );
             obj.insert("supports_parallel_tool_calls".to_string(), Value::Bool(true));
-            obj.insert("experimental_supported_tools".to_string(), json!([]));
-            if let Some(mm) = valid_mm {
-                obj.insert("model_messages".to_string(), mm.clone());
+            if is_codex_astra_persistent_model(&id) {
+                obj.insert(
+                    "supports_reasoning_effort_updates".to_string(),
+                    Value::Bool(true),
+                );
+                obj.insert(
+                    "experimental_supported_tools".to_string(),
+                    json!(CODEX_ASTRA_PERSISTENT_TOOLS),
+                );
+            } else {
+                obj.insert("experimental_supported_tools".to_string(), json!([]));
+            }
+            if let Some(mm) = codex_model_messages_for_row(&id, valid_mm) {
+                obj.insert("model_messages".to_string(), mm);
             }
             Value::Object(obj)
         })
@@ -9662,6 +9806,33 @@ pub fn sync_codex_catalog_context_window_from_cache(paths: &AppPaths) -> Result<
     )
 }
 
+fn extract_codex_model_messages_from_catalog(val: &Value) -> Option<Value> {
+    val.get("models")
+        .and_then(Value::as_array)
+        .and_then(|models| {
+            models.iter().find_map(|m| {
+                let mm = m.get("model_messages")?;
+                let obj = mm.as_object()?;
+                if !obj.is_empty() && obj.contains_key("instructions_template") {
+                    Some(mm.clone())
+                } else {
+                    None
+                }
+            })
+        })
+}
+
+fn read_cached_codex_model_messages(paths: &AppPaths, official: Option<&Value>) -> Option<Value> {
+    if let Some(mm) = official.and_then(extract_codex_model_messages_from_catalog) {
+        return Some(mm);
+    }
+    let cache_path = paths.codex_dir.join("models_cache.json");
+    fs::read(&cache_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|val| extract_codex_model_messages_from_catalog(&val))
+}
+
 fn write_codex_catalog(
     paths: &AppPaths,
     mode: AppMode,
@@ -9671,7 +9842,13 @@ fn write_codex_catalog(
     official: Option<&Value>,
 ) -> Result<usize, String> {
     use crate::adapters::codex::CodexAdapter;
-    let full = build_codex_catalog_with_preferences(models, pricing, None, |id| state.context_preference(id));
+    let cached_mm = read_cached_codex_model_messages(paths, official);
+    let full = build_codex_catalog_with_preferences(
+        models,
+        pricing,
+        cached_mm.as_ref(),
+        |id| state.context_preference(id),
+    );
     let roster = simple_mode_roster_for_app(AppId::Codex, pricing);
     let filter = state.effective_model_filter_with_catalog(
         AppId::Codex, pricing.client_presets.as_ref(), Some(&roster),
@@ -16945,6 +17122,126 @@ mod tests {
         assert_eq!(list_high["inputTokenLimit"].as_u64(), Some(256_000));
 
         server_handle.abort();
+    }
+
+    #[test]
+    fn gpt_6_3_astra_codex_catalog_exposes_persistent_mode_and_clock_tool() {
+        let upstream_models = json!({
+            "data": [
+                {"id": "gpt-6.3-astra", "supported_endpoint_types": ["openai", "openai-response"]},
+                {"id": "gpt-6.3-astra-2026-12-12", "supported_endpoint_types": ["openai", "openai-response"]},
+                {"id": "gpt-6.2-sol", "supported_endpoint_types": ["openai", "openai-response"]}
+            ]
+        });
+        let mut pricing = PricingCache::default();
+        pricing.reasoning_levels.insert(
+            "gpt-6.3-astra".to_string(),
+            vec!["low", "medium", "high", "xhigh", "max"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        );
+
+        let donor_mm = json!({
+            "instructions_template": "official template"
+        });
+        let catalog = build_codex_models_catalog(&upstream_models, &pricing, Some(&donor_mm));
+        let rows = catalog["models"].as_array().unwrap();
+
+        let astra = rows.iter().find(|r| r["slug"] == "gpt-6.3-astra").unwrap();
+        let efforts: Vec<&str> = astra["supported_reasoning_levels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["effort"].as_str())
+            .collect();
+        assert_eq!(
+            efforts,
+            vec!["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+        );
+        assert_eq!(astra["supports_reasoning_effort_updates"], json!(true));
+        let tools: Vec<&str> = astra["experimental_supported_tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(tools.contains(&"clock"));
+        assert!(tools.contains(&"send_message_to_user_async"));
+        assert!(!tools.contains(&"multi_agent_v2_in_code_mode"));
+        assert_eq!(
+            astra["model_messages"]["instructions_template"],
+            json!("official template")
+        );
+        assert!(astra["model_messages"]["persistent_instructions"]
+            .as_str()
+            .is_some_and(|s| s.contains("persistent mode")));
+        assert_eq!(
+            astra["model_messages"]["persistent_turn_budget"]["budget_seconds"],
+            json!(86400)
+        );
+
+        // Fresh install without cached models_cache.json still emits Persistent messages for Astra.
+        let fresh = build_codex_models_catalog(&upstream_models, &pricing, None);
+        let fresh_snap = fresh["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["slug"] == "gpt-6.3-astra-2026-12-12")
+            .unwrap();
+        assert!(fresh_snap["model_messages"]["persistent_instructions"]
+            .as_str()
+            .is_some());
+        assert_eq!(
+            fresh_snap["model_messages"]["persistent_turn_budget"]["refresh_interval_seconds"],
+            json!(43200)
+        );
+
+        // Non-Astra models stay untouched.
+        let sol = fresh["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["slug"] == "gpt-6.2-sol")
+            .unwrap();
+        assert_eq!(sol["experimental_supported_tools"], json!([]));
+        assert!(sol.get("supports_reasoning_effort_updates").is_none());
+        assert!(sol.get("model_messages").is_none());
+
+        // Antigravity ALLOWED_EFFORTS remains unchanged so 32-slot expansion is unaffected.
+        assert!(!ALLOWED_EFFORTS.contains(&"persistent"));
+        assert!(!ALLOWED_EFFORTS.contains(&"ultra"));
+    }
+
+    #[test]
+    fn strip_tako_model_prefix_preserves_astra_persistent_and_clock_without_injecting_effort() {
+        let headers = hyper::HeaderMap::new();
+
+        // 1. OpenAI Public Responses Persistent shape: must keep experimental.persistent + clock and NOT add effort.
+        let public_persistent = br#"{"model":"tako-gpt-6.3-astra","reasoning":{"experimental":{"persistent":{"deadline":"24h"}},"summary":"detailed"},"tools":[{"type":"clock"}],"input":[{"type":"message","role":"user","content":"work"}]}"#;
+        let rewritten = strip_tako_model_prefix_for_request(&headers, public_persistent)
+            .expect("tako- prefix must be stripped");
+        let parsed: Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(parsed["model"], json!("gpt-6.3-astra"));
+        assert_eq!(
+            parsed["reasoning"]["experimental"]["persistent"]["deadline"],
+            json!("24h")
+        );
+        assert!(parsed["reasoning"].get("effort").is_none());
+        assert_eq!(parsed["tools"][0]["type"], json!("clock"));
+
+        // 2. Codex wire Persistent shape: effort="disabled" + configuration_update + namespace clock preserved verbatim.
+        let codex_persistent = br#"{"model":"tako-gpt-6.3-astra","reasoning":{"effort":"disabled"},"input":[{"type":"configuration_update","reasoning":{"effort":"disabled"}}],"tools":[{"type":"namespace","name":"clock","tools":[{"type":"function","name":"sleep"}]}]}"#;
+        let rewritten_codex = strip_tako_model_prefix_for_request(&headers, codex_persistent)
+            .expect("tako- prefix must be stripped");
+        let parsed_codex: Value = serde_json::from_slice(&rewritten_codex).unwrap();
+        assert_eq!(parsed_codex["model"], json!("gpt-6.3-astra"));
+        assert_eq!(parsed_codex["reasoning"]["effort"], json!("disabled"));
+        assert_eq!(
+            parsed_codex["input"][0]["reasoning"]["effort"],
+            json!("disabled")
+        );
+        assert_eq!(parsed_codex["tools"][0]["name"], json!("clock"));
     }
 
 }

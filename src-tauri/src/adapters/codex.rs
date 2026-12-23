@@ -2721,4 +2721,32 @@ conversationDetailMode = "STEPS_PROSE"
             r#"{"auth_mode":"chatgpt","tokens":{"access_token":"legacy-preserved"}}"#
         );
     }
+
+    #[test]
+    fn codex_apply_mode_preserves_persistent_reasoning_effort_in_config_toml() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        fs::write(
+            CodexAdapter::config_path(&paths),
+            "model = \"gpt-6.3-astra\"\nmodel_reasoning_effort = \"persistent\"\n",
+        )
+        .unwrap();
+        write_auth(
+            &paths,
+            r#"{"auth_mode":"chatgpt","tokens":{"access_token":"tok"}}"#,
+        );
+        save_switch_auth(&paths, Some("cr_persist"), Some("1"), Some("oauth")).unwrap();
+        let adapter = CodexAdapter;
+
+        for mode in [AppMode::Tako, AppMode::Fusion, AppMode::Official] {
+            adapter.apply_mode(&paths, mode).unwrap();
+            let doc = CodexAdapter::read_doc(&paths).unwrap();
+            assert_eq!(
+                doc.get("model_reasoning_effort").and_then(|v| v.as_str()),
+                Some("persistent"),
+                "apply_mode({mode:?}) must never overwrite user model_reasoning_effort=persistent"
+            );
+        }
+    }
 }
