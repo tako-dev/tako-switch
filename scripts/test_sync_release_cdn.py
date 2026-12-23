@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -18,6 +19,7 @@ SPEC = importlib.util.spec_from_file_location(
 )
 assert SPEC and SPEC.loader
 mod = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = mod
 SPEC.loader.exec_module(mod)
 
 
@@ -392,6 +394,27 @@ class SyncReleaseCdnTests(unittest.TestCase):
         self.assertFalse(res_net.permission_issue)
         self.assertIn("connection timed out", res_net.error or "")
 
+        # Non-object JSON response and boolean count handling.
+        res_list = mod.refresh_dogecloud_cdn_urls(
+            "ak",
+            "sk",
+            ["https://dl.lven.asia/tako-switch/latest.json"],
+            opener=lambda req, timeout=None: FakeResp(200, "[]"),
+        )
+        self.assertFalse(res_list.ok)
+        self.assertIn("non-object JSON", res_list.error or "")
+
+        res_bool_count = mod.refresh_dogecloud_cdn_urls(
+            "ak",
+            "sk",
+            ["https://dl.lven.asia/tako-switch/latest.json"],
+            opener=lambda req, timeout=None: FakeResp(
+                200, json.dumps({"code": 200, "msg": "OK", "data": {"task_id": "T1", "count": True}})
+            ),
+        )
+        self.assertTrue(res_bool_count.ok)
+        self.assertIsNone(res_bool_count.count)
+
     def test_query_dogecloud_refresh_task_parses_task_and_handles_errors(self) -> None:
         captured: list[object] = []
 
@@ -448,6 +471,14 @@ class SyncReleaseCdnTests(unittest.TestCase):
                 "sk",
                 "REFRESH.TX.1",
                 opener=lambda req, timeout=None: (_ for _ in ()).throw(OSError("network down")),
+            )
+        )
+        self.assertIsNone(
+            mod.query_dogecloud_refresh_task(
+                "ak",
+                "sk",
+                "REFRESH.TX.1",
+                opener=lambda req, timeout=None: FakeResp(200, "[]"),
             )
         )
 
@@ -570,6 +601,31 @@ class SyncReleaseCdnTests(unittest.TestCase):
                     delay=0,
                     opener=lambda req, timeout=None: FakeResp(200, wrong_url_body),
                 )
+
+            # Malformed platforms payloads must return False instead of crashing with AttributeError.
+            malformed_list_platforms = json.dumps({"version": "2.4.27", "platforms": []})
+            with self.assertRaises(RuntimeError):
+                mod.verify_latest_json(
+                    latest,
+                    retries=1,
+                    delay=0,
+                    opener=lambda req, timeout=None: FakeResp(200, malformed_list_platforms),
+                )
+
+            malformed_entry = json.dumps({"version": "2.4.27", "platforms": {"plat-0": "not-a-dict"}})
+            with self.assertRaises(RuntimeError):
+                mod.verify_latest_json(
+                    latest,
+                    retries=1,
+                    delay=0,
+                    opener=lambda req, timeout=None: FakeResp(200, malformed_entry),
+                )
+
+            # Empty platforms in local latest-cn.json must fail loudly.
+            empty_latest = Path(td) / "empty-latest.json"
+            empty_latest.write_text(json.dumps({"version": "2.4.27", "platforms": {}}), encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                mod.verify_latest_json(empty_latest, retries=1, delay=0)
 
     def test_main_runs_dogecloud_refresh_and_verify_after_upload(self) -> None:
         with tempfile.TemporaryDirectory() as td:

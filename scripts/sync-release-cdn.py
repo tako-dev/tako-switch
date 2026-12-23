@@ -44,10 +44,18 @@ DIAGNOSTIC_HEADERS = ("last-modified", "x-cache-lookup", "cache-control", "date"
 
 
 def _load_sibling_module(name: str, path: Path):
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
     spec = importlib.util.spec_from_file_location(name, path)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    sys.modules[name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(name, None)
+        raise
     return mod
 
 
@@ -243,7 +251,10 @@ def _fetch_latest_json(
             return status, None, headers, "response JSON is not an object"
         return status, data, headers, None
     except urllib.error.HTTPError as exc:
-        return exc.code, None, _extract_diagnostic_headers(exc), f"HTTP {exc.code}"
+        try:
+            return exc.code, None, _extract_diagnostic_headers(exc), f"HTTP {exc.code}"
+        finally:
+            exc.close()
     except Exception as exc:
         return None, None, {}, str(exc)
 
@@ -258,9 +269,14 @@ def _matches_expected_manifest(
     version = str(remote.get("version") or "").strip() or None
     if version != expected_version:
         return False, version
-    remote_platforms = remote.get("platforms") or {}
+    remote_platforms = remote.get("platforms")
+    if not isinstance(remote_platforms, dict):
+        return False, version
     for plat_key, expected_url in expected_platforms.items():
-        actual_url = str((remote_platforms.get(plat_key) or {}).get("url") or "").strip()
+        plat_obj = remote_platforms.get(plat_key)
+        if not isinstance(plat_obj, dict):
+            return False, version
+        actual_url = str(plat_obj.get("url") or "").strip()
         if actual_url != expected_url:
             return False, version
     return True, version
@@ -300,6 +316,8 @@ def verify_latest_json(
         for k, v in (local_data.get("platforms") or {}).items()
         if isinstance(v, dict) and v.get("url")
     }
+    if not expected_platforms:
+        raise RuntimeError(f"no platform urls found in {latest_cn}")
     edge_url = derive_latest_cdn_url(latest_cn, latest_url)
 
     origin_ok = False
@@ -354,7 +372,11 @@ def verify_latest_json(
             if isinstance(task_info, dict):
                 refresh_status = str(task_info.get("status") or "").strip() or None
                 raw_pct = task_info.get("percent")
-                refresh_percent = int(raw_pct) if isinstance(raw_pct, int) else None
+                refresh_percent = (
+                    int(raw_pct)
+                    if isinstance(raw_pct, int) and not isinstance(raw_pct, bool)
+                    else None
+                )
 
         if attempt < total_attempts:
             refresh_note = ""

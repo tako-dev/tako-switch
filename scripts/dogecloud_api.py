@@ -135,37 +135,40 @@ def refresh_dogecloud_cdn_urls(
     except urllib.error.HTTPError as exc:
         body_preview = ""
         try:
-            body_preview = exc.read(512).decode("utf-8", errors="replace").strip()
-        except Exception:
-            body_preview = ""
-        err_code: str | None = None
-        msg: str | None = str(exc.reason)
-        if body_preview:
             try:
-                err_payload = json.loads(body_preview)
-                if isinstance(err_payload, dict):
-                    err_code = str(err_payload.get("err_code") or "").strip() or None
-                    parsed_msg = str(err_payload.get("msg") or "").strip()
-                    if parsed_msg:
-                        msg = parsed_msg
+                body_preview = exc.read(512).decode("utf-8", errors="replace").strip()
             except Exception:
-                pass
-        perm = is_doge_permission_error(exc.code, err_code, f"{msg or ''} {body_preview}")
-        hint = (
-            " Check DOGE_ACCESS_KEY/DOGE_SECRET_KEY CDN refresh permissions in DogeCloud console."
-            if perm
-            else ""
-        )
-        detail = f" ({body_preview})" if body_preview else ""
-        return CdnRefreshResult(
-            ok=False,
-            urls=clean_urls,
-            code=exc.code,
-            err_code=err_code,
-            msg=msg,
-            permission_issue=perm,
-            error=f"DogeCloud CDN refresh HTTP {exc.code}{detail}.{hint}".strip(),
-        )
+                body_preview = ""
+            err_code: str | None = None
+            msg: str | None = str(exc.reason)
+            if body_preview:
+                try:
+                    err_payload = json.loads(body_preview)
+                    if isinstance(err_payload, dict):
+                        err_code = str(err_payload.get("err_code") or "").strip() or None
+                        parsed_msg = str(err_payload.get("msg") or "").strip()
+                        if parsed_msg:
+                            msg = parsed_msg
+                except Exception:
+                    pass
+            perm = is_doge_permission_error(exc.code, err_code, f"{msg or ''} {body_preview}")
+            hint = (
+                " Check DOGE_ACCESS_KEY/DOGE_SECRET_KEY CDN refresh permissions in DogeCloud console."
+                if perm
+                else ""
+            )
+            detail = f" ({body_preview})" if body_preview else ""
+            return CdnRefreshResult(
+                ok=False,
+                urls=clean_urls,
+                code=exc.code,
+                err_code=err_code,
+                msg=msg,
+                permission_issue=perm,
+                error=f"DogeCloud CDN refresh HTTP {exc.code}{detail}.{hint}".strip(),
+            )
+        finally:
+            exc.close()
     except Exception as exc:
         return CdnRefreshResult(
             ok=False,
@@ -173,14 +176,26 @@ def refresh_dogecloud_cdn_urls(
             error=f"DogeCloud CDN refresh request failed for {', '.join(clean_urls)}: {exc}",
         )
 
+    if not isinstance(payload, dict):
+        return CdnRefreshResult(
+            ok=False,
+            urls=clean_urls,
+            error=(
+                f"DogeCloud CDN refresh returned non-object JSON ({type(payload).__name__}) "
+                f"for {', '.join(clean_urls)}."
+            ),
+        )
+
     code = payload.get("code")
     err_code = str(payload.get("err_code") or "").strip() or None
     msg = str(payload.get("msg") or "").strip() or None
     if code == 200:
-        data = payload.get("data") or {}
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            data = {}
         task_id = str(data.get("task_id") or "").strip() or None
         raw_count = data.get("count")
-        count = int(raw_count) if isinstance(raw_count, int) else None
+        count = int(raw_count) if isinstance(raw_count, int) and not isinstance(raw_count, bool) else None
         return CdnRefreshResult(
             ok=True,
             urls=clean_urls,
@@ -190,7 +205,8 @@ def refresh_dogecloud_cdn_urls(
             msg=msg or "OK",
         )
 
-    perm = is_doge_permission_error(code if isinstance(code, int) else None, err_code, msg)
+    code_int = code if isinstance(code, int) and not isinstance(code, bool) else None
+    perm = is_doge_permission_error(code_int, err_code, msg)
     err_parts = [f"code={code}"]
     if err_code:
         err_parts.append(f"err_code={err_code}")
@@ -209,7 +225,7 @@ def refresh_dogecloud_cdn_urls(
     return CdnRefreshResult(
         ok=False,
         urls=clean_urls,
-        code=code if isinstance(code, int) else None,
+        code=code_int,
         err_code=err_code,
         msg=msg,
         permission_issue=perm,
@@ -241,6 +257,12 @@ def query_dogecloud_refresh_task(
     except Exception as exc:
         print(f"[cdn-refresh] query task {task_id} failed: {exc}", file=sys.stderr)
         return None
+    if not isinstance(payload, dict):
+        print(
+            f"[cdn-refresh] query task {task_id} returned non-object JSON ({type(payload).__name__})",
+            file=sys.stderr,
+        )
+        return None
     if payload.get("code") != 200:
         print(
             f"[cdn-refresh] query task {task_id} returned code={payload.get('code')} "
@@ -248,5 +270,8 @@ def query_dogecloud_refresh_task(
             file=sys.stderr,
         )
         return None
-    tasks = (payload.get("data") or {}).get("tasks") or []
-    return tasks[0] if tasks else None
+    data = payload.get("data")
+    tasks = data.get("tasks") if isinstance(data, dict) else None
+    if not isinstance(tasks, list) or not tasks:
+        return None
+    return tasks[0] if isinstance(tasks[0], dict) else None

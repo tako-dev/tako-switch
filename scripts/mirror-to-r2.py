@@ -142,11 +142,19 @@ def infer_s3_region(endpoint_url: str, explicit_region: str | None = None) -> st
 
 
 def _load_dogecloud_api_module():
+    existing = sys.modules.get("dogecloud_api")
+    if existing is not None:
+        return existing
     path = Path(__file__).resolve().parent / "dogecloud_api.py"
     spec = importlib.util.spec_from_file_location("dogecloud_api", path)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    sys.modules["dogecloud_api"] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop("dogecloud_api", None)
+        raise
     return mod
 
 
