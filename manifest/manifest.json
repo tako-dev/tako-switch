@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-23T02:45:00Z",
+  "generatedAt": "2026-12-23T06:32:03Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -39,34 +39,31 @@
     },
     "codex": {
       "displayName": "Codex Desktop",
-      "version": "26.1218.42203",
-      "releaseNotes": "Codex Desktop 26.1218.42203：同步官方最新稳定版本，保持 macOS 与 Windows 双端对 Tako 服务及简体中文界面的完整兼容。",
+      "version": "26.1218.51550",
+      "releaseNotes": "Codex Desktop 26.1218.51550：同步官方最新稳定版本，保持 macOS 与 Windows 双端对 Tako 服务及简体中文界面的完整兼容。",
       "highlights": [
         "同步 Codex Desktop 官方最新稳定版，双端兼容性与稳定性已验证",
         "完整支持简体中文界面，自动保留现有 Tako 配置与账号登录状态",
         "采用国内高速下载，升级后无需重新配置"
       ],
-      "publishedAt": "2026-12-22T16:42:45Z",
+      "publishedAt": "2026-12-23T02:09:34Z",
       "changelogUrl": "https://github.com/openai/codex/releases",
       "compatibilityNote": "已通过 macOS 与 Windows 双端兼容性及官方签名验证，支持简体中文界面与国内高速下载，安装后可直接使用 Tako 模型。",
       "platforms": {
         "macos-arm64": {
-          "url": "https://dl.lven.asia/apps/codex/macos-arm64/26.1218.42203/ChatGPT-darwin-arm64-26.1218.42203.zip",
-          "version": "26.1218.42203",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1218.51550.zip",
+          "version": "26.1218.51550",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 746923703,
-          "sha256": "c29daddbbfee77613fb01fd17740d09a851e10795064a6216086036274f81f6b",
-          "fallbackUrl": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1218.42203.zip"
+          "size": 746947955,
+          "sha256": "c8dac12ed4fc2bfb8cb8c4cffde6069229f1a1e70ec3d6f550afd621dc13299b"
         },
         "macos-x64": {
-          "url": "https://dl.lven.asia/apps/codex/macos-x64/26.1218.42203/ChatGPT-darwin-x64-26.1218.42203.zip",
-          "version": "26.1218.42203",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1218.51550.zip",
+          "version": "26.1218.51550",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 763580048,
-          "sha256": "2ef8c4773408f034ad8f0bbc935502ab2c07e4a7be261a90093ab370d1117767",
-          "fallbackUrl": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1218.42203.zip"
+          "size": 763598292
         },
         "windows-x64": {
           "url": "https://dl.lven.asia/apps/codex/windows-x64/26.1215.2850.0/ChatGPT-x64.msix",
