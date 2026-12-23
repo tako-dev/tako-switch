@@ -2240,9 +2240,13 @@ fn normalize_switch_auth(mut auth: SwitchAuth) -> SwitchAuth {
         if let Some(existing) = normalized_keys.iter_mut().find(|k| k.id == derived_id) {
             if existing.api_id.is_none() && auth.api_id.is_some() {
                 existing.api_id = auth.api_id.clone();
+            } else if auth.api_id.is_none() && existing.api_id.is_some() {
+                auth.api_id = existing.api_id.clone();
             }
             if existing.auth_source.is_none() && auth.auth_source.is_some() {
                 existing.auth_source = auth.auth_source.clone();
+            } else if auth.auth_source.is_none() && existing.auth_source.is_some() {
+                auth.auth_source = existing.auth_source.clone();
             }
         } else {
             normalized_keys.insert(
@@ -2572,8 +2576,23 @@ pub fn read_main_api_key(paths: &AppPaths) -> Option<String> {
 }
 
 pub fn read_main_api_id(paths: &AppPaths) -> Option<String> {
-    read_switch_auth(paths)
+    let auth = read_switch_auth(paths);
+    if let Some(id) = auth
         .api_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(id.to_string());
+    }
+    let active_id = auth
+        .active_key_id
+        .clone()
+        .or_else(|| auth.api_key.as_deref().map(key_profile_id))?;
+    auth.saved_keys
+        .into_iter()
+        .find(|k| k.id == active_id)
+        .and_then(|k| k.api_id)
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -4390,5 +4409,36 @@ mod tests {
         let re_dir = read_switch_state(&dir_paths);
         assert_eq!(re_dir.proxy_mode, ProxyMode::Direct);
         assert!(re_dir.bypass_system_proxy);
+    }
+
+    #[test]
+    fn read_main_api_id_backfills_from_active_saved_key_when_top_level_missing() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let key = "cr_active_saved_only_uid";
+        let key_id = key_profile_id(key);
+        let raw = serde_json::json!({
+            "apiKey": key,
+            "activeKeyId": key_id,
+            "savedKeys": [
+                {
+                    "id": key_id,
+                    "apiKey": key,
+                    "apiId": "7788",
+                    "authSource": "manual_key"
+                }
+            ]
+        });
+        write_atomic(
+            &paths.auth_path(),
+            serde_json::to_string(&raw).unwrap().as_bytes(),
+            true,
+        )
+        .unwrap();
+
+        let normalized = read_switch_auth(&paths);
+        assert_eq!(normalized.api_id.as_deref(), Some("7788"));
+        assert_eq!(normalized.auth_source.as_deref(), Some("manual_key"));
+        assert_eq!(read_main_api_id(&paths).as_deref(), Some("7788"));
     }
 }

@@ -1261,7 +1261,15 @@ pub async fn exchange_desktop_token(
         .pointer("/data/key")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "响应缺少 data.key".to_string())?;
-    let api_id = get_key_id(&client, base_url, key).await.ok();
+    let mut api_id = json_value_to_id_string(payload.pointer("/data/user/id"));
+    if api_id.is_none() {
+        api_id = get_key_id_with_fallback(paths, base_url, state.proxy_mode, key)
+            .await
+            .ok();
+    }
+    if api_id.is_none() {
+        api_id = get_key_id(&client, base_url, key).await.ok();
+    }
     save_switch_auth(paths, Some(key), api_id.as_deref(), Some("oauth"))
 }
 
@@ -2094,10 +2102,33 @@ async fn get_key_id(client: &Client, base_url: &str, key: &str) -> Result<String
         .json()
         .await
         .map_err(|e| format!("解析 get-key-id 失败: {e}"))?;
-    val.pointer("/data/id")
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .ok_or_else(|| "未能解析 apiId".to_string())
+    json_value_to_id_string(val.pointer("/data/id")).ok_or_else(|| "未能解析 apiId".to_string())
+}
+
+async fn get_key_id_with_fallback(
+    paths: &AppPaths,
+    base_url: &str,
+    proxy_mode: crate::config::ProxyMode,
+    key: &str,
+) -> Result<String, String> {
+    let url = format!("{base_url}/apiStats/api/get-key-id");
+    let body = serde_json::json!({ "apiKey": key });
+    let resp = crate::network::execute_with_auto_fallback(paths, base_url, proxy_mode, |route| {
+        let url = url.clone();
+        let body = body.clone();
+        async move {
+            let c = build_http_client(route.bypass_system_proxy())
+                .unwrap_or_else(|_| Client::new());
+            c.post(&url).json(&body).send().await
+        }
+    })
+    .await
+    .map_err(|e| format!("get-key-id 请求失败: {e}"))?;
+    let val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析 get-key-id 失败: {e}"))?;
+    json_value_to_id_string(val.pointer("/data/id")).ok_or_else(|| "未能解析 apiId".to_string())
 }
 
 pub async fn fetch_account_status(paths: &AppPaths) -> AccountStatus {
@@ -2392,6 +2423,9 @@ pub async fn fetch_account_status(paths: &AppPaths) -> AccountStatus {
                             .and_then(|v| v.as_str())
                             .filter(|s| !s.is_empty())
                             .map(str::to_string);
+                        if api_id.is_none() {
+                            api_id = json_value_to_id_string(val.pointer("/user/id"));
+                        }
                     } else {
                         err_msg = Some(format!("Key 校验失败 ({})", resp.status()));
                     }
@@ -2406,7 +2440,14 @@ pub async fn fetch_account_status(paths: &AppPaths) -> AccountStatus {
     }
 
     if api_id.is_none() {
-        if let Ok(id) = get_key_id(&client, &base_url, &key).await {
+        let fetched_id = get_key_id_with_fallback(paths, &base_url, state.proxy_mode, &key)
+            .await
+            .ok();
+        let resolved_id = match fetched_id {
+            Some(id) => Some(id),
+            None => get_key_id(&client, &base_url, &key).await.ok(),
+        };
+        if let Some(id) = resolved_id {
             let _ = save_switch_auth(paths, Some(&key), Some(&id), auth_source.as_deref());
             api_id = Some(id);
         }
@@ -3335,5 +3376,53 @@ mod tests {
             extract_clipboard_invite_candidate("git commit -m 'fix bug'"),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn exchange_desktop_token_persists_numeric_get_key_id_and_user_id() {
+        use tempfile::TempDir;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let resp_body = if req.starts_with("POST /api/desktop/token ") {
+                    r#"{"success":true,"data":{"key":"cr_numeric_id_key"}}"#
+                } else if req.starts_with("POST /apiStats/api/get-key-id ") {
+                    r#"{"success":true,"data":{"id":9001}}"#
+                } else {
+                    r#"{"success":false}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let mut st = read_switch_state(&paths);
+        st.base_url = format!("http://{addr}");
+        crate::config::save_switch_state(&paths, &st).unwrap();
+
+        exchange_desktop_token(
+            &paths,
+            &format!("http://{addr}"),
+            "code_num",
+            "verifier_num",
+            "http://127.0.0.1:9999/tako/callback",
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(read_main_api_id(&paths).as_deref(), Some("9001"));
     }
 }

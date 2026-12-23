@@ -1,4 +1,4 @@
-use crate::adapters::{get_adapter, AppId};
+use crate::adapters::{get_adapter, AppId, AppSnapshot, InstallInfo};
 use crate::config::{
     apply_proxy_policy, read_switch_state, write_atomic, AppPaths, ReleaseChannel, SwitchState,
     DEFAULT_CANARY_MANIFEST_URL, DEFAULT_FALLBACK_CANARY_MANIFEST_URL,
@@ -72,6 +72,8 @@ pub struct AppUpdateStatus {
     pub remote_version: Option<String>,
     pub has_update: bool,
     pub platform_supported: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_platforms: Vec<String>,
     pub artifact: Option<PlatformArtifact>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_notes: Option<String>,
@@ -191,12 +193,13 @@ pub fn host_platform_keys() -> &'static [&'static str] {
     }
 }
 
-pub fn resolve_platform_artifact(
-    manifest: &Manifest,
+pub fn resolve_platform_artifact_for_keys<'a>(
+    manifest: &'a Manifest,
     app_id: AppId,
-) -> Option<(String, &PlatformArtifact)> {
+    keys: &[&str],
+) -> Option<(String, &'a PlatformArtifact)> {
     let entry = manifest.apps.get(app_id.as_str())?;
-    for key in host_platform_keys() {
+    for key in keys {
         if let Some(art) = entry.platforms.get(*key) {
             let ver = art
                 .version
@@ -208,6 +211,22 @@ pub fn resolve_platform_artifact(
         }
     }
     None
+}
+
+pub fn resolve_platform_artifact(
+    manifest: &Manifest,
+    app_id: AppId,
+) -> Option<(String, &PlatformArtifact)> {
+    resolve_platform_artifact_for_keys(manifest, app_id, host_platform_keys())
+}
+
+pub fn supported_platform_keys(manifest: &Manifest, app_id: AppId) -> Vec<String> {
+    let Some(entry) = manifest.apps.get(app_id.as_str()) else {
+        return Vec::new();
+    };
+    let mut keys: Vec<String> = entry.platforms.keys().cloned().collect();
+    keys.sort();
+    keys
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,41 +285,67 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
     Ordering::Equal
 }
 
+fn build_app_update_status(
+    app_id: AppId,
+    install: InstallInfo,
+    manifest: &Manifest,
+    platform_keys: &[&str],
+) -> AppUpdateStatus {
+    let entry = manifest.apps.get(app_id.as_str());
+    let supported_platforms = supported_platform_keys(manifest, app_id);
+    let resolved = resolve_platform_artifact_for_keys(manifest, app_id, platform_keys);
+    let (remote_version, platform_supported, artifact) = match resolved {
+        Some((ver, art)) => (Some(ver), true, Some(art.clone())),
+        None => {
+            let top_ver = entry.map(|e| e.version.clone());
+            (top_ver, false, None)
+        }
+    };
+    let has_update = match (
+        install.installed,
+        &install.version,
+        &remote_version,
+        platform_supported,
+    ) {
+        (true, Some(local), Some(remote), true) => {
+            compare_versions(remote, local) == Ordering::Greater
+        }
+        _ => false,
+    };
+    AppUpdateStatus {
+        app_id,
+        installed: install.installed,
+        installed_version: install.version,
+        remote_version,
+        has_update,
+        platform_supported,
+        supported_platforms,
+        artifact,
+        release_notes: entry.and_then(|e| e.release_notes.clone()),
+        highlights: entry.map(|e| e.highlights.clone()).unwrap_or_default(),
+        published_at: entry.and_then(|e| e.published_at.clone()),
+        changelog_url: entry.and_then(|e| e.changelog_url.clone()),
+        compatibility_note: entry.and_then(|e| e.compatibility_note.clone()),
+    }
+}
+
+pub fn compute_updates_from_snapshots(
+    apps: &[AppSnapshot],
+    manifest: &Manifest,
+) -> Vec<AppUpdateStatus> {
+    let platform_keys = host_platform_keys();
+    apps.iter()
+        .map(|snap| build_app_update_status(snap.id, snap.install.clone(), manifest, platform_keys))
+        .collect()
+}
+
 pub fn compute_updates(paths: &AppPaths, manifest: &Manifest) -> Vec<AppUpdateStatus> {
+    let platform_keys = host_platform_keys();
     AppId::all()
         .iter()
         .map(|&app_id| {
-            let adapter = get_adapter(app_id);
-            let install = adapter.detect_install(paths);
-            let entry = manifest.apps.get(app_id.as_str());
-            let resolved = resolve_platform_artifact(manifest, app_id);
-            let (remote_version, platform_supported, artifact) = match resolved {
-                Some((ver, art)) => (Some(ver), true, Some(art.clone())),
-                None => {
-                    let top_ver = entry.map(|e| e.version.clone());
-                    (top_ver, false, None)
-                }
-            };
-            let has_update = match (install.installed, &install.version, &remote_version, platform_supported) {
-                (true, Some(local), Some(remote), true) => {
-                    compare_versions(remote, local) == Ordering::Greater
-                }
-                _ => false,
-            };
-            AppUpdateStatus {
-                app_id,
-                installed: install.installed,
-                installed_version: install.version,
-                remote_version,
-                has_update,
-                platform_supported,
-                artifact,
-                release_notes: entry.and_then(|e| e.release_notes.clone()),
-                highlights: entry.map(|e| e.highlights.clone()).unwrap_or_default(),
-                published_at: entry.and_then(|e| e.published_at.clone()),
-                changelog_url: entry.and_then(|e| e.changelog_url.clone()),
-                compatibility_note: entry.and_then(|e| e.compatibility_note.clone()),
-            }
+            let install = get_adapter(app_id).detect_install(paths);
+            build_app_update_status(app_id, install, manifest, platform_keys)
         })
         .collect()
 }
@@ -717,5 +762,39 @@ mod tests {
         assert!(!serialized.contains("CustomModelsJSON"));
         assert!(!serialized.contains("anomalyAudit"));
         assert!(serialized.contains("官方高速直链下载"));
+    }
+
+    #[test]
+    fn intel_mac_reports_dsh_tako_platform_unsupported_with_supported_platforms_list() {
+        let bundled = bundled_manifest().expect("bundled manifest must parse");
+        let uninstalled = InstallInfo {
+            installed: false,
+            version: None,
+            install_path: None,
+            install_kind: None,
+        };
+
+        let intel_status = build_app_update_status(
+            AppId::DshTako,
+            uninstalled.clone(),
+            &bundled,
+            &["macos-x64", "macos-universal"],
+        );
+        assert!(!intel_status.platform_supported);
+        assert!(intel_status.artifact.is_none());
+        assert!(!intel_status.has_update);
+        assert_eq!(
+            intel_status.supported_platforms,
+            vec!["macos-arm64".to_string(), "windows-x64".to_string()]
+        );
+
+        let arm_status = build_app_update_status(
+            AppId::DshTako,
+            uninstalled,
+            &bundled,
+            &["macos-arm64", "macos-universal"],
+        );
+        assert!(arm_status.platform_supported);
+        assert!(arm_status.artifact.is_some());
     }
 }

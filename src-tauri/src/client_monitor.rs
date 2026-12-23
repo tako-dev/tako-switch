@@ -346,6 +346,57 @@ fn is_benign_log_noise(lower: &str) -> bool {
         || lower.contains("/api/v2/rum")
         || (lower.contains("[eventlogging]") && lower.contains("region_unavailable"))
         || (lower.contains("auto-update") && lower.contains("403"))
+        || lower.contains("failed to list wsl distros")
+        || lower.contains("wsl.exe --list --verbose")
+}
+
+fn is_non_error_log_level(lower: &str) -> bool {
+    if lower.contains("[info]")
+        || lower.contains("[info ]")
+        || lower.contains("[ info]")
+        || lower.contains("[ info ]")
+        || lower.contains("[debug]")
+        || lower.contains("[debug ]")
+        || lower.contains("[ debug]")
+        || lower.contains("[ debug ]")
+        || lower.contains("[trace]")
+        || lower.contains("[trace ]")
+        || lower.contains("[ trace]")
+        || lower.contains("[ trace ]")
+        || lower.contains("\"level\":\"info\"")
+        || lower.contains("\"level\": \"info\"")
+        || lower.contains("\"level\":\"debug\"")
+        || lower.contains("\"level\": \"debug\"")
+        || lower.contains("\"level\":\"trace\"")
+        || lower.contains("\"level\": \"trace\"")
+        || lower.contains("level=info")
+        || lower.contains("level=debug")
+        || lower.contains("level=trace")
+    {
+        return true;
+    }
+
+    // Timestamp-prefixed structured/tracing log lines:
+    // e.g. `2026-12-23T12:00:00Z INFO ...` or `2026-12-23 12:00:00.123 INFO ...`
+    let mut parts = lower.split_whitespace();
+    if let Some(first) = parts.next() {
+        if first.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            if let Some(second) = parts.next() {
+                if matches!(second, "info" | "debug" | "trace") {
+                    return true;
+                }
+                if second.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                    if let Some(third) = parts.next() {
+                        if matches!(third, "info" | "debug" | "trace") {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    false
 }
 
 fn is_high_signal_error_line(lower: &str, is_crash_log_file: bool) -> bool {
@@ -354,6 +405,9 @@ fn is_high_signal_error_line(lower: &str, is_crash_log_file: bool) -> bool {
     }
     if is_crash_log_file && !lower.trim().is_empty() {
         return true;
+    }
+    if is_non_error_log_level(lower) {
+        return false;
     }
     lower.contains("[error]")
         || lower.contains(" error ")
@@ -608,6 +662,30 @@ fn collect_os_crash_evidence(paths: &AppPaths, app_id: AppId, baseline: &LaunchB
     }
 }
 
+fn is_blocking_launch_log_error(error_type: &str) -> bool {
+    matches!(
+        error_type,
+        "ClientFatalLogError"
+            | "AsarOrIntegrityError"
+            | "ConfigParseError"
+            | "ClaudeCodeDownloadFailed"
+    )
+}
+
+fn evaluate_client_launch_outcome(
+    crash_error_type: Option<&'static str>,
+    log_finding: Option<&LogErrorFinding>,
+) -> (bool, &'static str, &'static str, usize) {
+    let log_error_type = log_finding.map(|f| f.error_type).unwrap_or("");
+    let log_error_count = log_finding.map(|f| f.error_line_count).unwrap_or(0);
+    let blocking_log_error = log_finding
+        .map(|f| f.error_type)
+        .filter(|et| is_blocking_launch_log_error(et));
+    let ok = crash_error_type.is_none() && blocking_log_error.is_none();
+    let event_error_type = crash_error_type.or(blocking_log_error).unwrap_or("");
+    (ok, event_error_type, log_error_type, log_error_count)
+}
+
 pub fn spawn_post_launch_monitor(
     paths: AppPaths,
     app_id: AppId,
@@ -669,10 +747,8 @@ pub fn spawn_post_launch_monitor(
             None
         };
 
-        let ok = crash_error_type.is_none() && log_finding.is_none();
-        let event_error_type = crash_error_type
-            .or_else(|| log_finding.as_ref().map(|f| f.error_type))
-            .unwrap_or("");
+        let (ok, event_error_type, log_error_type, log_error_count) =
+            evaluate_client_launch_outcome(crash_error_type, log_finding.as_ref());
 
         telemetry::track_event(
             &paths,
@@ -689,7 +765,8 @@ pub fn spawn_post_launch_monitor(
                 "exited_early": exited_early,
                 "exited_at_ms": exited_at_ms,
                 "has_os_crash": os_crash.is_some(),
-                "log_error_count": log_finding.as_ref().map(|f| f.error_line_count).unwrap_or(0),
+                "log_error_type": log_error_type,
+                "log_error_count": log_error_count,
                 "error_type": event_error_type,
             }),
         );
@@ -888,5 +965,69 @@ mod tests {
         assert!(summary.contains("app=ChatGPT"));
         assert!(summary.contains("EXC_BAD_ACCESS"));
         assert!(summary.contains("SIGSEGV"));
+    }
+
+    #[test]
+    fn ignores_non_error_log_levels_and_windows_non_wsl_noise() {
+        let sample = "\
+2026-12-23 10:00:01 [INFO ] ASAR integrity verified successfully\n\
+2026-12-23 10:00:02 [INFO] CHANNEL-RECOVERY success reason=sdk-fatal\n\
+{\"level\":\"info\",\"msg\":\"ElectronAsarIntegrity verified\"}\n\
+2026-12-23 10:00:03 [debug] checking panic recovery hook\n\
+2026-12-23 10:00:04 [trace] fatal handler armed\n\
+2026-12-23T10:00:05Z INFO codex_app_server: recovery reason=sdk-fatal\n\
+2026-12-23 10:00:06 [error] failed to list wsl distros: wsl.exe --list --verbose exited with 1\n\
+2026-12-23 10:00:07 [error] Error spawning wsl.exe --list --verbose (ENOENT)\n";
+
+        assert_eq!(extract_log_error_finding("main.log", sample), None);
+    }
+
+    #[test]
+    fn launch_outcome_treats_non_blocking_startup_log_warning_as_ok() {
+        let startup_finding = LogErrorFinding {
+            error_type: "ClientStartupError",
+            summary: "[error] transient extension timeout".to_string(),
+            excerpt: "[error] transient extension timeout".to_string(),
+            log_file: "main.log".to_string(),
+            error_line_count: 2,
+        };
+        assert_eq!(
+            evaluate_client_launch_outcome(None, Some(&startup_finding)),
+            (true, "", "ClientStartupError", 2)
+        );
+
+        // Severe log errors still fail launch even when process stayed running.
+        for severe in [
+            "ClientFatalLogError",
+            "AsarOrIntegrityError",
+            "ConfigParseError",
+            "ClaudeCodeDownloadFailed",
+        ] {
+            let finding = LogErrorFinding {
+                error_type: severe,
+                summary: "severe error".to_string(),
+                excerpt: "severe error".to_string(),
+                log_file: "main.log".to_string(),
+                error_line_count: 1,
+            };
+            assert_eq!(
+                evaluate_client_launch_outcome(None, Some(&finding)),
+                (false, severe, severe, 1)
+            );
+        }
+
+        // Real crash / never started always fails launch while preserving log metadata.
+        assert_eq!(
+            evaluate_client_launch_outcome(Some("ClientEarlyCrash"), Some(&startup_finding)),
+            (false, "ClientEarlyCrash", "ClientStartupError", 2)
+        );
+        assert_eq!(
+            evaluate_client_launch_outcome(Some("ClientNeverStarted"), None),
+            (false, "ClientNeverStarted", "", 0)
+        );
+        assert_eq!(
+            evaluate_client_launch_outcome(None, None),
+            (true, "", "", 0)
+        );
     }
 }

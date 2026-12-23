@@ -3,14 +3,28 @@ use crate::config::{self, AppPaths, DEFAULT_TELEMETRY_URL};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_IDENTICAL_ERROR_REPORTS_PER_SESSION: u32 = 5;
 const TELEMETRY_HTTP_TIMEOUT_SECS: u64 = 5;
 const FEEDBACK_HTTP_TIMEOUT_SECS: u64 = 12;
+const SHANGHAI_UTC_OFFSET_SECS: i64 = 8 * 3600;
+const SELF_UPDATE_TELEMETRY_STATE_FILE: &str = "telemetry-self-update-state.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SelfUpdateReportRecord {
+    available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+    date_ymd: String,
+}
 
 static ERROR_REPORT_COUNTS: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
+static LAST_SELF_UPDATE_REPORT: OnceLock<Mutex<HashMap<PathBuf, SelfUpdateReportRecord>>> =
+    OnceLock::new();
 static PANIC_HOOK_INSTALLED: OnceLock<()> = OnceLock::new();
 
 #[derive(Debug, Clone, Deserialize)]
@@ -68,6 +82,28 @@ fn now_unix() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Converts a UTC unix timestamp (seconds) into a `YYYY-MM-DD` calendar date in
+/// Asia/Shanghai (`UTC+8`), matching the `event_date` bucketing on tako-telemetry.
+fn unix_secs_to_shanghai_ymd(unix_secs: i64) -> String {
+    let days = (unix_secs.saturating_add(SHANGHAI_UTC_OFFSET_SECS)).div_euclid(86_400);
+    // Howard Hinnant's civil_from_days algorithm.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+fn current_shanghai_date_ymd() -> String {
+    unix_secs_to_shanghai_ymd(now_unix())
 }
 
 fn is_token_char(b: u8) -> bool {
@@ -423,8 +459,34 @@ pub fn build_sanitized_diagnostics(paths: &AppPaths) -> serde_json::Value {
     sanitize_json_value(raw)
 }
 
+fn dev_telemetry_override_enabled() -> bool {
+    std::env::var("TAKO_TELEMETRY_ALLOW_DEV")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+}
+
+fn telemetry_allowed_with_mode(
+    is_test: bool,
+    is_debug_build: bool,
+    allow_dev_override: bool,
+    telemetry_enabled: bool,
+) -> bool {
+    if is_test {
+        return false;
+    }
+    if is_debug_build && !allow_dev_override {
+        return false;
+    }
+    telemetry_enabled
+}
+
 pub(crate) fn telemetry_allowed(paths: &AppPaths) -> bool {
-    !paths.is_test && config::read_switch_state(paths).telemetry_enabled
+    telemetry_allowed_with_mode(
+        paths.is_test,
+        cfg!(debug_assertions),
+        dev_telemetry_override_enabled(),
+        config::read_switch_state(paths).telemetry_enabled,
+    )
 }
 
 fn build_http_client(timeout_secs: u64, bypass_system_proxy: bool) -> Result<reqwest::Client, String> {
@@ -521,6 +583,101 @@ pub fn track_event(
     let payload = build_event_envelope(paths, event_name, target_app, ok, duration_ms, props);
     let url = format!("{}/v1/events", resolve_telemetry_base_url());
     spawn_fire_and_forget(url, payload);
+}
+
+fn normalize_version_opt(version: Option<&str>) -> Option<String> {
+    version
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn should_emit_self_update_check(
+    prev: Option<&SelfUpdateReportRecord>,
+    available: bool,
+    version: Option<&str>,
+    date_ymd: &str,
+) -> bool {
+    let norm_ver = normalize_version_opt(version);
+    match prev {
+        None => true,
+        Some(last) => {
+            last.available != available
+                || last.version != norm_ver
+                || last.date_ymd != date_ymd
+        }
+    }
+}
+
+fn self_update_state_path(paths: &AppPaths) -> PathBuf {
+    paths.switch_dir().join(SELF_UPDATE_TELEMETRY_STATE_FILE)
+}
+
+fn record_self_update_check_if_due(
+    paths: &AppPaths,
+    available: bool,
+    version: Option<&str>,
+    date_ymd: &str,
+) -> bool {
+    let key = paths.switch_dir();
+    let cache = LAST_SELF_UPDATE_REPORT.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut guard) = cache.lock() else {
+        return true;
+    };
+
+    if !guard.contains_key(&key) {
+        if let Ok(raw) = std::fs::read_to_string(self_update_state_path(paths)) {
+            if let Ok(parsed) = serde_json::from_str::<SelfUpdateReportRecord>(&raw) {
+                guard.insert(key.clone(), parsed);
+            }
+        }
+    }
+
+    if !should_emit_self_update_check(guard.get(&key), available, version, date_ymd) {
+        return false;
+    }
+
+    let next = SelfUpdateReportRecord {
+        available,
+        version: normalize_version_opt(version),
+        date_ymd: date_ymd.to_string(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&next) {
+        let _ = config::write_atomic(&self_update_state_path(paths), &bytes, false);
+    }
+    guard.insert(key, next);
+    true
+}
+
+/// Emits `self_update_check` with per-device deduplication: only sends when
+/// `(available, version)` changes or when the Shanghai calendar day rolls over
+/// (at most 1 unchanged heartbeat per device per day).
+pub fn track_self_update_check(
+    paths: &AppPaths,
+    available: bool,
+    version: Option<&str>,
+    source: &str,
+) -> bool {
+    if !telemetry_allowed(paths) {
+        return false;
+    }
+    let today = current_shanghai_date_ymd();
+    if !record_self_update_check_if_due(paths, available, version, &today) {
+        return false;
+    }
+    track_event(
+        paths,
+        "self_update_check",
+        "tako-switch",
+        true,
+        0,
+        serde_json::json!({
+            "available": available,
+            "version": normalize_version_opt(version),
+            "source": source,
+        }),
+    );
+    true
 }
 
 pub fn track_launch_heartbeat(paths: &AppPaths) {
@@ -981,5 +1138,147 @@ mod tests {
         let fb_req = fb_rx.await.unwrap();
         assert!(fb_req.starts_with("POST /v1/feedback "));
         assert!(!fb_req.contains("/Users/bob"));
+    }
+
+    #[test]
+    fn telemetry_allowed_blocks_debug_builds_unless_dev_override_enabled() {
+        // Test paths are always blocked.
+        assert!(!telemetry_allowed_with_mode(true, false, false, true));
+        assert!(!telemetry_allowed_with_mode(true, true, true, true));
+
+        // Debug builds are blocked by default, enabled only with explicit override + user consent.
+        assert!(!telemetry_allowed_with_mode(false, true, false, true));
+        assert!(telemetry_allowed_with_mode(false, true, true, true));
+        assert!(!telemetry_allowed_with_mode(false, true, true, false));
+
+        // Release builds respect user consent.
+        assert!(telemetry_allowed_with_mode(false, false, false, true));
+        assert!(!telemetry_allowed_with_mode(false, false, false, false));
+
+        // Real sandbox path (is_test=false) under cargo test (debug_assertions=true) must be blocked by default.
+        let tmp = TempDir::new().unwrap();
+        let sandbox_paths = AppPaths::for_sandbox(tmp.path());
+        if !dev_telemetry_override_enabled() {
+            assert!(!telemetry_allowed(&sandbox_paths));
+        }
+    }
+
+    #[test]
+    fn shanghai_date_conversion_handles_leap_days_and_timezone_rollover() {
+        // 2024-02-29 12:00:00 UTC -> 2024-02-29 20:00:00 CST
+        assert_eq!(unix_secs_to_shanghai_ymd(1_709_208_000), "2024-02-29");
+        // 2026-12-23 15:59:59 UTC -> 2026-12-23 23:59:59 CST
+        assert_eq!(unix_secs_to_shanghai_ymd(1_798_041_599), "2026-12-23");
+        // 2026-12-23 16:00:00 UTC -> 2026-12-24 00:00:00 CST (next Shanghai day)
+        assert_eq!(unix_secs_to_shanghai_ymd(1_798_041_600), "2026-12-24");
+    }
+
+    #[test]
+    fn self_update_check_deduplicates_within_same_day_and_re_emits_on_change_or_next_day() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+
+        // First check today -> emits.
+        assert!(record_self_update_check_if_due(&paths, false, None, "2026-12-23"));
+        // Repeat identical check same day -> suppressed.
+        assert!(!record_self_update_check_if_due(&paths, false, None, "2026-12-23"));
+        assert!(!record_self_update_check_if_due(&paths, false, Some("  "), "2026-12-23"));
+
+        // New update becomes available same day -> emits.
+        assert!(record_self_update_check_if_due(
+            &paths,
+            true,
+            Some("2.4.28"),
+            "2026-12-23"
+        ));
+        // Repeated check for the same available version same day -> suppressed.
+        assert!(!record_self_update_check_if_due(
+            &paths,
+            true,
+            Some("2.4.28"),
+            "2026-12-23"
+        ));
+
+        // Newer version appears same day -> emits.
+        assert!(record_self_update_check_if_due(
+            &paths,
+            true,
+            Some("2.4.29"),
+            "2026-12-23"
+        ));
+
+        // Next calendar day with unchanged state -> emits once, then suppresses again.
+        assert!(record_self_update_check_if_due(
+            &paths,
+            true,
+            Some("2.4.29"),
+            "2026-12-24"
+        ));
+        assert!(!record_self_update_check_if_due(
+            &paths,
+            true,
+            Some("2.4.29"),
+            "2026-12-24"
+        ));
+
+        // Simulate app restart (clear in-memory cache entry): disk state still suppresses duplicate today.
+        LAST_SELF_UPDATE_REPORT
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .remove(&paths.switch_dir());
+        assert!(!record_self_update_check_if_due(
+            &paths,
+            true,
+            Some("2.4.29"),
+            "2026-12-24"
+        ));
+        assert!(record_self_update_check_if_due(
+            &paths,
+            true,
+            Some("2.4.29"),
+            "2026-12-25"
+        ));
+    }
+
+    #[test]
+    fn compute_user_id_hash_reads_active_saved_key_api_id_even_when_top_level_missing() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+
+        let key = "cr_saved_only_api_id_key";
+        let key_id = config::key_profile_id(key);
+        let raw_auth = serde_json::json!({
+            "apiKey": key,
+            "activeKeyId": key_id,
+            "savedKeys": [
+                {
+                    "id": key_id,
+                    "apiKey": key,
+                    "apiId": "42",
+                    "authSource": "oauth"
+                }
+            ]
+        });
+        std::fs::create_dir_all(paths.switch_dir()).unwrap();
+        std::fs::write(
+            paths.auth_path(),
+            serde_json::to_vec_pretty(&raw_auth).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(config::read_main_api_id(&paths).as_deref(), Some("42"));
+        let uid_hash = compute_user_id_hash(&paths);
+        assert_eq!(uid_hash.len(), 16);
+        let env = build_event_envelope(
+            &paths,
+            "app_launch",
+            "tako-switch",
+            true,
+            0,
+            serde_json::json!({"logged_in": true}),
+        );
+        assert_eq!(env["user_id_hash"], serde_json::json!(uid_hash));
     }
 }

@@ -27,6 +27,7 @@ import {
   Sparkles,
   UserPlus,
 } from "lucide-react";
+import { formatUnsupportedPlatformMessage } from "../lib/install-progress";
 import {
   api,
   type AppId,
@@ -1012,7 +1013,16 @@ export function OverviewPanel({
                         )
                       ) : !app.install.installed ? (
                         update && !update.platformSupported ? (
-                          <span className="w-full tako-ctrl-h rounded-[9px] bg-[var(--bg-subtle)] text-[var(--text-muted)] text-[12px] font-medium flex items-center justify-center">
+                          <span
+                            data-testid={`overview-unsupported-${app.id}`}
+                            title={formatUnsupportedPlatformMessage(
+                              APP_DISPLAY_NAMES[app.id] ?? app.name,
+                              update,
+                              dashboard?.os,
+                              dashboard?.arch,
+                            )}
+                            className="w-full tako-ctrl-h rounded-[9px] bg-[var(--bg-subtle)] text-[var(--text-muted)] text-[12px] font-medium flex items-center justify-center cursor-not-allowed"
+                          >
                             暂不支持
                           </span>
                         ) : (

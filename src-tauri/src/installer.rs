@@ -50,6 +50,82 @@ struct DownloadMetrics {
     speed_kbps: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallError {
+    pub message: String,
+    pub stage: &'static str,
+    pub route: Option<String>,
+    pub exit_code: Option<i32>,
+    pub handoff: bool,
+}
+
+impl InstallError {
+    pub fn new(stage: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            stage,
+            route: None,
+            exit_code: None,
+            handoff: false,
+        }
+    }
+
+    pub fn with_route(mut self, route: impl Into<String>) -> Self {
+        let r = route.into();
+        if !r.trim().is_empty() {
+            self.route = Some(r);
+        }
+        self
+    }
+
+    pub fn with_exit_code(mut self, exit_code: Option<i32>) -> Self {
+        self.exit_code = exit_code;
+        self
+    }
+
+    pub fn with_handoff(mut self, handoff: bool) -> Self {
+        self.handoff = handoff;
+        self
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.message == "已取消下载"
+    }
+}
+
+pub fn is_external_installer_handoff_message(message: &str) -> bool {
+    message.contains("Windows 原生安装窗口")
+        || message.contains("手动安装")
+        || message.contains("MSIX 安装等待超时")
+}
+
+pub fn build_install_failure_telemetry(
+    app_id: AppId,
+    err: &InstallError,
+) -> (serde_json::Value, serde_json::Value) {
+    let mut props = serde_json::json!({
+        "stage": err.stage,
+        "error": err.message,
+    });
+    let mut ctx = serde_json::json!({
+        "app_id": app_id.as_str(),
+        "stage": err.stage,
+    });
+    if let Some(ref route) = err.route {
+        props["route"] = serde_json::json!(route);
+        ctx["route"] = serde_json::json!(route);
+    }
+    if let Some(code) = err.exit_code {
+        props["exit_code"] = serde_json::json!(code);
+        ctx["exit_code"] = serde_json::json!(code);
+    }
+    if err.handoff {
+        props["handoff"] = serde_json::json!(true);
+        ctx["handoff"] = serde_json::json!(true);
+    }
+    (props, ctx)
+}
+
 fn emit_progress(
     app: Option<&AppHandle>,
     app_id: AppId,
@@ -211,7 +287,7 @@ async fn download_artifact(
     artifact: &PlatformArtifact,
     dest_path: &Path,
     cancel_flag: Option<&Arc<AtomicBool>>,
-) -> Result<DownloadMetrics, String> {
+) -> Result<DownloadMetrics, InstallError> {
     download_artifact_with_progress(artifact, dest_path, cancel_flag, |stage, percent, msg| {
         emit_progress(app, app_id, stage, percent, msg);
     })
@@ -223,10 +299,10 @@ async fn download_artifact_with_progress(
     dest_path: &Path,
     cancel_flag: Option<&Arc<AtomicBool>>,
     mut on_progress: impl FnMut(&str, u8, String),
-) -> Result<DownloadMetrics, String> {
+) -> Result<DownloadMetrics, InstallError> {
     if let Some(parent) = dest_path.parent() {
         fs::create_dir_all(parent)
-            .map_err(|e| format!("创建下载缓存目录失败: {e}"))?;
+            .map_err(|e| InstallError::new("download", format!("创建下载缓存目录失败: {e}")))?;
     }
 
     let is_cancelled = || {
@@ -246,7 +322,7 @@ async fn download_artifact_with_progress(
             .or_else(|_| dl_builder().no_proxy().build().map_err(|e| e.to_string())),
         Err(_) => dl_builder().no_proxy().build().map_err(|e| e.to_string()),
     }
-    .map_err(|e| format!("创建下载客户端失败: {e}"))?;
+    .map_err(|e| InstallError::new("download", format!("创建下载客户端失败: {e}")))?;
 
     let mut raw_urls = vec![artifact.url.clone()];
     if let Some(fb) = artifact
@@ -265,14 +341,18 @@ async fn download_artifact_with_progress(
     };
 
     let mut last_err = String::new();
+    let mut attempted_routes: Vec<&'static str> = Vec::new();
     for (route_idx, (url, probed_bps)) in ranked_urls.into_iter().enumerate() {
         if is_cancelled() {
             let _ = fs::remove_file(dest_path);
             on_progress("cancelled", 0, "已取消下载".to_string());
-            return Err("已取消下载".to_string());
+            return Err(InstallError::new("download", "已取消下载"));
         }
 
         let route_label = route_display_label(&url);
+        if !attempted_routes.contains(&route_label) {
+            attempted_routes.push(route_label);
+        }
         let connect_msg = if route_idx > 0 {
             format!("正在切换备用线路（{route_label}）...")
         } else if probed_bps.is_some() {
@@ -294,8 +374,13 @@ async fn download_artifact_with_progress(
         };
 
         let total = resp.content_length().or(artifact.size);
-        let mut out = fs::File::create(dest_path)
-            .map_err(|e| format!("创建临时安装包 {} 失败: {e}", dest_path.display()))?;
+        let mut out = fs::File::create(dest_path).map_err(|e| {
+            InstallError::new(
+                "download",
+                format!("创建临时安装包 {} 失败: {e}", dest_path.display()),
+            )
+            .with_route(route_label)
+        })?;
         let mut stream = resp.bytes_stream();
         let started_at = Instant::now();
         let mut last_emit = started_at;
@@ -317,7 +402,7 @@ async fn download_artifact_with_progress(
                 drop(out);
                 let _ = fs::remove_file(dest_path);
                 on_progress("cancelled", 0, "已取消下载".to_string());
-                return Err("已取消下载".to_string());
+                return Err(InstallError::new("download", "已取消下载").with_route(route_label));
             }
             match chunk_res {
                 Ok(chunk) => {
@@ -384,7 +469,9 @@ async fn download_artifact_with_progress(
         });
     }
 
-    Err(format!("下载安装包失败: {last_err}"))
+    let route_summary = attempted_routes.join(" -> ");
+    Err(InstallError::new("download", format!("下载安装包失败: {last_err}"))
+        .with_route(route_summary))
 }
 
 fn infer_filename(app_id: AppId, artifact: &PlatformArtifact) -> String {
@@ -437,10 +524,15 @@ fn find_extracted_app(dir: &Path, expected_name: &str) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-fn replace_macos_app_bundle(src_app: &Path, target_app: &Path, work_dir: &Path) -> Result<(), String> {
+fn replace_macos_app_bundle(
+    src_app: &Path,
+    target_app: &Path,
+    work_dir: &Path,
+) -> Result<(), InstallError> {
     if let Some(parent) = target_app.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("创建目标目录 {} 失败: {e}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|e| {
+            InstallError::new("installer", format!("创建目标目录 {} 失败: {e}", parent.display()))
+        })?;
     }
     let backup_old = work_dir.join("previous.app");
     if backup_old.exists() {
@@ -449,9 +541,12 @@ fn replace_macos_app_bundle(src_app: &Path, target_app: &Path, work_dir: &Path) 
 
     let moved_old = if target_app.exists() {
         fs::rename(target_app, &backup_old).map_err(|e| {
-            format!(
-                "无法备份旧应用 {} (请确认有写入权限): {e}",
-                target_app.display()
+            InstallError::new(
+                "installer",
+                format!(
+                    "无法备份旧应用 {} (请确认有写入权限): {e}",
+                    target_app.display()
+                ),
             )
         })?;
         true
@@ -475,16 +570,17 @@ fn replace_macos_app_bundle(src_app: &Path, target_app: &Path, work_dir: &Path) 
             if moved_old && !target_app.exists() {
                 let _ = fs::rename(&backup_old, target_app);
             }
-            Err(format!(
-                "安装 .app 失败: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ))
+            Err(InstallError::new(
+                "installer",
+                format!("安装 .app 失败: {}", String::from_utf8_lossy(&out.stderr).trim()),
+            )
+            .with_exit_code(out.status.code()))
         }
         Err(e) => {
             if moved_old && !target_app.exists() {
                 let _ = fs::rename(&backup_old, target_app);
             }
-            Err(format!("调用 ditto 失败: {e}"))
+            Err(InstallError::new("installer", format!("调用 ditto 失败: {e}")))
         }
     }
 }
@@ -496,7 +592,7 @@ fn install_platform_package(
     package_path: &Path,
     artifact: &PlatformArtifact,
     work_dir: &Path,
-) -> Result<(), String> {
+) -> Result<(), InstallError> {
     let adapter = get_adapter(app_id);
     let existing = adapter.detect_install(paths);
     let bundle_name = default_app_bundle_name(app_id, artifact);
@@ -516,7 +612,8 @@ fn install_platform_package(
     if extract_dir.exists() {
         let _ = fs::remove_dir_all(&extract_dir);
     }
-    fs::create_dir_all(&extract_dir).map_err(|e| format!("创建解压目录失败: {e}"))?;
+    fs::create_dir_all(&extract_dir)
+        .map_err(|e| InstallError::new("extract", format!("创建解压目录失败: {e}")))?;
 
     match artifact.install_type.as_str() {
         "zip" => {
@@ -525,48 +622,59 @@ fn install_platform_package(
                 .arg(package_path)
                 .arg(&extract_dir)
                 .output()
-                .map_err(|e| format!("解压 zip 失败: {e}"))?;
+                .map_err(|e| InstallError::new("extract", format!("解压 zip 失败: {e}")))?;
             if !out.status.success() {
-                return Err(format!(
-                    "解压 zip 失败: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ));
+                return Err(InstallError::new(
+                    "extract",
+                    format!("解压 zip 失败: {}", String::from_utf8_lossy(&out.stderr).trim()),
+                )
+                .with_exit_code(out.status.code()));
             }
             let src_app = find_extracted_app(&extract_dir, &bundle_name)
-                .ok_or_else(|| format!("压缩包中未找到 {bundle_name}"))?;
+                .ok_or_else(|| InstallError::new("extract", format!("压缩包中未找到 {bundle_name}")))?;
             replace_macos_app_bundle(&src_app, &target_app, work_dir)
         }
         "dmg" => {
             let mount_point = work_dir.join("mnt");
-            fs::create_dir_all(&mount_point).map_err(|e| format!("创建挂载目录失败: {e}"))?;
+            fs::create_dir_all(&mount_point)
+                .map_err(|e| InstallError::new("extract", format!("创建挂载目录失败: {e}")))?;
             let attach = std::process::Command::new("/usr/bin/hdiutil")
                 .arg("attach")
                 .arg(package_path)
                 .args(["-nobrowse", "-readonly", "-mountpoint"])
                 .arg(&mount_point)
                 .output()
-                .map_err(|e| format!("挂载 DMG 失败: {e}"))?;
+                .map_err(|e| InstallError::new("extract", format!("挂载 DMG 失败: {e}")))?;
             if !attach.status.success() {
-                return Err(format!(
-                    "挂载 DMG 失败: {}",
-                    String::from_utf8_lossy(&attach.stderr).trim()
-                ));
+                return Err(InstallError::new(
+                    "extract",
+                    format!(
+                        "挂载 DMG 失败: {}",
+                        String::from_utf8_lossy(&attach.stderr).trim()
+                    ),
+                )
+                .with_exit_code(attach.status.code()));
             }
 
-            let install_res = (|| {
-                let src_app = find_extracted_app(&mount_point, &bundle_name)
-                    .ok_or_else(|| format!("DMG 镜像中未找到 {bundle_name}"))?;
+            let install_res = (|| -> Result<(), InstallError> {
+                let src_app = find_extracted_app(&mount_point, &bundle_name).ok_or_else(|| {
+                    InstallError::new("extract", format!("DMG 镜像中未找到 {bundle_name}"))
+                })?;
                 let staged_app = extract_dir.join(&bundle_name);
                 let cp = std::process::Command::new("/usr/bin/ditto")
                     .arg(&src_app)
                     .arg(&staged_app)
                     .output()
-                    .map_err(|e| format!("拷贝镜像内 .app 失败: {e}"))?;
+                    .map_err(|e| InstallError::new("extract", format!("拷贝镜像内 .app 失败: {e}")))?;
                 if !cp.status.success() {
-                    return Err(format!(
-                        "拷贝镜像内 .app 失败: {}",
-                        String::from_utf8_lossy(&cp.stderr).trim()
-                    ));
+                    return Err(InstallError::new(
+                        "extract",
+                        format!(
+                            "拷贝镜像内 .app 失败: {}",
+                            String::from_utf8_lossy(&cp.stderr).trim()
+                        ),
+                    )
+                    .with_exit_code(cp.status.code()));
                 }
                 replace_macos_app_bundle(&staged_app, &target_app, work_dir)
             })();
@@ -578,7 +686,10 @@ fn install_platform_package(
                 .output();
             install_res
         }
-        other => Err(format!("macOS 不支持的包格式: {other}")),
+        other => Err(InstallError::new(
+            "installer",
+            format!("macOS 不支持的包格式: {other}"),
+        )),
     }
 }
 
@@ -920,7 +1031,7 @@ fn run_msix_ps_script(
     before_install: &InstallInfo,
     expected_version: Option<&str>,
     elevated: bool,
-) -> Result<(), String> {
+) -> Result<(), (String, Option<i32>)> {
     use std::process::Stdio;
 
     const POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -959,7 +1070,7 @@ fn run_msix_ps_script(
             crate::win_quiet::quiet(cmd)
         }
         .spawn()
-        .map_err(|e| format!("拉起管理员安装进程失败: {e}"))?
+        .map_err(|e| (format!("拉起管理员安装进程失败: {e}"), None))?
     } else {
         {
             let mut cmd = std::process::Command::new("powershell.exe");
@@ -979,7 +1090,7 @@ fn run_msix_ps_script(
             crate::win_quiet::quiet(cmd)
         }
         .spawn()
-        .map_err(|e| format!("启动 PowerShell 安装进程失败: {e}"))?
+        .map_err(|e| (format!("启动 PowerShell 安装进程失败: {e}"), None))?
     };
 
     let started_at = Instant::now();
@@ -993,29 +1104,33 @@ fn run_msix_ps_script(
                 if status.success() || done_path.is_file() {
                     break Ok(());
                 }
+                let code = status.code();
                 if let Ok(logged) = fs::read_to_string(log_path) {
                     let trimmed = logged.trim().to_string();
                     if !trimmed.is_empty() {
-                        break Err(trimmed);
+                        break Err((trimmed, code));
                     }
                 }
                 if let Ok(stderr) = fs::read_to_string(&wrapper_stderr_path) {
                     let trimmed = stderr.trim().to_string();
                     if !trimmed.is_empty() {
-                        break Err(trimmed);
+                        break Err((trimmed, code));
                     }
                 }
-                if status.code() == Some(1223) {
-                    break Err("1223: 管理员授权（UAC）已被用户取消或被安全软件拦截".to_string());
+                if code == Some(1223) {
+                    break Err((
+                        "1223: 管理员授权（UAC）已被用户取消或被安全软件拦截".to_string(),
+                        code,
+                    ));
                 }
-                break Err(format!("exit {:?}", status.code()));
+                break Err((format!("exit {:?}", code), code));
             }
             Ok(None) => {}
             Err(e) => {
                 if done_path.is_file() {
                     break Ok(());
                 }
-                break Err(format!("轮询 MSIX 安装进程状态失败: {e}"));
+                break Err((format!("轮询 MSIX 安装进程状态失败: {e}"), None));
             }
         }
 
@@ -1050,7 +1165,7 @@ fn run_msix_ps_script(
             {
                 break Ok(());
             }
-            break Err("MSIX 安装等待超时，系统部署进程未正常返回".to_string());
+            break Err(("MSIX 安装等待超时，系统部署进程未正常返回".to_string(), None));
         }
 
         std::thread::sleep(POLL_INTERVAL);
@@ -1139,7 +1254,7 @@ fn install_windows_msix(
     package_path: &Path,
     artifact: &PlatformArtifact,
     work_dir: &Path,
-) -> Result<(), String> {
+) -> Result<(), InstallError> {
     let before_install = get_adapter(app_id).detect_install(paths);
     let expected_version = artifact.version.as_deref();
     let script_path = work_dir.join("install-msix.ps1");
@@ -1147,7 +1262,7 @@ fn install_windows_msix(
     let done_path = work_dir.join("msix-done.ok");
     let ps_script = build_msix_ps_script(package_path, &log_path, &done_path);
     fs::write(&script_path, ps_script.as_bytes())
-        .map_err(|e| format!("写入 MSIX 安装脚本失败: {e}"))?;
+        .map_err(|e| InstallError::new("installer", format!("写入 MSIX 安装脚本失败: {e}")))?;
 
     let prefer_elevated = msix_requires_elevation(app_id, artifact);
     let res = if prefer_elevated {
@@ -1173,7 +1288,7 @@ fn install_windows_msix(
             false,
         ) {
             Ok(()) => Ok(()),
-            Err(first_err) if is_msix_elevation_error(&first_err) => run_msix_ps_script(
+            Err((first_err, _)) if is_msix_elevation_error(&first_err) => run_msix_ps_script(
                 paths,
                 app_id,
                 &script_path,
@@ -1196,11 +1311,15 @@ fn install_windows_msix(
             ensure_msix_registered_for_current_user(paths, app_id, artifact, &before_install);
             Ok(())
         }
-        Err(err) => {
+        Err((err, exit_code)) => {
             // Keep the verified .msix package on disk and hand off to Microsoft's native
             // signed App Installer GUI so antivirus/PowerShell blocks never waste a 770 MB download.
             let launched_gui = open_file_with_windows_shell(package_path);
-            Err(format_msix_install_error(&err, package_path, launched_gui))
+            let msg = format_msix_install_error(&err, package_path, launched_gui);
+            let handoff = launched_gui || is_external_installer_handoff_message(&msg);
+            Err(InstallError::new("installer", msg)
+                .with_exit_code(exit_code)
+                .with_handoff(handoff))
         }
     }
 }
@@ -1243,7 +1362,7 @@ fn install_platform_package(
     package_path: &Path,
     artifact: &PlatformArtifact,
     work_dir: &Path,
-) -> Result<(), String> {
+) -> Result<(), InstallError> {
     match artifact.install_type.as_str() {
         "msix" | "appxbundle" | "msixbundle" => {
             install_windows_msix(paths, app_id, package_path, artifact, work_dir)
@@ -1267,20 +1386,27 @@ fn install_platform_package(
             let out = crate::win_quiet::quiet(std::process::Command::new(package_path))
                 .args(args)
                 .output()
-                .map_err(|e| format!("运行安装程序失败: {e}"))?;
+                .map_err(|e| InstallError::new("installer", format!("运行安装程序失败: {e}")))?;
             if !out.status.success() {
                 let code = out
                     .status
                     .code()
                     .map_or_else(|| "unknown".to_string(), |c| c.to_string());
-                return Err(format!(
-                    "静默安装失败 (exit {code}): {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ));
+                return Err(InstallError::new(
+                    "installer",
+                    format!(
+                        "静默安装失败 (exit {code}): {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ),
+                )
+                .with_exit_code(out.status.code()));
             }
             Ok(())
         }
-        other => Err(format!("Windows 不支持的包格式: {other}")),
+        other => Err(InstallError::new(
+            "installer",
+            format!("Windows 不支持的包格式: {other}"),
+        )),
     }
 }
 
@@ -1291,10 +1417,10 @@ fn install_platform_package(
     _package_path: &Path,
     artifact: &PlatformArtifact,
     _work_dir: &Path,
-) -> Result<(), String> {
-    Err(format!(
-        "当前操作系统暂不支持自动安装 ({})",
-        artifact.install_type
+) -> Result<(), InstallError> {
+    Err(InstallError::new(
+        "installer",
+        format!("当前操作系统暂不支持自动安装 ({})", artifact.install_type),
     ))
 }
 
@@ -1316,8 +1442,29 @@ pub async fn install_or_upgrade_app_with_lock(
     cancel_flag: Option<Arc<AtomicBool>>,
     install_step_lock: Option<&tokio::sync::Mutex<()>>,
 ) -> Result<InstallOutcome, String> {
+    install_or_upgrade_app_with_lock_detailed(
+        app,
+        paths,
+        app_id,
+        artifact,
+        cancel_flag,
+        install_step_lock,
+    )
+    .await
+    .map_err(|e| e.message)
+}
+
+pub async fn install_or_upgrade_app_with_lock_detailed(
+    app: Option<&AppHandle>,
+    paths: &AppPaths,
+    app_id: AppId,
+    artifact: &PlatformArtifact,
+    cancel_flag: Option<Arc<AtomicBool>>,
+    install_step_lock: Option<&tokio::sync::Mutex<()>>,
+) -> Result<InstallOutcome, InstallError> {
     let work_dir = paths.switch_dir().join("downloads").join(app_id.as_str());
-    fs::create_dir_all(&work_dir).map_err(|e| format!("创建工作目录失败: {e}"))?;
+    fs::create_dir_all(&work_dir)
+        .map_err(|e| InstallError::new("download", format!("创建工作目录失败: {e}")))?;
     let pkg_path = work_dir.join(infer_filename(app_id, artifact));
 
     let download_metrics = if can_reuse_cached_package(&pkg_path, artifact) {
@@ -1340,13 +1487,14 @@ pub async fn install_or_upgrade_app_with_lock(
         }
     } else {
         let _ = fs::remove_dir_all(&work_dir);
-        fs::create_dir_all(&work_dir).map_err(|e| format!("创建工作目录失败: {e}"))?;
+        fs::create_dir_all(&work_dir)
+            .map_err(|e| InstallError::new("download", format!("创建工作目录失败: {e}")))?;
         match download_artifact(app, app_id, artifact, &pkg_path, cancel_flag.as_ref()).await {
             Ok(m) => m,
             Err(err) => {
                 let _ = fs::remove_dir_all(&work_dir);
-                if err != "已取消下载" {
-                    emit_progress(app, app_id, "error", 0, &err);
+                if !err.is_cancelled() {
+                    emit_progress(app, app_id, "error", 0, &err.message);
                 }
                 return Err(err);
             }
@@ -1357,7 +1505,7 @@ pub async fn install_or_upgrade_app_with_lock(
     if let Err(err) = verify_digests(&pkg_path, artifact) {
         let _ = fs::remove_dir_all(&work_dir);
         emit_progress(app, app_id, "error", 0, &err);
-        return Err(err);
+        return Err(InstallError::new("verify", err).with_route(download_metrics.route));
     }
 
     if cancel_flag
@@ -1366,7 +1514,7 @@ pub async fn install_or_upgrade_app_with_lock(
     {
         let _ = fs::remove_dir_all(&work_dir);
         emit_progress(app, app_id, "cancelled", 0, "已取消下载");
-        return Err("已取消下载".to_string());
+        return Err(InstallError::new("download", "已取消下载").with_route(download_metrics.route));
     }
 
     // Downloads & hash verification run completely concurrently across different apps.
@@ -1396,7 +1544,7 @@ pub async fn install_or_upgrade_app_with_lock(
     {
         let _ = fs::remove_dir_all(&work_dir);
         emit_progress(app, app_id, "cancelled", 0, "已取消下载");
-        return Err("已取消下载".to_string());
+        return Err(InstallError::new("download", "已取消下载").with_route(download_metrics.route));
     }
 
     let (prev_mode, was_running) = {
@@ -1407,7 +1555,7 @@ pub async fn install_or_upgrade_app_with_lock(
             emit_progress(app, app_id, "closing", 85, "正在退出运行中的旧版本");
             if let Err(err) = adapter.quit_app(paths) {
                 emit_progress(app, app_id, "error", 0, &err);
-                return Err(err);
+                return Err(InstallError::new("installer", err).with_route(download_metrics.route));
             }
         }
         (prev_mode, was_running)
@@ -1475,13 +1623,13 @@ pub async fn install_or_upgrade_app_with_lock(
         )
     })
     .await
-    .map_err(|e| format!("安装线程异常退出: {e}"))
+    .map_err(|e| InstallError::new("installer", format!("安装线程异常退出: {e}")))
     .and_then(|res| res);
     install_finished.store(true, Ordering::SeqCst);
     hb_handle.abort();
     let _ = hb_handle.await;
 
-    if let Err(err) = install_res {
+    if let Err(mut err) = install_res {
         // Keep verified package cached on failure so retries (or App Installer handoff) never re-download.
         for temp_sub in ["extracted", "mnt", "previous.app"] {
             let p = work_dir.join(temp_sub);
@@ -1489,7 +1637,10 @@ pub async fn install_or_upgrade_app_with_lock(
                 let _ = fs::remove_dir_all(p);
             }
         }
-        emit_progress(app, app_id, "error", 0, &err);
+        if err.route.is_none() {
+            err = err.with_route(download_metrics.route);
+        }
+        emit_progress(app, app_id, "error", 0, &err.message);
         return Err(err);
     }
     let _ = fs::remove_dir_all(&work_dir);
@@ -1529,7 +1680,7 @@ pub async fn install_or_upgrade_app_with_lock(
         };
         if let Err(err) = result {
             emit_progress(app, app_id, "error", 0, &err);
-            return Err(err);
+            return Err(InstallError::new("post_switch", err).with_route(download_metrics.route));
         }
         let _ = crate::refresh_active_client(paths, app_id).await;
     }
@@ -1935,5 +2086,81 @@ mod tests {
 
         assert_eq!(res_a.unwrap().bytes, 1024);
         assert_eq!(res_b.unwrap().bytes, 1024);
+    }
+
+    #[tokio::test]
+    async fn download_and_verify_failures_carry_stage_and_attempted_route() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut req = [0u8; 512];
+                    let _ = sock.read(&mut req).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                }
+            }
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let dest = tmp.path().join("pkg.zip");
+        let art = PlatformArtifact {
+            url: format!("http://{addr}/pkg.zip"),
+            fallback_url: None,
+            version: Some("1.0.0".into()),
+            sha256: None,
+            sha512: None,
+            size: None,
+            install_type: "zip".into(),
+            app_bundle_name: None,
+            silent_args: None,
+            package_family_name: None,
+        };
+        let err = download_artifact_with_progress(&art, &dest, None, |_, _, _| {})
+            .await
+            .expect_err("502 must fail download");
+        assert_eq!(err.stage, "download");
+        assert_eq!(err.route.as_deref(), Some("官方源"));
+        assert!(!err.handoff);
+
+        let (props, ctx) = build_install_failure_telemetry(AppId::Codex, &err);
+        assert_eq!(props["stage"], serde_json::json!("download"));
+        assert_eq!(props["route"], serde_json::json!("官方源"));
+        assert_eq!(ctx["app_id"], serde_json::json!("codex"));
+        assert_eq!(ctx["stage"], serde_json::json!("download"));
+        assert_eq!(ctx["route"], serde_json::json!("官方源"));
+    }
+
+    #[test]
+    fn install_failure_telemetry_includes_stage_route_exit_code_and_msix_handoff() {
+        let tmp = TempDir::new().unwrap();
+        let msix = tmp.path().join("ChatGPT-x64.msix");
+        let msg = format_msix_install_error(
+            "1223: The operation was canceled by the user.",
+            &msix,
+            true,
+        );
+        assert!(is_external_installer_handoff_message(&msg));
+
+        let err = InstallError::new("installer", msg.clone())
+            .with_route("国内加速")
+            .with_exit_code(Some(1223))
+            .with_handoff(true);
+        let (props, ctx) = build_install_failure_telemetry(AppId::Codex, &err);
+        assert_eq!(props["stage"], serde_json::json!("installer"));
+        assert_eq!(props["route"], serde_json::json!("国内加速"));
+        assert_eq!(props["exit_code"], serde_json::json!(1223));
+        assert_eq!(props["handoff"], serde_json::json!(true));
+        assert_eq!(props["error"], serde_json::json!(msg));
+        assert_eq!(ctx["app_id"], serde_json::json!("codex"));
+        assert_eq!(ctx["stage"], serde_json::json!("installer"));
+        assert_eq!(ctx["route"], serde_json::json!("国内加速"));
+        assert_eq!(ctx["exit_code"], serde_json::json!(1223));
+        assert_eq!(ctx["handoff"], serde_json::json!(true));
     }
 }

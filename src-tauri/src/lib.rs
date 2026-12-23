@@ -38,7 +38,8 @@ use config::{
 };
 use installer::InstallOutcome;
 use manifest::{
-    compute_updates, fetch_manifest, load_cached_manifest, resolve_platform_artifact, Manifest,
+    compute_updates, compute_updates_from_snapshots, fetch_manifest, load_cached_manifest,
+    resolve_platform_artifact, supported_platform_keys, AppUpdateStatus, Manifest,
     ManifestCheckResult,
 };
 use serde::{Deserialize, Serialize};
@@ -191,10 +192,13 @@ pub struct DashboardPayload {
     pub state: SwitchState,
     pub apps: Vec<AppSnapshot>,
     pub cached_manifest: Option<Manifest>,
+    #[serde(default)]
+    pub cached_updates: Vec<AppUpdateStatus>,
     pub local_gateway_healthy: bool,
     pub local_gateway_url: String,
     pub app_version: String,
     pub os: String,
+    pub arch: String,
     #[serde(default)]
     pub ui_patch_prompts: Vec<adapters::UiPatchPermissionPrompt>,
 }
@@ -431,17 +435,11 @@ async fn perform_self_update_check(app: &AppHandle) -> Result<SelfUpdateCheckRes
 
     if let Ok(paths) = AppPaths::detect() {
         refresh_tray(app, &paths);
-        telemetry::track_event(
+        telemetry::track_self_update_check(
             &paths,
-            "self_update_check",
-            "tako-switch",
-            true,
-            0,
-            serde_json::json!({
-                "available": result.available,
-                "version": result.version,
-                "source": result.source,
-            }),
+            result.available,
+            result.version.as_deref(),
+            &result.source,
         );
     }
 
@@ -865,7 +863,7 @@ async fn get_dashboard(app: AppHandle, refresh_account: bool) -> Result<Dashboar
             AppId::all()
                 .iter()
                 .map(|&id| snapshot_app(&paths_for_local, id))
-                .collect(),
+                .collect::<Vec<_>>(),
             load_cached_manifest(&paths_for_local),
             agy_proxy::is_proxy_healthy(agy_proxy::LOCAL_GATEWAY_PORT),
         )
@@ -884,16 +882,22 @@ async fn get_dashboard(app: AppHandle, refresh_account: bool) -> Result<Dashboar
     let (account, local_res) = tokio::join!(account_task, local_task);
     let (state, apps, cached_manifest, local_gateway_healthy) =
         local_res.map_err(|err| format!("读取客户端状态失败: {err}"))?;
+    let cached_updates = cached_manifest
+        .as_ref()
+        .map(|m| compute_updates_from_snapshots(&apps, m))
+        .unwrap_or_default();
 
     Ok(DashboardPayload {
         account,
         state,
         apps,
         cached_manifest,
+        cached_updates,
         local_gateway_healthy,
         local_gateway_url: agy_proxy::LOCAL_GATEWAY_URL.to_string(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
         ui_patch_prompts: Vec::new(),
     })
 }
@@ -4094,15 +4098,35 @@ async fn install_or_upgrade_app(
     };
 
     let started_at = std::time::Instant::now();
-    let outcome: Result<InstallOutcome, String> = async {
-        let paths = AppPaths::detect()?;
+    let outcome: Result<InstallOutcome, installer::InstallError> = async {
+        let paths = AppPaths::detect()
+            .map_err(|e| installer::InstallError::new("manifest", e))?;
         let manifest = match fetch_manifest(&paths).await {
             Ok((_, m)) => m,
-            Err(fetch_err) => load_cached_manifest(&paths).ok_or(fetch_err)?,
+            Err(fetch_err) => load_cached_manifest(&paths)
+                .ok_or_else(|| installer::InstallError::new("manifest", fetch_err))?,
         };
-        let (_, artifact) = resolve_platform_artifact(&manifest, app_id)
-            .ok_or_else(|| format!("当前系统架构暂无 {} 的安装包条目", app_id.display_name()))?;
-        let outcome = installer::install_or_upgrade_app_with_lock(
+        let (_, artifact) = resolve_platform_artifact(&manifest, app_id).ok_or_else(|| {
+            let supported = supported_platform_keys(&manifest, app_id);
+            let msg = if supported.is_empty() {
+                format!(
+                    "当前系统架构 ({}/{}) 暂无 {} 的安装包条目",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                    app_id.display_name()
+                )
+            } else {
+                format!(
+                    "当前系统架构 ({}/{}) 暂不支持安装 {}（当前仅提供：{}）",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                    app_id.display_name(),
+                    supported.join("、")
+                )
+            };
+            installer::InstallError::new("manifest", msg)
+        })?;
+        let outcome = installer::install_or_upgrade_app_with_lock_detailed(
             Some(&app),
             &paths,
             app_id,
@@ -4151,16 +4175,15 @@ async fn install_or_upgrade_app(
                     }),
                 );
             }
-            Err(err) if err != "已取消下载" => {
+            Err(err) if !err.is_cancelled() => {
+                let (props, ctx) = installer::build_install_failure_telemetry(app_id, err);
                 telemetry::track_event(
                     &paths,
                     "client_install_done",
                     app_id.as_str(),
                     false,
                     total_ms,
-                    serde_json::json!({
-                        "error": err,
-                    }),
+                    props,
                 );
                 telemetry::report_error(
                     &paths,
@@ -4168,10 +4191,10 @@ async fn install_or_upgrade_app(
                         source: "rust_error",
                         category: "installer",
                         error_type: "ClientInstallFailed",
-                        message: err,
+                        message: &err.message,
                         location: "lib.rs:install_or_upgrade_app",
                         stack: "",
-                        context: serde_json::json!({"app_id": app_id.as_str()}),
+                        context: ctx,
                     },
                 );
             }
@@ -4179,7 +4202,7 @@ async fn install_or_upgrade_app(
         }
     }
 
-    outcome
+    outcome.map_err(|e| e.message)
 }
 
 #[tauri::command]

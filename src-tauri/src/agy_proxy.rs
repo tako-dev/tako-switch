@@ -6732,7 +6732,8 @@ fn credential_token_end_with(rest: &[u8], in_query: bool) -> usize {
     };
     rest.iter()
         .position(|&b| {
-            b.is_ascii_whitespace()
+            !b.is_ascii()
+                || b.is_ascii_whitespace()
                 || matches!(b, b'"' | b'\'' | b')' | b']' | b'(' | b'[')
                 || (in_query && matches!(b, b'&' | b';'))
         })
@@ -6797,7 +6798,11 @@ fn sanitize_upstream_error_message(message: &str) -> String {
             let auth_start = i + 3;
             let auth_end = bytes[auth_start..]
                 .iter()
-                .position(|&b| b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'/' | b')' | b'('))
+                .position(|&b| {
+                    !b.is_ascii()
+                        || b.is_ascii_whitespace()
+                        || matches!(b, b'"' | b'\'' | b'/' | b')' | b'(')
+                })
                 .map(|p| auth_start + p)
                 .unwrap_or(len);
             if let Some(at) = bytes[auth_start..auth_end].iter().position(|&b| b == b'@') {
@@ -6807,8 +6812,9 @@ fn sanitize_upstream_error_message(message: &str) -> String {
                 continue;
             }
         }
-        out.push_str(&message[i..i + 1]);
-        i += 1;
+        let ch = message[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
     let mut chars = out.chars();
     if out.chars().count() > GENAI_ERROR_MESSAGE_MAX_CHARS {
@@ -12769,6 +12775,49 @@ mod tests {
         // Ordinary prose containing hyphenated words must survive unmangled.
         let prose = sanitize_upstream_error_message("upstream risk-management task-skipped by policy");
         assert_eq!(prose, "upstream risk-management task-skipped by policy");
+    }
+
+    #[test]
+    fn sanitize_upstream_error_message_handles_multibyte_utf8_and_chinese_messages() {
+        // Pure Chinese error must never panic on UTF-8 char boundaries.
+        assert_eq!(sanitize_upstream_error_message("您的余额不足"), "您的余额不足");
+
+        // Chinese prefix + Bearer secret + Chinese punctuation.
+        let bearer = sanitize_upstream_error_message("当前额度不足 Bearer sk-secret123456");
+        assert_eq!(bearer, "当前额度不足 Bearer ***");
+        assert!(!bearer.contains("sk-secret123456"));
+
+        let bearer_punct =
+            sanitize_upstream_error_message("当前额度不足 Bearer sk-secret123456，请充值");
+        assert_eq!(bearer_punct, "当前额度不足 Bearer ***，请充值");
+
+        // Chinese prefix + URL query credential.
+        let query = sanitize_upstream_error_message("网络连接失败 ?key=abc");
+        assert_eq!(query, "网络连接失败 ?key=***");
+
+        let query_full = sanitize_upstream_error_message(
+            "网络连接失败 https://api.example.com/v1/chat?key=abc12345&model=gemini，请重试",
+        );
+        assert!(!query_full.contains("abc12345"));
+        assert!(query_full.contains("?key=***&model=gemini，请重试"));
+
+        // Chinese prefix + URL userinfo + Chinese punctuation.
+        let userinfo = sanitize_upstream_error_message(
+            "代理异常 https://user:secretpass@proxy.example.com，请检查配置",
+        );
+        assert_eq!(
+            userinfo,
+            "代理异常 https://***@proxy.example.com，请检查配置"
+        );
+
+        // Prefixed key directly adjacent to Chinese characters.
+        let adjacent = sanitize_upstream_error_message("密钥sk-abcdef0123456789无效");
+        assert_eq!(adjacent, "密钥***无效");
+
+        // Long Chinese error truncates safely on char boundaries.
+        let long_cn = "余".repeat(GENAI_ERROR_MESSAGE_MAX_CHARS + 50);
+        let truncated = sanitize_upstream_error_message(&long_cn);
+        assert!(truncated.ends_with("…(truncated)"));
     }
 
     #[test]

@@ -27,6 +27,7 @@ import {
   type SettingsPatch,
   type UiPatchProgressEvent,
 } from "../lib/api";
+import { formatUnsupportedPlatformMessage } from "../lib/install-progress";
 import { AppBrandIcon } from "./BrandIcons";
 import {
   APP_DISPLAY_NAMES,
@@ -221,6 +222,15 @@ export function ClientSettingsPanel({
   }, [dashboard.state.gatewayDisplaySubtitle]);
 
   const isDsh = app.id === "dsh-tako";
+  const unsupportedPlatform = Boolean(update && !update.platformSupported);
+  const unsupportedReason = unsupportedPlatform
+    ? formatUnsupportedPlatformMessage(
+        APP_DISPLAY_NAMES[app.id] ?? app.name,
+        update,
+        dashboard.os,
+        dashboard.arch,
+      )
+    : "";
   const isCodex = app.id === "codex";
   const pendingAutoTako =
     Boolean(dashboard.account.loggedIn) &&
@@ -324,15 +334,25 @@ export function ClientSettingsPanel({
         {/* Primary 1-2 Actions */}
         <div className="flex items-center gap-2 shrink-0 pt-1">
           {!app.install.installed ? (
-            <button
-              type="button"
-              disabled={isBusy}
-              onClick={() => onInstallOrUpgrade(app.id)}
-              className="h-[34px] px-3.5 rounded-[9px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12.5px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-60"
-            >
-              <Download className="h-3.5 w-3.5" />
-              <span>{isBusy ? "安装中..." : "一键安装"}</span>
-            </button>
+            unsupportedPlatform ? (
+              <span
+                data-testid={`client-unsupported-${app.id}`}
+                title={unsupportedReason}
+                className="h-[34px] px-3.5 rounded-[9px] bg-[var(--bg-subtle)] text-[var(--text-muted)] text-[12.5px] font-semibold inline-flex items-center gap-1.5 cursor-not-allowed select-none"
+              >
+                当前架构暂不支持
+              </span>
+            ) : (
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => onInstallOrUpgrade(app.id)}
+                className="h-[34px] px-3.5 rounded-[9px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12.5px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-60"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>{isBusy ? "安装中..." : "一键安装"}</span>
+              </button>
+            )
           ) : app.running ? (
             <>
               <button
@@ -520,8 +540,15 @@ export function ClientSettingsPanel({
               升级至 {formatVersion(update.remoteVersion)}
             </button>
           ) : (
-            <div className="mt-1.5 text-[14px] font-semibold text-[var(--text-primary)] truncate">
-              {app.install.installed ? "已是最新版" : "等待安装"}
+            <div
+              className="mt-1.5 text-[14px] font-semibold text-[var(--text-primary)] truncate"
+              title={unsupportedPlatform ? unsupportedReason : undefined}
+            >
+              {unsupportedPlatform
+                ? "当前架构暂不支持"
+                : app.install.installed
+                  ? "已是最新版"
+                  : "等待安装"}
             </div>
           )}
         </div>
@@ -1052,7 +1079,9 @@ export function ClientSettingsPanel({
                   {app.install.installed ? "安装位置与更新" : "安装客户端"}
                 </div>
                 <div className="text-[11.5px] text-[var(--text-muted)] mt-0.5 truncate selectable font-mono">
-                  {app.install.installPath ?? "尚未检测到安装路径"}
+                  {unsupportedPlatform && !app.install.installed
+                    ? unsupportedReason
+                    : app.install.installPath ?? "尚未检测到安装路径"}
                 </div>
               </div>
 
@@ -1066,6 +1095,13 @@ export function ClientSettingsPanel({
                   >
                     {cancelling ? "取消中..." : "取消下载"}
                   </button>
+                ) : unsupportedPlatform ? (
+                  <span
+                    title={unsupportedReason}
+                    className="h-8 px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-muted)] inline-flex items-center cursor-not-allowed select-none"
+                  >
+                    当前架构暂不支持
+                  </span>
                 ) : (
                   <button
                     type="button"
