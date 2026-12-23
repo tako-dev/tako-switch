@@ -68,17 +68,14 @@ jobs:
   mirror-pinned:
     name: Mirror Approved Pinned Versions & Companion Binaries
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'mirror-pinned'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CDN_SYNC_RUNNER || 'tako-cdn-sync' }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
       - name: Render manifest/manifest.json & agy-cli manifests from manifest/pinned-versions.json
         run: |
-          cp manifest/manifest.json /tmp/prev-manifest.json
+          cp manifest/manifest.json "$RUNNER_TEMP/prev-manifest.json"
           python3 scripts/manage-releases.py render-manifest \
             --pinned manifest/pinned-versions.json \
             --out manifest/manifest.json \
@@ -100,7 +97,7 @@ jobs:
           python3 scripts/mirror-to-r2.py \
             --manifest manifest/manifest.json \
             --pinned manifest/pinned-versions.json \
-            --prev-manifest /tmp/prev-manifest.json \
+            --prev-manifest "$RUNNER_TEMP/prev-manifest.json" \
             --agy-cli-manifests-dir manifest/agy-cli/manifests
 
       - name: Commit updated manifests if changed
@@ -137,18 +134,15 @@ jobs:
   mirror-canary:
     name: Mirror Canary Pre-Release Channel (manifest-canary.json)
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'mirror-canary'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CDN_SYNC_RUNNER || 'tako-cdn-sync' }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
 
       - name: Render manifest/manifest-canary.json from manifest/pinned-versions.json
         run: |
           if [ -f manifest/manifest-canary.json ]; then
-            cp manifest/manifest-canary.json /tmp/prev-manifest-canary.json
+            cp manifest/manifest-canary.json "$RUNNER_TEMP/prev-manifest-canary.json"
           fi
           python3 scripts/manage-releases.py render-manifest \
             --pinned manifest/pinned-versions.json \
@@ -172,7 +166,7 @@ jobs:
           python3 scripts/mirror-to-r2.py \
             --channel canary \
             --manifest manifest/manifest-canary.json \
-            --prev-manifest /tmp/prev-manifest-canary.json
+            --prev-manifest "$RUNNER_TEMP/prev-manifest-canary.json"
 
       - name: Commit updated manifest-canary.json if changed
         run: |
@@ -199,13 +193,10 @@ jobs:
   mirror-agy-cli:
     name: Mirror & Publish Approved Antigravity CLI (agy) Independently
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'mirror-agy-cli'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CDN_SYNC_RUNNER || 'tako-cdn-sync' }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
 
       - name: Render manifest/agy-cli/manifests from manifest/pinned-versions.json
         run: |
@@ -255,26 +246,23 @@ jobs:
   approve-agy-cli:
     name: One-Click Direct Approve & Mirror Antigravity CLI (agy)
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'approve-agy-cli'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CDN_SYNC_RUNNER || 'tako-cdn-sync' }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
 
       - name: Fetch upstream agy-cli candidate
         run: |
           python3 scripts/manage-releases.py check \
             --pinned manifest/pinned-versions.json \
-            --out-json /tmp/upstream-candidates.json \
-            --out-md /tmp/upstream-candidates.md
-          cat /tmp/upstream-candidates.md >> "$GITHUB_STEP_SUMMARY"
+            --out-json "$RUNNER_TEMP/upstream-candidates.json" \
+            --out-md "$RUNNER_TEMP/upstream-candidates.md"
+          cat "$RUNNER_TEMP/upstream-candidates.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Promote agy-cli in pinned-versions.json & render manifests (direct pass-through)
         run: |
           python3 scripts/manage-releases.py promote-agy-cli \
-            --candidate /tmp/upstream-candidates.json \
+            --candidate "$RUNNER_TEMP/upstream-candidates.json" \
             --force-skip-gate \
             --pinned manifest/pinned-versions.json \
             --agy-cli-out-dir manifest/agy-cli/manifests \
@@ -321,28 +309,25 @@ jobs:
   approve-antigravity-desktop:
     name: One-Click Direct Approve & Mirror Antigravity Desktop
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'approve-antigravity-desktop'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CDN_SYNC_RUNNER || 'tako-cdn-sync' }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
       - name: Fetch upstream Antigravity Desktop candidate
         run: |
-          cp manifest/manifest.json /tmp/prev-manifest.json
+          cp manifest/manifest.json "$RUNNER_TEMP/prev-manifest.json"
           python3 scripts/manage-releases.py check \
             --pinned manifest/pinned-versions.json \
-            --out-json /tmp/upstream-candidates.json \
-            --out-md /tmp/upstream-candidates.md
-          cat /tmp/upstream-candidates.md >> "$GITHUB_STEP_SUMMARY"
+            --out-json "$RUNNER_TEMP/upstream-candidates.json" \
+            --out-md "$RUNNER_TEMP/upstream-candidates.md"
+          cat "$RUNNER_TEMP/upstream-candidates.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Promote Antigravity Desktop in pinned-versions.json & render manifest.json (direct pass-through)
         run: |
           python3 scripts/manage-releases.py promote \
             --app antigravity \
-            --candidate /tmp/upstream-candidates.json \
+            --candidate "$RUNNER_TEMP/upstream-candidates.json" \
             --force-skip-gate \
             --pinned manifest/pinned-versions.json \
             --manifest-out manifest/manifest.json \
@@ -364,7 +349,7 @@ jobs:
           python3 scripts/mirror-to-r2.py \
             --manifest manifest/manifest.json \
             --pinned manifest/pinned-versions.json \
-            --prev-manifest /tmp/prev-manifest.json \
+            --prev-manifest "$RUNNER_TEMP/prev-manifest.json" \
             --agy-cli-manifests-dir manifest/agy-cli/manifests
 
       - name: Commit updated pinned-versions & manifest.json if changed
@@ -392,27 +377,24 @@ jobs:
   approve-all:
     name: One-Click Merged Approve & Mirror Antigravity CLI + Desktop
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'approve-all'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CDN_SYNC_RUNNER || 'tako-cdn-sync' }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
       - name: Fetch upstream candidates for CLI & Desktop
         run: |
-          cp manifest/manifest.json /tmp/prev-manifest.json
+          cp manifest/manifest.json "$RUNNER_TEMP/prev-manifest.json"
           python3 scripts/manage-releases.py check \
             --pinned manifest/pinned-versions.json \
-            --out-json /tmp/upstream-candidates.json \
-            --out-md /tmp/upstream-candidates.md
-          cat /tmp/upstream-candidates.md >> "$GITHUB_STEP_SUMMARY"
+            --out-json "$RUNNER_TEMP/upstream-candidates.json" \
+            --out-md "$RUNNER_TEMP/upstream-candidates.md"
+          cat "$RUNNER_TEMP/upstream-candidates.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Promote agy-cli in pinned-versions.json & render agy-cli manifests (direct pass-through)
         run: |
           python3 scripts/manage-releases.py promote-agy-cli \
-            --candidate /tmp/upstream-candidates.json \
+            --candidate "$RUNNER_TEMP/upstream-candidates.json" \
             --force-skip-gate \
             --pinned manifest/pinned-versions.json \
             --agy-cli-out-dir manifest/agy-cli/manifests \
@@ -422,7 +404,7 @@ jobs:
         run: |
           python3 scripts/manage-releases.py promote \
             --app antigravity \
-            --candidate /tmp/upstream-candidates.json \
+            --candidate "$RUNNER_TEMP/upstream-candidates.json" \
             --force-skip-gate \
             --pinned manifest/pinned-versions.json \
             --manifest-out manifest/manifest.json \
@@ -444,7 +426,7 @@ jobs:
           python3 scripts/mirror-to-r2.py \
             --manifest manifest/manifest.json \
             --pinned manifest/pinned-versions.json \
-            --prev-manifest /tmp/prev-manifest.json \
+            --prev-manifest "$RUNNER_TEMP/prev-manifest.json" \
             --agy-cli-manifests-dir manifest/agy-cli/manifests
 
       - name: Commit updated pinned-versions & both manifests in ONE push (no parallel-push race)

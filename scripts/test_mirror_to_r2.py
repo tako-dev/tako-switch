@@ -617,5 +617,47 @@ class TimeoutRetryTests(unittest.TestCase):
         self.assertEqual(req3.get_header("Authorization"), f"TOKEN ak_test:{expected_sig3}")
 
 
+class SyncManifestWorkflowTests(unittest.TestCase):
+    def test_china_oss_mirror_jobs_use_cdn_sync_runner(self) -> None:
+        workflow_path = (
+            Path(__file__).resolve().parent.parent
+            / ".github"
+            / "workflows"
+            / "sync-manifest.yml"
+        )
+        lines = workflow_path.read_text(encoding="utf-8").splitlines()
+        job_runs_on: dict[str, str] = {}
+        current_job: str | None = None
+        in_jobs = False
+        for line in lines:
+            if line == "jobs:":
+                in_jobs = True
+                continue
+            if not in_jobs:
+                continue
+            if line and not line.startswith(" "):
+                break
+            if line.startswith("  ") and not line.startswith("    ") and line.rstrip().endswith(":"):
+                current_job = line.strip()[:-1]
+                continue
+            if current_job and line.startswith("    runs-on:"):
+                job_runs_on[current_job] = line.split(":", 1)[1].strip()
+
+        expected_runner = "${{ vars.CDN_SYNC_RUNNER || 'tako-cdn-sync' }}"
+        for job_name in (
+            "mirror-pinned",
+            "mirror-canary",
+            "mirror-agy-cli",
+            "approve-agy-cli",
+            "approve-antigravity-desktop",
+            "approve-all",
+        ):
+            self.assertEqual(
+                job_runs_on.get(job_name),
+                expected_runner,
+                f"job {job_name!r} uploads to China OSS and must run on {expected_runner}",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
