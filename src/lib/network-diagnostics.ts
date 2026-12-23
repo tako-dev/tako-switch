@@ -7,6 +7,34 @@ import type {
 } from "./api";
 
 export const SHIROHA_BYPASS_RULE = "*.shiroha.tech";
+export const NETWORK_SCOPE_NOTE =
+  "覆盖范围：Tako Switch 与内置本地网关（127.0.0.1:18419）；浏览器与直连外网的外部 CLI 需在代理软件中配置 *.shiroha.tech 绕过。";
+
+export function pickAutoRouteFromReport(
+  report: NetworkDiagnosticsReport,
+): EffectiveRoute {
+  const directMs =
+    report.direct.ok && typeof report.direct.totalMs === "number"
+      ? report.direct.totalMs
+      : null;
+  const proxyUsable =
+    report.systemProxyProbe.configured &&
+    report.systemProxyProbe.ok &&
+    !report.systemProxy.isDeadPort &&
+    !report.systemProxy.targetBypassedByRule &&
+    report.systemProxy.effectiveProxySource !== "pac";
+  const systemMs =
+    proxyUsable && typeof report.systemProxyProbe.totalMs === "number"
+      ? report.systemProxyProbe.totalMs
+      : null;
+
+  if (directMs !== null && systemMs !== null) {
+    return systemMs + 50 < directMs ? "system" : "direct";
+  }
+  if (directMs !== null) return "direct";
+  if (systemMs !== null) return "system";
+  return "direct";
+}
 
 export const PROXY_MODE_OPTIONS: { id: ProxyMode; label: string }[] = [
   { id: "auto", label: "智能择优" },

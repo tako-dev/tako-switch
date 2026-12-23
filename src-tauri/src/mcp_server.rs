@@ -37,11 +37,13 @@ fn build_api_client(timeout_secs: u64, bypass_system_proxy: bool) -> Result<Clie
     build_proxy_aware_client(timeout_secs, bypass_system_proxy)
 }
 
-fn build_cdn_client(timeout_secs: u64) -> Result<Client, String> {
-    Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()
-        .map_err(|e| format!("初始化媒体下载客户端失败: {e}"))
+fn build_cdn_client(timeout_secs: u64, bypass_system_proxy: bool) -> Result<Client, String> {
+    crate::config::apply_proxy_policy(
+        Client::builder().timeout(Duration::from_secs(timeout_secs)),
+        bypass_system_proxy,
+    )
+    .build()
+    .map_err(|e| format!("初始化媒体下载客户端失败: {e}"))
 }
 
 fn timestamp_slug() -> String {
@@ -1397,7 +1399,7 @@ async fn generate_image_once(
                     .decode(b64)
                     .map_err(|e| format!("解码图片 base64 失败: {e}"))?
             } else if let Some(url) = body.pointer("/data/0/url").and_then(Value::as_str) {
-                let cdn_client = build_cdn_client(120)?;
+                let cdn_client = build_cdn_client(120, bypass_proxy)?;
                 let dl = cdn_client
                     .get(url)
                     .send()
@@ -2104,7 +2106,7 @@ async fn exec_generate_video(
             .into_iter()
             .find_map(|p| v.pointer(p).and_then(Value::as_str))
         {
-            let cdn_client = build_cdn_client(180)?;
+            let cdn_client = build_cdn_client(180, bypass_proxy)?;
             let cdn_resp = cdn_client
                 .get(url)
                 .send()

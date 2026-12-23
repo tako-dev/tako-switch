@@ -71,7 +71,7 @@ import {
   type ModelSquareTarget,
 } from "./components/ModelPickerModal";
 import { ModeOnboardingModal } from "./components/ModeOnboardingModal";
-import { NetworkDiagnosticsModal } from "./components/NetworkDiagnosticsCard";
+import { NetworkDiagnosticsModal } from "./components/NetworkDiagnosticsModal";
 import { OverviewPanel } from "./components/OverviewPanel";
 import {
   SimpleOverviewPanel,

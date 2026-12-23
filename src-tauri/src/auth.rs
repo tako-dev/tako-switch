@@ -1216,19 +1216,31 @@ pub async fn exchange_desktop_token(
     redirect_uri: &str,
 ) -> Result<(), String> {
     let state = read_switch_state(paths);
+    let url = format!("{base_url}/api/desktop/token");
+    let token_body = serde_json::json!({
+        "grant_type": "authorization_code",
+        "code": code,
+        "code_verifier": code_verifier,
+        "redirect_uri": redirect_uri,
+        "client_id": DESKTOP_OAUTH_CLIENT_ID
+    });
+    let resp = crate::network::execute_with_auto_fallback(
+        paths,
+        base_url,
+        state.proxy_mode,
+        |route| {
+            let url = url.clone();
+            let token_body = token_body.clone();
+            async move {
+                let c = build_http_client(route.bypass_system_proxy())
+                    .unwrap_or_else(|_| Client::new());
+                c.post(&url).json(&token_body).send().await
+            }
+        },
+    )
+    .await
+    .map_err(|e| format!("兑换设备凭据请求失败: {e}"))?;
     let client = build_http_client_for_state(paths, &state).await?;
-    let resp = client
-        .post(format!("{base_url}/api/desktop/token"))
-        .json(&serde_json::json!({
-            "grant_type": "authorization_code",
-            "code": code,
-            "code_verifier": code_verifier,
-            "redirect_uri": redirect_uri,
-            "client_id": DESKTOP_OAUTH_CLIENT_ID
-        }))
-        .send()
-        .await
-        .map_err(|e| format!("兑换设备凭据请求失败: {e}"))?;
 
     let status = resp.status();
     let payload: serde_json::Value = resp
@@ -2170,11 +2182,26 @@ pub async fn fetch_account_status(paths: &AppPaths) -> AccountStatus {
     let mut token_quota: Option<TokenQuotaInfo> = None;
     let mut err_msg = None;
 
-    match client
-        .get(format!("{base_url}/api/desktop/me"))
-        .header("Authorization", format!("Bearer {key}"))
-        .send()
-        .await
+    let me_url = format!("{base_url}/api/desktop/me");
+    let auth_header = format!("Bearer {key}");
+    match crate::network::execute_with_auto_fallback(
+        paths,
+        &base_url,
+        state.proxy_mode,
+        |route| {
+            let me_url = me_url.clone();
+            let auth_header = auth_header.clone();
+            async move {
+                let c = build_http_client(route.bypass_system_proxy())
+                    .unwrap_or_else(|_| Client::new());
+                c.get(&me_url)
+                    .header("Authorization", auth_header)
+                    .send()
+                    .await
+            }
+        },
+    )
+    .await
     {
         Ok(resp) if resp.status().is_success() => {
             if let Ok(val) = resp.json::<serde_json::Value>().await {

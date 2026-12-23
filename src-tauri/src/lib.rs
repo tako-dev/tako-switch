@@ -358,17 +358,35 @@ async fn probe_release_version(client: &reqwest::Client, url: &str) -> Option<(u
 }
 
 async fn perform_self_update_check(app: &AppHandle) -> Result<SelfUpdateCheckResult, String> {
-    let probe_client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(4))
-        .user_agent(concat!("tako-switch/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| format!("创建更新探测客户端失败: {e}"))?;
-
     let oss_endpoint = build_oss_self_update_endpoint();
-    let (oss_ver, gh_ver) = tokio::join!(
+    let probe_builder = || {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(4))
+            .user_agent(concat!("tako-switch/", env!("CARGO_PKG_VERSION")))
+    };
+    let probe_client = match AppPaths::detect() {
+        Ok(paths) => network::build_http_client_for_paths(&paths, probe_builder(), &oss_endpoint)
+            .await
+            .or_else(|_| probe_builder().no_proxy().build().map_err(|e| e.to_string())),
+        Err(_) => probe_builder().no_proxy().build().map_err(|e| e.to_string()),
+    }
+    .map_err(|e| format!("创建更新探测客户端失败: {e}"))?;
+
+    let (mut oss_ver, mut gh_ver) = tokio::join!(
         probe_release_version(&probe_client, &oss_endpoint),
         probe_release_version(&probe_client, SELF_UPDATE_GITHUB_ENDPOINT),
     );
+    // Dead-port safety fallback: if both probes failed (e.g. stale system proxy), retry once direct.
+    if oss_ver.is_none() && gh_ver.is_none() {
+        if let Ok(direct_client) = probe_builder().no_proxy().build() {
+            let (d_oss, d_gh) = tokio::join!(
+                probe_release_version(&direct_client, &oss_endpoint),
+                probe_release_version(&direct_client, SELF_UPDATE_GITHUB_ENDPOINT),
+            );
+            oss_ver = d_oss;
+            gh_ver = d_gh;
+        }
+    }
     let (source, ordered_urls) = choose_self_update_endpoints(oss_ver, gh_ver);
     let endpoints = resolve_self_update_endpoint_urls(&ordered_urls, &oss_endpoint);
 

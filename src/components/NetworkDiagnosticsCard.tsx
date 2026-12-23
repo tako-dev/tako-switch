@@ -10,24 +10,22 @@ import {
   RefreshCw,
   ShieldAlert,
   Wifi,
-  X,
 } from "lucide-react";
 import {
   api,
   type ContextSync,
+  type EffectiveRoute,
   type NetworkDiagnosticsReport,
   type NetworkRuntimeStatus,
   type ProxyMode,
-  type RouteProbeResult,
   type SettingsPatch,
 } from "../lib/api";
 import {
   buildModePatch,
   effectiveRouteLabel,
-  formatLatencyMs,
-  formatStageTimings,
   getCopyableSanitizedSummary,
-  probeErrorCategoryLabel,
+  NETWORK_SCOPE_NOTE,
+  pickAutoRouteFromReport,
   PROXY_MODE_OPTIONS,
   proxyModeDescription,
   proxyModeLabel,
@@ -35,6 +33,7 @@ import {
   resolveEffectiveProxyMode,
   SHIROHA_BYPASS_RULE,
 } from "../lib/network-diagnostics";
+import { NetworkRouteProbeCard } from "./NetworkRouteProbeCard";
 import { SegmentedControl, StatusPill } from "./UiPrimitives";
 
 async function writeClipboardText(text: string): Promise<boolean> {
@@ -61,7 +60,7 @@ async function writeClipboardText(text: string): Promise<boolean> {
   }
 }
 
-interface NetworkDiagnosticsCardProps {
+export interface NetworkDiagnosticsCardProps {
   proxyMode?: ProxyMode;
   bypassSystemProxy?: boolean;
   savingSettings: boolean;
@@ -73,90 +72,6 @@ interface NetworkDiagnosticsCardProps {
   compactHeader?: boolean;
   onRunDiagnostics?: () => Promise<NetworkDiagnosticsReport>;
   onLoadRuntimeStatus?: () => Promise<NetworkRuntimeStatus>;
-}
-
-function RouteProbeCard({
-  title,
-  testId,
-  probe,
-  isActiveRoute,
-}: {
-  title: string;
-  testId: string;
-  probe: RouteProbeResult;
-  isActiveRoute: boolean;
-}) {
-  const stages = formatStageTimings(probe);
-  const tone: "ok" | "warn" | "neutral" = probe.ok
-    ? "ok"
-    : !probe.configured
-      ? "neutral"
-      : "warn";
-
-  return (
-    <div
-      data-testid={testId}
-      className={`rounded-[10px] border px-3 py-2.5 flex flex-col gap-1.5 min-w-0 ${
-        probe.ok
-          ? "border-[var(--success-border)] bg-[var(--success-soft)]/35"
-          : !probe.configured
-            ? "border-[var(--border)] bg-[var(--bg-canvas)]/60"
-            : "border-[var(--danger-border)] bg-[var(--danger-soft)]/50"
-      }`}
-    >
-      <div className="flex items-center justify-between gap-2 min-w-0">
-        <div className="flex items-center gap-1.5 min-w-0">
-          <span className="text-[12px] font-semibold text-[var(--text-primary)] truncate">
-            {title}
-          </span>
-          {isActiveRoute && (
-            <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] shrink-0">
-              当前
-            </span>
-          )}
-        </div>
-        <StatusPill tone={tone}>
-          {probe.ok
-            ? probe.httpStatus
-              ? `HTTP ${probe.httpStatus}`
-              : "正常"
-            : probeErrorCategoryLabel(probe.errorCategory)}
-        </StatusPill>
-      </div>
-
-      <div className="flex items-baseline justify-between gap-2 min-w-0">
-        <span className="text-[16px] font-bold tabular-nums text-[var(--text-primary)]">
-          {probe.ok
-            ? formatLatencyMs(probe.totalMs)
-            : !probe.configured
-              ? "未启用"
-              : probe.totalMs !== null && probe.totalMs !== undefined && probe.totalMs > 0
-                ? formatLatencyMs(probe.totalMs)
-                : "不可达"}
-        </span>
-        {probe.proxyEndpoint && (
-          <span
-            title={probe.proxyEndpoint}
-            className="text-[10.5px] font-mono text-[var(--text-muted)] truncate max-w-[60%]"
-          >
-            {probe.proxyEndpoint}
-          </span>
-        )}
-      </div>
-
-      {stages && (
-        <div className="text-[10.5px] text-[var(--text-secondary)] tabular-nums truncate">
-          {stages}
-        </div>
-      )}
-
-      {probe.errorDetail && (
-        <div className="text-[11px] text-[var(--danger)] leading-snug break-words">
-          {probe.errorDetail}
-        </div>
-      )}
-    </div>
-  );
 }
 
 export function NetworkDiagnosticsCard({
@@ -235,17 +150,30 @@ export function NetworkDiagnosticsCard({
       buildModePatch(next),
       `连接模式已切换为「${proxyModeLabel(next)}」`,
     );
+    const computeNextActive = (
+      prevReport: NetworkDiagnosticsReport | null,
+    ): EffectiveRoute => {
+      if (next === "direct") return "direct";
+      if (next === "system") return "system";
+      return prevReport ? pickAutoRouteFromReport(prevReport) : "direct";
+    };
+    const nextRoute = computeNextActive(report);
     setReport((prev) =>
       prev
         ? {
             ...prev,
             currentMode: next,
-            activeRoute:
-              next === "direct"
-                ? "direct"
-                : next === "system"
-                  ? "system"
-                  : prev.activeRoute,
+            activeRoute: nextRoute,
+          }
+        : prev,
+    );
+    setRuntimeStatus((prev) =>
+      prev
+        ? {
+            ...prev,
+            proxyMode: next,
+            activeRoute: nextRoute,
+            autoDecided: next === "auto",
           }
         : prev,
     );
@@ -261,10 +189,16 @@ export function NetworkDiagnosticsCard({
     }
   };
 
-  const activeRoute =
-    report?.activeRoute ??
-    runtimeStatus?.activeRoute ??
-    (effectiveMode === "system" ? "system" : "direct");
+  // Always derive displayed active route consistently with the live effectiveMode so
+  // switching from `system` -> `auto` or `direct` never lingers on a stale probe route.
+  const activeRoute: EffectiveRoute =
+    effectiveMode === "direct"
+      ? "direct"
+      : effectiveMode === "system"
+        ? "system"
+        : report
+          ? pickAutoRouteFromReport(report)
+          : runtimeStatus?.activeRoute ?? "direct";
 
   const verdictTone =
     report?.verdict.severity === "error"
@@ -286,19 +220,19 @@ export function NetworkDiagnosticsCard({
         <div className="tako-panel-head border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <Wifi className="h-4 w-4 text-[var(--accent)] shrink-0" />
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 flex-wrap">
-                <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-                  网络连接与一键诊断
-                </h2>
-                {runtimeStatus?.isDeadPort ? (
+            <div className="flex items-center gap-2 flex-wrap min-w-0">
+              <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+                网络连接与一键诊断
+              </h2>
+              <span data-testid="network-diag-active-route-pill">
+                {runtimeStatus?.isDeadPort && effectiveMode === "system" ? (
                   <StatusPill tone="warn">检测到死端口</StatusPill>
                 ) : (
                   <StatusPill tone="accent">
                     当前走{effectiveRouteLabel(activeRoute)}
                   </StatusPill>
                 )}
-              </div>
+              </span>
             </div>
           </div>
 
@@ -330,7 +264,6 @@ export function NetworkDiagnosticsCard({
             : "tako-panel-body py-3 flex flex-col gap-3"
         }
       >
-        {/* 3-State Connection Mode Selector */}
         <div className="flex flex-wrap items-center justify-between gap-2.5">
           <div className="min-w-0 flex-1 basis-[260px]">
             <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
@@ -370,6 +303,13 @@ export function NetworkDiagnosticsCard({
           </div>
         </div>
 
+        <div
+          data-testid="network-diag-scope-note"
+          className="text-[10.5px] text-[var(--text-muted)] leading-snug"
+        >
+          {NETWORK_SCOPE_NOTE}
+        </div>
+
         {runError && (
           <div
             data-testid="network-diag-error"
@@ -406,7 +346,6 @@ export function NetworkDiagnosticsCard({
 
         {report && (
           <div data-testid="network-diag-report" className="flex flex-col gap-2.5">
-            {/* Diagnosis Verdict & One-Click Actions */}
             <div
               data-testid="network-diag-verdict"
               data-code={report.verdict.code}
@@ -454,9 +393,13 @@ export function NetworkDiagnosticsCard({
                             : "border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)]"
                         }`}
                       >
-                        {alreadyActive && <Check className="h-3 w-3 text-[var(--success)]" />}
+                        {alreadyActive && (
+                          <Check className="h-3 w-3 text-[var(--success)]" />
+                        )}
                         <span>
-                          {alreadyActive ? `已是${proxyModeLabel(targetMode)}` : action.label}
+                          {alreadyActive
+                            ? `已是${proxyModeLabel(targetMode)}`
+                            : action.label}
                         </span>
                       </button>
                     );
@@ -509,23 +452,22 @@ export function NetworkDiagnosticsCard({
               </div>
             </div>
 
-            {/* Concurrent Route Probe Comparison (Direct vs System Proxy) */}
             <div className="grid grid-cols-1 min-[600px]:grid-cols-2 gap-2.5">
-              <RouteProbeCard
+              <NetworkRouteProbeCard
                 title="直连（绕过系统代理）"
                 testId="network-diag-direct-card"
                 probe={report.direct}
                 isActiveRoute={activeRoute === "direct"}
               />
-              <RouteProbeCard
+              <NetworkRouteProbeCard
                 title="走当前系统代理"
                 testId="network-diag-proxy-card"
                 probe={report.systemProxyProbe}
                 isActiveRoute={activeRoute === "system"}
+                bypassedByRuleNote={report.systemProxy.targetBypassedByRule}
               />
             </div>
 
-            {/* System Proxy & Env Var Inspection Strip */}
             <div
               data-testid="network-diag-env-strip"
               className="rounded-[9px] border border-[var(--border)] bg-[var(--bg-canvas)]/55 px-3 py-2 flex flex-col gap-1.5 text-[11px]"
@@ -533,7 +475,9 @@ export function NetworkDiagnosticsCard({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 text-[var(--text-secondary)] min-w-0">
                   <Globe className="h-3.5 w-3.5 text-[var(--text-muted)] shrink-0" />
-                  <span className="font-medium text-[var(--text-primary)]">系统代理：</span>
+                  <span className="font-medium text-[var(--text-primary)]">
+                    系统代理：
+                  </span>
                   <span className="truncate">
                     {report.systemProxy.enabled
                       ? `${proxySourceLabel(report.systemProxy.effectiveProxySource)}${
@@ -562,7 +506,7 @@ export function NetworkDiagnosticsCard({
                   )}
                   {report.systemProxy.targetBypassedByRule && (
                     <span className="px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] text-[10px] font-semibold shrink-0">
-                      已命中绕过规则
+                      已命中绕过规则（实际走直连）
                     </span>
                   )}
                 </div>
@@ -594,84 +538,5 @@ export function NetworkDiagnosticsCard({
         )}
       </div>
     </section>
-  );
-}
-
-interface NetworkDiagnosticsModalProps {
-  open: boolean;
-  onClose: () => void;
-  proxyMode?: ProxyMode;
-  bypassSystemProxy?: boolean;
-  savingSettings: boolean;
-  onSavePatch: (
-    patch: SettingsPatch,
-    note?: string,
-  ) => Promise<ContextSync | undefined>;
-  onRunDiagnostics?: () => Promise<NetworkDiagnosticsReport>;
-  onLoadRuntimeStatus?: () => Promise<NetworkRuntimeStatus>;
-}
-
-export function NetworkDiagnosticsModal({
-  open,
-  onClose,
-  proxyMode,
-  bypassSystemProxy,
-  savingSettings,
-  onSavePatch,
-  onRunDiagnostics,
-  onLoadRuntimeStatus,
-}: NetworkDiagnosticsModalProps) {
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
-
-  if (!open) return null;
-
-  return (
-    <div
-      data-testid="network-diag-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[var(--backdrop)] backdrop-blur-[2px]"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div className="w-full max-w-[700px] max-h-[calc(100vh-40px)] flex flex-col rounded-[14px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-modal)] overflow-hidden">
-        <div className="px-4 py-3 border-b border-[var(--border)] flex items-center justify-between gap-2 shrink-0">
-          <div className="flex items-center gap-2 min-w-0">
-            <Wifi className="h-4 w-4 text-[var(--accent)] shrink-0" />
-            <h2 className="text-[14px] font-semibold text-[var(--text-primary)] truncate">
-              一键网络诊断与代理择优
-            </h2>
-          </div>
-          <button
-            type="button"
-            aria-label="关闭网络诊断"
-            data-testid="network-diag-modal-close"
-            onClick={onClose}
-            className="h-7 w-7 rounded-[7px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer shrink-0"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-
-        <div className="p-4 overflow-y-auto">
-          <NetworkDiagnosticsCard
-            proxyMode={proxyMode}
-            bypassSystemProxy={bypassSystemProxy}
-            savingSettings={savingSettings}
-            onSavePatch={onSavePatch}
-            autoRun
-            compactHeader
-            onRunDiagnostics={onRunDiagnostics}
-            onLoadRuntimeStatus={onLoadRuntimeStatus}
-          />
-        </div>
-      </div>
-    </div>
   );
 }

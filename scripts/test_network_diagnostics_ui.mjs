@@ -44,12 +44,13 @@ async function launchBrowser(chromium) {
   throw lastErr;
 }
 
+// Fixtures strictly mirror Rust `run_network_diagnostics_against` (`activeRoute` matches `currentMode`).
 const SCENARIOS = {
   direct_faster: {
     checkedAt: "2026-12-23T08:00:00Z",
     targetUrl: "https://tako.shiroha.tech/api/status",
     currentMode: "system",
-    activeRoute: "direct",
+    activeRoute: "system",
     systemProxy: {
       enabled: true,
       httpProxy: "http://127.0.0.1:7890",
@@ -130,13 +131,13 @@ const SCENARIOS = {
       ],
     },
     sanitizedSummary:
-      "Tako Switch 网络诊断摘要（已脱敏）\n版本: v2.4.27 | 系统: macos/aarch64 | 时间: 2026-12-23T08:00:00Z\n连接模式: system | 当前通路: direct | 目标: https://tako.shiroha.tech/api/status\n系统代理: 已开启（来源: os_https, 端点: http://127.0.0.1:7890, 端口存活: 是, 命中绕过规则: 否）\n诊断结论: 直连更快且正常，建议绕过代理 [direct_faster]",
+      "Tako Switch 网络诊断摘要（已脱敏）\n覆盖范围：Tako Switch 与内置本地网关（127.0.0.1:18419）\n连接模式: system | 当前通路: system | 目标: https://tako.shiroha.tech/api/status\n诊断结论: 直连更快且正常，建议绕过代理 [direct_faster]",
   },
   proxy_only: {
     checkedAt: "2026-12-23T08:01:00Z",
     targetUrl: "https://tako.shiroha.tech/api/status",
     currentMode: "direct",
-    activeRoute: "system",
+    activeRoute: "direct",
     systemProxy: {
       enabled: true,
       httpProxy: "http://127.0.0.1:7890",
@@ -163,7 +164,7 @@ const SCENARIOS = {
       ttfbMs: null,
       totalMs: 4002,
       errorCategory: "timeout",
-      errorDetail: "直连请求超时（可能是运营商链路抖动或丢包）",
+      errorDetail: "直连请求超时（可能是运营商链路抖动或代理 TUN 虚拟网卡接管）",
       proxyEndpoint: null,
     },
     systemProxyProbe: {
@@ -207,13 +208,13 @@ const SCENARIOS = {
       ],
     },
     sanitizedSummary:
-      "Tako Switch 网络诊断摘要（已脱敏）\n连接模式: direct | 当前通路: system | 目标: https://tako.shiroha.tech/api/status\n诊断结论: 直连失败，当前系统代理通路正常 [proxy_only]",
+      "Tako Switch 网络诊断摘要（已脱敏）\n连接模式: direct | 当前通路: direct | 目标: https://tako.shiroha.tech/api/status\n诊断结论: 直连失败，当前系统代理通路正常 [proxy_only]",
   },
   dead_proxy_port: {
     checkedAt: "2026-12-23T08:02:00Z",
     targetUrl: "https://tako.shiroha.tech/api/status",
     currentMode: "system",
-    activeRoute: "direct",
+    activeRoute: "system",
     systemProxy: {
       enabled: true,
       httpProxy: "http://127.0.0.1:7897",
@@ -288,6 +289,75 @@ const SCENARIOS = {
     sanitizedSummary:
       "Tako Switch 网络诊断摘要（已脱敏）\n系统代理: 异常（端口未监听: 127.0.0.1:7897）\n诊断结论: 检测到残留系统代理端口未监听 [dead_proxy_port]",
   },
+  direct_slow_possible_tun: {
+    checkedAt: "2026-12-23T08:03:00Z",
+    targetUrl: "https://tako.shiroha.tech/api/status",
+    currentMode: "auto",
+    activeRoute: "direct",
+    systemProxy: {
+      enabled: false,
+      httpProxy: null,
+      httpsProxy: null,
+      socksProxy: null,
+      pacUrl: null,
+      bypassList: [],
+      envProxies: [],
+      effectiveProxyUrl: null,
+      effectiveProxySource: "none",
+      targetBypassedByRule: false,
+      proxyHostPort: null,
+      portReachable: null,
+      portCheckMs: null,
+      isDeadPort: false,
+    },
+    direct: {
+      route: "direct",
+      configured: true,
+      ok: true,
+      httpStatus: 200,
+      dnsMs: 15,
+      tcpMs: 35,
+      ttfbMs: 3100,
+      totalMs: 3250,
+      errorCategory: "ok",
+      errorDetail: null,
+      proxyEndpoint: null,
+    },
+    systemProxyProbe: {
+      route: "system",
+      configured: false,
+      ok: false,
+      httpStatus: null,
+      dnsMs: null,
+      tcpMs: null,
+      ttfbMs: null,
+      totalMs: null,
+      errorCategory: "no_proxy_configured",
+      errorDetail: "当前未检测到开启的系统代理或代理环境变量",
+      proxyEndpoint: null,
+    },
+    verdict: {
+      code: "direct_slow_possible_tun",
+      severity: "warning",
+      headline: "直连偏慢，可能被 TUN 虚拟网卡代理接管",
+      detail:
+        "当前未开启系统 HTTP 代理，但直连 Tako 耗时达 3250 ms。若正在使用 Clash / FlClash / 加速器 TUN 模式（虚拟网卡会接管所有直连流量），请将 *.shiroha.tech 加入代理软件的直连/绕过规则。",
+      recommendedMode: "auto",
+      bypassRuleDomain: "*.shiroha.tech",
+      actions: [
+        {
+          id: "copy-bypass-rule",
+          label: "复制 *.shiroha.tech 绕过规则",
+          kind: "copy_bypass_rule",
+          primary: false,
+          targetMode: null,
+          copyText: "*.shiroha.tech",
+        },
+      ],
+    },
+    sanitizedSummary:
+      "Tako Switch 网络诊断摘要（已脱敏）\n诊断结论: 直连偏慢，可能被 TUN 虚拟网卡代理接管 [direct_slow_possible_tun]",
+  },
 };
 
 const fixture = `
@@ -295,6 +365,7 @@ const fixture = `
   import { createRoot } from 'react-dom/client';
   import './index.css';
   import { NetworkDiagnosticsCard } from './components/NetworkDiagnosticsCard';
+  import { NetworkDiagnosticsModal } from './components/NetworkDiagnosticsModal';
   import {
     resolveEffectiveProxyMode,
     buildModePatch,
@@ -327,30 +398,47 @@ const fixture = `
     const scenario = window.__scenario;
     const [proxyMode, setProxyMode] = useState(window.__initialProxyMode);
     const [bypass, setBypass] = useState(window.__initialBypass);
+    const [modalOpen, setModalOpen] = useState(Boolean(window.__openModal));
     if (!window.__saves) window.__saves = [];
+
+    const runDiag = async () => scenario;
+    const loadRuntime = async () => ({
+      proxyMode: proxyMode ?? (bypass === false ? "system" : "direct"),
+      activeRoute: proxyMode === "direct" ? "direct" : proxyMode === "system" ? "system" : "direct",
+      autoDecided: proxyMode === "auto",
+      lastDirectMs: scenario.direct.totalMs,
+      lastSystemMs: scenario.systemProxyProbe.totalMs,
+      systemProxyEnabled: scenario.systemProxy.enabled,
+      proxyHostPort: scenario.systemProxy.proxyHostPort,
+      isDeadPort: scenario.systemProxy.isDeadPort,
+    });
+    const savePatch = async (patch) => {
+      window.__saves.push(patch);
+      if (patch.proxyMode) setProxyMode(patch.proxyMode);
+      if (typeof patch.bypassSystemProxy === "boolean") setBypass(patch.bypassSystemProxy);
+    };
 
     return (
       <main style={{ padding: 16, height: '100vh', overflow: 'auto', background: 'var(--bg-canvas)' }}>
-        <NetworkDiagnosticsCard
+        {!window.__openModal && (
+          <NetworkDiagnosticsCard
+            proxyMode={proxyMode}
+            bypassSystemProxy={bypass}
+            savingSettings={false}
+            onRunDiagnostics={runDiag}
+            onLoadRuntimeStatus={loadRuntime}
+            onSavePatch={savePatch}
+          />
+        )}
+        <NetworkDiagnosticsModal
+          open={modalOpen}
+          onClose={() => setModalOpen(false)}
           proxyMode={proxyMode}
           bypassSystemProxy={bypass}
           savingSettings={false}
-          onRunDiagnostics={async () => scenario}
-          onLoadRuntimeStatus={async () => ({
-            proxyMode: proxyMode ?? (bypass === false ? "system" : "direct"),
-            activeRoute: scenario.activeRoute,
-            autoDecided: proxyMode === "auto",
-            lastDirectMs: scenario.direct.totalMs,
-            lastSystemMs: scenario.systemProxyProbe.totalMs,
-            systemProxyEnabled: scenario.systemProxy.enabled,
-            proxyHostPort: scenario.systemProxy.proxyHostPort,
-            isDeadPort: scenario.systemProxy.isDeadPort,
-          })}
-          onSavePatch={async (patch) => {
-            window.__saves.push(patch);
-            if (patch.proxyMode) setProxyMode(patch.proxyMode);
-            if (typeof patch.bypassSystemProxy === "boolean") setBypass(patch.bypassSystemProxy);
-          }}
+          onRunDiagnostics={runDiag}
+          onLoadRuntimeStatus={loadRuntime}
+          onSavePatch={savePatch}
         />
       </main>
     );
@@ -396,6 +484,7 @@ try {
             window.__scenario = sc;
             window.__initialProxyMode = initMode;
             window.__initialBypass = initBypass;
+            window.__openModal = false;
             window.__copiedTexts = [];
             Object.defineProperty(navigator, "clipboard", {
               configurable: true,
@@ -418,7 +507,6 @@ try {
           document.documentElement.dataset.theme = value;
         }, theme);
 
-        // Verify pure helper contracts once.
         if (width === 820 && theme === "light" && scenarioName === "direct_faster") {
           const checks = await page.evaluate(() => window.__helperChecks);
           assert.equal(checks.compatFalse, "system");
@@ -433,11 +521,16 @@ try {
           assert.equal(checks.fmtStages, "DNS 12ms · TCP 25ms · 首字节 80ms");
         }
 
-        // Click "一键网络诊断"
+        // Scope note must always be visible.
+        const scopeText = await page.getByTestId("network-diag-scope-note").innerText();
+        assert.ok(
+          scopeText.includes("127.0.0.1:18419") && scopeText.includes("*.shiroha.tech"),
+          "scope note must clarify local gateway vs browser/external CLI bypass rule",
+        );
+
         await page.getByTestId("network-diag-run-btn").click();
         await page.getByTestId("network-diag-report").waitFor({ state: "visible" });
 
-        // Capture 820x650 screenshots for visual review (light & dark).
         if (width === 820) {
           await page.screenshot({
             path: path.join(outputDir, `${scenarioName}-${theme}-820x650.png`),
@@ -446,22 +539,37 @@ try {
         }
 
         const verdictText = await page.getByTestId("network-diag-verdict").innerText();
-        assert.ok(
-          verdictText.includes(scenario.verdict.headline),
-          `${theme} ${width} ${scenarioName}: missing verdict headline`,
-        );
+        assert.ok(verdictText.includes(scenario.verdict.headline));
 
-        // Verify scenario-specific one-click actions.
         if (scenarioName === "direct_faster") {
+          // Starts in system mode -> pill & proxy card must show active route = system BEFORE switch.
+          assert.ok(
+            (await page.getByTestId("network-diag-active-route-pill").innerText()).includes(
+              "当前走系统代理",
+            ),
+            "before switching from system -> auto, pill must reflect system route",
+          );
+          await page.getByTestId("network-diag-proxy-card-active-badge").waitFor({ state: "visible" });
+
           await page.getByTestId("network-diag-action-copy-bypass-rule").click();
           await page.getByTestId("network-diag-action-switch-auto").click();
+
+          // Immediately after switching system -> auto, displayed active route MUST flip to direct!
+          assert.ok(
+            (await page.getByTestId("network-diag-active-route-pill").innerText()).includes(
+              "当前走直连",
+            ),
+            "switching system -> auto must immediately update active route badge to direct",
+          );
+          await page.getByTestId("network-diag-direct-card-active-badge").waitFor({ state: "visible" });
+
           const saves = await page.evaluate(() => window.__saves);
           assert.deepEqual(saves[saves.length - 1], {
             proxyMode: "auto",
             bypassSystemProxy: true,
           });
           const copied = await page.evaluate(() => window.__copiedTexts);
-          assert.ok(copied.includes("*.shiroha.tech"), "bypass rule must copy *.shiroha.tech");
+          assert.ok(copied.includes("*.shiroha.tech"));
         } else if (scenarioName === "proxy_only") {
           await page.getByTestId("network-diag-action-switch-system").click();
           const saves = await page.evaluate(() => window.__saves);
@@ -470,26 +578,27 @@ try {
             bypassSystemProxy: false,
           });
         } else if (scenarioName === "dead_proxy_port") {
+          assert.ok(verdictText.includes("请清理系统代理或重启代理软件"));
+          await page.getByTestId("network-diag-action-switch-auto").click();
           assert.ok(
-            verdictText.includes("请清理系统代理或重启代理软件"),
-            "dead port verdict must show remediation guidance",
+            (await page.getByTestId("network-diag-active-route-pill").innerText()).includes(
+              "当前走直连",
+            ),
+            "switching dead-port system -> auto must immediately update badge to direct",
           );
-          await page.getByTestId("network-diag-action-switch-direct").click();
-          const saves = await page.evaluate(() => window.__saves);
-          assert.deepEqual(saves[saves.length - 1], {
-            proxyMode: "direct",
-            bypassSystemProxy: true,
-          });
+        } else if (scenarioName === "direct_slow_possible_tun") {
+          assert.ok(verdictText.includes("TUN"));
+          await page.getByTestId("network-diag-action-copy-bypass-rule").click();
+          const copied = await page.evaluate(() => window.__copiedTexts);
+          assert.ok(copied.includes("*.shiroha.tech"));
         }
 
-        // Verify sanitized summary copy button works and leaks zero secrets.
         await page.getByTestId("network-diag-copy-summary").click();
         const copiedAfterSummary = await page.evaluate(() => window.__copiedTexts);
         const lastCopied = copiedAfterSummary[copiedAfterSummary.length - 1] ?? "";
-        assert.ok(lastCopied.includes("已脱敏"), "copied summary must be sanitized report");
-        assert.ok(!lastCopied.includes("cr_"), "summary must never contain API keys");
+        assert.ok(lastCopied.includes("已脱敏"));
+        assert.ok(!lastCopied.includes("cr_"));
 
-        // Verify zero horizontal overflow at 820x650 and 720x560.
         await page.evaluate(
           () =>
             new Promise((resolve) =>
@@ -510,18 +619,45 @@ try {
           }
           return offenders;
         });
-        assert.deepEqual(
-          overflow,
-          [],
-          `${theme} ${width} ${scenarioName}: horizontal overflow ${overflow.join(", ")}`,
-        );
-
+        assert.deepEqual(overflow, [], `${theme} ${width} ${scenarioName}: overflow ${overflow.join(", ")}`);
         assert.deepEqual(errors, [], `${theme} ${width} ${scenarioName}: page errors ${errors.join(", ")}`);
         await page.close();
       }
+
+      // Also verify NetworkDiagnosticsModal auto-runs on open and closes cleanly at 820x650 & 720x560.
+      const modalPage = await browser.newPage({
+        viewport: { width, height },
+        colorScheme: theme,
+      });
+      modalPage.setDefaultTimeout(6500);
+      const modalErrors = [];
+      modalPage.on("pageerror", (error) => modalErrors.push(error.message));
+      await modalPage.addInitScript((sc) => {
+        window.__scenario = sc;
+        window.__initialProxyMode = "system";
+        window.__initialBypass = false;
+        window.__openModal = true;
+        window.__copiedTexts = [];
+      }, SCENARIOS.direct_faster);
+      await modalPage.goto(server.resolvedUrls.local[0]);
+      await modalPage.evaluate((value) => {
+        document.documentElement.dataset.theme = value;
+      }, theme);
+      await modalPage.getByTestId("network-diag-modal").waitFor({ state: "visible" });
+      await modalPage.getByTestId("network-diag-report").waitFor({ state: "visible" });
+      if (width === 820) {
+        await modalPage.screenshot({
+          path: path.join(outputDir, `modal-${theme}-820x650.png`),
+          fullPage: false,
+        });
+      }
+      await modalPage.getByTestId("network-diag-modal-close").click();
+      await modalPage.getByTestId("network-diag-modal").waitFor({ state: "detached" });
+      assert.deepEqual(modalErrors, [], `modal ${theme} ${width}: errors ${modalErrors.join(", ")}`);
+      await modalPage.close();
     }
   }
-  console.log("network diagnostics & 3-state proxy UI regression (820x650 + 720x560, light + dark): PASS");
+  console.log("network diagnostics & modal UI regression (820x650 + 720x560, light + dark): PASS");
 } finally {
   await browser?.close();
   await server.close();
