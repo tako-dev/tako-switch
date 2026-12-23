@@ -27,6 +27,7 @@ import {
   type GrowthSnapshot,
   type InstallProgressEvent,
 } from "../lib/api";
+import { formatUnsupportedPlatformMessage } from "../lib/install-progress";
 import {
   buildInviteLink,
   copyTextWithFallback,
@@ -656,13 +657,25 @@ export function SimpleOverviewPanel({
             const update = updatesMap[app.id];
             const progress = installProgress[app.id];
             const hasUpdate = Boolean(app.install.installed && update?.hasUpdate);
+            const unsupportedPlatform = Boolean(
+              !app.install.installed && update && !update.platformSupported,
+            );
             const displayName = APP_DISPLAY_NAMES[app.id] ?? app.name;
+            const unsupportedReason = unsupportedPlatform
+              ? formatUnsupportedPlatformMessage(
+                  displayName,
+                  update,
+                  dashboard?.os,
+                  dashboard?.arch,
+                )
+              : "";
             const versionText =
               app.install.installed && app.install.version
                 ? formatVersion(app.install.version)
                 : null;
 
             const handleLaunchClick = () => {
+              if (unsupportedPlatform) return;
               if (meta.tier) {
                 onLaunchModelClient(meta.tier);
               } else {
@@ -730,11 +743,19 @@ export function SimpleOverviewPanel({
                             <span>{meta.badge.text}</span>
                           </span>
                         )}
-                        {!app.install.installed && (
-                          <span className="text-[10.5px] font-medium px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--text-muted)] shrink-0">
-                            未安装
-                          </span>
-                        )}
+                        {!app.install.installed &&
+                          (unsupportedPlatform ? (
+                            <span
+                              title={unsupportedReason}
+                              className="text-[10.5px] font-medium px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--text-muted)] shrink-0"
+                            >
+                              当前架构暂不支持
+                            </span>
+                          ) : (
+                            <span className="text-[10.5px] font-medium px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--text-muted)] shrink-0">
+                              未安装
+                            </span>
+                          ))}
                         {app.running && (
                           <span
                             className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--success)] shrink-0"
@@ -857,6 +878,14 @@ export function SimpleOverviewPanel({
                             {!canReopenAgy && <span>{isBusy ? "关闭中" : "关闭"}</span>}
                           </button>
                         </>
+                      ) : unsupportedPlatform ? (
+                        <span
+                          data-testid={`simple-unsupported-${app.id}`}
+                          title={unsupportedReason}
+                          className="w-full tako-ctrl-h rounded-[9px] bg-[var(--bg-subtle)] text-[var(--text-muted)] text-[12px] font-medium inline-flex items-center justify-center cursor-not-allowed select-none whitespace-nowrap"
+                        >
+                          暂不支持
+                        </span>
                       ) : (
                         <button
                           type="button"

@@ -911,6 +911,7 @@ export interface AppUpdateStatus {
   remoteVersion: string | null;
   hasUpdate: boolean;
   platformSupported: boolean;
+  supportedPlatforms?: string[];
   artifact: PlatformArtifact | null;
   releaseNotes?: string | null;
   highlights?: string[];
@@ -930,10 +931,12 @@ export interface DashboardPayload {
   state: SwitchState;
   apps: AppSnapshot[];
   cachedManifest: Manifest | null;
+  cachedUpdates?: AppUpdateStatus[];
   localGatewayHealthy: boolean;
   localGatewayUrl: string;
   appVersion: string;
   os: string;
+  arch?: string;
   uiPatchPrompts?: UiPatchPermissionPrompt[];
 }
 

@@ -41,6 +41,7 @@ import {
 } from "./lib/api";
 import { CHANGELOG_RELEASES, parseReleaseNotesLines } from "./lib/changelog";
 import {
+  formatUnsupportedPlatformMessage,
   isExternalInstallerHandoffError,
   isTerminalInstallStage,
   resolveSimpleLaunchTargetMode,
@@ -431,6 +432,7 @@ export default function App() {
   const [selfUpdateError, setSelfUpdateError] = useState<string | null>(null);
   const [lastCheckedAt, setLastCheckedAt] = useState<string | null>(null);
   const lastCheckTsRef = useRef<number>(0);
+  const updateCheckInFlightRef = useRef<boolean>(false);
 
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [loginFallbackUrl, setLoginFallbackUrl] = useState<string | null>(null);
@@ -791,6 +793,19 @@ export default function App() {
         }
         return data;
       });
+      if (data.cachedUpdates && data.cachedUpdates.length > 0) {
+        setUpdatesMap((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const item of data.cachedUpdates!) {
+            if (!next[item.appId]) {
+              next[item.appId] = item;
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      }
       setErrorMsg(null);
       return data;
     } catch (err) {
@@ -1005,6 +1020,9 @@ export default function App() {
 
   const runUpdateChecks = useCallback(
     async (silent = false) => {
+      if (updateCheckInFlightRef.current) return;
+      updateCheckInFlightRef.current = true;
+      lastCheckTsRef.current = Date.now();
       setCheckingUpdates(true);
       if (!silent) {
         setSelfUpdateStatus((prev) =>
@@ -1061,10 +1079,11 @@ export default function App() {
           }
         }
       } finally {
+        updateCheckInFlightRef.current = false;
         setCheckingUpdates(false);
       }
     },
-    [applySelfUpdateCheckResult],
+    [applySelfUpdateCheckResult, showTransientNote],
   );
 
   useEffect(() => {
@@ -2525,6 +2544,18 @@ export default function App() {
       const app = dashboard.apps.find((a) => a.id === appId);
       if (!app) return;
       if (!app.install.installed) {
+        const update = updatesMap[appId];
+        if (update && !update.platformSupported) {
+          showTransientNote(
+            formatUnsupportedPlatformMessage(
+              APP_DISPLAY_NAMES[appId] ?? app.name,
+              update,
+              dashboard.os,
+              dashboard.arch,
+            ),
+          );
+          return;
+        }
         await handleInstallOrUpgrade(appId);
         return;
       }
@@ -2546,7 +2577,7 @@ export default function App() {
       }
       await handleLaunchApp(appId);
     },
-    [dashboard, handleOAuthLogin, handleInstallOrUpgrade, handleSetMode, handleLaunchApp],
+    [dashboard, updatesMap, showTransientNote, handleOAuthLogin, handleInstallOrUpgrade, handleSetMode, handleLaunchApp],
   );
 
   const handleLaunchSimpleModelClient = useCallback(
@@ -2707,6 +2738,17 @@ export default function App() {
   const requestInstallOrUpgrade = (appId: AppId) => {
     const app = dashboard?.apps.find((a) => a.id === appId);
     const update = updatesMap[appId];
+    if (update && !update.platformSupported) {
+      showTransientNote(
+        formatUnsupportedPlatformMessage(
+          APP_DISPLAY_NAMES[appId] ?? app?.name ?? appId,
+          update,
+          dashboard?.os,
+          dashboard?.arch,
+        ),
+      );
+      return;
+    }
     if (app?.install.installed && update?.hasUpdate) {
       setUpdatePreviewTarget({
         kind: "app",
