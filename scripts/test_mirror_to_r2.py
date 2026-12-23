@@ -617,5 +617,234 @@ class TimeoutRetryTests(unittest.TestCase):
         self.assertEqual(req3.get_header("Authorization"), f"TOKEN ak_test:{expected_sig3}")
 
 
+class ManifestCdnRefreshTests(unittest.TestCase):
+    def test_derive_cdn_origin(self) -> None:
+        self.assertEqual(mod.derive_cdn_origin("https://dl.lven.asia/apps"), "https://dl.lven.asia")
+        self.assertEqual(mod.derive_cdn_origin("https://cdn.example.com/prefix/"), "https://cdn.example.com")
+        self.assertEqual(mod.derive_cdn_origin(""), mod.DEFAULT_CDN_ORIGIN)
+        self.assertEqual(mod.derive_cdn_origin(None), mod.DEFAULT_CDN_ORIGIN)
+
+    def test_refresh_dogecloud_manifest_urls_deduplicates_and_submits(self) -> None:
+        from unittest import mock
+
+        res_ok = mod._DOGECLOUD_API.CdnRefreshResult(
+            ok=True,
+            urls=[
+                "https://dl.lven.asia/tako-switch/manifest.json",
+                "https://dl.lven.asia/tako-switch/agy-cli/manifests/index.json",
+            ],
+            task_id="URL.TX.123",
+            count=2,
+            code=200,
+        )
+        with mock.patch.object(mod, "refresh_dogecloud_cdn_urls", return_value=res_ok) as refresh_mock:
+            ok = mod.refresh_dogecloud_manifest_urls(
+                "ak",
+                "sk",
+                [
+                    "/tako-switch/manifest.json",
+                    "tako-switch/agy-cli/manifests/index.json",
+                    "tako-switch/manifest.json",
+                    "",
+                ],
+                mirror_base="https://dl.lven.asia/apps",
+            )
+        self.assertTrue(ok)
+        refresh_mock.assert_called_once_with(
+            "ak",
+            "sk",
+            [
+                "https://dl.lven.asia/tako-switch/manifest.json",
+                "https://dl.lven.asia/tako-switch/agy-cli/manifests/index.json",
+            ],
+            rtype="url",
+        )
+
+    def test_refresh_dogecloud_manifest_urls_is_best_effort_on_error_and_exception(self) -> None:
+        from unittest import mock
+
+        res_fail = mod._DOGECLOUD_API.CdnRefreshResult(
+            ok=False,
+            urls=["https://dl.lven.asia/tako-switch/manifest.json"],
+            error="permission denied",
+        )
+        with mock.patch.object(mod, "refresh_dogecloud_cdn_urls", return_value=res_fail):
+            self.assertFalse(
+                mod.refresh_dogecloud_manifest_urls(
+                    "ak", "sk", ["tako-switch/manifest.json"], mirror_base="https://dl.lven.asia/apps"
+                )
+            )
+        with mock.patch.object(mod, "refresh_dogecloud_cdn_urls", side_effect=RuntimeError("boom")):
+            self.assertFalse(
+                mod.refresh_dogecloud_manifest_urls(
+                    "ak", "sk", ["tako-switch/manifest.json"], mirror_base="https://dl.lven.asia/apps"
+                )
+            )
+        with mock.patch.object(mod, "refresh_dogecloud_cdn_urls") as unused_mock:
+            self.assertFalse(mod.refresh_dogecloud_manifest_urls("", "sk", ["tako-switch/manifest.json"]))
+            self.assertFalse(mod.refresh_dogecloud_manifest_urls("ak", "sk", []))
+        unused_mock.assert_not_called()
+
+    def test_main_refreshes_agy_cli_manifests_on_doge_sync_best_effort(self) -> None:
+        import hashlib
+        import json
+        import os
+        import tempfile
+        from unittest import mock
+
+        payload = b"fake-agy-cli-1.6.3"
+        sha512 = hashlib.sha512(payload).hexdigest()
+        archive_key = "apps/agy-cli/darwin_arm64/1.6.3/cli_mac_arm64.tar.gz"
+        official_url = (
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/"
+            "1.6.3-6436761342181376/darwin-arm/cli_mac_arm64.tar.gz"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mf_dir = Path(tmp) / "manifests"
+            mf_dir.mkdir(parents=True)
+            (mf_dir / "darwin_arm64.json").write_text(
+                json.dumps(
+                    {
+                        "version": "1.6.3",
+                        "url": official_url,
+                        "sha512": sha512,
+                        "size": len(payload),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (mf_dir / "index.json").write_text(
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "tool": "agy",
+                        "version": "1.6.3",
+                        "platforms": {
+                            "darwin_arm64": {"url": official_url, "sha512": sha512, "size": len(payload)}
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            fake_r2 = FakeS3(existing={archive_key: {"ContentLength": len(payload)}})
+            fake_doge = FakeS3(existing={archive_key: {"ContentLength": len(payload)}})
+
+            def make_s3(bucket, endpoint_url, region="auto", env_overrides=None, **kwargs):
+                return fake_doge if bucket == "doge-bucket" else fake_r2
+
+            env_patch = {
+                "R2_BUCKET": "r2-bucket",
+                "R2_ENDPOINT_URL": "https://r2.example.com",
+                "DOGE_ACCESS_KEY": "doge_ak",
+                "DOGE_SECRET_KEY": "doge_sk",
+                "DOGE_OSS_BUCKET": "tako-oss",
+                "MIRROR_APPS_BASE": "https://dl.lven.asia/apps",
+            }
+            fail_res = mod._DOGECLOUD_API.CdnRefreshResult(
+                ok=False,
+                urls=[],
+                error="simulated refresh failure",
+            )
+            with mock.patch.dict(os.environ, env_patch, clear=False), \
+                mock.patch.object(
+                    mod,
+                    "fetch_dogecloud_s3_credentials",
+                    return_value=("doge-bucket", "https://cos.ap-shanghai.myqcloud.com", "ap-shanghai", {}),
+                ), \
+                mock.patch.object(mod, "S3Client", side_effect=make_s3), \
+                mock.patch.object(mod, "refresh_dogecloud_cdn_urls", return_value=fail_res) as refresh_mock:
+                rc = mod.main([
+                    "--only-agy-cli",
+                    "--agy-cli-manifests-dir",
+                    str(mf_dir),
+                ])
+
+            # Refresh failure is best-effort and must not fail main().
+            self.assertEqual(rc, 0)
+            refresh_mock.assert_called_once_with(
+                "doge_ak",
+                "doge_sk",
+                [
+                    "https://dl.lven.asia/tako-switch/agy-cli/manifests/darwin_arm64.json",
+                    "https://dl.lven.asia/tako-switch/agy-cli/manifests/index.json",
+                ],
+                rtype="url",
+            )
+
+    def test_main_refreshes_desktop_and_agy_cli_manifests_together(self) -> None:
+        import json
+        import os
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mf_path = Path(tmp) / "manifest.json"
+            mf_path.write_text(
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "generatedAt": "2026-12-23T00:00:00Z",
+                        "apps": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            agy_dir = Path(tmp) / "agy-manifests"
+            agy_dir.mkdir(parents=True)
+            (agy_dir / "index.json").write_text(
+                json.dumps({"schemaVersion": 1, "tool": "agy", "version": "1.6.3", "platforms": {}}),
+                encoding="utf-8",
+            )
+
+            fake_r2 = FakeS3()
+            fake_doge = FakeS3()
+
+            def make_s3(bucket, endpoint_url, region="auto", env_overrides=None, **kwargs):
+                return fake_doge if bucket == "doge-bucket" else fake_r2
+
+            env_patch = {
+                "R2_BUCKET": "r2-bucket",
+                "R2_ENDPOINT_URL": "https://r2.example.com",
+                "DOGE_ACCESS_KEY": "doge_ak",
+                "DOGE_SECRET_KEY": "doge_sk",
+                "DOGE_OSS_BUCKET": "tako-oss",
+                "MIRROR_APPS_BASE": "https://dl.lven.asia/apps",
+            }
+            ok_res = mod._DOGECLOUD_API.CdnRefreshResult(
+                ok=True,
+                urls=[],
+                task_id="URL.TX.999",
+                count=2,
+                code=200,
+            )
+            with mock.patch.dict(os.environ, env_patch, clear=False), \
+                mock.patch.object(
+                    mod,
+                    "fetch_dogecloud_s3_credentials",
+                    return_value=("doge-bucket", "https://cos.ap-shanghai.myqcloud.com", "ap-shanghai", {}),
+                ), \
+                mock.patch.object(mod, "S3Client", side_effect=make_s3), \
+                mock.patch.object(mod, "refresh_dogecloud_cdn_urls", return_value=ok_res) as refresh_mock:
+                rc = mod.main([
+                    "--manifest",
+                    str(mf_path),
+                    "--agy-cli-manifests-dir",
+                    str(agy_dir),
+                ])
+
+            self.assertEqual(rc, 0)
+            refresh_mock.assert_called_once_with(
+                "doge_ak",
+                "doge_sk",
+                [
+                    "https://dl.lven.asia/tako-switch/manifest.json",
+                    "https://dl.lven.asia/tako-switch/agy-cli/manifests/index.json",
+                ],
+                rtype="url",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
