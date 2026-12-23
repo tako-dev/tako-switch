@@ -680,6 +680,59 @@ pub fn track_self_update_check(
     true
 }
 
+pub fn build_self_update_install_done_props(
+    ok: bool,
+    from_version: &str,
+    to_version: &str,
+    source: &str,
+    error: Option<&str>,
+) -> serde_json::Value {
+    let clean_err = error
+        .map(|e| sanitize_text(e, 400))
+        .filter(|s| !s.is_empty());
+    serde_json::json!({
+        "ok": ok,
+        "from_version": sanitize_text(from_version, 64),
+        "to_version": sanitize_text(to_version, 64),
+        "source": sanitize_text(source, 32),
+        "error": clean_err,
+    })
+}
+
+/// Emits `self_update_install_done` with a short best-effort await so the event
+/// flushes before `app.restart()` terminates the current process.
+pub async fn track_self_update_install_done(
+    paths: &AppPaths,
+    ok: bool,
+    from_version: &str,
+    to_version: &str,
+    source: &str,
+    duration_ms: u64,
+    error: Option<&str>,
+) {
+    if !telemetry_allowed(paths) {
+        return;
+    }
+    let props = build_self_update_install_done_props(ok, from_version, to_version, source, error);
+    let payload = build_event_envelope(
+        paths,
+        "self_update_install_done",
+        "tako-switch",
+        ok,
+        duration_ms,
+        props,
+    );
+    let url = format!("{}/v1/events", resolve_telemetry_base_url());
+    let bypass = resolve_telemetry_bypass(Some(paths));
+    let send_fut = async move {
+        let Ok(client) = build_http_client(2, bypass) else {
+            return;
+        };
+        let _ = client.post(&url).json(&payload).send().await;
+    };
+    let _ = tokio::time::timeout(Duration::from_millis(1500), send_fut).await;
+}
+
 pub fn track_launch_heartbeat(paths: &AppPaths) {
     if !telemetry_allowed(paths) {
         return;
@@ -1280,5 +1333,58 @@ mod tests {
             serde_json::json!({"logged_in": true}),
         );
         assert_eq!(env["user_id_hash"], serde_json::json!(uid_hash));
+    }
+
+    #[tokio::test]
+    async fn self_update_install_done_props_and_envelope_sanitize_errors() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+
+        let ok_props = build_self_update_install_done_props(
+            true,
+            "2.4.27",
+            "2.4.28",
+            "gateway",
+            None,
+        );
+        assert_eq!(ok_props["ok"], serde_json::json!(true));
+        assert_eq!(ok_props["from_version"], serde_json::json!("2.4.27"));
+        assert_eq!(ok_props["to_version"], serde_json::json!("2.4.28"));
+        assert_eq!(ok_props["source"], serde_json::json!("gateway"));
+        assert_eq!(ok_props["error"], serde_json::Value::Null);
+
+        let err_props = build_self_update_install_done_props(
+            false,
+            "2.4.27",
+            "2.4.28",
+            "gateway",
+            Some("signature mismatch at /Users/alice/app with sk-secret12345678"),
+        );
+        assert_eq!(err_props["ok"], serde_json::json!(false));
+        let err_str = err_props["error"].as_str().unwrap();
+        assert!(!err_str.contains("/Users/alice"));
+        assert!(!err_str.contains("sk-secret12345678"));
+        assert!(err_str.contains("/Users/<redacted>"));
+
+        let (ev_url, ev_rx) =
+            spawn_capture_server("202 Accepted", r#"{"ok":true,"accepted":1}"#).await;
+        let code = post_event_to_url(
+            &paths,
+            &ev_url,
+            "self_update_install_done",
+            "tako-switch",
+            false,
+            1250,
+            err_props,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 202);
+        let req = ev_rx.await.unwrap();
+        assert!(req.contains("self_update_install_done"));
+        assert!(req.contains("2.4.27"));
+        assert!(req.contains("2.4.28"));
+        assert!(req.contains("gateway"));
+        assert!(!req.contains("sk-secret12345678"));
     }
 }

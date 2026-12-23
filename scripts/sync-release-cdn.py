@@ -36,11 +36,16 @@ DOGE_API_MOD_PATH = SCRIPTS_DIR / "dogecloud_api.py"
 
 RELEASES_PREFIX = "tako-switch/releases"
 LATEST_JSON_KEY = "tako-switch/latest.json"
+VERSIONED_LATEST_FILENAME = "latest-cn.json"
 DEFAULT_LATEST_CDN_URL = "https://dl.lven.asia/tako-switch/latest.json"
 BINARY_CACHE_CONTROL = "public, max-age=31536000, immutable"
 LATEST_CACHE_CONTROL = "public, max-age=120"
 LATEST_CONTENT_TYPE = "application/json; charset=utf-8"
 DIAGNOSTIC_HEADERS = ("last-modified", "x-cache-lookup", "cache-control", "date", "etag")
+
+
+def versioned_latest_key(tag: str) -> str:
+    return f"{RELEASES_PREFIX}/{tag}/{VERSIONED_LATEST_FILENAME}"
 
 
 def _load_sibling_module(name: str, path: Path):
@@ -107,6 +112,19 @@ def derive_latest_cdn_url(latest_cn: Path, override_url: str | None = None) -> s
     return DEFAULT_LATEST_CDN_URL
 
 
+def derive_versioned_latest_cdn_url(
+    latest_cn: Path,
+    tag: str,
+    override_root_url: str | None = None,
+) -> str:
+    """Return the public CDN URL for `tako-switch/releases/<tag>/latest-cn.json`."""
+    root_url = derive_latest_cdn_url(latest_cn, override_root_url)
+    parsed = urllib.parse.urlparse(root_url)
+    if parsed.scheme in ("http", "https") and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}/{versioned_latest_key(tag)}"
+    return f"https://dl.lven.asia/{versioned_latest_key(tag)}"
+
+
 def iter_release_files(release_dir: Path) -> list[Path]:
     """All files to ship under tako-switch/releases/<tag>/ (latest.json excluded —
     it is the mutable pointer and is uploaded to LATEST_JSON_KEY separately)."""
@@ -127,34 +145,52 @@ def sync_release_to_bucket(
     files: list[Path],
     latest_cn: Path,
     binary_optional: bool = False,
+    skip_root_latest: bool = False,
+    promote_only: bool = False,
 ) -> list[str]:
-    """Upload all release binaries FIRST, then publish latest.json last so clients
-    never see a pointer to 404 artifacts. Binaries are idempotent — an existing
-    object with matching size is skipped. Returns keys that are now present."""
+    """Upload release binaries FIRST, then per-version `releases/<tag>/latest-cn.json`,
+    and finally root `latest.json` (unless `skip_root_latest=True`) so clients never see
+    a pointer to 404 artifacts. In `promote_only=True` mode, binary uploads are skipped
+    and only the per-version + root latest manifests are published. Returns keys now present."""
+    if promote_only and skip_root_latest:
+        raise ValueError("promote_only and skip_root_latest cannot both be True")
+
     uploaded: list[str] = []
-    for local in files:
-        key = f"{RELEASES_PREFIX}/{tag}/{local.name}"
-        local_size = local.stat().st_size
-        head = s3.head_object(key)
-        if head is not None and head.get("ContentLength") == local_size:
-            print(f"  [skip] {key} already present ({local_size} bytes)")
+    if not promote_only:
+        for local in files:
+            key = f"{RELEASES_PREFIX}/{tag}/{local.name}"
+            local_size = local.stat().st_size
+            head = s3.head_object(key)
+            if head is not None and head.get("ContentLength") == local_size:
+                print(f"  [skip] {key} already present ({local_size} bytes)")
+                uploaded.append(key)
+                continue
+            try:
+                s3.upload_file(local, key, cache_control=BINARY_CACHE_CONTROL)
+            except Exception as exc:
+                if not binary_optional:
+                    raise
+                print(f"[warn] binary upload failed for {key}: {exc}", file=sys.stderr)
+                continue
             uploaded.append(key)
-            continue
-        try:
-            s3.upload_file(local, key, cache_control=BINARY_CACHE_CONTROL)
-        except Exception as exc:
-            if not binary_optional:
-                raise
-            print(f"[warn] binary upload failed for {key}: {exc}", file=sys.stderr)
-            continue
-        uploaded.append(key)
+
+    ver_latest_key = versioned_latest_key(tag)
     s3.upload_file(
         latest_cn,
-        LATEST_JSON_KEY,
+        ver_latest_key,
         cache_control=LATEST_CACHE_CONTROL,
         content_type=LATEST_CONTENT_TYPE,
     )
-    uploaded.append(LATEST_JSON_KEY)
+    uploaded.append(ver_latest_key)
+
+    if not skip_root_latest:
+        s3.upload_file(
+            latest_cn,
+            LATEST_JSON_KEY,
+            cache_control=LATEST_CACHE_CONTROL,
+            content_type=LATEST_CONTENT_TYPE,
+        )
+        uploaded.append(LATEST_JSON_KEY)
     return uploaded
 
 
@@ -200,6 +236,58 @@ def verify_platform_urls(
             )
             time.sleep(delay)
     raise RuntimeError("CDN verification failed for: " + ", ".join(sorted(bad)))
+
+
+def verify_platform_urls_range_206(
+    latest_cn: Path,
+    *,
+    retries: int = 6,
+    delay: float = 30.0,
+    opener=urllib.request.urlopen,
+) -> list[str]:
+    """GET `Range: bytes=0-0` on every platform url in latest-cn.json until all return HTTP 206
+    with a non-empty payload byte. Used as a strict pre-promotion gate before switching root latest.json."""
+    data = json.loads(latest_cn.read_text(encoding="utf-8"))
+    urls = [
+        str(plat["url"])
+        for plat in (data.get("platforms") or {}).values()
+        if isinstance(plat, dict) and plat.get("url")
+    ]
+    if not urls:
+        raise RuntimeError(f"no platform urls found in {latest_cn}")
+
+    bad = list(urls)
+    for attempt in range(1, max(1, retries) + 1):
+        still_bad: list[str] = []
+        for url in bad:
+            ok = False
+            try:
+                req = urllib.request.Request(
+                    url,
+                    headers={
+                        "User-Agent": "tako-switch-cdn-sync/1.0",
+                        "Range": "bytes=0-0",
+                    },
+                    method="GET",
+                )
+                with opener(req, timeout=30) as resp:
+                    chunk = resp.read(1)
+                    ok = getattr(resp, "status", 0) == 206 and len(chunk) == 1
+            except Exception:
+                ok = False
+            if not ok:
+                still_bad.append(url)
+        bad = still_bad
+        if not bad:
+            return urls
+        if attempt < max(1, retries):
+            print(
+                f"[verify-206] {len(bad)}/{len(urls)} urls did not return HTTP 206; retry in {delay:.0f}s "
+                f"(attempt {attempt}/{retries})",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
+    raise RuntimeError("CDN 206 range verification failed for: " + ", ".join(sorted(bad)))
 
 
 def _append_query_param(url: str, key: str, value: str) -> str:
@@ -488,13 +576,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-cdn-refresh", action="store_true", help="Skip DogeCloud CDN URL refresh after upload")
     parser.add_argument("--strict-cdn-refresh", action="store_true", help="Fail if DogeCloud CDN refresh returns an error")
     parser.add_argument("--strict-edge-verify", action="store_true", help="Fail --verify if bare CDN latest.json stays stale")
+    parser.add_argument(
+        "--skip-root-latest",
+        action="store_true",
+        help="Upload binaries + releases/<tag>/latest-cn.json only; do NOT overwrite root tako-switch/latest.json",
+    )
+    parser.add_argument(
+        "--promote-only",
+        action="store_true",
+        help="Atomic promotion mode: verify HTTP 206 on CDN binaries first, then publish versioned + root latest.json without re-uploading binaries",
+    )
     args = parser.parse_args(argv)
+
+    if args.promote_only and args.skip_root_latest:
+        raise RuntimeError("--promote-only and --skip-root-latest are mutually exclusive")
 
     release_dir = Path(args.release_dir)
     latest_cn = Path(args.latest_cn)
-    files = iter_release_files(release_dir)
     if not latest_cn.is_file():
         raise RuntimeError(f"{latest_cn} does not exist")
+    files = [] if args.promote_only else iter_release_files(release_dir)
 
     mod = load_mirror_module()
     targets = build_targets(mod, set(args.require))
@@ -502,68 +603,102 @@ def main(argv: list[str] | None = None) -> int:
         print("No CDN targets configured (R2_* / DOGE_*); skipping sync.", file=sys.stderr)
         return 0
 
+    if args.promote_only:
+        urls_206 = verify_platform_urls_range_206(
+            latest_cn, retries=args.verify_retries, delay=args.verify_delay
+        )
+        print(f"[promote] pre-flight HTTP 206 passed for all {len(urls_206)} platform urls")
+        for url in urls_206:
+            print(f"  [206 ok] {url}")
+
     synced_targets: set[str] = set()
     for name, s3 in targets:
-        print(f"=== [{name}] uploading {len(files)} release files for {args.tag} to s3://{s3.bucket}")
+        if args.promote_only:
+            print(f"=== [{name}] promoting {args.tag} latest manifests on s3://{s3.bucket}")
+        else:
+            print(f"=== [{name}] uploading {len(files)} release files for {args.tag} to s3://{s3.bucket}")
         synced = sync_release_to_bucket(
-            s3, tag=args.tag, files=files, latest_cn=latest_cn, binary_optional=False
+            s3,
+            tag=args.tag,
+            files=files,
+            latest_cn=latest_cn,
+            binary_optional=False,
+            skip_root_latest=args.skip_root_latest,
+            promote_only=args.promote_only,
         )
         for key in synced:
             print(f"  [{name}] synced {key}")
         synced_targets.add(name)
 
     latest_url = derive_latest_cdn_url(latest_cn, args.latest_url or None)
+    versioned_latest_url = derive_versioned_latest_cdn_url(latest_cn, args.tag, args.latest_url or None)
+    refresh_urls = [versioned_latest_url] if args.skip_root_latest else [latest_url, versioned_latest_url]
     doge_ak = os.environ.get("DOGE_ACCESS_KEY", "").strip()
     doge_sk = os.environ.get("DOGE_SECRET_KEY", "").strip()
     refresh_result: CdnRefreshResult | None = None
 
     if "dogecloud" in synced_targets and not args.skip_cdn_refresh:
         if doge_ak and doge_sk:
-            print(f"=== [cdn-refresh] requesting DogeCloud CDN URL refresh for {latest_url}")
-            refresh_result = refresh_dogecloud_cdn_urls(doge_ak, doge_sk, [latest_url], rtype="url")
+            print(f"=== [cdn-refresh] requesting DogeCloud CDN URL refresh for {refresh_urls}")
+            refresh_result = refresh_dogecloud_cdn_urls(doge_ak, doge_sk, refresh_urls, rtype="url")
             if refresh_result.ok:
                 print(
-                    f"[cdn-refresh] DogeCloud CDN URL refresh submitted for {latest_url} "
+                    f"[cdn-refresh] DogeCloud CDN URL refresh submitted for {refresh_urls} "
                     f"(task_id={refresh_result.task_id or 'unknown'}, count={refresh_result.count})"
                 )
             else:
-                emit_warning(refresh_result.error or f"DogeCloud CDN refresh failed for {latest_url}")
+                emit_warning(refresh_result.error or f"DogeCloud CDN refresh failed for {refresh_urls}")
                 if args.strict_cdn_refresh:
                     raise RuntimeError(refresh_result.error or "DogeCloud CDN refresh failed")
         else:
             emit_warning(
                 "DogeCloud OSS synced but DOGE_ACCESS_KEY/DOGE_SECRET_KEY unavailable; "
-                f"skipped CDN URL refresh for {latest_url}"
+                f"skipped CDN URL refresh for {refresh_urls}"
             )
 
     if args.verify:
-        urls = verify_platform_urls(latest_cn, retries=args.verify_retries, delay=args.verify_delay)
-        print(f"[verify] all {len(urls)} platform urls reachable")
-        for url in urls:
-            print(f"  [ok] {url}")
+        if not args.promote_only:
+            urls = verify_platform_urls(latest_cn, retries=args.verify_retries, delay=args.verify_delay)
+            print(f"[verify] all {len(urls)} platform urls reachable")
+            for url in urls:
+                print(f"  [ok] {url}")
 
         refresh_status_fn = None
         if refresh_result and refresh_result.ok and refresh_result.task_id and doge_ak and doge_sk:
             task_id = refresh_result.task_id
             refresh_status_fn = lambda: query_dogecloud_refresh_task(doge_ak, doge_sk, task_id)  # noqa: E731
 
-        latest_res = verify_latest_json(
+        ver_res = verify_latest_json(
             latest_cn,
-            latest_url=latest_url,
+            latest_url=versioned_latest_url,
             retries=args.verify_retries,
             delay=args.verify_delay,
             refresh_status_fn=refresh_status_fn,
             strict_edge=args.strict_edge_verify,
         )
         print(
-            f"[verify] latest.json origin verified: version={latest_res.origin_version} "
-            f"({latest_res.origin_url})"
+            f"[verify] versioned latest-cn.json origin verified: version={ver_res.origin_version} "
+            f"({ver_res.origin_url})"
         )
-        if latest_res.edge_fresh:
-            print(
-                f"[verify] latest.json bare CDN URL verified: version={latest_res.edge_version} "
-                f"({latest_res.edge_url}; {_format_headers_summary(latest_res.edge_headers)})"
+
+        if not args.skip_root_latest:
+            latest_res = verify_latest_json(
+                latest_cn,
+                latest_url=latest_url,
+                retries=args.verify_retries,
+                delay=args.verify_delay,
+                refresh_status_fn=refresh_status_fn,
+                strict_edge=args.strict_edge_verify,
             )
+            print(
+                f"[verify] latest.json origin verified: version={latest_res.origin_version} "
+                f"({latest_res.origin_url})"
+            )
+            if latest_res.edge_fresh:
+                print(
+                    f"[verify] latest.json bare CDN URL verified: version={latest_res.edge_version} "
+                    f"({latest_res.edge_url}; {_format_headers_summary(latest_res.edge_headers)})"
+                )
     return 0
 
 

@@ -981,7 +981,7 @@ export interface SelfUpdateCheckResult {
   available: boolean;
   version: string | null;
   notes: string | null;
-  source: "oss" | "github" | string;
+  source: "gateway" | "oss" | "github" | string;
 }
 
 export interface SelfUpdateProgressEvent {

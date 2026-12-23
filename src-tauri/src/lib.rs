@@ -51,6 +51,8 @@ use tauri_plugin_updater::UpdaterExt;
 use tokio::sync::Mutex;
 
 const TRAY_ID: &str = "main-tray";
+const SELF_UPDATE_GATEWAY_ENDPOINT: &str =
+    "https://tako.shiroha.tech/tako-switch/updater.json";
 const SELF_UPDATE_OSS_ENDPOINT: &str =
     "https://dl.lven.asia/tako-switch/latest.json";
 const SELF_UPDATE_GITHUB_ENDPOINT: &str =
@@ -143,7 +145,13 @@ impl Drop for InstallTaskPermit<'_> {
 
 pub struct CachedAccount(std::sync::Mutex<Option<AccountStatus>>);
 
-pub struct PendingSelfUpdate(Mutex<Option<tauri_plugin_updater::Update>>);
+#[derive(Clone)]
+struct PendingSelfUpdateEntry {
+    update: tauri_plugin_updater::Update,
+    source: String,
+}
+
+pub struct PendingSelfUpdate(Mutex<Option<PendingSelfUpdateEntry>>);
 
 pub struct TrayUpdateNotice(std::sync::Mutex<Option<String>>);
 
@@ -341,6 +349,111 @@ fn resolve_self_update_endpoint_urls(
         .collect()
 }
 
+/// Build the staged-rollout gateway feed URL using only the anonymous `device_id`
+/// and non-PII platform/version metadata (never attaches API keys or PII).
+fn build_gateway_self_update_endpoint(
+    base_endpoint: &str,
+    device_id: &str,
+    current: &str,
+    os: &str,
+    arch: &str,
+    channel: &str,
+) -> Option<String> {
+    let mut url = tauri::Url::parse(base_endpoint).ok()?;
+    let ch = channel.trim();
+    url.query_pairs_mut()
+        .append_pair("device_id", device_id.trim())
+        .append_pair("current", current.trim())
+        .append_pair("os", os.trim())
+        .append_pair("arch", arch.trim())
+        .append_pair("channel", if ch.is_empty() { "stable" } else { ch });
+    Some(url.to_string())
+}
+
+/// Validates that a JSON payload conforms to Tauri updater manifest structure
+/// (`version` semver + non-empty `platforms` map with `url` & `signature` entries).
+fn validate_tauri_updater_manifest(body: &serde_json::Value) -> Option<(u64, u64, u64)> {
+    let version = body
+        .get("version")
+        .and_then(|v| v.as_str())
+        .and_then(parse_semver_tuple)?;
+    let platforms = body.get("platforms").and_then(|v| v.as_object())?;
+    if platforms.is_empty() {
+        return None;
+    }
+    let all_valid = platforms.values().all(|entry| {
+        let Some(obj) = entry.as_object() else {
+            return false;
+        };
+        let has_url = obj
+            .get("url")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_sig = obj
+            .get("signature")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        has_url && has_sig
+    });
+    if !all_valid {
+        return None;
+    }
+    Some(version)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedSelfUpdatePlan {
+    source: &'static str,
+    endpoints: Vec<tauri::Url>,
+    authoritative_gateway: bool,
+}
+
+fn plan_self_update_endpoints(
+    gateway_url: Option<&str>,
+    gateway_valid: bool,
+    oss_ver: Option<(u64, u64, u64)>,
+    gh_ver: Option<(u64, u64, u64)>,
+    oss_endpoint: &str,
+) -> ResolvedSelfUpdatePlan {
+    if gateway_valid {
+        if let Some(parsed) = gateway_url.and_then(|u| tauri::Url::parse(u).ok()) {
+            return ResolvedSelfUpdatePlan {
+                source: "gateway",
+                endpoints: vec![parsed],
+                authoritative_gateway: true,
+            };
+        }
+    }
+    let (source, ordered_urls) = choose_self_update_endpoints(oss_ver, gh_ver);
+    let endpoints = resolve_self_update_endpoint_urls(&ordered_urls, oss_endpoint);
+    ResolvedSelfUpdatePlan {
+        source,
+        endpoints,
+        authoritative_gateway: false,
+    }
+}
+
+async fn probe_gateway_updater_manifest(
+    client: &reqwest::Client,
+    url: &str,
+) -> Option<(u64, u64, u64)> {
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        client
+            .get(url)
+            .header(reqwest::header::CACHE_CONTROL, "no-cache")
+            .send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if resp.status() != reqwest::StatusCode::OK {
+        return None;
+    }
+    let body = resp.json::<serde_json::Value>().await.ok()?;
+    validate_tauri_updater_manifest(&body)
+}
+
 async fn probe_release_version(client: &reqwest::Client, url: &str) -> Option<(u64, u64, u64)> {
     let resp = tokio::time::timeout(
         std::time::Duration::from_secs(4),
@@ -361,39 +474,10 @@ async fn probe_release_version(client: &reqwest::Client, url: &str) -> Option<(u
         .and_then(parse_semver_tuple)
 }
 
-async fn perform_self_update_check(app: &AppHandle) -> Result<SelfUpdateCheckResult, String> {
-    let oss_endpoint = build_oss_self_update_endpoint();
-    let probe_builder = || {
-        reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(4))
-            .user_agent(concat!("tako-switch/", env!("CARGO_PKG_VERSION")))
-    };
-    let probe_client = match AppPaths::detect() {
-        Ok(paths) => network::build_http_client_for_paths(&paths, probe_builder(), &oss_endpoint)
-            .await
-            .or_else(|_| probe_builder().no_proxy().build().map_err(|e| e.to_string())),
-        Err(_) => probe_builder().no_proxy().build().map_err(|e| e.to_string()),
-    }
-    .map_err(|e| format!("创建更新探测客户端失败: {e}"))?;
-
-    let (mut oss_ver, mut gh_ver) = tokio::join!(
-        probe_release_version(&probe_client, &oss_endpoint),
-        probe_release_version(&probe_client, SELF_UPDATE_GITHUB_ENDPOINT),
-    );
-    // Dead-port safety fallback: if both probes failed (e.g. stale system proxy), retry once direct.
-    if oss_ver.is_none() && gh_ver.is_none() {
-        if let Ok(direct_client) = probe_builder().no_proxy().build() {
-            let (d_oss, d_gh) = tokio::join!(
-                probe_release_version(&direct_client, &oss_endpoint),
-                probe_release_version(&direct_client, SELF_UPDATE_GITHUB_ENDPOINT),
-            );
-            oss_ver = d_oss;
-            gh_ver = d_gh;
-        }
-    }
-    let (source, ordered_urls) = choose_self_update_endpoints(oss_ver, gh_ver);
-    let endpoints = resolve_self_update_endpoint_urls(&ordered_urls, &oss_endpoint);
-
+async fn run_tauri_updater_check(
+    app: &AppHandle,
+    endpoints: Vec<tauri::Url>,
+) -> Result<Option<tauri_plugin_updater::Update>, String> {
     let updater = app
         .updater_builder()
         .endpoints(endpoints)
@@ -402,14 +486,116 @@ async fn perform_self_update_check(app: &AppHandle) -> Result<SelfUpdateCheckRes
         .build()
         .map_err(|e| format!("初始化软件更新器失败: {e}"))?;
 
-    let update_opt = updater
+    updater
         .check()
         .await
-        .map_err(|e| format!("检查 Tako Switch 更新失败: {e}"))?;
+        .map_err(|e| format!("检查 Tako Switch 更新失败: {e}"))
+}
+
+async fn perform_self_update_check(app: &AppHandle) -> Result<SelfUpdateCheckResult, String> {
+    let paths_opt = AppPaths::detect().ok();
+    let device_id = paths_opt
+        .as_ref()
+        .map(config::read_or_create_device_id)
+        .unwrap_or_default();
+    let gateway_endpoint = build_gateway_self_update_endpoint(
+        SELF_UPDATE_GATEWAY_ENDPOINT,
+        &device_id,
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        "stable",
+    );
+    let oss_endpoint = build_oss_self_update_endpoint();
+    let probe_builder = || {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(4))
+            .user_agent(concat!("tako-switch/", env!("CARGO_PKG_VERSION")))
+    };
+    let gateway_probe_target = gateway_endpoint.as_deref().unwrap_or(&oss_endpoint);
+    let probe_client = match paths_opt.as_ref() {
+        Some(paths) => network::build_http_client_for_paths(paths, probe_builder(), gateway_probe_target)
+            .await
+            .or_else(|_| probe_builder().no_proxy().build().map_err(|e| e.to_string())),
+        None => probe_builder().no_proxy().build().map_err(|e| e.to_string()),
+    }
+    .map_err(|e| format!("创建更新探测客户端失败: {e}"))?;
+
+    // 1. Prefer the staged-rollout gateway feed as authoritative when it returns HTTP 200
+    //    with a valid Tauri updater manifest.
+    let mut gateway_valid = false;
+    if let Some(ref gw_url) = gateway_endpoint {
+        if probe_gateway_updater_manifest(&probe_client, gw_url).await.is_some() {
+            gateway_valid = true;
+        } else if let Ok(direct_client) = probe_builder().no_proxy().build() {
+            if probe_gateway_updater_manifest(&direct_client, gw_url).await.is_some() {
+                gateway_valid = true;
+            }
+        }
+    }
+
+    let (source, update_opt) = if gateway_valid {
+        let gw_plan = plan_self_update_endpoints(
+            gateway_endpoint.as_deref(),
+            true,
+            None,
+            None,
+            &oss_endpoint,
+        );
+        match run_tauri_updater_check(app, gw_plan.endpoints).await {
+            Ok(update_opt) => (gw_plan.source, update_opt),
+            Err(_) => {
+                // Transient failure during Tauri updater check against gateway:
+                // seamlessly fall back to legacy OSS + GitHub race.
+                let (mut oss_ver, mut gh_ver) = tokio::join!(
+                    probe_release_version(&probe_client, &oss_endpoint),
+                    probe_release_version(&probe_client, SELF_UPDATE_GITHUB_ENDPOINT),
+                );
+                if oss_ver.is_none() && gh_ver.is_none() {
+                    if let Ok(direct_client) = probe_builder().no_proxy().build() {
+                        let (d_oss, d_gh) = tokio::join!(
+                            probe_release_version(&direct_client, &oss_endpoint),
+                            probe_release_version(&direct_client, SELF_UPDATE_GITHUB_ENDPOINT),
+                        );
+                        oss_ver = d_oss;
+                        gh_ver = d_gh;
+                    }
+                }
+                let fallback_plan =
+                    plan_self_update_endpoints(None, false, oss_ver, gh_ver, &oss_endpoint);
+                let update_opt = run_tauri_updater_check(app, fallback_plan.endpoints).await?;
+                (fallback_plan.source, update_opt)
+            }
+        }
+    } else {
+        // 2. Gateway unreachable / non-200 / invalid JSON: seamlessly fall back to
+        //    the legacy dl.lven.asia latest.json + GitHub latest.json race.
+        let (mut oss_ver, mut gh_ver) = tokio::join!(
+            probe_release_version(&probe_client, &oss_endpoint),
+            probe_release_version(&probe_client, SELF_UPDATE_GITHUB_ENDPOINT),
+        );
+        // Dead-port safety fallback: if both probes failed (e.g. stale system proxy), retry once direct.
+        if oss_ver.is_none() && gh_ver.is_none() {
+            if let Ok(direct_client) = probe_builder().no_proxy().build() {
+                let (d_oss, d_gh) = tokio::join!(
+                    probe_release_version(&direct_client, &oss_endpoint),
+                    probe_release_version(&direct_client, SELF_UPDATE_GITHUB_ENDPOINT),
+                );
+                oss_ver = d_oss;
+                gh_ver = d_gh;
+            }
+        }
+        let fallback_plan = plan_self_update_endpoints(None, false, oss_ver, gh_ver, &oss_endpoint);
+        let update_opt = run_tauri_updater_check(app, fallback_plan.endpoints).await?;
+        (fallback_plan.source, update_opt)
+    };
 
     if let Some(pending) = app.try_state::<PendingSelfUpdate>() {
         let mut guard = pending.0.lock().await;
-        *guard = update_opt.clone();
+        *guard = update_opt.clone().map(|update| PendingSelfUpdateEntry {
+            update,
+            source: source.to_string(),
+        });
     }
 
     let result = match update_opt {
@@ -433,7 +619,7 @@ async fn perform_self_update_check(app: &AppHandle) -> Result<SelfUpdateCheckRes
         }
     };
 
-    if let Ok(paths) = AppPaths::detect() {
+    if let Some(paths) = paths_opt {
         refresh_tray(app, &paths);
         telemetry::track_self_update_check(
             &paths,
@@ -4014,11 +4200,18 @@ async fn install_self_update(
     app: AppHandle,
     pending: tauri::State<'_, PendingSelfUpdate>,
 ) -> Result<(), String> {
-    let update = {
+    let entry = {
         let guard = pending.0.lock().await;
         guard.clone()
     }
     .ok_or_else(|| "当前没有可安装的新版本，请先检查更新".to_string())?;
+
+    let update = entry.update;
+    let source = entry.source;
+    let from_version = env!("CARGO_PKG_VERSION");
+    let to_version = update.version.clone();
+    let started_at = std::time::Instant::now();
+    let paths_opt = AppPaths::detect().ok();
 
     let app_for_chunk = app.clone();
     let app_for_finish = app.clone();
@@ -4030,7 +4223,7 @@ async fn install_self_update(
     let dl_fin = downloaded.clone();
     let tot_fin = total_len.clone();
 
-    let bytes = update
+    let bytes = match update
         .download(
             move |chunk_len, content_len| {
                 let tot = content_len.unwrap_or(0);
@@ -4073,14 +4266,58 @@ async fn install_self_update(
             },
         )
         .await
-        .map_err(|e| format!("下载 Tako Switch 更新包失败: {e}"))?;
+    {
+        Ok(b) => b,
+        Err(e) => {
+            let err_msg = format!("下载 Tako Switch 更新包失败: {e}");
+            if let Some(ref paths) = paths_opt {
+                telemetry::track_self_update_install_done(
+                    paths,
+                    false,
+                    from_version,
+                    &to_version,
+                    &source,
+                    started_at.elapsed().as_millis() as u64,
+                    Some(&err_msg),
+                )
+                .await;
+            }
+            return Err(err_msg);
+        }
+    };
 
     #[cfg(target_os = "windows")]
     stop_auxiliary_windows_gateway_processes();
 
-    update
-        .install(&bytes)
-        .map_err(|e| format!("安装 Tako Switch 更新包失败: {e}"))?;
+    if let Err(e) = update.install(&bytes) {
+        let err_msg = format!("安装 Tako Switch 更新包失败: {e}");
+        if let Some(ref paths) = paths_opt {
+            telemetry::track_self_update_install_done(
+                paths,
+                false,
+                from_version,
+                &to_version,
+                &source,
+                started_at.elapsed().as_millis() as u64,
+                Some(&err_msg),
+            )
+            .await;
+        }
+        return Err(err_msg);
+    }
+
+    if let Some(ref paths) = paths_opt {
+        telemetry::track_self_update_install_done(
+            paths,
+            true,
+            from_version,
+            &to_version,
+            &source,
+            started_at.elapsed().as_millis() as u64,
+            None,
+        )
+        .await;
+    }
 
     app.restart();
 }
@@ -4699,6 +4936,186 @@ mod tests {
         let resolved_gh = resolve_self_update_endpoint_urls(&ordered_gh, &ep_a);
         assert_eq!(resolved_gh[0].as_str(), SELF_UPDATE_GITHUB_ENDPOINT);
         assert_eq!(resolved_gh[1].as_str(), ep_a);
+    }
+
+    #[test]
+    fn gateway_self_update_endpoint_encodes_anonymous_params_only() {
+        let built = build_gateway_self_update_endpoint(
+            SELF_UPDATE_GATEWAY_ENDPOINT,
+            "dev-anon-123",
+            "2.4.27",
+            "macos",
+            "aarch64",
+            "stable",
+        )
+        .unwrap();
+        let parsed = tauri::Url::parse(&built).unwrap();
+        assert_eq!(parsed.scheme(), "https");
+        assert_eq!(parsed.host_str(), Some("tako.shiroha.tech"));
+        assert_eq!(parsed.path(), "/tako-switch/updater.json");
+        let params: std::collections::HashMap<String, String> = parsed
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(params.len(), 5);
+        assert_eq!(params.get("device_id").map(String::as_str), Some("dev-anon-123"));
+        assert_eq!(params.get("current").map(String::as_str), Some("2.4.27"));
+        assert_eq!(params.get("os").map(String::as_str), Some("macos"));
+        assert_eq!(params.get("arch").map(String::as_str), Some("aarch64"));
+        assert_eq!(params.get("channel").map(String::as_str), Some("stable"));
+    }
+
+    #[test]
+    fn plan_self_update_endpoints_uses_authoritative_gateway_and_falls_back_cleanly() {
+        let gw_url = build_gateway_self_update_endpoint(
+            SELF_UPDATE_GATEWAY_ENDPOINT,
+            "dev-1",
+            "2.4.27",
+            "macos",
+            "aarch64",
+            "stable",
+        )
+        .unwrap();
+        let oss_ep = build_oss_self_update_endpoint_for_timestamp(1_700_000_040);
+
+        // When gateway returns 200 with valid manifest, gateway is sole authoritative endpoint.
+        let gw_plan = plan_self_update_endpoints(
+            Some(&gw_url),
+            true,
+            Some((2, 4, 29)),
+            Some((2, 4, 30)),
+            &oss_ep,
+        );
+        assert!(gw_plan.authoritative_gateway);
+        assert_eq!(gw_plan.source, "gateway");
+        assert_eq!(gw_plan.endpoints.len(), 1);
+        assert_eq!(gw_plan.endpoints[0].as_str(), gw_url);
+
+        // When gateway fails or returns non-200, fall back to OSS vs GitHub race.
+        let fb_oss = plan_self_update_endpoints(
+            Some(&gw_url),
+            false,
+            Some((2, 4, 27)),
+            Some((2, 4, 27)),
+            &oss_ep,
+        );
+        assert!(!fb_oss.authoritative_gateway);
+        assert_eq!(fb_oss.source, "oss");
+        assert_eq!(fb_oss.endpoints[0].as_str(), oss_ep);
+        assert_eq!(fb_oss.endpoints[1].as_str(), SELF_UPDATE_GITHUB_ENDPOINT);
+
+        let fb_gh = plan_self_update_endpoints(
+            Some(&gw_url),
+            false,
+            Some((2, 4, 26)),
+            Some((2, 4, 27)),
+            &oss_ep,
+        );
+        assert!(!fb_gh.authoritative_gateway);
+        assert_eq!(fb_gh.source, "github");
+        assert_eq!(fb_gh.endpoints[0].as_str(), SELF_UPDATE_GITHUB_ENDPOINT);
+        assert_eq!(fb_gh.endpoints[1].as_str(), oss_ep);
+    }
+
+    #[test]
+    fn validate_tauri_updater_manifest_accepts_valid_and_rejects_incomplete() {
+        let valid = serde_json::json!({
+            "version": "2.4.28",
+            "notes": "release",
+            "platforms": {
+                "darwin-aarch64": {
+                    "signature": "dGVzdA==",
+                    "url": "https://dl.lven.asia/tako-switch/releases/v2.4.28/app.tar.gz"
+                }
+            }
+        });
+        assert_eq!(validate_tauri_updater_manifest(&valid), Some((2, 4, 28)));
+
+        assert_eq!(
+            validate_tauri_updater_manifest(&serde_json::json!({
+                "version": "2.4.28",
+                "platforms": {}
+            })),
+            None
+        );
+        assert_eq!(
+            validate_tauri_updater_manifest(&serde_json::json!({
+                "version": "2.4.28",
+                "platforms": {
+                    "darwin-aarch64": { "url": "https://example.com/a.tar.gz" }
+                }
+            })),
+            None
+        );
+        assert_eq!(
+            validate_tauri_updater_manifest(&serde_json::json!({
+                "version": "not-semver",
+                "platforms": {
+                    "darwin-aarch64": { "signature": "sig", "url": "https://example.com/a.tar.gz" }
+                }
+            })),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_gateway_updater_manifest_checks_status_json_and_no_auth_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn serve_once(
+            status_line: &'static str,
+            body: &'static str,
+        ) -> (String, tokio::sync::oneshot::Receiver<String>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+            (format!("http://{addr}/tako-switch/updater.json"), rx)
+        }
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Valid 200 Tauri updater JSON -> Some((2, 4, 28)), zero auth/PII headers.
+        let valid_body = r#"{"version":"2.4.28","platforms":{"darwin-aarch64":{"signature":"sig","url":"https://dl.lven.asia/tako-switch/releases/v2.4.28/app.tar.gz"}}}"#;
+        let (ok_base, ok_rx) = serve_once("200 OK", valid_body).await;
+        let ok_url = build_gateway_self_update_endpoint(
+            &ok_base,
+            "anon-device-1",
+            "2.4.27",
+            "macos",
+            "aarch64",
+            "stable",
+        )
+        .unwrap();
+        assert_eq!(
+            probe_gateway_updater_manifest(&client, &ok_url).await,
+            Some((2, 4, 28))
+        );
+        let raw_req = ok_rx.await.unwrap();
+        let lower_req = raw_req.to_ascii_lowercase();
+        assert!(raw_req.contains("device_id=anon-device-1"));
+        assert!(!lower_req.contains("authorization:"));
+        assert!(!lower_req.contains("api_key"));
+
+        // 2. Non-200 response -> None (triggers fallback).
+        let (err_base, _err_rx) = serve_once("502 Bad Gateway", valid_body).await;
+        assert_eq!(probe_gateway_updater_manifest(&client, &err_base).await, None);
+
+        // 3. 200 with invalid updater JSON (missing platforms) -> None (triggers fallback).
+        let (bad_base, _bad_rx) = serve_once("200 OK", r#"{"version":"2.4.28"}"#).await;
+        assert_eq!(probe_gateway_updater_manifest(&client, &bad_base).await, None);
     }
 
     #[test]
