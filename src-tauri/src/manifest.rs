@@ -615,4 +615,106 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn bundled_manifest_user_copy_has_no_internal_engineering_jargon() {
+        let bundled = bundled_manifest().expect("bundled manifest must parse");
+        let banned_tokens = [
+            "TestBench",
+            "run-20",
+            "PASS",
+            "cleaned=",
+            concat!("app", ".asar"),
+            "product.json",
+            "CustomModelsJSON",
+            "锚点",
+            "anomalyAudit",
+            "基线档案",
+            "COS",
+            "三门禁",
+            "门禁",
+            "沙盒",
+            "沙箱",
+            "解包差分",
+            "realPatch",
+            "patchVersion",
+            "codesign",
+            "mirror-pinned",
+            "Hyper-V",
+            "母盘",
+            "MSIX Identity",
+            "AppVersion",
+            "localeOverride",
+            "owlAppIni",
+            "异常审计",
+            "不阻塞放行",
+            "清理回执",
+        ];
+
+        for expected_app in ["dsh-tako", "codex", "claude", "antigravity", "workbuddy"] {
+            let entry = bundled
+                .apps
+                .get(expected_app)
+                .unwrap_or_else(|| panic!("bundled manifest missing app {expected_app}"));
+            let compat = entry
+                .compatibility_note
+                .as_deref()
+                .unwrap_or_else(|| panic!("{expected_app} missing compatibilityNote"));
+            assert!(
+                !compat.trim().is_empty() && compat.chars().count() <= 160,
+                "{expected_app} compatibilityNote must be 1-2 concise sentences (got {} chars)",
+                compat.chars().count()
+            );
+
+            let mut user_texts: Vec<(&str, &str)> = vec![("compatibilityNote", compat)];
+            if let Some(rn) = entry.release_notes.as_deref() {
+                user_texts.push(("releaseNotes", rn));
+            }
+            for hl in &entry.highlights {
+                user_texts.push(("highlights", hl.as_str()));
+            }
+            for (field, text) in user_texts {
+                for token in banned_tokens {
+                    assert!(
+                        !text.contains(token),
+                        "{expected_app}.{field} leaked internal jargon {token:?}: {text}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn manifest_deserialization_excludes_internal_audit_fields() {
+        let raw = r#"{
+            "schemaVersion": 1,
+            "generatedAt": "2026-12-23T02:45:00Z",
+            "apps": {
+                "workbuddy": {
+                    "displayName": "WorkBuddy",
+                    "version": "5.13.2",
+                    "releaseNotes": "WorkBuddy 5.13.2 稳定更新。",
+                    "highlights": ["原生简体中文界面，通过官方高速直链下载"],
+                    "compatibilityNote": "已通过 macOS 与 Windows 双端兼容性及官方签名验证，原生简体中文并采用官方高速直链下载，安装后可直接使用 Tako 模型。",
+                    "verificationAudit": "TestBench run-20261222-026 6/6 PASS cleaned=true CustomModelsJSON=true anomalyAudit",
+                    "changelogSummary": "internal changelog summary with bundle archive",
+                    "gates": { "anomalyAudit": "warn" },
+                    "platforms": {
+                        "macos-arm64": {
+                            "url": "https://example.com/wb.dmg",
+                            "installType": "dmg"
+                        }
+                    }
+                }
+            }
+        }"#;
+        let parsed: Manifest = serde_json::from_str(raw).expect("manifest must deserialize");
+        let serialized = serde_json::to_string(&parsed).expect("manifest must re-serialize");
+        assert!(!serialized.contains("verificationAudit"));
+        assert!(!serialized.contains("changelogSummary"));
+        assert!(!serialized.contains("TestBench"));
+        assert!(!serialized.contains("CustomModelsJSON"));
+        assert!(!serialized.contains("anomalyAudit"));
+        assert!(serialized.contains("官方高速直链下载"));
+    }
 }

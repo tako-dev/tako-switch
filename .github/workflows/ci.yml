@@ -59,7 +59,7 @@ jobs:
           WIN_LAB_QUIET_LOG=1 python3 -m unittest discover -s services/win-lab/tests -p 'test_*.py' -v
           python3 scripts/extract_release_notes.py --changelog CHANGELOG.md --check-package-json package.json
 
-      - name: Validate manifest.json structure
+      - name: Validate manifest.json structure & user-facing copy
         run: |
           python3 -c '
           import json
@@ -68,6 +68,9 @@ jobs:
           assert set(data["apps"].keys()) == {"dsh-tako", "codex", "claude", "antigravity", "workbuddy"}
           print("manifest.json OK:", list(data["apps"].keys()))
           '
+          python3 scripts/manage-releases.py validate-copy \
+            --manifest manifest/manifest.json \
+            --pinned manifest/pinned-versions.json
 
   rust-check:
     name: Rust (${{ matrix.os }})

@@ -647,13 +647,15 @@ class ManageReleasesTests(unittest.TestCase):
         self.assertEqual(with_canary["canaryApps"]["claude"]["status"], "canary")
         self.assertTrue(with_canary["canaryApps"]["claude"]["releaseNotes"])
         self.assertTrue(len(with_canary["canaryApps"]["claude"]["highlights"]) >= 1)
-        self.assertIn("双机", with_canary["canaryApps"]["claude"]["compatibilityNote"])
+        self.assertIn("macOS 与 Windows 双端", with_canary["canaryApps"]["claude"]["compatibilityNote"])
+        self.assertTrue(with_canary["canaryApps"]["claude"].get("verificationAudit"))
 
         stable_mf = self.mod.render_manifest_from_pinned(with_canary)
         canary_mf = self.mod.render_canary_manifest_from_pinned(with_canary)
         self.assertEqual(stable_mf["apps"]["claude"]["version"], orig_stable_ver)
         self.assertEqual(canary_mf["channel"], "canary")
         self.assertEqual(canary_mf["apps"]["claude"]["version"], "18.19841.1")
+        self.assertNotIn("verificationAudit", canary_mf["apps"]["claude"])
 
         # Promote to stable: updates stable apps and automatically clears canaryApps[claude]
         promoted_stable = self.mod.promote_candidate(with_canary, "claude", cand, dual_gate, channel="stable")
@@ -854,20 +856,124 @@ class ManageReleasesTests(unittest.TestCase):
 
         smoke_pass = {**base_gate, "gates": {**base_gate["gates"], "runtimeSmoke": {"status": "pass"}}}
         note_pass = synth(smoke_pass)["compatibilityNote"]
-        self.assertIn("冒烟", note_pass)
+        self.assertIn("macOS 与 Windows 双端", note_pass)
+        self.assertEqual(self.mod.find_user_facing_jargon_violations(note_pass, "compatibilityNote"), [])
 
         smoke_skipped = {**base_gate, "gates": {**base_gate["gates"], "runtimeSmoke": {"status": "skipped"}}}
         notes_skipped = synth(smoke_skipped)
-        self.assertNotIn("冒烟验收", notes_skipped["compatibilityNote"])
-        self.assertIn("待补验", notes_skipped["compatibilityNote"])
+        self.assertEqual(
+            self.mod.find_user_facing_jargon_violations(notes_skipped["compatibilityNote"], "compatibilityNote"),
+            [],
+        )
+        self.assertNotIn("冒烟", notes_skipped["compatibilityNote"])
+        self.assertNotIn("待补验", notes_skipped["compatibilityNote"])
 
-        # runtimeSmoke absent entirely (legacy single-platform gate reports) must not claim smoke verification
-        notes_missing = synth(base_gate)
-        self.assertNotIn("冒烟验收", notes_missing["compatibilityNote"])
+        smoke_failed = {**base_gate, "gates": {**base_gate["gates"], "runtimeSmoke": {"status": "fail"}}}
+        note_failed = synth(smoke_failed)["compatibilityNote"]
+        self.assertIn("暂缓升级", note_failed)
+        self.assertEqual(self.mod.find_user_facing_jargon_violations(note_failed, "compatibilityNote"), [])
 
         # Fallback release notes must not invent feature claims when upstream ships no changelog
         self.assertIn("未随版本发布更新说明", notes_skipped["releaseNotes"])
         self.assertNotIn("稳定性修复", notes_skipped["releaseNotes"])
+
+    def test_user_copy_linter_blocks_internal_engineering_jargon(self) -> None:
+        asar_token = "app" + ".asar"
+        leaked_workbuddy_note = (
+            "已通过 macOS arm64 与 Windows 双端沙盒三门禁验收（TestBench run-20261222-026 / "
+            "run-20261222-027，2026-12-22T16:02Z，6/6 PASS，cleaned=true）。双端 "
+            f"{asar_token}.unpacked/cli/product.json 均确认 CustomModelsJSON=true，models.json / "
+            "custom-local: / mcp.json / cb-newtask:model 四项锚点 4/4 完整，原厂腾讯签名校验有效。"
+            "双端 anomalyAudit 仅因尚无 workbuddy 基线档案提示 warn，属首次建档空缺不阻塞放行；"
+            "WorkBuddy 原生简体中文且走腾讯官方国内 COS 直链，无需额外汉化补丁或海外镜像转发。"
+        )
+        violations = self.mod.find_user_facing_jargon_violations(leaked_workbuddy_note, "compatibilityNote")
+        joined = "\n".join(violations)
+        for expected in (
+            "TestBench",
+            "TestBench run ID",
+            "ISO timestamp",
+            "ASAR archive path",
+            "internal JSON filename",
+            "CustomModelsJSON",
+            "anomalyAudit",
+            "COS",
+            "too long",
+        ):
+            self.assertIn(expected, joined)
+
+        clean_note = (
+            "已通过 macOS 与 Windows 双端兼容性及官方签名验证，原生简体中文并采用官方高速直链下载，"
+            "安装后可直接使用 Tako 模型。"
+        )
+        self.assertEqual(self.mod.find_user_facing_jargon_violations(clean_note, "compatibilityNote"), [])
+
+    def test_promote_rejects_jargon_in_user_fields_and_isolates_verification_audit(self) -> None:
+        pinned = json.loads(self.mod.DEFAULT_PINNED_PATH.read_text(encoding="utf-8"))
+        cand = {
+            "apps": {
+                "workbuddy": {
+                    "displayName": "WorkBuddy",
+                    "upstreamEntry": {
+                        "displayName": "WorkBuddy",
+                        "version": "5.14.0",
+                        "platforms": pinned["apps"]["workbuddy"]["platforms"],
+                    },
+                    "changelog": {"entries": []},
+                }
+            }
+        }
+        gate = {
+            "appId": "workbuddy",
+            "version": "5.14.0",
+            "dualPlatform": True,
+            "overall": "pass",
+            "platforms": {"macos": {"status": "pass"}, "windows": {"status": "pass"}},
+            "gates": {
+                "localization": {"status": "pass"},
+                "injection": {"status": "pass"},
+                "anomalyAudit": {"status": "warn"},
+            },
+        }
+        # Passing internal jargon into user-facing compatibility_note must be blocked
+        with self.assertRaises(ValueError) as ctx:
+            self.mod.promote_candidate(
+                pinned,
+                "workbuddy",
+                cand,
+                gate,
+                compatibility_note="已通过 TestBench run-20261223-010 6/6 PASS，cleaned=true。",
+            )
+        self.assertIn("verification-audit", str(ctx.exception))
+
+        # Passing internal audit details via verification_audit succeeds and never leaks into manifest.json
+        audit_log = (
+            "TestBench run-20261223-010 / run-20261223-011, 2026-12-23T03:00Z, 6/6 PASS, "
+            "cleaned=true, CustomModelsJSON=true, anomalyAudit warn."
+        )
+        updated = self.mod.promote_candidate(
+            pinned,
+            "workbuddy",
+            cand,
+            gate,
+            verification_audit=audit_log,
+        )
+        self.assertEqual(updated["apps"]["workbuddy"]["verificationAudit"], audit_log)
+        rendered = self.mod.render_manifest_from_pinned(updated)
+        wb_rendered = rendered["apps"]["workbuddy"]
+        self.assertNotIn("verificationAudit", wb_rendered)
+        self.assertNotIn("changelogSummary", wb_rendered)
+        self.assertNotIn("gates", wb_rendered)
+        self.assertEqual(self.mod.validate_manifest_user_copy(rendered), [])
+
+    def test_repo_manifest_and_pinned_pass_user_copy_validation(self) -> None:
+        manifest = json.loads(self.mod.DEFAULT_MANIFEST_PATH.read_text(encoding="utf-8"))
+        pinned = json.loads(self.mod.DEFAULT_PINNED_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(self.mod.validate_manifest_user_copy(manifest), [])
+        self.assertEqual(self.mod.validate_pinned_user_copy(pinned), [])
+        for app_id in ("dsh-tako", "codex", "claude", "antigravity", "workbuddy"):
+            self.assertTrue(pinned["apps"][app_id].get("verificationAudit"))
+            self.assertNotIn("verificationAudit", manifest["apps"][app_id])
 
 
 if __name__ == "__main__":
