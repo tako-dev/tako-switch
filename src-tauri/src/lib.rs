@@ -54,6 +54,7 @@ const SELF_UPDATE_OSS_ENDPOINT: &str =
 const SELF_UPDATE_GITHUB_ENDPOINT: &str =
     "https://github.com/tako-dev/tako-switch/releases/latest/download/latest.json";
 const SELF_UPDATE_BG_INTERVAL_SECS: u64 = 1800;
+const SELF_UPDATE_OSS_CACHE_BUCKET_SECS: u64 = 120;
 const UI_PATCH_IDLE_SYNC_INTERVAL_SECS: u64 = 20;
 
 static UI_PATCH_OP_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
@@ -301,10 +302,46 @@ fn choose_self_update_endpoints(
     }
 }
 
+/// Append a coarse 2-minute time-bucket query parameter (`_cb=<unix_secs / 120>`) to
+/// the China CDN `latest.json` endpoint so clients bypass stale multi-hour CDN edge
+/// caches while keeping origin-pull load bounded to at most one miss per 2-minute window.
+fn build_oss_self_update_endpoint_for_timestamp(unix_secs: u64) -> String {
+    let bucket = unix_secs / SELF_UPDATE_OSS_CACHE_BUCKET_SECS;
+    format!("{SELF_UPDATE_OSS_ENDPOINT}?_cb={bucket}")
+}
+
+fn build_oss_self_update_endpoint() -> String {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    build_oss_self_update_endpoint_for_timestamp(now_secs)
+}
+
+fn resolve_self_update_endpoint_urls(
+    ordered_urls: &[&str],
+    oss_endpoint: &str,
+) -> Vec<tauri::Url> {
+    ordered_urls
+        .iter()
+        .filter_map(|u| {
+            let effective = if *u == SELF_UPDATE_OSS_ENDPOINT {
+                oss_endpoint
+            } else {
+                *u
+            };
+            tauri::Url::parse(effective).ok()
+        })
+        .collect()
+}
+
 async fn probe_release_version(client: &reqwest::Client, url: &str) -> Option<(u64, u64, u64)> {
     let resp = tokio::time::timeout(
         std::time::Duration::from_secs(4),
-        client.get(url).send(),
+        client
+            .get(url)
+            .header(reqwest::header::CACHE_CONTROL, "no-cache")
+            .send(),
     )
     .await
     .ok()?
@@ -325,15 +362,13 @@ async fn perform_self_update_check(app: &AppHandle) -> Result<SelfUpdateCheckRes
         .build()
         .map_err(|e| format!("创建更新探测客户端失败: {e}"))?;
 
+    let oss_endpoint = build_oss_self_update_endpoint();
     let (oss_ver, gh_ver) = tokio::join!(
-        probe_release_version(&probe_client, SELF_UPDATE_OSS_ENDPOINT),
+        probe_release_version(&probe_client, &oss_endpoint),
         probe_release_version(&probe_client, SELF_UPDATE_GITHUB_ENDPOINT),
     );
     let (source, ordered_urls) = choose_self_update_endpoints(oss_ver, gh_ver);
-    let endpoints: Vec<tauri::Url> = ordered_urls
-        .iter()
-        .filter_map(|u| tauri::Url::parse(u).ok())
-        .collect();
+    let endpoints = resolve_self_update_endpoint_urls(&ordered_urls, &oss_endpoint);
 
     let updater = app
         .updater_builder()
@@ -4574,6 +4609,27 @@ mod tests {
         let (src_gh_only, urls_gh_only) = choose_self_update_endpoints(None, Some((2, 0, 3)));
         assert_eq!(src_gh_only, "github");
         assert_eq!(urls_gh_only[0], SELF_UPDATE_GITHUB_ENDPOINT);
+    }
+
+    #[test]
+    fn oss_self_update_endpoint_uses_2min_cache_bucket_and_preserves_github() {
+        let ep_a = build_oss_self_update_endpoint_for_timestamp(1_700_000_040);
+        let ep_b = build_oss_self_update_endpoint_for_timestamp(1_700_000_159);
+        let ep_next = build_oss_self_update_endpoint_for_timestamp(1_700_000_160);
+        assert_eq!(ep_a, ep_b);
+        assert_ne!(ep_a, ep_next);
+        assert!(ep_a.starts_with("https://dl.lven.asia/tako-switch/latest.json?_cb="));
+
+        let (_, ordered) = choose_self_update_endpoints(Some((2, 4, 27)), None);
+        let resolved = resolve_self_update_endpoint_urls(&ordered, &ep_a);
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].as_str(), ep_a);
+        assert_eq!(resolved[1].as_str(), SELF_UPDATE_GITHUB_ENDPOINT);
+
+        let (_, ordered_gh) = choose_self_update_endpoints(Some((2, 4, 26)), Some((2, 4, 27)));
+        let resolved_gh = resolve_self_update_endpoint_urls(&ordered_gh, &ep_a);
+        assert_eq!(resolved_gh[0].as_str(), SELF_UPDATE_GITHUB_ENDPOINT);
+        assert_eq!(resolved_gh[1].as_str(), ep_a);
     }
 
     #[test]

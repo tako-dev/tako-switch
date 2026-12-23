@@ -53,7 +53,7 @@
 | `docs/roadmap.md` / `docs/dispatch/v2.0.8.md` | `v2.0.x` 产品演进路线图与双工作树研发/测试隔离契约 |
 | `scripts/sync-manifest.py` / `test_sync_manifest.py` | 抓取 DSH Tako 与三端官方无墙源并更新 `manifest/manifest.json` 的同步脚本与单测 |
 | `scripts/mirror-to-r2.py` / `test_mirror_to_r2.py` | 把 manifest 内三端官方安装包镜像到 R2 / DogeCloud OSS（S3Client、STS 换票、增量跳过与版本清理），并重写 `url`/`fallbackUrl` |
-| `scripts/sync-release-cdn.py` / `test_sync_release_cdn.py` | 把本体 `release-files/*` 与 `latest-cn.json` 同步到 R2 + DogeCloud OSS（`dl.lven.asia` 源站），含平台 URL HEAD 验证 |
+| `scripts/sync-release-cdn.py` / `dogecloud_api.py` / `test_sync_release_cdn.py` | 把本体 `release-files/*` 与 `latest-cn.json` 同步到 R2 + DogeCloud OSS（`dl.lven.asia` 源站），自动调用多吉云 CDN URL 刷新（`POST /cdn/refresh/add.json`）并做平台 URL HEAD 与 `latest.json` 源站/裸路径双校验 |
 | `scripts/verify_client_mcp_ui.py` | V2 超级 MCP 内联剧场二进制媒体（WebP/MP4/MP3）、`data-testid`、CSP 与受控汉化备份安全门禁校验脚本 |
 | `manifest/manifest.json` | 托管桌面端官方安装源清单（由 `.github/workflows/sync-manifest.yml` 每 6 小时自动刷新） |
 | `.github/workflows/ci.yml` | PR 与 `main` push 验证流水线：前端构建 + 清单脚本单测 + Linux/macOS/Windows 三平台 `cargo test` & `clippy` |
@@ -83,7 +83,7 @@
    - `~/.tako/switch/device-id` 持久化 8 位本机设备指纹（登出/清理 `auth.json` 时不得删除），OAuth 登录固定携带 `client_id = "takoswitch"` 与 `{host}-{device_id}`（总长 ≤ 32）的 `device_name`，保证多机互不顶号、同机幂等。
    - `mcp_server.rs` 每次处理 `tools/list` / `tools/call` 时直接读取磁盘上的最新 `auth.json` 与 `state.json`，不得只靠启动期快照缓存状态。
 6. **双端点自更新与官方清单约定（`lib.rs`、`manifest.rs`、`scripts/sync-manifest.py`）**：
-   - `tako-switch` 自身更新器在 `tauri.conf.json` 与 `lib.rs` 中同时支持阿里云上海 OSS 与 GitHub Releases 回退，通过 `choose_self_update_endpoints` 按 Semver 决定优先端点。
+   - `tako-switch` 自身更新器在 `tauri.conf.json` 与 `lib.rs` 中同时支持国内高速镜像（`dl.lven.asia`）与 GitHub Releases 回退，通过 `choose_self_update_endpoints` 按 Semver 决定优先端点；探测与更新请求对 `dl.lven.asia/tako-switch/latest.json` 追加 2 分钟粗粒度时间桶参数 `?_cb=<unix_secs/120>` 以绕过多吉云边缘长缓存且限制回源频率。
    - `manifest/manifest.json` 中的第三方客户端安装 URL 始终指向原厂官方无墙分发域名，不在仓库或自建 OSS 中转存第三方二进制包。
 7. **默认绕过系统代理与本地网关断连中止规则（`config.rs`、`agy_proxy.rs`、`auth.rs`、`mcp_server.rs`）**：
    - `SwitchState.bypass_system_proxy`（JSON 键 `bypassSystemProxy`）默认值为 `true`（直连 Tako 网关 `.no_proxy()`），避免用户开启慢速全局/系统代理时劫持网关上行；在设置中关闭后无需重启守护进程即可动态切回系统代理。
