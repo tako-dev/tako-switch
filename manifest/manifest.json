@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-23T06:32:03Z",
+  "generatedAt": "2026-12-23T07:05:32Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -51,19 +51,22 @@
       "compatibilityNote": "已通过 macOS 与 Windows 双端兼容性及官方签名验证，支持简体中文界面与国内高速下载，安装后可直接使用 Tako 模型。",
       "platforms": {
         "macos-arm64": {
-          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1218.51550.zip",
+          "url": "https://dl.lven.asia/apps/codex/macos-arm64/26.1218.51550/ChatGPT-darwin-arm64-26.1218.51550.zip",
           "version": "26.1218.51550",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
           "size": 746947955,
-          "sha256": "c8dac12ed4fc2bfb8cb8c4cffde6069229f1a1e70ec3d6f550afd621dc13299b"
+          "sha256": "c8dac12ed4fc2bfb8cb8c4cffde6069229f1a1e70ec3d6f550afd621dc13299b",
+          "fallbackUrl": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1218.51550.zip"
         },
         "macos-x64": {
-          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1218.51550.zip",
+          "url": "https://dl.lven.asia/apps/codex/macos-x64/26.1218.51550/ChatGPT-darwin-x64-26.1218.51550.zip",
           "version": "26.1218.51550",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 763598292
+          "size": 763598292,
+          "sha256": "e6bdc0a5b4266bd04a023f5f6930dd4fee97dacd7087c6bb6917f8597efdfad1",
+          "fallbackUrl": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1218.51550.zip"
         },
         "windows-x64": {
           "url": "https://dl.lven.asia/apps/codex/windows-x64/26.1215.2850.0/ChatGPT-x64.msix",
