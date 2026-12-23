@@ -30,6 +30,7 @@ import urllib.request
 DEFAULT_MIRROR_APPS = ("dsh-tako", "codex", "claude", "antigravity")
 DEFAULT_KEY_PREFIX = "apps"
 DEFAULT_KEEP_VERSIONS = 2
+DEFAULT_CDN_ORIGIN = "https://dl.lven.asia"
 
 # Hard per-attempt timeouts for aws CLI subprocess calls. Cross-border half-open TCP
 # connections can otherwise hang for hours with zero error output.
@@ -161,6 +162,58 @@ def _load_dogecloud_api_module():
 _DOGECLOUD_API = _load_dogecloud_api_module()
 DOGECLOUD_API_BASE = _DOGECLOUD_API.DOGECLOUD_API_BASE
 dogecloud_api_request = _DOGECLOUD_API.dogecloud_api_request
+refresh_dogecloud_cdn_urls = _DOGECLOUD_API.refresh_dogecloud_cdn_urls
+
+
+def derive_cdn_origin(mirror_base: str | None) -> str:
+    """Derive public CDN scheme://host from mirror_base (e.g. https://dl.lven.asia/apps)."""
+    if mirror_base and mirror_base.strip():
+        parsed = urllib.parse.urlparse(mirror_base.strip())
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            return f"{parsed.scheme}://{parsed.netloc}"
+    return DEFAULT_CDN_ORIGIN
+
+
+def refresh_dogecloud_manifest_urls(
+    access_key: str,
+    secret_key: str,
+    manifest_keys: list[str],
+    *,
+    mirror_base: str | None = None,
+) -> bool:
+    """Best-effort DogeCloud CDN URL refresh for freshly synced mutable manifest JSON files."""
+    if not access_key or not secret_key:
+        return False
+    origin = derive_cdn_origin(mirror_base)
+    urls: list[str] = []
+    seen: set[str] = set()
+    for raw_key in manifest_keys:
+        clean_key = str(raw_key or "").strip().lstrip("/")
+        if not clean_key:
+            continue
+        url = f"{origin}/{clean_key}"
+        if url not in seen:
+            seen.add(url)
+            urls.append(url)
+    if not urls:
+        return False
+    try:
+        result = refresh_dogecloud_cdn_urls(access_key, secret_key, urls, rtype="url")
+    except Exception as exc:
+        print(f"[warn] best-effort DogeCloud CDN manifest refresh failed: {exc}", file=sys.stderr)
+        return False
+    if result.ok:
+        print(
+            f"[cdn-refresh] DogeCloud CDN URL refresh submitted for {len(urls)} manifest URL(s) "
+            f"(task_id={result.task_id or 'unknown'}, count={result.count})"
+        )
+        return True
+    print(
+        f"[warn] best-effort DogeCloud CDN manifest refresh failed: "
+        f"{result.error or 'unknown error'}",
+        file=sys.stderr,
+    )
+    return False
 
 
 def fetch_dogecloud_s3_credentials(
@@ -622,6 +675,8 @@ def mirror_agy_cli_manifests_to_r2(
     keep_versions: int = DEFAULT_KEEP_VERSIONS,
     dry_run: bool = False,
     doge_s3: S3Client | None = None,
+    doge_uploaded_manifests: list[str] | None = None,
+    primary_is_doge: bool = False,
 ) -> list[str]:
     """Mirror approved agy-cli archives referenced by `<manifests_dir>/<platform>.json` into S3/R2,
     safely rewrite each platform manifest's `url` to the China CDN mirror (keeping the official
@@ -799,6 +854,8 @@ def mirror_agy_cli_manifests_to_r2(
                 content_type="application/json; charset=utf-8",
             )
             print(f"[upload] s3://{s3.bucket}/{mf_key}")
+            if primary_is_doge and doge_uploaded_manifests is not None:
+                doge_uploaded_manifests.append(mf_key)
             if doge_s3 is not None:
                 try:
                     doge_s3.upload_file(
@@ -808,6 +865,8 @@ def mirror_agy_cli_manifests_to_r2(
                         content_type="application/json; charset=utf-8",
                     )
                     print(f"[upload] synced agy-cli manifest directly to DogeCloud OSS s3://{doge_s3.bucket}/{mf_key}")
+                    if doge_uploaded_manifests is not None:
+                        doge_uploaded_manifests.append(mf_key)
                 except Exception as exc:
                     print(f"[warn] direct DogeCloud agy-cli manifest sync skipped for {mf_path.name}: {exc}", file=sys.stderr)
 
@@ -946,6 +1005,8 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             print(f"[warn] direct DogeCloud manifest sync skipped: {exc}", file=sys.stderr)
 
+    doge_manifest_keys: list[str] = []
+
     if not args.only_agy_cli:
         manifest_path = Path(args.manifest)
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -998,6 +1059,8 @@ def main(argv: list[str] | None = None) -> int:
                     content_type="application/json; charset=utf-8",
                 )
                 print(f"[upload] s3://{s3.bucket}/{manifest_key}")
+                if use_doge:
+                    doge_manifest_keys.append(manifest_key)
                 # Also overwrite the tiny mutable manifest.json directly into DogeCloud Shanghai OSS
                 # so mirror-storage never serves a stale cached manifest after a new upstream release.
                 if doge_sync_client is not None:
@@ -1012,6 +1075,7 @@ def main(argv: list[str] | None = None) -> int:
                             f"[upload] synced manifest directly to DogeCloud OSS "
                             f"s3://{doge_sync_client.bucket}/{manifest_key}"
                         )
+                        doge_manifest_keys.append(manifest_key)
                     except Exception as exc:
                         print(f"[warn] direct DogeCloud manifest sync skipped: {exc}", file=sys.stderr)
 
@@ -1025,6 +1089,16 @@ def main(argv: list[str] | None = None) -> int:
             keep_versions=args.keep_versions,
             dry_run=args.dry_run,
             doge_s3=doge_sync_client,
+            doge_uploaded_manifests=doge_manifest_keys,
+            primary_is_doge=use_doge,
+        )
+
+    if not args.dry_run and doge_manifest_keys and doge_ak and doge_sk:
+        refresh_dogecloud_manifest_urls(
+            doge_ak,
+            doge_sk,
+            doge_manifest_keys,
+            mirror_base=mirror_base,
         )
 
     return 0
