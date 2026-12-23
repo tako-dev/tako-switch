@@ -16,6 +16,7 @@ pub mod installer;
 pub mod manifest;
 pub mod mcp_bridge;
 pub mod mcp_server;
+pub mod network;
 pub mod session_mesh;
 pub mod telemetry;
 pub mod win_quiet;
@@ -221,6 +222,7 @@ pub struct SettingsPatch {
     pub agy_feedback_preset: Option<bool>,
     pub show_tray_balance: Option<bool>,
     pub bypass_system_proxy: Option<bool>,
+    pub proxy_mode: Option<config::ProxyMode>,
     pub telemetry_enabled: Option<bool>,
     pub auto_launch_at_login: Option<bool>,
     pub ui_density: Option<config::UiDensity>,
@@ -1511,6 +1513,8 @@ pub fn apply_settings_patch_for_paths(
             .map(str::to_string),
     );
 
+    let prev_base_url = state.normalized_base_url();
+    let prev_proxy_mode = state.proxy_mode;
     if let Some(url) = input.base_url {
         let trimmed = url.trim().trim_end_matches('/').to_string();
         if !trimmed.is_empty() {
@@ -1560,8 +1564,17 @@ pub fn apply_settings_patch_for_paths(
     if let Some(show_tray) = input.show_tray_balance {
         state.show_tray_balance = show_tray;
     }
-    if let Some(bypass_proxy) = input.bypass_system_proxy {
-        state.bypass_system_proxy = bypass_proxy;
+    if let Some(mode) = input.proxy_mode {
+        state.set_proxy_mode(mode);
+    } else if let Some(bypass_proxy) = input.bypass_system_proxy {
+        state.set_proxy_mode(if bypass_proxy {
+            config::ProxyMode::Direct
+        } else {
+            config::ProxyMode::System
+        });
+    }
+    if state.proxy_mode != prev_proxy_mode || state.normalized_base_url() != prev_base_url {
+        network::invalidate_auto_route_cache();
     }
     if let Some(telemetry_on) = input.telemetry_enabled {
         state.telemetry_enabled = telemetry_on;
@@ -1820,12 +1833,25 @@ async fn fetch_tako_announcements(
 ) -> Result<Vec<announcements::TakoAnnouncement>, String> {
     let paths = AppPaths::detect()?;
     let state = read_switch_state(&paths);
+    let bypass = network::resolve_bypass_for_state(&paths, &state).await;
     announcements::fetch_announcements(
         &state.normalized_base_url(),
-        state.bypass_system_proxy,
+        bypass,
         force_refresh.unwrap_or(false),
     )
     .await
+}
+
+#[tauri::command]
+async fn run_network_diagnostics() -> Result<network::NetworkDiagnosticsReport, String> {
+    let paths = AppPaths::detect()?;
+    Ok(network::run_network_diagnostics(&paths).await)
+}
+
+#[tauri::command]
+async fn get_network_runtime_status() -> Result<network::NetworkRuntimeStatus, String> {
+    let paths = AppPaths::detect()?;
+    Ok(network::get_network_runtime_status(&paths).await)
 }
 
 /// Marks one or more announcements as read in the local SwitchState ledger.
@@ -4452,6 +4478,8 @@ pub fn run() {
             logout_account,
             open_url,
             save_settings,
+            run_network_diagnostics,
+            get_network_runtime_status,
             fetch_tako_announcements,
             mark_announcements_read,
             sync_window_theme,

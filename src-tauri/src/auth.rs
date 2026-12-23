@@ -470,6 +470,14 @@ pub(crate) fn build_http_client(bypass_system_proxy: bool) -> Result<Client, Str
     .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
 }
 
+async fn build_http_client_for_state(
+    paths: &AppPaths,
+    state: &crate::config::SwitchState,
+) -> Result<Client, String> {
+    let bypass = crate::network::resolve_bypass_for_state(paths, state).await;
+    build_http_client(bypass)
+}
+
 fn generate_random_url_safe(num_bytes: usize) -> String {
     let mut buf = vec![0u8; num_bytes];
     rand::thread_rng().fill_bytes(&mut buf);
@@ -1207,8 +1215,8 @@ pub async fn exchange_desktop_token(
     code_verifier: &str,
     redirect_uri: &str,
 ) -> Result<(), String> {
-    let bypass_proxy = read_switch_state(paths).bypass_system_proxy;
-    let client = build_http_client(bypass_proxy)?;
+    let state = read_switch_state(paths);
+    let client = build_http_client_for_state(paths, &state).await?;
     let resp = client
         .post(format!("{base_url}/api/desktop/token"))
         .json(&serde_json::json!({
@@ -1259,12 +1267,24 @@ pub struct RegisterRequirements {
 
 pub async fn fetch_register_requirements(paths: &AppPaths) -> Result<RegisterRequirements, String> {
     let state = read_switch_state(paths);
-    let client = build_http_client(state.bypass_system_proxy)?;
-    let payload: serde_json::Value = client
-        .get(format!("{}/api/status", state.normalized_base_url()))
-        .send()
-        .await
-        .map_err(|e| format!("读取注册配置失败: {e}"))?
+    let base_url = state.normalized_base_url();
+    let url = format!("{base_url}/api/status");
+    let resp = crate::network::execute_with_auto_fallback(
+        paths,
+        &base_url,
+        state.proxy_mode,
+        |route| {
+            let url = url.clone();
+            async move {
+                let client = build_http_client(route.bypass_system_proxy())
+                    .unwrap_or_else(|_| Client::new());
+                client.get(&url).send().await
+            }
+        },
+    )
+    .await
+    .map_err(|e| format!("读取注册配置失败: {e}"))?;
+    let payload: serde_json::Value = resp
         .json()
         .await
         .map_err(|e| format!("解析注册配置失败: {e}"))?;
@@ -1295,7 +1315,7 @@ pub async fn send_register_verification_code(
     turnstile_token: Option<&str>,
 ) -> Result<(), String> {
     let state = read_switch_state(paths);
-    let client = build_http_client(state.bypass_system_proxy)?;
+    let client = build_http_client_for_state(paths, &state).await?;
     let mut query_params = vec![("email", email)];
     let clean_turnstile = turnstile_token.map(str::trim).filter(|t| !t.is_empty());
     if let Some(tok) = clean_turnstile {
@@ -1649,7 +1669,7 @@ pub async fn detect_invite_hint_with_clipboard_text(
     let base_url = state.normalized_base_url();
 
     if !(paths.is_test && !base_url.contains("127.0.0.1") && !base_url.contains("localhost")) {
-        if let Ok(client) = build_http_client(state.bypass_system_proxy) {
+        if let Ok(client) = build_http_client_for_state(paths, &state).await {
             let mut params: Vec<(&str, String)> = vec![("os", std::env::consts::OS.to_string())];
             if let Some((ref query_cand, _, _)) = parsed_clip {
                 params.push(("candidate", query_cand.clone()));
@@ -1742,7 +1762,7 @@ pub async fn register_account(
 ) -> Result<AccountStatus, String> {
     let state = read_switch_state(paths);
     let base_url = state.normalized_base_url();
-    let client = build_http_client(state.bypass_system_proxy)?;
+    let client = build_http_client_for_state(paths, &state).await?;
     let code_verifier = generate_random_url_safe(48);
     let code_challenge = pkce_s256_challenge(&code_verifier);
     let device_name = crate::config::build_desktop_device_name(paths);
@@ -1942,7 +1962,7 @@ pub async fn add_saved_key(
     }
     let state = read_switch_state(paths);
     let base_url = state.normalized_base_url();
-    let client = build_http_client(state.bypass_system_proxy)?;
+    let client = build_http_client_for_state(paths, &state).await?;
 
     let probed = verify_and_probe_key(&client, &base_url, key).await?;
     let had_active = read_main_api_key(paths).is_some();
@@ -1988,7 +2008,7 @@ pub async fn remove_saved_key(paths: &AppPaths, key_id: &str) -> Result<AccountS
     let base_url = state.normalized_base_url();
     let (removed, next_active) = remove_saved_key_entry(paths, key_id)?;
     if removed.auth_source.as_deref() == Some("oauth") {
-        if let Ok(client) = build_http_client(state.bypass_system_proxy) {
+        if let Ok(client) = build_http_client_for_state(paths, &state).await {
             let _ = client
                 .post(format!("{base_url}/api/desktop/revoke"))
                 .header("Authorization", format!("Bearer {}", removed.api_key))
@@ -2034,7 +2054,7 @@ pub async fn logout(paths: &AppPaths) -> Result<AccountStatus, String> {
         .map(str::to_string);
     if auth.auth_source.as_deref() == Some("oauth") {
         if let Some(key) = logged_out_key.as_deref() {
-            if let Ok(client) = build_http_client(state.bypass_system_proxy) {
+            if let Ok(client) = build_http_client_for_state(paths, &state).await {
                 let _ = client
                     .post(format!("{base_url}/api/desktop/revoke"))
                     .header("Authorization", format!("Bearer {key}"))
@@ -2102,7 +2122,7 @@ pub async fn fetch_account_status(paths: &AppPaths) -> AccountStatus {
     let active_key_alias = active_entry.as_ref().and_then(|e| e.alias.clone());
     let masked_str = mask_api_key(&key);
     let masked = Some(masked_str.clone());
-    let Ok(client) = build_http_client(state.bypass_system_proxy) else {
+    let Ok(client) = build_http_client_for_state(paths, &state).await else {
         let user_name = active_entry.as_ref().and_then(|e| e.user_name.clone());
         let key_name = active_entry.as_ref().and_then(|e| e.key_name.clone());
         let display_label = Some(format_key_display_label(

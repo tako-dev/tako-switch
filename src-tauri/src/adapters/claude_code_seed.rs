@@ -500,7 +500,7 @@ pub async fn seed_claude_code_for_spec(
     let mut mirror_builder = Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(120));
-    if switch_state.bypass_system_proxy {
+    if crate::network::resolve_bypass_for_state(paths, &switch_state).await {
         mirror_builder = mirror_builder.no_proxy();
     }
     let mirror_client = mirror_builder

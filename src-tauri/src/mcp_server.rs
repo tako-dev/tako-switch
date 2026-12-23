@@ -897,10 +897,12 @@ async fn call_tool(paths: &AppPaths, name: &str, args: Value) -> Result<String, 
             exec_generate_music(paths, &state.mcp, &base_url, &api_key, args).await
         }
         "tako_web_search" => {
-            exec_web_search(&base_url, &api_key, state.bypass_system_proxy, args).await
+            let bypass = crate::network::resolve_bypass_for_state(paths, &state).await;
+            exec_web_search(&base_url, &api_key, bypass, args).await
         }
         "tako_consult" => {
-            exec_consult(paths, &state.mcp, &base_url, &api_key, state.bypass_system_proxy, args).await
+            let bypass = crate::network::resolve_bypass_for_state(paths, &state).await;
+            exec_consult(paths, &state.mcp, &base_url, &api_key, bypass, args).await
         }
         _ => unreachable!(),
     }
@@ -1080,7 +1082,8 @@ async fn exec_generate_image(
     parse_image_thinking(&args)?;
     let output_path_arg = args.get("output_path").and_then(Value::as_str);
     let refs = collect_reference_images(paths, &args);
-    let bypass_proxy = read_switch_state(paths).bypass_system_proxy;
+    let switch_state = read_switch_state(paths);
+    let bypass_proxy = crate::network::resolve_bypass_for_state(paths, &switch_state).await;
 
     if models.len() == 1 {
         let model = models[0].clone();
@@ -1809,7 +1812,8 @@ async fn exec_generate_video(
         .clamp(5, 600);
     let output_path_arg = args.get("output_path").and_then(Value::as_str);
 
-    let bypass_proxy = read_switch_state(paths).bypass_system_proxy;
+    let switch_state = read_switch_state(paths);
+    let bypass_proxy = crate::network::resolve_bypass_for_state(paths, &switch_state).await;
     let api_client = build_api_client(90, bypass_proxy)?;
 
     let task_id = if let Some(existing) = args
@@ -2292,7 +2296,8 @@ async fn exec_generate_audio(
     let output_path_arg = args.get("output_path").and_then(Value::as_str);
     let (payload, ext, model, voice_used) = build_audio_request_payload(paths, &args)?;
 
-    let bypass_proxy = read_switch_state(paths).bypass_system_proxy;
+    let switch_state = read_switch_state(paths);
+    let bypass_proxy = crate::network::resolve_bypass_for_state(paths, &switch_state).await;
     let client = build_api_client(120, bypass_proxy)?;
     let resp = client
         .post(format!("{base_url}/v1/audio/speech"))
@@ -2538,7 +2543,8 @@ async fn exec_generate_music(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let bypass_proxy = read_switch_state(paths).bypass_system_proxy;
+    let switch_state = read_switch_state(paths);
+    let bypass_proxy = crate::network::resolve_bypass_for_state(paths, &switch_state).await;
     let api_client = build_api_client(120, bypass_proxy)?;
 
     let mut include_cover = args
@@ -3728,10 +3734,11 @@ pub async fn execute_live_demo_for_paths(
         }
         "search" => {
             let provider = input.provider.clone().filter(|s| !s.trim().is_empty());
+            let bypass = crate::network::resolve_bypass_for_state(paths, &state).await;
             let raw = exec_web_search(
                 &base_url,
                 &api_key,
-                state.bypass_system_proxy,
+                bypass,
                 json!({
                     "query": input.prompt,
                     "count": 4,
@@ -3755,12 +3762,13 @@ pub async fn execute_live_demo_for_paths(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&state.mcp.consult_model)
                 .to_string();
+            let bypass = crate::network::resolve_bypass_for_state(paths, &state).await;
             let raw = exec_consult(
                 paths,
                 &state.mcp,
                 &base_url,
                 &api_key,
-                state.bypass_system_proxy,
+                bypass,
                 json!({
                     "question": input.prompt,
                     "model": input.model,

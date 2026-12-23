@@ -10,7 +10,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tako_switch_lib::agy_proxy::serve_proxy_on_listener;
 use tako_switch_lib::config::{
-    read_switch_state, save_switch_auth, save_switch_state, write_atomic, AppPaths, SwitchState,
+    read_switch_state, save_switch_auth, save_switch_state, write_atomic, AppPaths, ProxyMode,
+    SwitchState,
+};
+use tako_switch_lib::network::{
+    invalidate_auto_route_cache, run_network_diagnostics_against, ProbeErrorCategory,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -778,4 +782,126 @@ async fn check_streaming_abort(paths: AppPaths) {
         .unwrap();
     assert!(disconnect_started2.elapsed() < Duration::from_millis(600));
     tasks.shutdown().await;
+}
+
+#[test]
+fn auto_mode_smoothly_falls_back_to_system_proxy_on_direct_connect_failure() {
+    let lock = ENV_LOCK.blocking_lock();
+    let (_tmp, paths) = setup_sandbox();
+    let mut environment = ProxyEnvGuard::new(lock);
+    let proxy_listener = environment.run(TcpListener::bind("127.0.0.1:0")).unwrap();
+    environment.set_http_proxy(proxy_listener.local_addr().unwrap());
+    environment.run(async move {
+        invalidate_auto_route_cache();
+        let mut tasks = JoinSet::new();
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_clone = proxy_hits.clone();
+        tasks.spawn(async move {
+            loop {
+                let (sock, _) = proxy_listener.accept().await.unwrap();
+                let mut sock = BufReader::new(sock);
+                let _ = read_http_headers(&mut sock).await;
+                proxy_hits_clone.fetch_add(1, Ordering::SeqCst);
+                write_mock_response(
+                    &mut sock,
+                    StatusCode::OK,
+                    "application/json",
+                    r#"{"ok":true,"via":"proxy"}"#,
+                )
+                .await;
+            }
+        });
+
+        // Reserve a guaranteed closed direct port so direct connect fails immediately.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let mut state = read_switch_state(&paths);
+        state.base_url = format!("http://{closed_addr}");
+        state.set_proxy_mode(ProxyMode::Auto);
+        save_switch_state(&paths, &state).unwrap();
+
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let paths_for_gw = paths.clone();
+        tasks.spawn(async move {
+            serve_proxy_on_listener(gw_listener, paths_for_gw)
+                .await
+                .unwrap();
+        });
+
+        let test_client = loopback_client();
+        let resp = test_client
+            .post(format!("http://{gw_addr}/claude/v1/messages"))
+            .header("content-type", "application/json")
+            .body(r#"{"model":"claude-sonnet-4-6","messages":[]}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            200,
+            "Auto mode must seamlessly fall back to healthy system proxy when direct connect fails"
+        );
+        let body = resp.text().await.unwrap();
+        assert!(body.contains(r#""via":"proxy""#));
+        assert!(proxy_hits.load(Ordering::SeqCst) >= 1);
+        tasks.shutdown().await;
+    });
+}
+
+#[test]
+fn network_diagnostics_end_to_end_detects_dead_proxy_port_and_healthy_direct() {
+    let lock = ENV_LOCK.blocking_lock();
+    let (_tmp, paths) = setup_sandbox();
+    let mut environment = ProxyEnvGuard::new(lock);
+
+    // Bind and immediately drop a proxy port to simulate a dead leftover Clash/FlClash port.
+    let dead_proxy = environment.run(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let dead_addr = dead_proxy.local_addr().unwrap();
+    drop(dead_proxy);
+    environment.set_http_proxy(dead_addr);
+
+    environment.run(async move {
+        let mut tasks = JoinSet::new();
+        let direct_server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_addr = direct_server.local_addr().unwrap();
+        tasks.spawn(async move {
+            loop {
+                let Ok((sock, _)) = direct_server.accept().await else {
+                    break;
+                };
+                let mut sock = BufReader::new(sock);
+                if read_http_headers(&mut sock).await.is_ok() {
+                    write_mock_response(
+                        &mut sock,
+                        StatusCode::OK,
+                        "application/json",
+                        r#"{"success":true}"#,
+                    )
+                    .await;
+                }
+            }
+        });
+
+        let mut state = read_switch_state(&paths);
+        state.base_url = format!("http://{direct_addr}");
+        state.set_proxy_mode(ProxyMode::System);
+        save_switch_state(&paths, &state).unwrap();
+
+        let target = format!("http://{direct_addr}/api/status");
+        let report = run_network_diagnostics_against(&paths, &state, &target).await;
+        assert!(report.direct.ok, "direct probe should succeed");
+        assert_eq!(report.direct.http_status, Some(200));
+        assert!(report.system_proxy.is_dead_port, "closed proxy port must be flagged as dead");
+        assert_eq!(
+            report.system_proxy_probe.error_category,
+            ProbeErrorCategory::DeadProxyPort
+        );
+        assert_eq!(report.verdict.code, "dead_proxy_port");
+        assert!(report.verdict.detail.contains("清理系统代理或重启代理软件"));
+        assert!(!report.sanitized_summary.contains("cr_blackbox"));
+        tasks.shutdown().await;
+    });
 }

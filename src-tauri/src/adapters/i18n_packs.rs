@@ -332,12 +332,13 @@ pub async fn refresh_remote_i18n_packs(paths: &AppPaths) -> Vec<AppId> {
         "{}/api/desktop/i18n-manifest",
         switch_state.normalized_base_url()
     );
+    let bypass = crate::network::resolve_bypass_for_state(paths, &switch_state).await;
     let Ok(client) = apply_proxy_policy(
         Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(12))
             .user_agent(format!("TakoSwitch/{APP_VERSION}")),
-        switch_state.bypass_system_proxy,
+        bypass,
     )
     .build()
     else {

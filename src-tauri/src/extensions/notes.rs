@@ -534,7 +534,8 @@ async fn generate_with_gateway(
     let state = read_switch_state(paths);
     let model = state.mcp.consult_model.trim();
     let model = if model.is_empty() { "gpt-6.2-sol" } else { model };
-    let client = build_proxy_aware_client(ORGANIZE_TIMEOUT_SECS, state.bypass_system_proxy).map_err(
+    let bypass = crate::network::resolve_bypass_for_state(paths, &state).await;
+    let client = build_proxy_aware_client(ORGANIZE_TIMEOUT_SECS, bypass).map_err(
         |err| OrganizeFailure {
             code: "GATEWAY_TIMEOUT".to_string(),
             message: "连接 Tako 网关失败，未写入任何备注".to_string(),

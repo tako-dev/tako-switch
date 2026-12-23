@@ -85,9 +85,10 @@
 6. **双端点自更新与官方清单约定（`lib.rs`、`manifest.rs`、`scripts/sync-manifest.py`）**：
    - `tako-switch` 自身更新器在 `tauri.conf.json` 与 `lib.rs` 中同时支持国内高速镜像（`dl.lven.asia`）与 GitHub Releases 回退，通过 `choose_self_update_endpoints` 按 Semver 决定优先端点；探测与更新请求对 `dl.lven.asia/tako-switch/latest.json` 追加 2 分钟粗粒度时间桶参数 `?_cb=<unix_secs/120>` 以绕过多吉云边缘长缓存且限制回源频率。
    - `manifest/manifest.json` 中的第三方客户端安装 URL 始终指向原厂官方无墙分发域名，不在仓库或自建 OSS 中转存第三方二进制包。
-7. **默认绕过系统代理与本地网关断连中止规则（`config.rs`、`agy_proxy.rs`、`auth.rs`、`mcp_server.rs`）**：
-   - `SwitchState.bypass_system_proxy`（JSON 键 `bypassSystemProxy`）默认值为 `true`（直连 Tako 网关 `.no_proxy()`），避免用户开启慢速全局/系统代理时劫持网关上行；在设置中关闭后无需重启守护进程即可动态切回系统代理。
-   - 本地网关转发无需改写的超大请求体（> 64 KiB）时采用流式透传，并在下游客户端断开 TCP 连接时立即中止上游请求，防止超时重试堆积僵尸上传。
+7. **三态连接模式、智能择优与本地网关断连中止规则（`config.rs`、`network.rs`、`agy_proxy.rs`、`auth.rs`、`mcp_server.rs`）**：
+   - `SwitchState.proxy_mode`（`auto` | `direct` | `system`，新装默认 `auto`）与旧字段 `bypassSystemProxy` 双向兼容（存量无 `proxyMode` 时按 `bypassSystemProxy: true -> direct / false -> system` 无损迁移，保存时自动对齐 `proxyMode == system <=> bypassSystemProxy == false`）。
+   - `hyper_util::client::proxy::matcher::Matcher::from_system()` 会在 `reqwest::Client::build()` 时冻结启动期系统代理快照，且 `reqwest` `default-features = false` 需显式开启 `system-proxy` 与 `socks`；因此 `ProxyState` 与元数据客户端按实时代理签名动态刷新系统代理客户端，避免运行期间开关 Clash/FlClash 后长期卡死旧代理端口。
+   - `Auto` 模式跳过死端口并并发探测直连与系统代理择优缓存，单路传输失败时平滑回退另一路（仅在同一目标上游间切换，严禁在官方与 Tako 上游间跨切）；超大请求体（> 64 KiB）保持流式透传并在下游断连时立即中止上游请求。
 8. **通用扩展中心（`extensions/`）**：
    - 只纳管 `Claude`、`Codex` 和 `Antigravity`（严禁触碰 `~/.dsh-tako`）。全部核心入口接收 `&AppPaths`，测试强制使用 `TempDir` 和 `AppPaths::for_test`（`paths.is_test == true` 时禁止读取宿主机 PATH 或外网）。
    - 中心库存放于 `switch/extensions/` 与 `switch/skills/`。快照自动收编历史配置，不改写客户端原文件；首次修改先 `backup_file_once` 备份，所有写入经 `write_atomic` 落盘，所有持久化结构体加 `#[serde(default)]` 兼容低版本平滑升级。

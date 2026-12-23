@@ -207,7 +207,8 @@ pub fn build_http_client(
     if !follow_redirects {
         builder = builder.redirect(reqwest::redirect::Policy::none());
     }
-    apply_proxy_policy(builder, read_switch_state(paths).bypass_system_proxy)
+    let state = read_switch_state(paths);
+    apply_proxy_policy(builder, crate::network::effective_bypass_for_state(&state))
         .build()
         .map_err(|err| format!("创建扩展网络客户端失败: {err}"))
 }

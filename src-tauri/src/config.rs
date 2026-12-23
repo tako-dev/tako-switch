@@ -1364,6 +1364,34 @@ impl IdeEditorId {
     }
 }
 
+/// Network proxy routing mode for Tako Switch API calls and local gateway upstream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyMode {
+    /// Smart routing: probes direct vs system proxy and picks the healthy faster route
+    /// with smooth fallback on transport failure.
+    #[default]
+    Auto,
+    /// Always bypass system proxy and connect directly to Tako gateway.
+    Direct,
+    /// Always follow OS system proxy / proxy environment variables.
+    System,
+}
+
+impl ProxyMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Direct => "direct",
+            Self::System => "system",
+        }
+    }
+
+    pub fn compat_bypass_system_proxy(self) -> bool {
+        !matches!(self, Self::System)
+    }
+}
+
 /// Supported AI IDE extensions managed by Tako Switch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -1457,6 +1485,10 @@ pub struct SwitchState {
     pub show_tray_balance: bool,
     #[serde(default = "default_true")]
     pub bypass_system_proxy: bool,
+    /// Three-state connection mode (`auto` | `direct` | `system`).
+    /// Kept synchronized with legacy `bypass_system_proxy` (`system` <=> `false`).
+    #[serde(default)]
+    pub proxy_mode: ProxyMode,
     #[serde(default = "default_true")]
     pub telemetry_enabled: bool,
     /// Launch Tako Switch automatically when the user logs in.
@@ -1568,6 +1600,7 @@ impl SwitchState {
             agy_feedback_preset: true,
             show_tray_balance: true,
             bypass_system_proxy: true,
+            proxy_mode: ProxyMode::Auto,
             telemetry_enabled: true,
             auto_launch_at_login: true,
             ui_density: UiDensity::Compact,
@@ -1876,6 +1909,19 @@ impl SwitchState {
             trimmed
         };
         effective.chars().take(60).collect()
+    }
+
+    pub fn set_proxy_mode(&mut self, mode: ProxyMode) {
+        self.proxy_mode = mode;
+        self.bypass_system_proxy = mode.compat_bypass_system_proxy();
+    }
+
+    pub fn reconcile_proxy_mode(&mut self) {
+        if !self.bypass_system_proxy && self.proxy_mode != ProxyMode::System {
+            self.proxy_mode = ProxyMode::System;
+        } else if self.bypass_system_proxy && self.proxy_mode == ProxyMode::System {
+            self.proxy_mode = ProxyMode::Direct;
+        }
     }
 
     pub fn normalized_gateway_subtitle(&self) -> Option<String> {
@@ -2605,6 +2651,33 @@ pub fn read_switch_state(paths: &AppPaths) -> SwitchState {
         state.ui_mode = UiMode::Simple;
         state.ui_mode_selected = true;
     }
+    // Proxy-mode backward-compatible migration:
+    // - Modern state with explicit `proxyMode`: honor `proxyMode` and sync `bypassSystemProxy`.
+    // - Legacy state without `proxyMode`:
+    //   - `bypassSystemProxy: false` -> `ProxyMode::System` (preserves explicit proxy preference)
+    //   - `bypassSystemProxy: true`  -> `ProxyMode::Direct` (preserves explicit direct preference)
+    //   - `bypassSystemProxy` absent -> `ProxyMode::Auto` (same as fresh install)
+    let proxy_mode_key_present = parsed
+        .as_ref()
+        .and_then(|v| v.as_object())
+        .is_some_and(|obj| obj.contains_key("proxyMode"));
+    let bypass_key_present = parsed
+        .as_ref()
+        .and_then(|v| v.as_object())
+        .is_some_and(|obj| obj.contains_key("bypassSystemProxy"));
+    if proxy_mode_key_present {
+        state.bypass_system_proxy = state.proxy_mode.compat_bypass_system_proxy();
+    } else if bypass_key_present {
+        state.proxy_mode = if state.bypass_system_proxy {
+            ProxyMode::Direct
+        } else {
+            ProxyMode::System
+        };
+    } else {
+        state.proxy_mode = ProxyMode::Auto;
+        state.bypass_system_proxy = true;
+    }
+
     state.codex_preserve_official_auth = false;
     state.mcp.normalize();
     state.normalize_hidden_apps();
@@ -2664,6 +2737,7 @@ fn detect_initial_claude_permission_mode(paths: &AppPaths) -> ClaudePermissionMo
 
 pub fn save_switch_state(paths: &AppPaths, state: &SwitchState) -> Result<(), String> {
     let mut normalized = state.clone();
+    normalized.reconcile_proxy_mode();
     normalized.codex_preserve_official_auth = false;
     normalized.mcp.normalize();
     normalized.normalize_hidden_apps();
@@ -3226,6 +3300,7 @@ mod tests {
 
         let loaded = read_switch_state(&paths);
         assert!(loaded.bypass_system_proxy);
+        assert_eq!(loaded.proxy_mode, ProxyMode::Auto);
         // Auto launch at login must default to true even for legacy state files
         // written before the field existed (Issue #17: default-on).
         assert!(loaded.auto_launch_at_login);
@@ -4241,5 +4316,79 @@ mod tests {
         assert!(read_persisted_catalog_bucket(&paths, base_url, &tag_a).is_none());
         assert!(read_persisted_catalog_bucket(&paths, base_url, &tag_agy).is_some());
         assert!(read_persisted_catalog_bucket(&paths, base_url, "anon").is_some());
+    }
+
+    #[test]
+    fn proxy_mode_migration_and_bypass_system_proxy_backward_compatibility() {
+        // 1. Fresh install (no state.json) defaults to Auto + compat bypassSystemProxy=true.
+        let tmp_fresh = TempDir::new().unwrap();
+        let fresh_paths = AppPaths::for_test(tmp_fresh.path());
+        let fresh = read_switch_state(&fresh_paths);
+        assert_eq!(fresh.proxy_mode, ProxyMode::Auto);
+        assert!(fresh.bypass_system_proxy);
+
+        // 2. Legacy state.json with bypassSystemProxy=false (no proxyMode) -> System (preserves user pref).
+        let tmp_sys = TempDir::new().unwrap();
+        let sys_paths = AppPaths::for_test(tmp_sys.path());
+        let legacy_sys = serde_json::json!({
+            "baseUrl": "https://tako.shiroha.tech",
+            "manifestUrl": DEFAULT_MANIFEST_URL,
+            "fallbackManifestUrl": DEFAULT_FALLBACK_MANIFEST_URL,
+            "autoCheckUpdates": true,
+            "bypassSystemProxy": false,
+            "mcp": McpToolsConfig::default(),
+        });
+        write_atomic(
+            &sys_paths.state_path(),
+            serde_json::to_string(&legacy_sys).unwrap().as_bytes(),
+            false,
+        )
+        .unwrap();
+        let loaded_sys = read_switch_state(&sys_paths);
+        assert_eq!(loaded_sys.proxy_mode, ProxyMode::System);
+        assert!(!loaded_sys.bypass_system_proxy);
+
+        // 3. Legacy state.json with bypassSystemProxy=true (no proxyMode) -> Direct (preserves user pref).
+        let tmp_dir = TempDir::new().unwrap();
+        let dir_paths = AppPaths::for_test(tmp_dir.path());
+        let legacy_dir = serde_json::json!({
+            "baseUrl": "https://tako.shiroha.tech",
+            "manifestUrl": DEFAULT_MANIFEST_URL,
+            "fallbackManifestUrl": DEFAULT_FALLBACK_MANIFEST_URL,
+            "autoCheckUpdates": true,
+            "bypassSystemProxy": true,
+            "mcp": McpToolsConfig::default(),
+        });
+        write_atomic(
+            &dir_paths.state_path(),
+            serde_json::to_string(&legacy_dir).unwrap().as_bytes(),
+            false,
+        )
+        .unwrap();
+        let loaded_dir = read_switch_state(&dir_paths);
+        assert_eq!(loaded_dir.proxy_mode, ProxyMode::Direct);
+        assert!(loaded_dir.bypass_system_proxy);
+
+        // 4. Modern state with explicit proxyMode syncs bypassSystemProxy and roundtrips cleanly.
+        let mut st = loaded_dir;
+        st.set_proxy_mode(ProxyMode::Auto);
+        save_switch_state(&dir_paths, &st).unwrap();
+        let re_auto = read_switch_state(&dir_paths);
+        assert_eq!(re_auto.proxy_mode, ProxyMode::Auto);
+        assert!(re_auto.bypass_system_proxy);
+
+        st.set_proxy_mode(ProxyMode::System);
+        save_switch_state(&dir_paths, &st).unwrap();
+        let re_sys = read_switch_state(&dir_paths);
+        assert_eq!(re_sys.proxy_mode, ProxyMode::System);
+        assert!(!re_sys.bypass_system_proxy);
+
+        // 5. Legacy direct mutation of `bypass_system_proxy` reconciles `proxy_mode` on save.
+        let mut legacy_mut = re_sys;
+        legacy_mut.bypass_system_proxy = true;
+        save_switch_state(&dir_paths, &legacy_mut).unwrap();
+        let re_dir = read_switch_state(&dir_paths);
+        assert_eq!(re_dir.proxy_mode, ProxyMode::Direct);
+        assert!(re_dir.bypass_system_proxy);
     }
 }

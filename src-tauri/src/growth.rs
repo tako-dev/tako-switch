@@ -1141,7 +1141,8 @@ pub async fn get_growth_snapshot_for_paths(
         );
     }
 
-    let client = match build_http_client(state.bypass_system_proxy) {
+    let bypass = crate::network::resolve_bypass_for_state(paths, &state).await;
+    let client = match build_http_client(bypass) {
         Ok(c) => c,
         Err(e) => return stale_fallback(cached, account_key, e),
     };
@@ -1418,7 +1419,8 @@ pub async fn bind_referral_inviter_for_paths(
     if paths.is_test && !is_loopback_base_url(&base_url) {
         return Err("测试模式下禁止访问外网".to_string());
     }
-    let client = build_http_client(state.bypass_system_proxy)?;
+    let bypass = crate::network::resolve_bypass_for_state(paths, &state).await;
+    let client = build_http_client(bypass)?;
 
     let resp = client
         .post(format!("{base_url}/api/desktop/referral/bind-inviter"))

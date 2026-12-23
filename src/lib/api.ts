@@ -583,6 +583,99 @@ export type ClaudePermissionMode =
   | "bypassPermissions"
   | "follow_local";
 export type ReleaseChannel = "stable" | "canary";
+export type ProxyMode = "auto" | "direct" | "system";
+export type EffectiveRoute = "direct" | "system";
+
+export type ProbeErrorCategory =
+  | "ok"
+  | "no_proxy_configured"
+  | "dead_proxy_port"
+  | "proxy_error"
+  | "dns_error"
+  | "timeout"
+  | "tls_error"
+  | "connect_error"
+  | "http_error"
+  | "unknown";
+
+export interface ProxyEnvVarEntry {
+  name: string;
+  value: string;
+  source: "process" | "user_env" | string;
+}
+
+export interface SystemProxySnapshot {
+  enabled: boolean;
+  httpProxy?: string | null;
+  httpsProxy?: string | null;
+  socksProxy?: string | null;
+  pacUrl?: string | null;
+  bypassList: string[];
+  envProxies: ProxyEnvVarEntry[];
+  effectiveProxyUrl?: string | null;
+  effectiveProxySource: string;
+  targetBypassedByRule: boolean;
+  proxyHostPort?: string | null;
+  portReachable?: boolean | null;
+  portCheckMs?: number | null;
+  isDeadPort: boolean;
+}
+
+export interface RouteProbeResult {
+  route: "direct" | "system" | string;
+  configured: boolean;
+  ok: boolean;
+  httpStatus?: number | null;
+  dnsMs?: number | null;
+  tcpMs?: number | null;
+  ttfbMs?: number | null;
+  totalMs?: number | null;
+  errorCategory: ProbeErrorCategory;
+  errorDetail?: string | null;
+  proxyEndpoint?: string | null;
+}
+
+export interface DiagnosticAction {
+  id: string;
+  label: string;
+  kind: "set_proxy_mode" | "copy_bypass_rule";
+  primary: boolean;
+  targetMode?: ProxyMode | null;
+  copyText?: string | null;
+}
+
+export interface DiagnosisVerdict {
+  code: string;
+  severity: "ok" | "warning" | "error" | string;
+  headline: string;
+  detail: string;
+  recommendedMode?: ProxyMode | null;
+  bypassRuleDomain?: string | null;
+  actions: DiagnosticAction[];
+}
+
+export interface NetworkDiagnosticsReport {
+  checkedAt: string;
+  targetUrl: string;
+  currentMode: ProxyMode;
+  activeRoute: EffectiveRoute;
+  systemProxy: SystemProxySnapshot;
+  direct: RouteProbeResult;
+  systemProxyProbe: RouteProbeResult;
+  verdict: DiagnosisVerdict;
+  sanitizedSummary: string;
+}
+
+export interface NetworkRuntimeStatus {
+  proxyMode: ProxyMode;
+  activeRoute: EffectiveRoute;
+  autoDecided: boolean;
+  lastDirectMs?: number | null;
+  lastSystemMs?: number | null;
+  systemProxyEnabled: boolean;
+  proxyHostPort?: string | null;
+  isDeadPort: boolean;
+}
 
 export interface ContextSync {
   failures: Partial<Record<AppId, string>>;
@@ -603,6 +696,7 @@ export interface SwitchState {
   agyFeedbackPreset?: boolean;
   showTrayBalance?: boolean;
   bypassSystemProxy?: boolean;
+  proxyMode?: ProxyMode;
   telemetryEnabled?: boolean;
   autoLaunchAtLogin?: boolean;
   uiDensity?: UiDensity;
@@ -907,6 +1001,7 @@ export interface SettingsPatch {
   agyFeedbackPreset?: boolean;
   showTrayBalance?: boolean;
   bypassSystemProxy?: boolean;
+  proxyMode?: ProxyMode;
   telemetryEnabled?: boolean;
   autoLaunchAtLogin?: boolean;
   uiDensity?: UiDensity;
@@ -1733,6 +1828,10 @@ export const api = {
     invoke<FeedbackReceipt>("submit_user_feedback", { input }),
   getSanitizedDiagnosticsPreview: () =>
     invoke<Record<string, unknown>>("get_sanitized_diagnostics_preview"),
+  runNetworkDiagnostics: () =>
+    invoke<NetworkDiagnosticsReport>("run_network_diagnostics"),
+  getNetworkRuntimeStatus: () =>
+    invoke<NetworkRuntimeStatus>("get_network_runtime_status"),
   getGrowthSnapshot: (refresh: boolean, days: 7 | 30 = 7) =>
     invoke<GrowthSnapshot>("get_growth_snapshot", { refresh, days }),
   getGrowthSummary: () =>

@@ -405,6 +405,7 @@ pub fn build_sanitized_diagnostics(paths: &AppPaths) -> serde_json::Value {
         "localGatewayHealthy": local_gateway_healthy,
         "preferChineseUi": state.prefer_chinese_ui,
         "bypassSystemProxy": state.bypass_system_proxy,
+        "proxyMode": state.proxy_mode,
         "autoCheckUpdates": state.auto_check_updates,
         "telemetryEnabled": state.telemetry_enabled,
         "loggedIn": logged_in,

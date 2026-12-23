@@ -5,8 +5,10 @@ use crate::config::{
     read_any_persisted_catalog_body, read_main_api_key, read_persisted_catalog_bucket,
     read_persisted_client_presets, read_switch_auth, read_switch_state,
     remove_persisted_catalog_bucket, write_atomic, write_persisted_catalog_bucket, AppPaths,
-    CatalogCapabilityDef, CatalogCapabilityTagDef, ClientModelFilter, ModelFilterMode, UiMode,
+    CatalogCapabilityDef, CatalogCapabilityTagDef, ClientModelFilter, ModelFilterMode, ProxyMode,
+    UiMode,
 };
+use crate::network::{self, EffectiveRoute};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use http_body_util::{combinators::BoxBody, BodyExt, Full, StreamBody};
@@ -453,7 +455,6 @@ struct SharedCatalogCache {
 
 static SHARED_CATALOG_CACHE: OnceLock<SharedCatalogCache> = OnceLock::new();
 static UI_DIRECT_CLIENT: OnceLock<Client> = OnceLock::new();
-static UI_SYSTEM_PROXY_CLIENT: OnceLock<Client> = OnceLock::new();
 
 fn shared_catalog_cache() -> &'static SharedCatalogCache {
     SHARED_CATALOG_CACHE.get_or_init(SharedCatalogCache::new)
@@ -488,16 +489,30 @@ fn build_metadata_client(bypass_system_proxy: bool) -> Result<Client, String> {
 }
 
 fn shared_metadata_client(bypass_system_proxy: bool) -> Result<Client, String> {
-    let slot = if bypass_system_proxy {
-        &UI_DIRECT_CLIENT
-    } else {
-        &UI_SYSTEM_PROXY_CLIENT
-    };
-    if let Some(client) = slot.get() {
-        return Ok(client.clone());
+    if bypass_system_proxy {
+        if let Some(client) = UI_DIRECT_CLIENT.get() {
+            return Ok(client.clone());
+        }
+        let built = build_metadata_client(true)?;
+        return Ok(UI_DIRECT_CLIENT.get_or_init(|| built).clone());
     }
-    let built = build_metadata_client(bypass_system_proxy)?;
-    Ok(slot.get_or_init(|| built).clone())
+    // System proxy configuration can change while Tako Switch is running (e.g. toggling Clash/FlClash),
+    // so refresh the system-proxy metadata client on a short TTL instead of freezing startup state.
+    static SYSTEM_META_CACHE: OnceLock<std::sync::Mutex<Option<(Instant, Client)>>> =
+        OnceLock::new();
+    let cache = SYSTEM_META_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((built_at, ref client)) = *guard {
+            if built_at.elapsed() < Duration::from_secs(5) {
+                return Ok(client.clone());
+            }
+        }
+    }
+    let built = build_metadata_client(false)?;
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), built.clone()));
+    }
+    Ok(built)
 }
 
 impl SharedCatalogCache {
@@ -1190,17 +1205,38 @@ impl SharedCatalogCache {
 struct ProxyState {
     paths: AppPaths,
     direct_client: Client,
-    system_proxy_client: Client,
+    system_proxy_client_cache: RwLock<Option<(String, Client)>>,
     synthetic_routes: RwLock<SyntheticRoutes>,
     codex_model_messages: RwLock<Option<Value>>,
 }
 
 impl ProxyState {
-    fn upstream_client(&self, bypass_system_proxy: bool) -> &Client {
-        if bypass_system_proxy {
-            &self.direct_client
-        } else {
-            &self.system_proxy_client
+    async fn upstream_client_for_route(&self, route: EffectiveRoute, base_url: &str) -> Client {
+        match route {
+            EffectiveRoute::Direct => self.direct_client.clone(),
+            EffectiveRoute::System => {
+                let (sig, raw_proxy, bypassed, _dead) =
+                    network::current_system_proxy_signature(&self.paths, base_url).await;
+                if let Some((ref cached_sig, ref client)) =
+                    *self.system_proxy_client_cache.read().await
+                {
+                    if *cached_sig == sig {
+                        return client.clone();
+                    }
+                }
+                let built = network::build_client_for_route(
+                    Client::builder()
+                        .gzip(false)
+                        .connect_timeout(Duration::from_secs(15)),
+                    EffectiveRoute::System,
+                    raw_proxy.as_deref(),
+                    bypassed,
+                    self.paths.is_test,
+                )
+                .unwrap_or_else(|_| self.direct_client.clone());
+                *self.system_proxy_client_cache.write().await = Some((sig, built.clone()));
+                built
+            }
         }
     }
 }
@@ -5451,10 +5487,11 @@ pub async fn refresh_claude_catalog_cache(paths: &AppPaths) -> Result<(), String
     let base_url = state.normalized_base_url();
     let api_key = read_main_api_key(paths)
         .ok_or_else(|| "未登录 Tako 账号或缺少 API Key".to_string())?;
+    let bypass_proxy = network::resolve_bypass_for_state(paths, state).await;
     let (json_body, pricing) = fetch_v1_catalog_and_pricing_for_refresh(
         paths,
         &base_url,
-        state.bypass_system_proxy,
+        bypass_proxy,
         &api_key,
     )
     .await?;
@@ -6057,10 +6094,11 @@ pub async fn refresh_workbuddy_catalog_cache(paths: &AppPaths) -> Result<(), Str
     let base_url = state.normalized_base_url();
     let api_key = read_main_api_key(paths)
         .ok_or_else(|| "未登录 Tako 账号或缺少 API Key".to_string())?;
+    let bypass_proxy = network::resolve_bypass_for_state(paths, state).await;
     let (json_body, pricing) = fetch_v1_catalog_and_pricing_for_refresh(
         paths,
         &base_url,
-        state.bypass_system_proxy,
+        bypass_proxy,
         &api_key,
     )
     .await?;
@@ -8043,7 +8081,8 @@ async fn notify_heartbeat_catalog_etag_with_cache(
             return false;
         }
     }
-    let bypass_proxy = read_switch_state(paths).bypass_system_proxy;
+    let switch_state = read_switch_state(paths);
+    let bypass_proxy = network::resolve_bypass_for_state(paths, &switch_state).await;
     if matches!(
         cache
             .get_or_fetch_unified_catalog_inner(
@@ -8094,6 +8133,7 @@ pub async fn fetch_plaza_models_for_ui_with_refresh(
 ) -> Result<ClientModelsResponse, String> {
     let switch_state = read_switch_state(paths);
     let base_url = switch_state.normalized_base_url();
+    let bypass_proxy = network::resolve_bypass_for_state(paths, &switch_state).await;
     let main_key = read_main_api_key(paths);
     let cache = shared_catalog_cache();
 
@@ -8101,12 +8141,12 @@ pub async fn fetch_plaza_models_for_ui_with_refresh(
         cache.get_or_fetch_unified_catalog(
             Some(paths),
             &base_url,
-            switch_state.bypass_system_proxy,
+            bypass_proxy,
             main_key.as_deref(),
             force_refresh,
         ),
-        cache.get_or_fetch_perf(&base_url, switch_state.bypass_system_proxy, force_refresh),
-        cache.get_or_fetch_aihot(&base_url, switch_state.bypass_system_proxy, force_refresh)
+        cache.get_or_fetch_perf(&base_url, bypass_proxy, force_refresh),
+        cache.get_or_fetch_aihot(&base_url, bypass_proxy, force_refresh)
     );
 
     let raw_body = match unified_outcome {
@@ -8116,7 +8156,7 @@ pub async fn fetch_plaza_models_for_ui_with_refresh(
             cache
                 .get_or_fetch_pricing(
                     &base_url,
-                    switch_state.bypass_system_proxy,
+                    bypass_proxy,
                     force_refresh,
                     !force_refresh,
                 )
@@ -8147,6 +8187,7 @@ pub async fn fetch_client_models_for_ui_with_refresh(
 
     let switch_state = read_switch_state(paths);
     let base_url = switch_state.normalized_base_url();
+    let bypass_proxy = network::resolve_bypass_for_state(paths, &switch_state).await;
     let cache = shared_catalog_cache();
 
     let (is_v1beta, credential) = match app_id {
@@ -8169,18 +8210,18 @@ pub async fn fetch_client_models_for_ui_with_refresh(
         cache.get_or_fetch_unified_catalog(
             Some(paths),
             &base_url,
-            switch_state.bypass_system_proxy,
+            bypass_proxy,
             Some(credential.as_str()),
             force_refresh,
         ),
-        cache.get_or_fetch_perf(&base_url, switch_state.bypass_system_proxy, force_refresh),
-        cache.get_or_fetch_aihot(&base_url, switch_state.bypass_system_proxy, force_refresh)
+        cache.get_or_fetch_perf(&base_url, bypass_proxy, force_refresh),
+        cache.get_or_fetch_aihot(&base_url, bypass_proxy, force_refresh)
     );
 
     let upstream_list = cache.get_or_fetch_models_list(
         is_v1beta,
         &base_url,
-        switch_state.bypass_system_proxy,
+        bypass_proxy,
         &credential,
         force_refresh,
     );
@@ -8199,7 +8240,7 @@ pub async fn fetch_client_models_for_ui_with_refresh(
                 upstream_list,
                 cache.get_or_fetch_pricing(
                     &base_url,
-                    switch_state.bypass_system_proxy,
+                    bypass_proxy,
                     force_refresh,
                     true,
                 )
@@ -8291,10 +8332,14 @@ async fn handle_models_list(
 ) -> Response<ProxyBody> {
     let switch_state = read_switch_state(&state.paths);
     let base_url = switch_state.normalized_base_url();
-    let bypass_proxy = switch_state.bypass_system_proxy;
+    let effective_route =
+        network::resolve_effective_route(&state.paths, &base_url, switch_state.proxy_mode).await;
+    let bypass_proxy = effective_route.bypass_system_proxy();
     let target_url = format!("{base_url}{path_and_query}");
     let headers = build_upstream_headers(&state.paths, incoming_headers, ClientKind::Antigravity);
-    let client = state.upstream_client(bypass_proxy);
+    let client = state
+        .upstream_client_for_route(effective_route, &base_url)
+        .await;
     let agy_key = effective_agy_api_key(&state.paths);
 
     let tag = credential_fingerprint(agy_key.as_deref().unwrap_or_default());
@@ -8401,7 +8446,9 @@ async fn handle_model_info(
 ) -> Response<ProxyBody> {
     let switch_state = read_switch_state(&state.paths);
     let base_url = switch_state.normalized_base_url();
-    let bypass_proxy = switch_state.bypass_system_proxy;
+    let effective_route =
+        network::resolve_effective_route(&state.paths, &base_url, switch_state.proxy_mode).await;
+    let bypass_proxy = effective_route.bypass_system_proxy();
     let agy_key = effective_agy_api_key(&state.paths);
     let pricing = get_pricing_cache(&state, &base_url, bypass_proxy, agy_key.as_deref()).await;
     if pricing.access_denied {
@@ -8454,7 +8501,9 @@ async fn handle_model_info(
     };
     let target_url = format!("{base_url}{upstream_path}");
     let headers = build_upstream_headers(&state.paths, incoming_headers, ClientKind::Antigravity);
-    let client = state.upstream_client(bypass_proxy);
+    let client = state
+        .upstream_client_for_route(effective_route, &base_url)
+        .await;
 
     let resp = match client
         .get(&target_url)
@@ -8531,10 +8580,14 @@ async fn handle_codex_models(
 ) -> Response<ProxyBody> {
     let switch_state = read_switch_state(&state.paths);
     let base_url = switch_state.normalized_base_url();
-    let bypass_proxy = switch_state.bypass_system_proxy;
+    let effective_route =
+        network::resolve_effective_route(&state.paths, &base_url, switch_state.proxy_mode).await;
+    let bypass_proxy = effective_route.bypass_system_proxy();
     let target_url = format!("{base_url}/v1/models");
     let headers = build_upstream_headers(&state.paths, incoming_headers, ClientKind::Codex);
-    let client = state.upstream_client(bypass_proxy);
+    let client = state
+        .upstream_client_for_route(effective_route, &base_url)
+        .await;
 
     let main_key = read_main_api_key(&state.paths);
 
@@ -8619,10 +8672,14 @@ async fn handle_claude_models(
 ) -> Response<ProxyBody> {
     let switch_state = read_switch_state(&state.paths);
     let base_url = switch_state.normalized_base_url();
-    let bypass_proxy = switch_state.bypass_system_proxy;
+    let effective_route =
+        network::resolve_effective_route(&state.paths, &base_url, switch_state.proxy_mode).await;
+    let bypass_proxy = effective_route.bypass_system_proxy();
     let target_url = format!("{base_url}/v1/models");
     let headers = build_upstream_headers(&state.paths, incoming_headers, ClientKind::Claude);
-    let client = state.upstream_client(bypass_proxy);
+    let client = state
+        .upstream_client_for_route(effective_route, &base_url)
+        .await;
     let main_key = read_main_api_key(&state.paths);
 
     let (upstream_res, pricing) = tokio::join!(
@@ -9589,11 +9646,12 @@ async fn refresh_codex_catalog(paths: &AppPaths, mode: AppMode) -> Result<usize,
     let state = &refresh.state;
     let base_url = state.normalized_base_url();
     let credential = read_main_api_key(paths).ok_or("请先登录 Tako 账号")?;
+    let bypass_proxy = network::resolve_bypass_for_state(paths, state).await;
     let (catalog, official) = tokio::join!(
-        fetch_v1_catalog_and_pricing_for_refresh(paths, &base_url, state.bypass_system_proxy, &credential),
+        fetch_v1_catalog_and_pricing_for_refresh(paths, &base_url, bypass_proxy, &credential),
         async {
             if mode == AppMode::Fusion {
-                fetch_codex_official_models(paths, state.bypass_system_proxy).await
+                fetch_codex_official_models(paths, bypass_proxy).await
             } else {
                 None
             }
@@ -9741,7 +9799,9 @@ async fn handle_request(
 
     let switch_state = read_switch_state(&state.paths);
     let base_url = switch_state.normalized_base_url();
-    let bypass_proxy = switch_state.bypass_system_proxy;
+    let effective_route =
+        network::resolve_effective_route(&state.paths, &base_url, switch_state.proxy_mode).await;
+    let bypass_proxy = effective_route.bypass_system_proxy();
 
     let collect_body = |body: Incoming| async move {
         body.collect()
@@ -10019,11 +10079,16 @@ async fn handle_request(
     if strip_content_encoding {
         upstream_headers.remove(reqwest::header::CONTENT_ENCODING);
     }
-    let client = state.upstream_client(bypass_proxy);
+    let client = state
+        .upstream_client_for_route(effective_route, &base_url)
+        .await;
+    let fallback_bytes = (switch_state.proxy_mode == ProxyMode::Auto)
+        .then(|| outbound_body.as_bytes().map(Bytes::copy_from_slice))
+        .flatten();
 
     let send_fut = client
-        .request(method, &target_url)
-        .headers(upstream_headers)
+        .request(method.clone(), &target_url)
+        .headers(upstream_headers.clone())
         .body(outbound_body)
         .send();
 
@@ -10031,13 +10096,59 @@ async fn handle_request(
         res = send_fut => match res {
             Ok(r) => r,
             Err(err) => {
-                // client_kind was chosen once from the model prefix. This error
-                // path returns immediately and never re-sends to the other
-                // upstream (official failure must not be re-billed to Tako).
-                return Ok(json_error_response(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("转发上游请求失败: {err}"),
-                ));
+                // In Auto mode, transport errors trigger smooth fallback to the
+                // alternative route (Direct <-> SystemProxy) against the SAME target_url.
+                // Never switches between Official and Tako upstream.
+                if switch_state.proxy_mode == ProxyMode::Auto
+                    && network::is_transport_retryable_error(&err)
+                {
+                    if let Some(alt_route) = network::note_route_failure_and_fallback(
+                        &state.paths,
+                        &base_url,
+                        switch_state.proxy_mode,
+                        effective_route,
+                    )
+                    .await
+                    {
+                        if let Some(retry_bytes) = fallback_bytes {
+                            let alt_client = state
+                                .upstream_client_for_route(alt_route, &base_url)
+                                .await;
+                            let retry_fut = alt_client
+                                .request(method, &target_url)
+                                .headers(upstream_headers)
+                                .body(reqwest::Body::from(retry_bytes))
+                                .send();
+                            match retry_fut.await {
+                                Ok(r) => r,
+                                Err(retry_err) => {
+                                    return Ok(json_error_response(
+                                        StatusCode::BAD_GATEWAY,
+                                        &format!("转发上游请求失败: {retry_err}"),
+                                    ));
+                                }
+                            }
+                        } else {
+                            return Ok(json_error_response(
+                                StatusCode::BAD_GATEWAY,
+                                &format!("转发上游请求失败: {err}"),
+                            ));
+                        }
+                    } else {
+                        return Ok(json_error_response(
+                            StatusCode::BAD_GATEWAY,
+                            &format!("转发上游请求失败: {err}"),
+                        ));
+                    }
+                } else {
+                    // client_kind was chosen once from the model prefix. This error
+                    // path returns immediately and never re-sends to the other
+                    // upstream (official failure must not be re-billed to Tako).
+                    return Ok(json_error_response(
+                        StatusCode::BAD_GATEWAY,
+                        &format!("转发上游请求失败: {err}"),
+                    ));
+                }
             }
         },
         () = wait_for_client_disconnect(downstream_tcp, body_done) => {
@@ -10200,11 +10311,18 @@ async fn handle_claude_code_releases_proxy(
         .unwrap_or_else(|| CLAUDE_CODE_UPSTREAM_BASE_URL.to_string());
 
     let upstream_url = format!("{upstream_base}/{rel}");
-    let mirror_client = if switch_state.bypass_system_proxy {
-        &state.direct_client
-    } else {
-        &state.system_proxy_client
-    };
+    let mirror_route = network::resolve_effective_route(
+        &state.paths,
+        &mirror_base,
+        switch_state.proxy_mode,
+    )
+    .await;
+    let mirror_client = state
+        .upstream_client_for_route(mirror_route, &mirror_base)
+        .await;
+    let system_client = state
+        .upstream_client_for_route(EffectiveRoute::System, &upstream_base)
+        .await;
 
     let send_attempt = |client: &Client, url: &str| {
         let mut req = client.request(req_method.clone(), url);
@@ -10223,7 +10341,7 @@ async fn handle_claude_code_releases_proxy(
     let mut chosen: Option<reqwest::Response> = None;
     for mirror_rel in claude_code_mirror_rel_candidates(rel) {
         let mirror_url = format!("{mirror_base}/{mirror_rel}");
-        if let Ok(resp) = send_attempt(mirror_client, &mirror_url).await {
+        if let Ok(resp) = send_attempt(&mirror_client, &mirror_url).await {
             if resp.status().is_success()
                 || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
                 || resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
@@ -10237,7 +10355,7 @@ async fn handle_claude_code_releases_proxy(
 
     let resp = match chosen {
         Some(r) => r,
-        None => match send_attempt(&state.system_proxy_client, &upstream_url).await {
+        None => match send_attempt(&system_client, &upstream_url).await {
             Ok(r) => r,
             Err(err) => {
                 return json_error_response(
@@ -10288,16 +10406,11 @@ pub async fn serve_proxy_on_listener(listener: TcpListener, paths: AppPaths) -> 
         .connect_timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| format!("创建直连 HTTP 客户端失败: {e}"))?;
-    let system_proxy_client = Client::builder()
-        .gzip(false)
-        .connect_timeout(Duration::from_secs(15))
-        .build()
-        .unwrap_or_else(|_| direct_client.clone());
 
     let state = Arc::new(ProxyState {
         paths,
         direct_client,
-        system_proxy_client,
+        system_proxy_client_cache: RwLock::new(None),
         synthetic_routes: RwLock::default(),
         codex_model_messages: RwLock::new(None),
     });
@@ -10890,7 +11003,7 @@ mod tests {
         let gateway = || Arc::new(ProxyState {
             paths: paths.clone(),
             direct_client: build_metadata_client(true).unwrap(),
-            system_proxy_client: build_metadata_client(false).unwrap(),
+            system_proxy_client_cache: RwLock::new(None),
             synthetic_routes: RwLock::default(),
             codex_model_messages: RwLock::new(None),
         });
@@ -15953,7 +16066,7 @@ mod tests {
         let state = Arc::new(ProxyState {
             paths: paths.clone(),
             direct_client: build_metadata_client(true).unwrap(),
-            system_proxy_client: build_metadata_client(false).unwrap(),
+            system_proxy_client_cache: RwLock::new(None),
             synthetic_routes: RwLock::default(),
             codex_model_messages: RwLock::new(None),
         });
@@ -16708,7 +16821,7 @@ mod tests {
         let state = Arc::new(ProxyState {
             paths: paths.clone(),
             direct_client: Client::builder().no_proxy().build().unwrap(),
-            system_proxy_client: Client::builder().build().unwrap(),
+            system_proxy_client_cache: RwLock::new(None),
             synthetic_routes: RwLock::default(),
             codex_model_messages: RwLock::new(None),
         });

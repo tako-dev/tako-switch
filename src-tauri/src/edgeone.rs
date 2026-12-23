@@ -932,7 +932,8 @@ where
 
     let (filename, urls) = node_archive_urls(EDGEONE_MANAGED_NODE_VERSION)?;
     let state = read_switch_state(paths);
-    let client = build_download_client(state.bypass_system_proxy)?;
+    let bypass = crate::network::resolve_bypass_for_state(paths, &state).await;
+    let client = build_download_client(bypass)?;
     let cache_dir = edgeone_root_dir(paths).join("tmp");
     fs::create_dir_all(&cache_dir).map_err(|e| format!("创建临时缓存目录失败: {e}"))?;
     let archive_path = cache_dir.join(&filename);
