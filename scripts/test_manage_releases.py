@@ -172,6 +172,34 @@ class ManageReleasesTests(unittest.TestCase):
             self.assertEqual(second["gates"]["anomalyAudit"]["status"], "warn")
             self.assertEqual(second["overall"], "warn")
 
+    def test_extract_claude_code_manifest_handles_dual_rc_base_url_patched_and_unpatched(self) -> None:
+        rc_url = "https://downloads.claude.ai/claude-code-releases/rc/953b9dcc1f3e9f855ae1ace54305cac95e733823"
+        unpatched = (
+            "function dr(){return JSON.parse('"
+            + json.dumps(
+                {
+                    "version": "2.1.354",
+                    "manifest": {"version": "2.1.354", "platforms": {}, "baseUrl": rc_url},
+                    "baseUrl": rc_url,
+                    "sdkWrapperVersion": "0.3.354-rc.20261221",
+                },
+                separators=(",", ":"),
+            )
+            + "')}"
+        )
+        patched_prop = (
+            '"baseUrl":"\'+((()=>{try{return require("electron").app.getPath("userData")'
+            '.endsWith("/claude-3p")?"http://127.0.0.1:18419/claude-code-releases/rc/953b9dcc1f3e9f855ae1ace54305cac95e733823"'
+            ':"' + rc_url + '"}catch{return"' + rc_url + '"}})())+\'"'
+        )
+        patched = unpatched.replace(f'"baseUrl":"{rc_url}"', patched_prop)
+        for sample in (unpatched, patched):
+            parsed = self.mod.extract_claude_code_manifest_from_bytes(sample.encode("utf-8"))
+            self.assertIsNotNone(parsed)
+            self.assertEqual(parsed["version"], "2.1.354")
+            self.assertEqual(parsed["baseUrl"], rc_url)
+            self.assertEqual(parsed["manifest"]["baseUrl"], rc_url)
+
     def test_promote_blocks_failed_gate_and_accepts_passing_gate(self) -> None:
         pinned = {"schemaVersion": 1, "apps": {}}
         candidate = {

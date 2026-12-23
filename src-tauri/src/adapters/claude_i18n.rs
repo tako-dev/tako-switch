@@ -25,7 +25,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 pub const CLAUDE_PATCH_GUARD_COMMENT: &str = "/* __TAKO_CLAUDE_ZH_PATCH_V1__ */";
 // 2026-12-21 事故定案：彻底移除空状态"美化"CSS 注入，永不恢复。上游每周改版，输入区
@@ -38,7 +39,7 @@ const CLAUDE_UI_POLISH_STYLE_ID: &str = "tako-claude-code-landing-polish";
 
 /// Bump this only when Claude Desktop's patch engine / injected script / polish CSS changes
 /// independently of `claude_zh_dict.json` (dictionary edits auto-bump via content hash).
-pub const CLAUDE_UI_PATCH_ENGINE_REV: u32 = 3;
+pub const CLAUDE_UI_PATCH_ENGINE_REV: u32 = 4;
 pub const CLAUDE_ZH_DICT_RAW: &str = include_str!("claude_zh_dict.json");
 
 const KNOWN_DYNAMIC_EN: &[(&str, &str)] = &[
@@ -797,32 +798,58 @@ fn patch_app_asar_desktop_intl_js(raw: &str) -> (String, bool) {
     }
 }
 
-const CLAUDE_CODE_BASE_URL_JSON_PROP: &str =
-    r#""baseUrl":"https://downloads.claude.ai/claude-code-releases""#;
-const CLAUDE_CODE_BASE_URL_JSON_PROP_PATCHED: &str = r#""baseUrl":"'+((()=>{try{return require("electron").app.getPath("userData").replaceAll("\\","/").replace(/\/+$/,"").toLowerCase().endsWith("/claude-3p")?"http://127.0.0.1:18419/claude-code-releases":"https://downloads.claude.ai/claude-code-releases"}catch{return"https://downloads.claude.ai/claude-code-releases"}})())+'""#;
+const CLAUDE_CODE_BASE_URL_JSON_PREFIX: &str =
+    r#""baseUrl":"https://downloads.claude.ai/claude-code-releases"#;
+const CLAUDE_CODE_BASE_URL_JSON_PROP_TEMPLATE: &str = r#""baseUrl":"'+((()=>{try{return require("electron").app.getPath("userData").replaceAll("\\","/").replace(/\/+$/,"").toLowerCase().endsWith("/claude-3p")?"http://127.0.0.1:18419/claude-code-releases__SUFFIX__":"https://downloads.claude.ai/claude-code-releases__SUFFIX__"}catch{return"https://downloads.claude.ai/claude-code-releases__SUFFIX__"}})())+'""#;
 
-/// Rewrites Claude Desktop's embedded `claude-code-releases` `baseUrl` inside
-/// `JSON.parse('...')` so Tako (3P / `Claude-3p`) mode downloads Claude Code CLI
-/// through the local Tako gateway (`http://127.0.0.1:18419/claude-code-releases`,
-/// China CDN mirror with official upstream fallback), while Official (1P) mode
-/// continues using `https://downloads.claude.ai/claude-code-releases` directly.
-fn patch_claude_code_mirror_base_url(raw: &str) -> (String, bool) {
-    if raw.contains("127.0.0.1:18419/claude-code-releases") {
-        return (raw.to_string(), false);
+fn is_valid_claude_code_base_url_suffix(suffix: &str) -> bool {
+    if suffix.is_empty() {
+        return true;
     }
-    let Some(match_pos) = raw.find(CLAUDE_CODE_BASE_URL_JSON_PROP) else {
-        return (raw.to_string(), false);
-    };
-    // Confirm the match is inside a single-quoted JSON.parse('...') literal so
-    // breaking out of single quotes is guaranteed to stay valid JS.
-    let lookback_start = match_pos.saturating_sub(16 * 1024);
+    if !suffix.starts_with('/') || suffix.ends_with('/') || suffix.len() > 160 {
+        return false;
+    }
+    for seg in suffix[1..].split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false;
+        }
+        if !seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_inside_single_quoted_json_parse(raw: &str, match_pos: usize) -> bool {
+    let mut lookback_start = match_pos.saturating_sub(32 * 1024);
+    while lookback_start < match_pos && !raw.is_char_boundary(lookback_start) {
+        lookback_start += 1;
+    }
     let prefix = &raw[lookback_start..match_pos];
     let Some(parse_rel) = prefix.rfind("JSON.parse('") else {
-        return (raw.to_string(), false);
+        return false;
     };
     let between = &prefix[parse_rel + "JSON.parse('".len()..];
+    // Strip any previously-injected dynamic baseUrl concat snippets (`'+((()=>{...})())+'`)
+    // so partially-patched bundles (where only the 1st of two `baseUrl` keys was patched)
+    // still recognize subsequent `baseUrl` properties inside the same `JSON.parse('...')`.
+    let mut rest = between;
+    let mut cleaned = String::with_capacity(between.len());
+    while let Some(inj_start) = rest.find("'+((()=>{") {
+        cleaned.push_str(&rest[..inj_start]);
+        let after = &rest[inj_start + "'+((()=>{".len()..];
+        let Some(inj_end) = after.find("})())+'") else {
+            return false;
+        };
+        rest = &after[inj_end + "})())+'".len()..];
+    }
+    cleaned.push_str(rest);
+
     let mut escaped = false;
-    for ch in between.chars() {
+    for ch in cleaned.chars() {
         if escaped {
             escaped = false;
             continue;
@@ -832,15 +859,375 @@ fn patch_claude_code_mirror_base_url(raw: &str) -> (String, bool) {
             continue;
         }
         if ch == '\'' {
-            return (raw.to_string(), false);
+            return false;
+        }
+    }
+    true
+}
+
+/// Rewrites ALL occurrences of Claude Desktop's embedded `claude-code-releases` `baseUrl`
+/// inside `JSON.parse('...')` (both `manifest.baseUrl` and top-level `baseUrl`, with or
+/// without channel/commit subpaths like `/rc/<sha>`) so Tako (3P / `Claude-3p`) mode
+/// downloads Claude Code CLI through the local Tako gateway
+/// (`http://127.0.0.1:18419/claude-code-releases<suffix>`, China CDN mirror with official
+/// upstream fallback), while Official (1P) mode continues using
+/// `https://downloads.claude.ai/claude-code-releases<suffix>` directly.
+fn patch_claude_code_mirror_base_url(raw: &str) -> (String, bool) {
+    let mut out = String::with_capacity(raw.len() + 768);
+    let mut cursor = 0usize;
+    let mut changed = false;
+
+    while let Some(rel_pos) = raw[cursor..].find(CLAUDE_CODE_BASE_URL_JSON_PREFIX) {
+        let match_pos = cursor + rel_pos;
+        let suffix_start = match_pos + CLAUDE_CODE_BASE_URL_JSON_PREFIX.len();
+        let mut search_end = (suffix_start + 164).min(raw.len());
+        while search_end > suffix_start && !raw.is_char_boundary(search_end) {
+            search_end -= 1;
+        }
+        let Some(close_rel) = raw[suffix_start..search_end].find('"') else {
+            out.push_str(&raw[cursor..suffix_start]);
+            cursor = suffix_start;
+            continue;
+        };
+        let close_quote = suffix_start + close_rel;
+        let suffix = &raw[suffix_start..close_quote];
+        if !is_valid_claude_code_base_url_suffix(suffix)
+            || !is_inside_single_quoted_json_parse(raw, match_pos)
+        {
+            out.push_str(&raw[cursor..=close_quote]);
+            cursor = close_quote + 1;
+            continue;
+        }
+
+        out.push_str(&raw[cursor..match_pos]);
+        out.push_str(&CLAUDE_CODE_BASE_URL_JSON_PROP_TEMPLATE.replace("__SUFFIX__", suffix));
+        cursor = close_quote + 1;
+        changed = true;
+    }
+
+    if !changed {
+        return (raw.to_string(), false);
+    }
+    out.push_str(&raw[cursor..]);
+    (out, true)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddedClaudeCodeSpec {
+    pub version: String,
+    pub base_url: String,
+    pub platform: String,
+    pub use_bundle: bool,
+    pub checksum: String,
+    pub size: u64,
+    pub archive_filename: String,
+    pub binary_rel_path: String,
+}
+
+fn current_host_claude_code_platform() -> Option<(&'static str, bool)> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        Some(("darwin-arm64", true))
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        Some(("darwin-x64", true))
+    }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        Some(("win32-x64", false))
+    }
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        Some(("win32-arm64", false))
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        Some(("linux-x64", false))
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        Some(("linux-arm64", false))
+    }
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+    )))]
+    {
+        None
+    }
+}
+
+fn restore_patched_base_url_for_json(raw_json: &str) -> String {
+    let mut out = String::with_capacity(raw_json.len());
+    let mut rest = raw_json;
+    while let Some(start) = rest.find(r#""baseUrl":"'+((()=>{try{return"#) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let Some(end_rel) = after.find(r#"})())+'""#) else {
+            out.push_str(after);
+            return out;
+        };
+        let snippet = &after[..end_rel + r#"})())+'""#.len()];
+        let fallback_url = snippet
+            .rsplit_once(r#"catch{return""#)
+            .and_then(|(_, tail)| tail.split('"').next())
+            .filter(|u| u.starts_with("https://"))
+            .unwrap_or("https://downloads.claude.ai/claude-code-releases");
+        out.push_str(r#""baseUrl":""#);
+        out.push_str(fallback_url);
+        out.push('"');
+        rest = &after[end_rel + r#"})())+'""#.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn find_single_quoted_json_parse_end(raw_js: &str, json_start: usize) -> Option<usize> {
+    let mut i = json_start;
+    let bytes = raw_js.as_bytes();
+    let max_end = (json_start + 64 * 1024).min(bytes.len());
+    while i < max_end {
+        if raw_js[i..].starts_with("'+((()=>{") {
+            let after = i + "'+((()=>{".len();
+            let close_rel = raw_js[after..].find("})())+'")?;
+            i = after + close_rel + "})())+'".len();
+            continue;
+        }
+        match bytes[i] {
+            b'\\' => {
+                i += 2;
+            }
+            b'\'' => {
+                if bytes.get(i + 1) == Some(&b')') {
+                    return Some(i);
+                }
+                return None;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_embedded_claude_code_spec_from_js(
+    raw_js: &str,
+    platform: &str,
+    is_darwin: bool,
+) -> Option<EmbeddedClaudeCodeSpec> {
+    let mut search_from = 0usize;
+    while let Some(rel) = raw_js[search_from..].find("claude-code-releases") {
+        let marker_pos = search_from + rel;
+        search_from = marker_pos + "claude-code-releases".len();
+
+        let mut lookback_start = marker_pos.saturating_sub(32 * 1024);
+        while lookback_start < marker_pos && !raw_js.is_char_boundary(lookback_start) {
+            lookback_start += 1;
+        }
+        let Some(parse_rel) = raw_js[lookback_start..marker_pos].rfind("JSON.parse('") else {
+            continue;
+        };
+        let json_start = lookback_start + parse_rel + "JSON.parse('".len();
+        let Some(json_end) = find_single_quoted_json_parse_end(raw_js, json_start) else {
+            continue;
+        };
+        if json_end < marker_pos {
+            continue;
+        }
+
+        let normalized = restore_patched_base_url_for_json(&raw_js[json_start..json_end]);
+        let Ok(parsed) = serde_json::from_str::<Value>(&normalized) else {
+            continue;
+        };
+        let Some(version) = parsed
+            .get("version")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let Some(manifest) = parsed.get("manifest") else {
+            continue;
+        };
+        let base_url = parsed
+            .get("baseUrl")
+            .or_else(|| manifest.get("baseUrl"))
+            .and_then(Value::as_str)
+            .unwrap_or("https://downloads.claude.ai/claude-code-releases")
+            .trim_end_matches('/')
+            .to_string();
+        let Some(plat_entry) = manifest.get("platforms").and_then(|p| p.get(platform)) else {
+            continue;
+        };
+        let bundle = is_darwin.then(|| plat_entry.get("bundle")).flatten();
+        let (use_bundle, checksum, size, archive_filename, binary_rel_path) = if let Some(b) =
+            bundle
+        {
+            let Some(cs) = b
+                .get("checksum")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+            else {
+                continue;
+            };
+            let sz = b.get("size").and_then(Value::as_u64).unwrap_or(0);
+            (
+                true,
+                cs,
+                sz,
+                "claude.app.tar.zst".to_string(),
+                "claude.app/Contents/MacOS/claude".to_string(),
+            )
+        } else {
+            let Some(cs) = plat_entry
+                .get("checksum")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+            else {
+                continue;
+            };
+            let sz = plat_entry.get("size").and_then(Value::as_u64).unwrap_or(0);
+            let archive = plat_entry
+                .get("binary")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(if platform.starts_with("win32-") {
+                    "claude.exe.zst"
+                } else {
+                    "claude.zst"
+                })
+                .to_string();
+            let bin = if platform.starts_with("win32-") {
+                "claude.exe".to_string()
+            } else {
+                "claude".to_string()
+            };
+            (false, cs, sz, archive, bin)
+        };
+        if checksum.len() != 64 || !checksum.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        return Some(EmbeddedClaudeCodeSpec {
+            version,
+            base_url,
+            platform: platform.to_string(),
+            use_bundle,
+            checksum,
+            size,
+            archive_filename,
+            binary_rel_path,
+        });
+    }
+    None
+}
+
+fn resolve_claude_app_asar_readonly(paths: &AppPaths) -> Option<PathBuf> {
+    match resolve_claude_target(paths) {
+        ClaudeTargetResolution::Found(t) => Some(t.app_asar_path),
+        ClaudeTargetResolution::MsixReadOnly { root } => [
+            root.join("resources").join("app.asar"),
+            root.join("app").join("resources").join("app.asar"),
+            root.join("app.asar"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file()),
+        ClaudeTargetResolution::NotInstalled | ClaudeTargetResolution::MissingAsar { .. } => None,
+    }
+}
+
+/// Reads the embedded Claude Code binary manifest (version, baseUrl, checksum, size)
+/// directly from the installed Claude Desktop `app.asar` (read-only; works for macOS `.app`,
+/// Windows Squirrel, and read-only Windows MSIX installs).
+pub fn read_embedded_claude_code_spec(paths: &AppPaths) -> Option<EmbeddedClaudeCodeSpec> {
+    let (platform, is_darwin) = current_host_claude_code_platform()?;
+    read_embedded_claude_code_spec_for_platform(paths, platform, is_darwin)
+}
+
+#[derive(Clone)]
+struct CachedEmbeddedSpec {
+    asar_path: PathBuf,
+    len: u64,
+    mtime: Option<SystemTime>,
+    platform: String,
+    is_darwin: bool,
+    spec: Option<EmbeddedClaudeCodeSpec>,
+}
+
+fn embedded_spec_cache() -> &'static Mutex<Option<CachedEmbeddedSpec>> {
+    static CACHE: OnceLock<Mutex<Option<CachedEmbeddedSpec>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+pub(crate) fn read_embedded_claude_code_spec_for_platform(
+    paths: &AppPaths,
+    platform: &str,
+    is_darwin: bool,
+) -> Option<EmbeddedClaudeCodeSpec> {
+    let app_asar_path = resolve_claude_app_asar_readonly(paths)?;
+    let meta = fs::metadata(&app_asar_path).ok()?;
+    let len = meta.len();
+    let mtime = meta.modified().ok();
+
+    if !paths.is_test {
+        let guard = embedded_spec_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref entry) = *guard {
+            if entry.asar_path == app_asar_path
+                && entry.len == len
+                && entry.mtime == mtime
+                && entry.platform == platform
+                && entry.is_darwin == is_darwin
+            {
+                return entry.spec.clone();
+            }
         }
     }
 
-    let mut out = String::with_capacity(raw.len() + CLAUDE_CODE_BASE_URL_JSON_PROP_PATCHED.len());
-    out.push_str(&raw[..match_pos]);
-    out.push_str(CLAUDE_CODE_BASE_URL_JSON_PROP_PATCHED);
-    out.push_str(&raw[match_pos + CLAUDE_CODE_BASE_URL_JSON_PROP.len()..]);
-    (out, true)
+    let index = AsarHeaderIndex::open(&app_asar_path).ok()?;
+    let mut found: Option<EmbeddedClaudeCodeSpec> = None;
+    for rel in index.list_dir_files(".vite/build") {
+        if !rel.ends_with(".js") {
+            continue;
+        }
+        let Ok(Some(bytes)) = index.read_file(&rel) else {
+            continue;
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        if !text.contains("claude-code-releases") {
+            continue;
+        }
+        if let Some(spec) = parse_embedded_claude_code_spec_from_js(text, platform, is_darwin) {
+            found = Some(spec);
+            break;
+        }
+    }
+
+    if !paths.is_test {
+        let mut guard = embedded_spec_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(CachedEmbeddedSpec {
+            asar_path: app_asar_path,
+            len,
+            mtime,
+            platform: platform.to_string(),
+            is_darwin,
+            spec: found.clone(),
+        });
+    }
+    found
 }
 
 const CLAUDE_MOCK_KEYCHAIN_MARKER: &str = "/* tako-claude-3p-mock-keychain-v1 */";
@@ -2863,6 +3250,166 @@ mod tests {
         let (untouched, dq_changed) = patch_claude_code_mirror_base_url(double_quoted);
         assert!(!dq_changed);
         assert_eq!(untouched, double_quoted);
+    }
+
+    #[test]
+    fn claude_code_mirror_base_url_patch_rewrites_both_nested_and_top_level_rc_subpath() {
+        // Exact 19.39161.7 layout: BOTH manifest.baseUrl AND top-level baseUrl carry /rc/<sha>.
+        let sample = r#"function dr(){return JSON.parse('{"version":"2.1.354","manifest":{"version":"2.1.354","platforms":{"win32-x64":{"binary":"claude.exe.zst","checksum":"3c0bcad9fa80dc5c31343815bd265e524e1b0e1287d127e1da342611ee663047","size":133244463},"darwin-arm64":{"binary":"claude.zst","checksum":"a1b0784bb7e33f44664f9d5017838ccd266b2d63264b9087eb4b24e790a58ec0","size":120487646,"bundle":{"checksum":"b8afcb8ba8716f0b7a743747088b3715735c8fbff08da877e0b441d30d606db7","size":120487424}}},"baseUrl":"https://downloads.claude.ai/claude-code-releases/rc/953b9dcc1f3e9f855ae1ace54305cac95e733823"},"baseUrl":"https://downloads.claude.ai/claude-code-releases/rc/953b9dcc1f3e9f855ae1ace54305cac95e733823","sdkWrapperVersion":"0.3.354-rc.20261221.t031929.sha953b9dc"}')}"#;
+        let (patched, changed) = patch_claude_code_mirror_base_url(sample);
+        assert!(changed);
+        // Must have NO remaining unpatched "baseUrl":"https://downloads.claude.ai/..." literals!
+        assert!(
+            !patched.contains(r#""baseUrl":"https://downloads.claude.ai/claude-code-releases"#),
+            "top-level baseUrl was left unpatched: {patched}"
+        );
+        // Both occurrences rewritten with preserved /rc/<sha> suffix
+        assert_eq!(
+            patched
+                .matches("http://127.0.0.1:18419/claude-code-releases/rc/953b9dcc1f3e9f855ae1ace54305cac95e733823")
+                .count(),
+            2
+        );
+        // Idempotent second pass
+        let (second, changed_again) = patch_claude_code_mirror_base_url(&patched);
+        assert!(!changed_again);
+        assert_eq!(second, patched);
+
+        // Self-healing: if an older patch only rewrote the 1st occurrence, a pass heals the 2nd!
+        let partial = sample.replacen(
+            r#""baseUrl":"https://downloads.claude.ai/claude-code-releases/rc/953b9dcc1f3e9f855ae1ace54305cac95e733823""#,
+            &CLAUDE_CODE_BASE_URL_JSON_PROP_TEMPLATE.replace(
+                "__SUFFIX__",
+                "/rc/953b9dcc1f3e9f855ae1ace54305cac95e733823",
+            ),
+            1,
+        );
+        let (healed, healed_changed) = patch_claude_code_mirror_base_url(&partial);
+        assert!(healed_changed);
+        assert_eq!(healed, patched);
+
+        // Embedded spec parser handles both unpatched AND patched JS cleanly for Windows and macOS
+        for src in [sample, patched.as_str()] {
+            let win = parse_embedded_claude_code_spec_from_js(src, "win32-x64", false).unwrap();
+            assert_eq!(win.version, "2.1.354");
+            assert!(!win.use_bundle);
+            assert_eq!(
+                win.base_url,
+                "https://downloads.claude.ai/claude-code-releases/rc/953b9dcc1f3e9f855ae1ace54305cac95e733823"
+            );
+            assert_eq!(
+                win.checksum,
+                "3c0bcad9fa80dc5c31343815bd265e524e1b0e1287d127e1da342611ee663047"
+            );
+            assert_eq!(win.archive_filename, "claude.exe.zst");
+            assert_eq!(win.binary_rel_path, "claude.exe");
+
+            let mac = parse_embedded_claude_code_spec_from_js(src, "darwin-arm64", true).unwrap();
+            assert_eq!(mac.version, "2.1.354");
+            assert!(mac.use_bundle);
+            assert_eq!(
+                mac.checksum,
+                "b8afcb8ba8716f0b7a743747088b3715735c8fbff08da877e0b441d30d606db7"
+            );
+            assert_eq!(mac.archive_filename, "claude.app.tar.zst");
+            assert_eq!(mac.binary_rel_path, "claude.app/Contents/MacOS/claude");
+        }
+    }
+
+    #[test]
+    fn read_embedded_claude_code_spec_works_before_and_after_asar_patch() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let app_dir = tmp.path().join("Claude.app");
+        let res_dir = app_dir.join("Contents").join("Resources");
+        fs::create_dir_all(&res_dir).unwrap();
+
+        let rc_js = concat!(
+            r#"const loc={en:"en-US",ja:"ja-JP",id:"id-ID"};const re=/[a-z]{2}-[A-Z]{2}/;"#,
+            r#"function dr(){return JSON.parse('{"version":"2.1.354","manifest":{"version":"2.1.354","platforms":{"win32-x64":{"binary":"claude.exe.zst","checksum":"3c0bcad9fa80dc5c31343815bd265e524e1b0e1287d127e1da342611ee663047","size":133244463},"darwin-arm64":{"binary":"claude.zst","checksum":"a1b0784bb7e33f44664f9d5017838ccd266b2d63264b9087eb4b24e790a58ec0","size":120487646,"bundle":{"checksum":"b8afcb8ba8716f0b7a743747088b3715735c8fbff08da877e0b441d30d606db7","size":120487424}}},"baseUrl":"https://downloads.claude.ai/claude-code-releases/rc/953b9dcc1f3e9f855ae1ace54305cac95e733823"},"baseUrl":"https://downloads.claude.ai/claude-code-releases/rc/953b9dcc1f3e9f855ae1ace54305cac95e733823","sdkWrapperVersion":"0.3.354-rc.20261221.t031929.sha953b9dc"}')}"#,
+        );
+        let (app_asar, _) = build_synthetic_asar(&[
+            ("package.json", br#"{"version":"19.39161.7"}"#),
+            ("resources/i18n/en-US.json", br#"{"k1":"New chat"}"#),
+            (".vite/build/index.chunk-test.js", rc_js.as_bytes()),
+        ]);
+        let (ion_asar, _) = build_synthetic_asar(&[
+            ("assets/index.js", br#"const locales=["en-US","de-DE","fr-FR","ko-KR","ja-JP","es-419","es-ES","it-IT","hi-IN","pt-BR","id-ID"];"#),
+            ("i18n/en-US.json", br#"{"k1":"New chat"}"#),
+            ("i18n/dynamic/en-US.json", br#"{}"#),
+        ]);
+        fs::write(res_dir.join("app.asar"), app_asar).unwrap();
+        fs::write(res_dir.join("ion-dist.asar"), ion_asar).unwrap();
+
+        let mut test_paths = paths;
+        test_paths.claude_app_override_dir = Some(app_dir);
+
+        let before_win =
+            read_embedded_claude_code_spec_for_platform(&test_paths, "win32-x64", false).unwrap();
+        assert_eq!(before_win.version, "2.1.354");
+        assert_eq!(
+            before_win.checksum,
+            "3c0bcad9fa80dc5c31343815bd265e524e1b0e1287d127e1da342611ee663047"
+        );
+
+        // Apply UI patch and confirm BOTH baseUrl entries are rewritten in app.asar
+        patch_claude_ui_for_paths(&test_paths).unwrap();
+        let patched_bytes = fs::read(res_dir.join("app.asar")).unwrap();
+        let patched_arc = AsarArchive::parse(&patched_bytes).unwrap();
+        let patched_js =
+            std::str::from_utf8(patched_arc.get_file(".vite/build/index.chunk-test.js").unwrap())
+                .unwrap();
+        assert!(
+            !patched_js.contains(r#""baseUrl":"https://downloads.claude.ai/claude-code-releases"#)
+        );
+        assert_eq!(
+            patched_js
+                .matches("http://127.0.0.1:18419/claude-code-releases/rc/953b9dcc1f3e9f855ae1ace54305cac95e733823")
+                .count(),
+            2
+        );
+
+        // Spec reader still extracts identical metadata from the patched ASAR
+        let after_mac =
+            read_embedded_claude_code_spec_for_platform(&test_paths, "darwin-arm64", true).unwrap();
+        assert_eq!(after_mac.version, "2.1.354");
+        assert!(after_mac.use_bundle);
+        assert_eq!(
+            after_mac.checksum,
+            "b8afcb8ba8716f0b7a743747088b3715735c8fbff08da877e0b441d30d606db7"
+        );
+    }
+
+    #[test]
+    fn embedded_claude_code_parser_and_patcher_handle_utf8_boundaries_and_decoy_mentions() {
+        // Multi-byte UTF-8 padding (~33 KiB) + an earlier decoy mention of "claude-code-releases"
+        // outside JSON.parse('...'), plus semicolon terminator after JSON.parse('...').
+        let mut js = "/* 中文注释与多字节边界—✓ */\n".repeat(1200);
+        js.push_str(r#"const warnMsg = "cannot reach https://downloads.claude.ai/claude-code-releases";"#);
+        js.push_str(
+            r#"const cfg=JSON.parse('{"version":"2.1.354","manifest":{"version":"2.1.354","platforms":{"win32-x64":{"binary":"claude.exe.zst","checksum":"3c0bcad9fa80dc5c31343815bd265e524e1b0e1287d127e1da342611ee663047","size":133244463}},"baseUrl":"https://downloads.claude.ai/claude-code-releases/rc/953b9dcc1f3e9f855ae1ace54305cac95e733823"},"baseUrl":"https://downloads.claude.ai/claude-code-releases/rc/953b9dcc1f3e9f855ae1ace54305cac95e733823"}');const tail="中文尾巴";"#,
+        );
+
+        let (patched, changed) = patch_claude_code_mirror_base_url(&js);
+        assert!(changed);
+        assert_eq!(
+            patched
+                .matches("http://127.0.0.1:18419/claude-code-releases/rc/953b9dcc1f3e9f855ae1ace54305cac95e733823")
+                .count(),
+            2
+        );
+        // Decoy outside JSON.parse('...') must remain untouched
+        assert!(patched.contains(r#"const warnMsg = "cannot reach https://downloads.claude.ai/claude-code-releases";"#));
+
+        for src in [js.as_str(), patched.as_str()] {
+            let spec = parse_embedded_claude_code_spec_from_js(src, "win32-x64", false)
+                .expect("must skip decoy and parse real manifest");
+            assert_eq!(spec.version, "2.1.354");
+            assert_eq!(
+                spec.base_url,
+                "https://downloads.claude.ai/claude-code-releases/rc/953b9dcc1f3e9f855ae1ace54305cac95e733823"
+            );
+        }
     }
 
     #[test]

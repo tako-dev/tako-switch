@@ -299,6 +299,40 @@ impl AsarHeaderIndex {
         self.lookup_packed_range(rel_path).is_some()
     }
 
+    pub fn list_dir_files(&self, dir_rel: &str) -> Vec<String> {
+        let norm = dir_rel.trim_matches('/');
+        let mut cursor = &self.header;
+        if !norm.is_empty() {
+            for seg in norm.split('/') {
+                if seg.is_empty() {
+                    continue;
+                }
+                let Some(next) = cursor.get("files").and_then(Value::as_object).and_then(|m| m.get(seg)) else {
+                    return Vec::new();
+                };
+                cursor = next;
+            }
+        }
+        let Some(entries) = cursor.get("files").and_then(Value::as_object) else {
+            return Vec::new();
+        };
+        entries
+            .iter()
+            .filter(|(_, v)| {
+                v.get("files").is_none()
+                    && v.get("unpacked").and_then(Value::as_bool) != Some(true)
+                    && v.get("link").is_none()
+            })
+            .map(|(name, _)| {
+                if norm.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{norm}/{name}")
+                }
+            })
+            .collect()
+    }
+
     pub fn read_file(&self, rel_path: &str) -> Result<Option<Vec<u8>>, String> {
         let Some((start, size)) = self.lookup_packed_range(rel_path) else {
             return Ok(None);

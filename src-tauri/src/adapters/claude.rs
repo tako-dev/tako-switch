@@ -1781,6 +1781,25 @@ impl DesktopAppAdapter for ClaudeAdapter {
             if read_switch_state(paths).prefer_chinese_ui || Self::is_chinese_configured(paths) {
                 notes.push("中文增强: 已启用 (locale=zh-Hans / Claude Code language=Simplified Chinese)".to_string());
             }
+            if let Some(seed_status) =
+                crate::adapters::claude_code_seed::inspect_claude_code_seed_status(paths)
+            {
+                match seed_status {
+                    crate::adapters::claude_code_seed::ClaudeCodeSeedSummary::Ready { version } => {
+                        notes.push(format!("Claude Code 运行时: 已就绪 ({version})"));
+                    }
+                    crate::adapters::claude_code_seed::ClaudeCodeSeedSummary::Seeding { version } => {
+                        notes.push(format!(
+                            "Claude Code 运行时: 正在后台从国内镜像预置 ({version})"
+                        ));
+                    }
+                    crate::adapters::claude_code_seed::ClaudeCodeSeedSummary::Pending { version } => {
+                        notes.push(format!(
+                            "Claude Code 运行时: 待预置 ({version}，启动或切换 Tako 后自动从国内镜像拉取)"
+                        ));
+                    }
+                }
+            }
         } else if Self::is_chinese_configured(paths) {
             notes.push("中文增强: 已启用 (locale=zh-Hans / Claude Code language=Simplified Chinese)".to_string());
         }
