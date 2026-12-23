@@ -1,11 +1,17 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import importlib.util
+import io
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest import mock
+import urllib.error
+import urllib.parse
 
 SPEC = importlib.util.spec_from_file_location(
     "sync_release_cdn",
@@ -13,12 +19,27 @@ SPEC = importlib.util.spec_from_file_location(
 )
 assert SPEC and SPEC.loader
 mod = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = mod
 SPEC.loader.exec_module(mod)
 
 
+class FakeHeaders(dict):
+    def get(self, key: str, default=None):
+        lower = key.lower()
+        for k, v in self.items():
+            if k.lower() == lower:
+                return v
+        return default
+
+
 class FakeResp:
-    def __init__(self, status: int):
+    def __init__(self, status: int = 200, body: bytes | str = b"", headers: dict[str, str] | None = None):
         self.status = status
+        self._body = body.encode("utf-8") if isinstance(body, str) else body
+        self.headers = FakeHeaders(headers or {})
+
+    def read(self, n: int = -1) -> bytes:
+        return self._body if n < 0 else self._body[:n]
 
     def __enter__(self):
         return self
@@ -51,11 +72,11 @@ def make_release_dir(tmp: Path, names: list[str]) -> Path:
     return d
 
 
-def write_latest_cn(tmp: Path, urls: list[str]) -> Path:
+def write_latest_cn(tmp: Path, urls: list[str], *, version: str = "2.2.7") -> Path:
     p = tmp / "latest-cn.json"
     platforms = {f"plat-{i}": {"signature": "sig", "url": u} for i, u in enumerate(urls)}
     p.write_text(
-        json.dumps({"version": "2.2.7", "notes": "n", "pub_date": "t", "platforms": platforms}),
+        json.dumps({"version": version, "notes": "n", "pub_date": "t", "platforms": platforms}),
         encoding="utf-8",
     )
     return p
@@ -234,6 +255,492 @@ class SyncReleaseCdnTests(unittest.TestCase):
         self.assertIn("multipart_threshold = 64MB", cfg)
         self.assertIn("max_concurrent_requests = 1", cfg)
         self.assertIn("multipart_chunksize = 5MB", cfg)
+
+    def test_derive_latest_cdn_url_uses_override_then_platforms_then_default(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            latest = write_latest_cn(tmp, ["https://cdn.example.com/tako-switch/releases/v2.4.27/app.dmg"])
+            self.assertEqual(
+                mod.derive_latest_cdn_url(latest, "https://override.example.com/custom/latest.json"),
+                "https://override.example.com/custom/latest.json",
+            )
+            self.assertEqual(
+                mod.derive_latest_cdn_url(latest),
+                "https://cdn.example.com/tako-switch/latest.json",
+            )
+            self.assertEqual(
+                mod.derive_latest_cdn_url(tmp / "missing.json"),
+                mod.DEFAULT_LATEST_CDN_URL,
+            )
+
+    def test_refresh_dogecloud_cdn_urls_submits_signed_form_request(self) -> None:
+        captured: list[tuple[object, float | None]] = []
+
+        def fake_opener(req, timeout=None):
+            captured.append((req, timeout))
+            return FakeResp(
+                200,
+                json.dumps({
+                    "code": 200,
+                    "msg": "OK",
+                    "data": {"count": 1, "task_id": "REFRESH.TX.123456"},
+                }),
+            )
+
+        res = mod.refresh_dogecloud_cdn_urls(
+            "ak_demo",
+            "sk_demo",
+            ["https://dl.lven.asia/tako-switch/latest.json"],
+            opener=fake_opener,
+        )
+        self.assertTrue(res.ok)
+        self.assertEqual(res.task_id, "REFRESH.TX.123456")
+        self.assertEqual(res.count, 1)
+        self.assertFalse(res.permission_issue)
+
+        req, _ = captured[0]
+        expected_body = urllib.parse.urlencode({
+            "rtype": "url",
+            "urls": '["https://dl.lven.asia/tako-switch/latest.json"]',
+        })
+        expected_sig = hmac.new(
+            b"sk_demo",
+            f"/cdn/refresh/add.json\n{expected_body}".encode("utf-8"),
+            hashlib.sha1,
+        ).hexdigest()
+        self.assertEqual(req.full_url, "https://api.dogecloud.com/cdn/refresh/add.json")
+        self.assertEqual(req.get_method(), "POST")
+        self.assertEqual(req.get_header("Content-type"), "application/x-www-form-urlencoded")
+        self.assertEqual(req.get_header("Authorization"), f"TOKEN ak_demo:{expected_sig}")
+        self.assertEqual(req.data, expected_body.encode("utf-8"))
+
+    def test_refresh_dogecloud_cdn_urls_diagnoses_permission_denied(self) -> None:
+        def api_denied_opener(req, timeout=None):
+            return FakeResp(
+                200,
+                json.dumps({
+                    "code": 403,
+                    "err_code": "ERROR_PERMISSION_DENIED",
+                    "msg": "子账号无权执行 CDN 刷新操作",
+                }),
+            )
+
+        res = mod.refresh_dogecloud_cdn_urls(
+            "ak_demo",
+            "sk_demo",
+            ["https://dl.lven.asia/tako-switch/latest.json"],
+            opener=api_denied_opener,
+        )
+        self.assertFalse(res.ok)
+        self.assertTrue(res.permission_issue)
+        self.assertEqual(res.code, 403)
+        self.assertEqual(res.err_code, "ERROR_PERMISSION_DENIED")
+        self.assertIn("DOGE_ACCESS_KEY/DOGE_SECRET_KEY", res.error or "")
+
+        def http_401_opener(req, timeout=None):
+            raise urllib.error.HTTPError(
+                req.full_url,
+                401,
+                "Unauthorized",
+                hdrs={},
+                fp=io.BytesIO(
+                    json.dumps({
+                        "code": 401,
+                        "err_code": "ERROR_UNAUTHORIZED",
+                        "msg": "invalid token",
+                    }).encode("utf-8")
+                ),
+            )
+
+        res_http = mod.refresh_dogecloud_cdn_urls(
+            "ak_demo",
+            "sk_demo",
+            ["https://dl.lven.asia/tako-switch/latest.json"],
+            opener=http_401_opener,
+        )
+        self.assertFalse(res_http.ok)
+        self.assertTrue(res_http.permission_issue)
+        self.assertEqual(res_http.code, 401)
+        self.assertEqual(res_http.err_code, "ERROR_UNAUTHORIZED")
+        self.assertIn("CDN refresh permissions", res_http.error or "")
+
+    def test_refresh_dogecloud_cdn_urls_handles_generic_api_and_network_errors(self) -> None:
+        with self.assertRaises(ValueError):
+            mod.refresh_dogecloud_cdn_urls("ak", "sk", ["  "])
+
+        def api_err_opener(req, timeout=None):
+            return FakeResp(200, json.dumps({"code": 500, "msg": "daily quota exceeded"}))
+
+        res_api = mod.refresh_dogecloud_cdn_urls(
+            "ak",
+            "sk",
+            ["https://dl.lven.asia/tako-switch/latest.json"],
+            opener=api_err_opener,
+        )
+        self.assertFalse(res_api.ok)
+        self.assertFalse(res_api.permission_issue)
+        self.assertIn("daily quota exceeded", res_api.error or "")
+
+        def net_err_opener(req, timeout=None):
+            raise OSError("connection timed out")
+
+        res_net = mod.refresh_dogecloud_cdn_urls(
+            "ak",
+            "sk",
+            ["https://dl.lven.asia/tako-switch/latest.json"],
+            opener=net_err_opener,
+        )
+        self.assertFalse(res_net.ok)
+        self.assertFalse(res_net.permission_issue)
+        self.assertIn("connection timed out", res_net.error or "")
+
+        # Non-object JSON response and boolean count handling.
+        res_list = mod.refresh_dogecloud_cdn_urls(
+            "ak",
+            "sk",
+            ["https://dl.lven.asia/tako-switch/latest.json"],
+            opener=lambda req, timeout=None: FakeResp(200, "[]"),
+        )
+        self.assertFalse(res_list.ok)
+        self.assertIn("non-object JSON", res_list.error or "")
+
+        res_bool_count = mod.refresh_dogecloud_cdn_urls(
+            "ak",
+            "sk",
+            ["https://dl.lven.asia/tako-switch/latest.json"],
+            opener=lambda req, timeout=None: FakeResp(
+                200, json.dumps({"code": 200, "msg": "OK", "data": {"task_id": "T1", "count": True}})
+            ),
+        )
+        self.assertTrue(res_bool_count.ok)
+        self.assertIsNone(res_bool_count.count)
+
+    def test_query_dogecloud_refresh_task_parses_task_and_handles_errors(self) -> None:
+        captured: list[object] = []
+
+        def ok_opener(req, timeout=None):
+            captured.append(req)
+            return FakeResp(
+                200,
+                json.dumps({
+                    "code": 200,
+                    "msg": "OK",
+                    "data": {
+                        "count": 1,
+                        "tasks": [
+                            {
+                                "rtype": "url",
+                                "url": "https://dl.lven.asia/tako-switch/latest.json",
+                                "status": "done",
+                                "percent": 100,
+                            }
+                        ],
+                    },
+                }),
+            )
+
+        task = mod.query_dogecloud_refresh_task(
+            "ak_demo", "sk_demo", "REFRESH.TX.999", opener=ok_opener
+        )
+        self.assertIsNotNone(task)
+        assert task is not None
+        self.assertEqual(task["status"], "done")
+        self.assertEqual(task["percent"], 100)
+        req = captured[0]
+        expected_sig = hmac.new(
+            b"sk_demo",
+            b"/cdn/refresh/query.json?id=REFRESH.TX.999\n",
+            hashlib.sha1,
+        ).hexdigest()
+        self.assertEqual(req.full_url, "https://api.dogecloud.com/cdn/refresh/query.json?id=REFRESH.TX.999")
+        self.assertEqual(req.get_method(), "GET")
+        self.assertEqual(req.get_header("Authorization"), f"TOKEN ak_demo:{expected_sig}")
+
+        self.assertIsNone(mod.query_dogecloud_refresh_task("ak", "sk", "", opener=ok_opener))
+        self.assertIsNone(
+            mod.query_dogecloud_refresh_task(
+                "ak",
+                "sk",
+                "REFRESH.TX.1",
+                opener=lambda req, timeout=None: FakeResp(200, json.dumps({"code": 500, "msg": "err"})),
+            )
+        )
+        self.assertIsNone(
+            mod.query_dogecloud_refresh_task(
+                "ak",
+                "sk",
+                "REFRESH.TX.1",
+                opener=lambda req, timeout=None: (_ for _ in ()).throw(OSError("network down")),
+            )
+        )
+        self.assertIsNone(
+            mod.query_dogecloud_refresh_task(
+                "ak",
+                "sk",
+                "REFRESH.TX.1",
+                opener=lambda req, timeout=None: FakeResp(200, "[]"),
+            )
+        )
+
+    def test_verify_latest_json_succeeds_when_origin_and_edge_fresh(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            url = "https://dl.lven.asia/tako-switch/releases/v2.4.27/app.dmg"
+            latest = write_latest_cn(Path(td), [url], version="2.4.27")
+            expected_body = latest.read_text(encoding="utf-8")
+            seen_urls: list[str] = []
+
+            def opener(req, timeout=None):
+                seen_urls.append(req.full_url)
+                self.assertEqual(req.get_header("Cache-control"), "no-cache")
+                return FakeResp(
+                    200,
+                    expected_body,
+                    headers={"x-cache-lookup": "Cache Miss", "last-modified": "Wed, 23 Dec 2026 04:54:41 GMT"},
+                )
+
+            res = mod.verify_latest_json(latest, retries=2, delay=0, opener=opener)
+            self.assertTrue(res.edge_fresh)
+            self.assertEqual(res.origin_version, "2.4.27")
+            self.assertEqual(res.edge_version, "2.4.27")
+            self.assertEqual(res.edge_url, "https://dl.lven.asia/tako-switch/latest.json")
+            self.assertIn("?cb=", seen_urls[0])
+            self.assertEqual(seen_urls[1], "https://dl.lven.asia/tako-switch/latest.json")
+
+    def test_verify_latest_json_retries_until_edge_catches_up_with_refresh_status(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            url = "https://dl.lven.asia/tako-switch/releases/v2.4.27/app.dmg"
+            latest = write_latest_cn(Path(td), [url], version="2.4.27")
+            fresh_body = latest.read_text(encoding="utf-8")
+            stale_body = json.dumps({
+                "version": "2.4.26",
+                "platforms": {"plat-0": {"signature": "sig", "url": "https://dl.lven.asia/tako-switch/releases/v2.4.26/app.dmg"}},
+            })
+            edge_calls = {"n": 0}
+
+            def opener(req, timeout=None):
+                if "?cb=" in req.full_url:
+                    return FakeResp(200, fresh_body, headers={"x-cache-lookup": "Cache Miss"})
+                edge_calls["n"] += 1
+                if edge_calls["n"] == 1:
+                    return FakeResp(200, stale_body, headers={"x-cache-lookup": "Cache Hit"})
+                return FakeResp(200, fresh_body, headers={"x-cache-lookup": "Cache Refresh Hit"})
+
+            res = mod.verify_latest_json(
+                latest,
+                retries=3,
+                delay=0,
+                opener=opener,
+                refresh_status_fn=lambda: {"status": "process", "percent": 50},
+            )
+            self.assertTrue(res.edge_fresh)
+            self.assertEqual(edge_calls["n"], 2)
+            self.assertEqual(res.refresh_status, "process")
+            self.assertEqual(res.refresh_percent, 50)
+            self.assertEqual(res.edge_headers.get("x-cache-lookup"), "Cache Refresh Hit")
+
+    def test_verify_latest_json_warns_when_edge_stale_and_fails_when_strict(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            url = "https://dl.lven.asia/tako-switch/releases/v2.4.27/app.dmg"
+            latest = write_latest_cn(Path(td), [url], version="2.4.27")
+            fresh_body = latest.read_text(encoding="utf-8")
+            stale_body = json.dumps({
+                "version": "2.4.26",
+                "platforms": {"plat-0": {"signature": "sig", "url": "https://dl.lven.asia/tako-switch/releases/v2.4.26/app.dmg"}},
+            })
+
+            def opener(req, timeout=None):
+                if "?cb=" in req.full_url:
+                    return FakeResp(200, fresh_body, headers={"x-cache-lookup": "Cache Miss"})
+                return FakeResp(200, stale_body, headers={"x-cache-lookup": "Cache Hit"})
+
+            stdout_buf = io.StringIO()
+            with mock.patch.dict("os.environ", {"GITHUB_ACTIONS": "true"}, clear=False):
+                with mock.patch("sys.stdout", stdout_buf):
+                    res = mod.verify_latest_json(
+                        latest,
+                        retries=2,
+                        delay=0,
+                        opener=opener,
+                        refresh_status_fn=lambda: {"status": "process", "percent": 20},
+                        strict_edge=False,
+                    )
+            self.assertFalse(res.edge_fresh)
+            self.assertEqual(res.origin_version, "2.4.27")
+            self.assertEqual(res.edge_version, "2.4.26")
+            self.assertIn("::warning::", stdout_buf.getvalue())
+            self.assertIn("refresh_task=process (20%)", stdout_buf.getvalue())
+
+            with self.assertRaises(RuntimeError):
+                mod.verify_latest_json(latest, retries=1, delay=0, opener=opener, strict_edge=True)
+
+    def test_verify_latest_json_raises_when_origin_stale_or_platform_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            url = "https://dl.lven.asia/tako-switch/releases/v2.4.27/app.dmg"
+            latest = write_latest_cn(Path(td), [url], version="2.4.27")
+
+            stale_body = json.dumps({
+                "version": "2.4.26",
+                "platforms": {"plat-0": {"signature": "sig", "url": url}},
+            })
+            with self.assertRaises(RuntimeError):
+                mod.verify_latest_json(
+                    latest,
+                    retries=1,
+                    delay=0,
+                    opener=lambda req, timeout=None: FakeResp(200, stale_body),
+                )
+
+            wrong_url_body = json.dumps({
+                "version": "2.4.27",
+                "platforms": {"plat-0": {"signature": "sig", "url": "https://github.com/wrong/app.dmg"}},
+            })
+            with self.assertRaises(RuntimeError):
+                mod.verify_latest_json(
+                    latest,
+                    retries=1,
+                    delay=0,
+                    opener=lambda req, timeout=None: FakeResp(200, wrong_url_body),
+                )
+
+            # Malformed platforms payloads must return False instead of crashing with AttributeError.
+            malformed_list_platforms = json.dumps({"version": "2.4.27", "platforms": []})
+            with self.assertRaises(RuntimeError):
+                mod.verify_latest_json(
+                    latest,
+                    retries=1,
+                    delay=0,
+                    opener=lambda req, timeout=None: FakeResp(200, malformed_list_platforms),
+                )
+
+            malformed_entry = json.dumps({"version": "2.4.27", "platforms": {"plat-0": "not-a-dict"}})
+            with self.assertRaises(RuntimeError):
+                mod.verify_latest_json(
+                    latest,
+                    retries=1,
+                    delay=0,
+                    opener=lambda req, timeout=None: FakeResp(200, malformed_entry),
+                )
+
+            # Empty platforms in local latest-cn.json must fail loudly.
+            empty_latest = Path(td) / "empty-latest.json"
+            empty_latest.write_text(json.dumps({"version": "2.4.27", "platforms": {}}), encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                mod.verify_latest_json(empty_latest, retries=1, delay=0)
+
+    def test_main_runs_dogecloud_refresh_and_verify_after_upload(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            make_release_dir(tmp, ["app.dmg"])
+            latest = write_latest_cn(
+                tmp,
+                ["https://dl.lven.asia/tako-switch/releases/v2.4.27/app.dmg"],
+                version="2.4.27",
+            )
+            fake_s3 = FakeS3("doge-bucket")
+            events: list[str] = []
+
+            def fake_refresh(ak, sk, urls, *, rtype="url", **kwargs):
+                # Must happen AFTER latest.json was uploaded to DogeCloud OSS.
+                self.assertIn("tako-switch/latest.json", [k for k, _, _ in fake_s3.uploaded])
+                events.append(f"refresh:{rtype}:{urls}")
+                return mod.CdnRefreshResult(ok=True, urls=urls, task_id="REFRESH.TX.1", count=1, code=200)
+
+            def fake_verify_platforms(path, **kwargs):
+                events.append("verify_platforms")
+                return ["https://dl.lven.asia/tako-switch/releases/v2.4.27/app.dmg"]
+
+            def fake_verify_latest(path, **kwargs):
+                events.append(f"verify_latest:{kwargs.get('latest_url')}:{kwargs.get('refresh_status_fn') is not None}")
+                return mod.LatestVerifyResult(
+                    expected_version="2.4.27",
+                    origin_url="https://dl.lven.asia/tako-switch/latest.json?cb=1",
+                    origin_version="2.4.27",
+                    edge_url="https://dl.lven.asia/tako-switch/latest.json",
+                    edge_version="2.4.27",
+                    edge_fresh=True,
+                )
+
+            env = {
+                "DOGE_ACCESS_KEY": "ak_test",
+                "DOGE_SECRET_KEY": "sk_test",
+                "DOGE_OSS_BUCKET": "doge-bucket",
+                "R2_BUCKET": "",
+                "R2_ENDPOINT_URL": "",
+            }
+            with mock.patch.dict("os.environ", env, clear=False):
+                with mock.patch.object(mod, "build_targets", return_value=[("dogecloud", fake_s3)]):
+                    with mock.patch.object(mod, "refresh_dogecloud_cdn_urls", side_effect=fake_refresh):
+                        with mock.patch.object(mod, "verify_platform_urls", side_effect=fake_verify_platforms):
+                            with mock.patch.object(mod, "verify_latest_json", side_effect=fake_verify_latest):
+                                rc = mod.main([
+                                    "--tag", "v2.4.27",
+                                    "--release-dir", str(tmp / "release-files"),
+                                    "--latest-cn", str(latest),
+                                    "--verify",
+                                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                events,
+                [
+                    "refresh:url:['https://dl.lven.asia/tako-switch/latest.json']",
+                    "verify_platforms",
+                    "verify_latest:https://dl.lven.asia/tako-switch/latest.json:True",
+                ],
+            )
+
+    def test_main_skip_and_strict_cdn_refresh_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            make_release_dir(tmp, ["app.dmg"])
+            latest = write_latest_cn(
+                tmp,
+                ["https://dl.lven.asia/tako-switch/releases/v2.4.27/app.dmg"],
+                version="2.4.27",
+            )
+            env = {
+                "DOGE_ACCESS_KEY": "ak_test",
+                "DOGE_SECRET_KEY": "sk_test",
+                "DOGE_OSS_BUCKET": "doge-bucket",
+            }
+            with mock.patch.dict("os.environ", env, clear=False):
+                # 1. --skip-cdn-refresh skips refresh API call.
+                with mock.patch.object(mod, "build_targets", return_value=[("dogecloud", FakeS3("b"))]):
+                    with mock.patch.object(mod, "refresh_dogecloud_cdn_urls") as refresh_mock:
+                        rc = mod.main([
+                            "--tag", "v2.4.27",
+                            "--release-dir", str(tmp / "release-files"),
+                            "--latest-cn", str(latest),
+                            "--skip-cdn-refresh",
+                        ])
+                        self.assertEqual(rc, 0)
+                        refresh_mock.assert_not_called()
+
+                # 2. Default tolerates refresh failure with warning; --strict-cdn-refresh raises.
+                failed = mod.CdnRefreshResult(
+                    ok=False,
+                    urls=["https://dl.lven.asia/tako-switch/latest.json"],
+                    code=403,
+                    permission_issue=True,
+                    error="DogeCloud CDN refresh denied",
+                )
+                with mock.patch.object(mod, "build_targets", return_value=[("dogecloud", FakeS3("b"))]):
+                    with mock.patch.object(mod, "refresh_dogecloud_cdn_urls", return_value=failed):
+                        rc = mod.main([
+                            "--tag", "v2.4.27",
+                            "--release-dir", str(tmp / "release-files"),
+                            "--latest-cn", str(latest),
+                        ])
+                        self.assertEqual(rc, 0)
+
+                with mock.patch.object(mod, "build_targets", return_value=[("dogecloud", FakeS3("b"))]):
+                    with mock.patch.object(mod, "refresh_dogecloud_cdn_urls", return_value=failed):
+                        with self.assertRaises(RuntimeError):
+                            mod.main([
+                                "--tag", "v2.4.27",
+                                "--release-dir", str(tmp / "release-files"),
+                                "--latest-cn", str(latest),
+                                "--strict-cdn-refresh",
+                            ])
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import hmac
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -141,34 +141,42 @@ def infer_s3_region(endpoint_url: str, explicit_region: str | None = None) -> st
     return "auto"
 
 
+def _load_dogecloud_api_module():
+    existing = sys.modules.get("dogecloud_api")
+    if existing is not None:
+        return existing
+    path = Path(__file__).resolve().parent / "dogecloud_api.py"
+    spec = importlib.util.spec_from_file_location("dogecloud_api", path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["dogecloud_api"] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop("dogecloud_api", None)
+        raise
+    return mod
+
+
+_DOGECLOUD_API = _load_dogecloud_api_module()
+DOGECLOUD_API_BASE = _DOGECLOUD_API.DOGECLOUD_API_BASE
+dogecloud_api_request = _DOGECLOUD_API.dogecloud_api_request
+
+
 def fetch_dogecloud_s3_credentials(
     access_key: str,
     secret_key: str,
     bucket_name: str,
 ) -> tuple[str, str, str, dict[str, str]]:
     """Exchange DogeCloud master AK/SK for temporary S3-compatible STS credentials."""
-    api_path = "/auth/tmp_token.json"
-    body = json.dumps(
+    payload = dogecloud_api_request(
+        access_key,
+        secret_key,
+        "/auth/tmp_token.json",
         {"channel": "OSS_FULL", "scopes": [f"{bucket_name}:*"]},
-        separators=(",", ":"),
+        json_mode=True,
+        timeout=20.0,
     )
-    sign_str = f"{api_path}\n{body}"
-    sign = hmac.new(
-        secret_key.encode("utf-8"),
-        sign_str.encode("utf-8"),
-        hashlib.sha1,
-    ).hexdigest()
-    req = urllib.request.Request(
-        f"https://api.dogecloud.com{api_path}",
-        data=body.encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"TOKEN {access_key}:{sign}",
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
     if payload.get("code") != 200:
         raise RuntimeError(f"DogeCloud tmp_token failed: {payload.get('msg') or payload}")
     data = payload.get("data") or {}

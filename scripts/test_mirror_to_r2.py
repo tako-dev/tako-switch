@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+import sys
 import unittest
 
 SPEC = importlib.util.spec_from_file_location(
@@ -10,6 +11,7 @@ SPEC = importlib.util.spec_from_file_location(
 )
 assert SPEC and SPEC.loader
 mod = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = mod
 SPEC.loader.exec_module(mod)
 
 
@@ -529,6 +531,90 @@ class TimeoutRetryTests(unittest.TestCase):
             updated["apps"]["claude"]["platforms"]["macos-universal"]["url"],
             f"https://dl.lven.asia/{canary_key}",
         )
+
+    def test_dogecloud_api_request_signs_json_form_and_get(self) -> None:
+        import hashlib
+        import hmac
+        import json
+        import urllib.parse
+
+        captured = []
+
+        class FakeResp:
+            def __init__(self, payload: dict):
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_opener(req, timeout=None):
+            captured.append((req, timeout))
+            return FakeResp({"code": 200, "msg": "OK", "data": {"ok": True}})
+
+        # 1. JSON POST
+        res_json = mod.dogecloud_api_request(
+            "ak_test",
+            "sk_test",
+            "/auth/tmp_token.json",
+            {"channel": "OSS_FULL", "scopes": ["b:*"]},
+            json_mode=True,
+            opener=fake_opener,
+        )
+        self.assertEqual(res_json["code"], 200)
+        req1, _ = captured[0]
+        expected_body1 = '{"channel":"OSS_FULL","scopes":["b:*"]}'
+        expected_sig1 = hmac.new(
+            b"sk_test", f"/auth/tmp_token.json\n{expected_body1}".encode("utf-8"), hashlib.sha1
+        ).hexdigest()
+        self.assertEqual(req1.get_method(), "POST")
+        self.assertEqual(req1.get_header("Content-type"), "application/json")
+        self.assertEqual(req1.get_header("Authorization"), f"TOKEN ak_test:{expected_sig1}")
+        self.assertEqual(req1.data, expected_body1.encode("utf-8"))
+
+        # 2. Form POST (used by /cdn/refresh/add.json)
+        res_form = mod.dogecloud_api_request(
+            "ak_test",
+            "sk_test",
+            "/cdn/refresh/add.json",
+            {"rtype": "url", "urls": '["https://dl.lven.asia/tako-switch/latest.json"]'},
+            json_mode=False,
+            opener=fake_opener,
+        )
+        self.assertEqual(res_form["code"], 200)
+        req2, _ = captured[1]
+        expected_body2 = urllib.parse.urlencode(
+            {"rtype": "url", "urls": '["https://dl.lven.asia/tako-switch/latest.json"]'}
+        )
+        expected_sig2 = hmac.new(
+            b"sk_test", f"/cdn/refresh/add.json\n{expected_body2}".encode("utf-8"), hashlib.sha1
+        ).hexdigest()
+        self.assertEqual(req2.get_method(), "POST")
+        self.assertEqual(req2.get_header("Content-type"), "application/x-www-form-urlencoded")
+        self.assertEqual(req2.get_header("Authorization"), f"TOKEN ak_test:{expected_sig2}")
+        self.assertEqual(req2.data, expected_body2.encode("utf-8"))
+
+        # 3. GET (used by /cdn/refresh/query.json)
+        res_get = mod.dogecloud_api_request(
+            "ak_test",
+            "sk_test",
+            "/cdn/refresh/query.json?id=TASK.1",
+            None,
+            opener=fake_opener,
+        )
+        self.assertEqual(res_get["code"], 200)
+        req3, _ = captured[2]
+        expected_sig3 = hmac.new(
+            b"sk_test", b"/cdn/refresh/query.json?id=TASK.1\n", hashlib.sha1
+        ).hexdigest()
+        self.assertEqual(req3.get_method(), "GET")
+        self.assertIsNone(req3.data)
+        self.assertEqual(req3.get_header("Authorization"), f"TOKEN ak_test:{expected_sig3}")
 
 
 if __name__ == "__main__":
