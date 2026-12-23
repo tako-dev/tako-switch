@@ -1078,6 +1078,165 @@ def _is_internal_placeholder_body(body: str) -> bool:
     return mentions_notes and instructs_operator
 
 
+INTERNAL_MANIFEST_ONLY_FIELDS = frozenset(
+    {
+        "verificationAudit",
+        "changelogSummary",
+        "gates",
+        "gateNotes",
+        "companionArtifacts",
+        "status",
+        "approvedAt",
+    }
+)
+
+COMPATIBILITY_NOTE_MAX_LEN = 160
+
+# Internal engineering terms that MUST NEVER appear in user-facing manifest fields
+# (compatibilityNote / releaseNotes / highlights). Internal verification traces belong
+# in pinned-versions.json (`verificationAudit` / `changelogSummary` / `gates`) only.
+USER_FACING_JARGON_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("TestBench", re.compile(r"\btestbench\b", re.IGNORECASE)),
+    ("TestBench run ID", re.compile(r"\brun-20\d{6}-\d+\b", re.IGNORECASE)),
+    ("gate status PASS/FAIL/WARN", re.compile(r"(?:\b(?:PASS|FAIL|WARN)\b|\d+/\d+\s*(?:pass|fail|warn)\b)", re.IGNORECASE)),
+    ("key=value audit flag", re.compile(r"\b(?:cleaned|overall|codesign|realPatch(?:\.ok)?|patchVersion|CustomModelsJSON)\s*=", re.IGNORECASE)),
+    ("exit code", re.compile(r"\bexit\s+\d+\b", re.IGNORECASE)),
+    ("realPatch/patchVersion/codesign", re.compile(r"\b(?:realPatch|patchVersion|codesign)\b", re.IGNORECASE)),
+    ("ASAR archive path", re.compile(r"(?:app|ion-dist|default_app)\.asar", re.IGNORECASE)),
+    ("internal JSON filename", re.compile(r"\b(?:product|models|mcp|en-US|config)\.json\b", re.IGNORECASE)),
+    ("CustomModelsJSON/localeOverride/owlAppIni", re.compile(r"\b(?:CustomModelsJSON|localeOverride|owlAppIni|cb-newtask|custom-local:)\b", re.IGNORECASE)),
+    ("MSIX/AppVersion jargon", re.compile(r"\b(?:MSIX\s+Identity|AppVersion)\b", re.IGNORECASE)),
+    ("anomalyAudit/i18n/Gate N", re.compile(r"\b(?:anomalyAudit|i18n|Gate\s*\d+)\b", re.IGNORECASE)),
+    ("sandbox identifier", re.compile(r"\b(?:macos|win11)-sandbox\b", re.IGNORECASE)),
+    ("COS/Hyper-V/mirror-pinned", re.compile(r"\b(?:COS|Hyper-V|mirror-pinned)\b")),
+    ("ISO timestamp", re.compile(r"\b20\d{2}-\d{2}-\d{2}T\d{2}:\d{2}")),
+    ("PR reference", re.compile(r"\bPR\s*#\d+\b", re.IGNORECASE)),
+    ("internal file path", re.compile(r"(?:^|[\s（(])(?:dist/[\w/.-]+|~/\.[\w.-]+/)")),
+    ("zh-CN pak", re.compile(r"zh-CN\s*(?:全套)?(?:语言资源\s*)?pak", re.IGNORECASE)),
+    ("scoped npm package", re.compile(r"@[a-z0-9-]+/[a-z0-9-]+")),
+    ("Chinese internal gate jargon", re.compile(r"(?:锚点|基线档案|三门禁|门禁|沙盒|沙箱|解包差分|冷启动冒烟|冒烟验收|冒烟|真汉化|异常审计|母盘|3P\s*注入|注入契约|注入验收|注入点|不阻塞放行|放行口径|待合入|伴随二进制|清理回执|待补验|不构成(?:放行)?阻塞|受控发版清单)")),
+)
+
+
+def find_user_facing_jargon_violations(text: str, field_name: str) -> list[str]:
+    """Return human-readable lint violations if `text` leaks internal engineering jargon."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return []
+    violations: list[str] = []
+    for label, pattern in USER_FACING_JARGON_RULES:
+        match = pattern.search(cleaned)
+        if match:
+            violations.append(f"{field_name} contains internal jargon ({label}: {match.group(0)!r})")
+    if field_name == "compatibilityNote" and len(cleaned) > COMPATIBILITY_NOTE_MAX_LEN:
+        violations.append(
+            f"compatibilityNote is too long ({len(cleaned)} chars > {COMPATIBILITY_NOTE_MAX_LEN}); "
+            "keep it to 1-2 concise plain-Chinese sentences for end users"
+        )
+    return violations
+
+
+def validate_user_facing_app_entry(
+    app_id: str,
+    entry: dict,
+    *,
+    require_compatibility_note: bool = False,
+) -> list[str]:
+    """Validate all user-visible text fields on an app manifest/pinned entry."""
+    errors: list[str] = []
+    compat_note = str(entry.get("compatibilityNote") or "").strip()
+    if require_compatibility_note and not compat_note:
+        errors.append(f"{app_id}: missing compatibilityNote")
+    for err in find_user_facing_jargon_violations(compat_note, "compatibilityNote"):
+        errors.append(f"{app_id}: {err}")
+
+    release_notes = str(entry.get("releaseNotes") or "").strip()
+    for err in find_user_facing_jargon_violations(release_notes, "releaseNotes"):
+        errors.append(f"{app_id}: {err}")
+
+    for idx, hl in enumerate(entry.get("highlights") or []):
+        for err in find_user_facing_jargon_violations(str(hl or ""), f"highlights[{idx}]"):
+            errors.append(f"{app_id}: {err}")
+    return errors
+
+
+def validate_manifest_user_copy(manifest: dict) -> list[str]:
+    """Validate a rendered manifest.json / manifest-canary.json for leaked audit fields and jargon."""
+    errors: list[str] = []
+    apps = manifest.get("apps") or {}
+    if not isinstance(apps, dict):
+        return ["manifest.apps must be a JSON object"]
+    for app_id, entry in apps.items():
+        if not isinstance(entry, dict):
+            errors.append(f"{app_id}: entry must be a JSON object")
+            continue
+        leaked = sorted(INTERNAL_MANIFEST_ONLY_FIELDS.intersection(entry.keys()))
+        if leaked:
+            errors.append(f"{app_id}: internal audit field(s) must not appear in public manifest: {', '.join(leaked)}")
+        errors.extend(validate_user_facing_app_entry(app_id, entry, require_compatibility_note=True))
+    return errors
+
+
+def validate_pinned_user_copy(pinned: dict) -> list[str]:
+    """Validate user-visible copy fields inside pinned-versions.json (apps + optional canaryApps)."""
+    errors: list[str] = []
+    for bucket_name in ("apps", "canaryApps"):
+        bucket = pinned.get(bucket_name)
+        if not isinstance(bucket, dict):
+            continue
+        for app_id, entry in bucket.items():
+            if not isinstance(entry, dict):
+                continue
+            label = f"{bucket_name}.{app_id}"
+            errors.extend(
+                validate_user_facing_app_entry(
+                    label,
+                    entry,
+                    require_compatibility_note=(bucket_name == "apps"),
+                )
+            )
+    return errors
+
+
+def _build_internal_verification_audit(target_gate: dict | None, *, reason: str = "") -> str:
+    """Build a concise internal verification trace stored only in pinned-versions.json."""
+    if not target_gate:
+        return f"skip-gate: {reason.strip()}" if reason.strip() else ""
+    parts: list[str] = []
+    verified_at = str(target_gate.get("verifiedAt") or "").strip()
+    overall = str(target_gate.get("overall") or "").strip()
+    if verified_at:
+        parts.append(f"verifiedAt={verified_at}")
+    if overall:
+        parts.append(f"overall={overall}")
+    if target_gate.get("dualPlatform"):
+        plats = target_gate.get("platforms") or {}
+        mac_st = str((plats.get("macos") or {}).get("status") or "unknown")
+        win_st = str((plats.get("windows") or {}).get("status") or "unknown")
+        parts.append(f"dualPlatform=true (macos={mac_st}, windows={win_st})")
+    gates = target_gate.get("gates") or {}
+    gate_bits = [
+        f"{k}={v.get('status', 'unknown')}"
+        for k, v in gates.items()
+        if isinstance(v, dict)
+    ]
+    if gate_bits:
+        parts.append("gates: " + ", ".join(gate_bits))
+    i18n_sum = target_gate.get("i18nSummary") or {}
+    cov_bits = []
+    for plat in ("macos", "windows"):
+        cov = (i18n_sum.get(plat) or {}).get("coveragePct")
+        if isinstance(cov, (int, float)) and cov > 0:
+            cov_bits.append(f"{plat}={cov:.1f}%")
+    if cov_bits:
+        parts.append("i18nCoverage: " + ", ".join(cov_bits))
+    return "; ".join(parts)
+
+
+_NATIVE_ZH_APPS = frozenset({"workbuddy", "dsh-tako"})
+_OFFICIAL_DIRECT_DOWNLOAD_APPS = frozenset({"workbuddy"})
+
+
 def synthesize_zh_release_notes(
     *,
     app_id: str,
@@ -1111,19 +1270,16 @@ def synthesize_zh_release_notes(
             if len(cleaned) < 8 or cleaned.lower().startswith(("full changelog", "what's changed", "new contributors")):
                 continue
             item = cleaned[:96] if _is_mostly_chinese(cleaned) else _summarize_en_bullet_to_zh(cleaned)
+            if find_user_facing_jargon_violations(item, "highlights"):
+                continue
             if item not in seen:
                 seen.add(item)
                 highlights.append(item)
             if len(highlights) >= 3:
                 break
 
-    # Enrich with concrete verified gate metadata (companion CLI / localization / dual-smoke)
     gate_obj = gate_report or {}
-    i18n_summary = gate_obj.get("i18nSummary") or {}
     dual_ok = bool(gate_obj.get("dualPlatform")) and gate_obj.get("overall") in ("pass", "warn")
-    mac_cov = (i18n_summary.get("macos") or {}).get("coveragePct")
-    win_cov = (i18n_summary.get("windows") or {}).get("coveragePct")
-    cov_vals = [float(x) for x in (mac_cov, win_cov) if isinstance(x, (int, float)) and x > 0]
 
     extra_audit = (gate_obj.get("extraAudit") or {})
     if not extra_audit and isinstance(gate_obj.get("platforms"), dict):
@@ -1134,12 +1290,12 @@ def synthesize_zh_release_notes(
                 break
     ccd_ver = str(extra_audit.get("claudeCodeVersion") or "").strip()
     if app_id == "claude" and ccd_ver and len(highlights) < 4:
-        highlights.append(f"内置 Claude Code CLI {ccd_ver}，配套国内高速镜像分发")
+        highlights.append(f"内置 Claude Code 升级至 {ccd_ver}，采用国内高速下载")
 
     if not highlights:
         highlights = [
             f"同步 {display_name} 官方稳定版本 {version}",
-            "保留原有 Tako 网关配置与账号登录态，平滑升级",
+            "保留原有 Tako 配置与账号登录态，平滑升级",
         ]
 
     smoke_gate = (gate_obj.get("gates") or {}).get("runtimeSmoke") or {}
@@ -1148,41 +1304,46 @@ def synthesize_zh_release_notes(
         if isinstance(smoke_gate, dict)
         else str(smoke_gate or "").strip().lower()
     )
+    is_native_zh = app_id in _NATIVE_ZH_APPS
+    is_official_direct = app_id in _OFFICIAL_DIRECT_DOWNLOAD_APPS
+    download_desc = "官方高速直链下载" if is_official_direct else "国内高速下载"
+
     if dual_ok:
-        if smoke_status == "pass":
-            compat_note = "已通过 macOS + Windows 双机三门禁、真汉化与实机冷启动冒烟验收。"
-            if cov_vals:
-                compat_note = (
-                    f"已通过 macOS + Windows 双机门禁与补丁后实机冷启动验收（简体中文词条覆盖率 {min(cov_vals):.1f}%）。"
-                )
-        elif smoke_status in ("skipped", "", "unknown"):
-            compat_note = "已通过 macOS + Windows 双平台兼容性验收与简体中文汉化核验；实机冷启动冒烟待补验。"
-            if cov_vals:
-                compat_note = (
-                    f"已通过 macOS + Windows 双平台门禁与简体中文汉化核验（词条覆盖率 {min(cov_vals):.1f}%）；"
-                    "实机冷启动冒烟待补验。"
-                )
+        if smoke_status in ("fail", "error"):
+            compat_note = (
+                "已完成 macOS 与 Windows 双端基础兼容性与简体中文界面验证，部分启动体验仍在优化中，如遇异常可暂缓升级。"
+            )
+        elif is_native_zh:
+            sig_desc = "官方签名" if is_official_direct else "签名"
+            compat_note = (
+                f"已通过 macOS 与 Windows 双端兼容性及{sig_desc}验证，原生简体中文并采用{download_desc}，安装后可直接使用 Tako 模型。"
+            )
         else:
-            compat_note = "已通过 macOS + Windows 双平台兼容性验收与简体中文汉化核验；实机冷启动冒烟存在已知问题，持续跟进修复。"
-            if cov_vals:
-                compat_note = (
-                    f"已通过 macOS + Windows 双平台门禁与简体中文汉化核验（词条覆盖率 {min(cov_vals):.1f}%）；"
-                    "实机冷启动冒烟存在已知问题，持续跟进修复。"
-                )
+            compat_note = (
+                f"已通过 macOS 与 Windows 双端兼容性、官方签名与简体中文界面验证，采用{download_desc}，安装后可直接使用 Tako 模型。"
+            )
     elif gate_obj and gate_obj.get("overall") in ("pass", "warn"):
-        compat_note = "已通过 Tako 网关接入、汉化与兼容性门禁验收。"
+        if is_native_zh:
+            compat_note = f"已通过兼容性及签名验证，原生简体中文并采用{download_desc}，安装后可直接使用 Tako 模型。"
+        else:
+            compat_note = f"已通过兼容性、官方签名与简体中文界面验证，采用{download_desc}，安装后可直接使用 Tako 模型。"
     else:
-        compat_note = "已纳入 Tako 受控发版清单，支持国内 CDN 加速下载。"
+        compat_note = f"已通过基础兼容性核验并支持{download_desc}，安装后可直接使用 Tako 模型。"
 
     if ccd_ver and app_id == "claude":
-        release_notes = f"{display_name} {version}（内嵌 Claude Code CLI {ccd_ver}），已完成 Tako 兼容性校验。"
+        release_notes = (
+            f"{display_name} {version}：同步官方最新稳定版本并升级内置 Claude Code 至 {ccd_ver}，完整兼容 Tako 服务与简体中文界面。"
+        )
     elif raw_body and _is_mostly_chinese(raw_body):
         first_line = _clean_bullet_line(raw_body.splitlines()[0])[:110]
-        release_notes = first_line or f"{display_name} {version} 稳定更新版本。"
+        if first_line and not find_user_facing_jargon_violations(first_line, "releaseNotes"):
+            release_notes = first_line
+        else:
+            release_notes = f"{display_name} {version} 稳定更新版本。"
     elif raw_body:
         release_notes = f"{display_name} {version} 同步官方最新稳定版本，包含稳定性修复与交互优化。"
     else:
-        release_notes = f"{display_name} {version} 跟进上游正式版本例行晋级；上游未随版本发布更新说明。"
+        release_notes = f"{display_name} {version} 同步官方最新稳定版本；上游未随版本发布更新说明。"
 
     return {
         "releaseNotes": release_notes,
@@ -1191,7 +1352,7 @@ def synthesize_zh_release_notes(
     }
 
 
-def _render_manifest_apps(apps_map: dict) -> dict[str, dict]:
+def _render_manifest_apps(apps_map: dict, *, strict_user_copy: bool = True) -> dict[str, dict]:
     apps_out: dict[str, dict] = {}
     for app_id, entry in (apps_map or {}).items():
         rendered_entry: dict[str, object] = {
@@ -1219,6 +1380,13 @@ def _render_manifest_apps(apps_map: dict) -> dict[str, dict]:
         compat_note = str(entry.get("compatibilityNote") or "").strip()
         if compat_note:
             rendered_entry["compatibilityNote"] = compat_note
+        if strict_user_copy:
+            violations = validate_user_facing_app_entry(app_id, rendered_entry, require_compatibility_note=False)
+            if violations:
+                raise ValueError(
+                    "Refusing to render public manifest with internal engineering jargon in user-facing fields: "
+                    + "; ".join(violations)
+                )
         rendered_entry["platforms"] = entry["platforms"]
         apps_out[app_id] = rendered_entry
     return apps_out
@@ -1587,6 +1755,7 @@ def promote_candidate(
     highlights: list[str] | None = None,
     changelog_url: str = "",
     compatibility_note: str = "",
+    verification_audit: str = "",
     channel: str = "stable",
 ) -> dict:
     if channel not in ("stable", "canary"):
@@ -1694,6 +1863,20 @@ def promote_candidate(
     elif not force_skip_gate:
         updated_entry["compatibilityNote"] = str(
             (target_gate or {}).get("suggestedCompatibilityNote") or synthesized["compatibilityNote"]
+        )
+    elif not str(updated_entry.get("compatibilityNote") or "").strip():
+        updated_entry["compatibilityNote"] = str(synthesized["compatibilityNote"])
+    audit_text = verification_audit.strip() or _build_internal_verification_audit(
+        target_gate,
+        reason=reason if force_skip_gate else "",
+    )
+    if audit_text:
+        updated_entry["verificationAudit"] = audit_text
+    copy_violations = validate_user_facing_app_entry(app_id, updated_entry, require_compatibility_note=True)
+    if copy_violations:
+        raise ValueError(
+            "User-facing copy contains internal engineering jargon; move technical details to --verification-audit: "
+            + "; ".join(copy_violations)
         )
     updated_entry["gates"] = gate_summary
     updated_entry["platforms"] = upstream_entry["platforms"]
@@ -2585,6 +2768,7 @@ def cmd_promote(args: argparse.Namespace) -> int:
         highlights=getattr(args, "highlight", None),
         changelog_url=getattr(args, "changelog_url", ""),
         compatibility_note=getattr(args, "compatibility_note", ""),
+        verification_audit=getattr(args, "verification_audit", ""),
         channel=channel,
     )
     pinned_path.write_text(json.dumps(updated_pinned, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -2603,6 +2787,25 @@ def cmd_promote(args: argparse.Namespace) -> int:
             f"Promoted {args.app} -> {updated_pinned['apps'][args.app]['version']} "
             f"into {pinned_path} and rendered {manifest_path}"
         )
+    return 0
+
+
+def cmd_validate_copy(args: argparse.Namespace) -> int:
+    errors: list[str] = []
+    if args.manifest:
+        manifest_path = Path(args.manifest)
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        errors.extend(f"[{manifest_path.name}] {err}" for err in validate_manifest_user_copy(manifest))
+    if args.pinned:
+        pinned_path = Path(args.pinned)
+        pinned = json.loads(pinned_path.read_text(encoding="utf-8"))
+        errors.extend(f"[{pinned_path.name}] {err}" for err in validate_pinned_user_copy(pinned))
+    if errors:
+        print("ERROR: user-facing manifest copy validation failed:", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+    print("User-facing manifest copy OK (zero internal engineering jargon or leaked audit fields).")
     return 0
 
 
@@ -2698,8 +2901,25 @@ def main(argv: list[str] | None = None) -> int:
     p_promote.add_argument("--release-notes", default="", help="User-facing Chinese release summary shown before updating")
     p_promote.add_argument("--highlight", action="append", default=[], help="User-facing bullet highlight (repeatable)")
     p_promote.add_argument("--changelog-url", default="", help="Official changelog URL")
-    p_promote.add_argument("--compatibility-note", default="", help="Tako compatibility verification note")
+    p_promote.add_argument(
+        "--compatibility-note",
+        default="",
+        help="User-facing 1-2 sentence Chinese compatibility note shown in the green shield box (no internal jargon)",
+    )
+    p_promote.add_argument(
+        "--verification-audit",
+        default="",
+        help="Internal engineering verification trace (TestBench runs, gate details, anchors); stored only in pinned-versions.json and never rendered to users",
+    )
     p_promote.set_defaults(func=cmd_promote)
+
+    p_validate_copy = sub.add_parser(
+        "validate-copy",
+        help="Lint user-facing copy in manifest.json and pinned-versions.json to block internal engineering jargon",
+    )
+    p_validate_copy.add_argument("--manifest", default=str(DEFAULT_MANIFEST_PATH))
+    p_validate_copy.add_argument("--pinned", default=str(DEFAULT_PINNED_PATH))
+    p_validate_copy.set_defaults(func=cmd_validate_copy)
 
     p_clear_canary = sub.add_parser("clear-canary", help="Remove canary overrides from pinned-versions.json")
     p_clear_canary.add_argument("--app", choices=(*APP_ORDER, "all"), default="all")

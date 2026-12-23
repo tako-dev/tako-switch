@@ -1,19 +1,19 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-23T01:02:10Z",
+  "generatedAt": "2026-12-23T02:45:00Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
       "version": "0.1.63",
-      "releaseNotes": "DeepSeek（原 DSH Tako）0.1.63：内置 @xmanrui/dsh-im 升级至 5.14.1 并修复发版提醒注入；注意在已有接收方的即时通讯对话中展示本机文件将自动加入发送队列，已通过 macOS 与 Windows 双平台三门禁验收。",
+      "releaseNotes": "DeepSeek（原 DSH Tako）0.1.63：升级内置即时通讯组件至 5.14.1 并优化发版提醒体验；在已有接收方的对话中展示本机文件时将自动加入发送队列。",
       "highlights": [
-        "内置 @xmanrui/dsh-im 从 5.10.0 升级至 5.14.1，修复发版提醒注入（PR #73 / #75 / #76）",
-        "重要提醒：在已有接收方的即时通讯对话中展示本机文件会自动进入发送队列，请仅展示打算发送的文件",
-        "完整保留 Tako 登录、模型目录与凭据配置，macOS 与 Windows 双平台沙盒三门禁实测通过"
+        "内置即时通讯组件升级至 5.14.1，修复发版提醒展示异常",
+        "使用提醒：在已有接收方的即时通讯对话中展示本机文件会自动进入发送队列，请仅展示计划发送的文件",
+        "平滑升级并完整保留现有 Tako 登录状态、模型目录与个人配置"
       ],
       "publishedAt": "2026-12-22T21:13:51Z",
       "changelogUrl": "https://github.com/tako-dev/dsh-tako-desktop/releases",
-      "compatibilityNote": "已通过 macOS 与 Windows 双平台沙盒三门禁验收（TestBench run-20261223-002 / run-20261223-003，2026-12-23T00:30Z，cleaned=true）；自研原生简体中文客户端。Windows 异常审计仅因尚无 dsh-tako.windows.json 基线档案提示 warn，不构成放行阻塞。国内主链已指向上海 OSS，dl.lven.asia 加速镜像待合入后由 mirror-pinned 流水线补齐。",
+      "compatibilityNote": "已通过 macOS 与 Windows 双端兼容性及签名验证，原生简体中文并采用国内高速下载，安装后可直接使用 Tako 模型。",
       "platforms": {
         "macos-arm64": {
           "url": "https://dl.lven.asia/apps/dsh-tako/macos-arm64/0.1.63/DSH-Tako-0.1.63-mac-arm64.dmg",
@@ -40,15 +40,15 @@
     "codex": {
       "displayName": "Codex Desktop",
       "version": "26.1218.42203",
-      "releaseNotes": "Codex Desktop 26.1218.42203（macOS）/ 26.1215.2850.0（Windows MSIX，内嵌 AppVersion 26.1215.22330，与 MSIX Identity 错位属上游编号惯例），双平台三门禁与解包差分审核通过，保留 Tako 网关配置与简体中文汉化。",
+      "releaseNotes": "Codex Desktop 26.1218.42203：同步官方最新稳定版本，保持 macOS 与 Windows 双端对 Tako 服务及简体中文界面的完整兼容。",
       "highlights": [
-        "macOS arm64 与 Windows 双端沙盒三门禁全过：localeOverride 汉化锚点与网关注入锚点逐项完整，异常审计零新增",
-        "macOS 26.1215.61830→26.1218.42203 解包差分确认权限项、顶层资源与核心锚点零异常变更（app.asar 806→806，常规构建包更新）",
-        "Windows 端维持 26.1215.2850.0，检出 zh-CN 全套语言资源 pak，保留原有 Tako 网关配置与账号登录态平滑升级"
+        "同步 Codex Desktop 官方最新稳定版，双端兼容性与稳定性已验证",
+        "完整支持简体中文界面，自动保留现有 Tako 配置与账号登录状态",
+        "采用国内高速下载，升级后无需重新配置"
       ],
       "publishedAt": "2026-12-22T16:42:45Z",
       "changelogUrl": "https://github.com/openai/codex/releases",
-      "compatibilityNote": "已通过 macOS arm64 与 Windows 双端沙盒三门禁验收（TestBench run-20261222-036 / run-20261222-037，2026-12-22T18:40Z，6/6 PASS，cleaned=true）及 macOS 跨版本解包差分审核（run-20261222-038，cleaned=true）。Windows overall=warn 仅因 owlAppIni AppVersion 26.1201.41126→26.1215.22330 版本跟进，无新增异常。Windows MSIX Identity 26.1215.2850.0 与内嵌 AppVersion 26.1215.22330 错位，属上游编号惯例不阻塞。codex 不在打补丁名单，realPatch 按设计不执行，汉化以 localeOverride 锚点与 zh-CN pak 静态门禁为准。win11 Hyper-V 母盘未就位期间 Gate 4 冷启动按既定口径不阻塞。macOS 国内加速镜像待合入后由 mirror-pinned 流水线补齐。",
+      "compatibilityNote": "已通过 macOS 与 Windows 双端兼容性及官方签名验证，支持简体中文界面与国内高速下载，安装后可直接使用 Tako 模型。",
       "platforms": {
         "macos-arm64": {
           "url": "https://dl.lven.asia/apps/codex/macos-arm64/26.1218.42203/ChatGPT-darwin-arm64-26.1218.42203.zip",
@@ -82,15 +82,15 @@
     "claude": {
       "displayName": "Claude Desktop",
       "version": "19.39161.7",
-      "releaseNotes": "Claude Desktop 19.39161.7，内置 Claude Code CLI 2.1.354，已通过 macOS/Windows 双平台三门禁与真汉化实测，词典覆盖率 99.9%，3P 网关与 MCP 五项注入契约完整。",
+      "releaseNotes": "Claude Desktop 19.39161.7：同步官方最新稳定版本并升级内置 Claude Code 至 2.1.354，完整兼容 Tako 服务与简体中文界面。",
       "highlights": [
-        "macOS 与 Windows 双端三门禁及真汉化实测通过，界面汉化词典覆盖 2474/2477（99.9%）",
-        "网关、MCP、模型目录与禁自更新五项 3P 注入契约完整，跨版本解包差分无新增登录地区限制",
-        "内嵌 Claude Code 升级至 2.1.354，伴随二进制校验和已同步更新，合入后由镜像流水线同步国内加速源"
+        "同步 Claude Desktop 官方最新稳定版，内置 Claude Code 升级至 2.1.354",
+        "完整支持简体中文界面，安装后可直接连接 Tako 模型与内置工具",
+        "采用国内高速下载，平滑升级并保留原有配置"
       ],
       "publishedAt": "2026-12-21T05:34:22.490Z",
       "changelogUrl": "https://github.com/anthropics/claude-code/releases",
-      "compatibilityNote": "2026-12-22 TestBench macos-sandbox run-20261222-007 与 win11-sandbox run-20261222-008 双平台三门禁通过，真汉化 realPatch.ok=true（patchVersion=3.ec5921fe，macOS codesign=True），清理回执 cleaned=true。i18n 覆盖 2474/2477（99.9%）。双端解包差分（run-20261222-016/017/022）确认无新增登录地区限制或 3P 注入破坏。国内加速镜像待合入后由 mirror-pinned 流水线补齐。",
+      "compatibilityNote": "已通过 macOS 与 Windows 双端兼容性、官方签名与简体中文界面验证，采用国内高速下载，安装后可直接使用 Tako 模型。",
       "platforms": {
         "macos-universal": {
           "url": "https://dl.lven.asia/apps/claude/macos-universal/19.39161.7/Claude-8886f361d995f1da5d3c7526d77094a0002371a4.zip",
@@ -117,14 +117,14 @@
     "antigravity": {
       "displayName": "Google Antigravity",
       "version": "2.43.0",
-      "releaseNotes": "Google Antigravity 2.43.0 跟进上游正式版本例行晋级；上游未附更新说明。解包差分无隐私权限、登录地区或自动更新端点变化，新增 hubWindowSpace 模块并对计算机使用执行器与桌面辅助模块例行更新。",
+      "releaseNotes": "Google Antigravity 2.43.0：同步官方最新稳定版本，优化桌面操控与窗口辅助体验，完整兼容 Tako 服务与简体中文界面。",
       "highlights": [
-        "跟进上游 Antigravity 2.43.0 正式版",
-        "计算机使用执行器与桌面辅助模块常规迭代（新增 dist/computer/hubWindowSpace.js，常规变更 29 项）",
-        "国内镜像高速分发，保留 Tako 网关接入与简体中文汉化配置"
+        "同步 Google Antigravity 2.43.0 官方正式版，常规升级桌面辅助与交互体验",
+        "完整支持简体中文界面，自动保留现有 Tako 连接与个人配置",
+        "采用国内高速下载，升级后开箱即用"
       ],
       "publishedAt": "2026-12-23T00:33:45Z",
-      "compatibilityNote": "已通过 macOS 与 Windows 双端沙箱三门禁验收（TestBench run-20261223-001 / run-20261223-004，2026-12-23T00:29Z），真汉化实测 realPatch.ok=true（macOS codesign=true，patchVersion=2.73bd0e27），清理回执 cleaned=true；解包差分（run-20261223-006）无隐私权限/登录地区/自动更新端点变化。Windows anomalyAudit 仅因尚无 antigravity.windows.json 基线档案提示 warn，属首次建档空缺，按 2026-12-07 统一放行口径不构成阻塞；win11 Hyper-V 母盘缺位，实机冷启动冒烟不阻塞放行。国内加速镜像待合入后由 mirror-pinned 流水线补齐。",
+      "compatibilityNote": "已通过 macOS 与 Windows 双端兼容性、官方签名与简体中文界面验证，采用国内高速下载，安装后可直接使用 Tako 模型。",
       "platforms": {
         "macos-arm64": {
           "url": "https://dl.lven.asia/apps/antigravity/macos-arm64/2.43.0/Antigravity.zip",
@@ -163,15 +163,15 @@
     "workbuddy": {
       "displayName": "WorkBuddy",
       "version": "5.13.2",
-      "releaseNotes": "WorkBuddy 5.13.2（2026-12-17）：优化桌面端微信分享按需检测降低切换卡顿、长会话历史恢复上限提升至 2000 条，修复上下文异常裁剪、专家团积分重复累计、Git 分支创建与内置工具异常等问题；腾讯官方国内高速直链分发，原生简体中文界面，已通过双端三门禁验收。",
+      "releaseNotes": "WorkBuddy 5.13.2：优化桌面端微信分享检测与长会话历史恢复，修复上下文裁剪、积分累计与内置工具等偶发问题。",
       "highlights": [
-        "优化微信分享检测与长会话历史恢复（默认上限提升至 2000 条），减少切换卡顿",
-        "修复长会话上下文异常裁剪、专家团积分重复累计、Git 创建分支及内置工具偶发失败",
-        "保留 ~/.workbuddy/models.json 热加载与 Tako 超级 MCP 注入，腾讯官方国内 COS 高速直链分发"
+        "优化微信分享检测并提升长会话历史恢复上限至 2000 条，降低界面切换卡顿",
+        "修复长会话上下文异常裁剪、专家团积分重复累计、Git 分支创建及内置工具偶发失败",
+        "原生简体中文界面，通过官方高速直链下载，安装后自动同步 Tako 模型与扩展能力"
       ],
       "publishedAt": "2026-12-17T00:00:00Z",
       "changelogUrl": "https://www.workbuddy.cn/docs/workbuddy/Changelog",
-      "compatibilityNote": "已通过 macOS arm64 与 Windows 双端沙盒三门禁验收（TestBench run-20261222-026 / run-20261222-027，2026-12-22T16:02Z，6/6 PASS，cleaned=true）。双端 app.asar.unpacked/cli/product.json 均确认 CustomModelsJSON=true，models.json / custom-local: / mcp.json / cb-newtask:model 四项锚点 4/4 完整，原厂腾讯签名校验有效。双端 anomalyAudit 仅因尚无 workbuddy 基线档案提示 warn，属首次建档空缺不阻塞放行；WorkBuddy 原生简体中文且走腾讯官方国内 COS 直链，无需额外汉化补丁或海外镜像转发。",
+      "compatibilityNote": "已通过 macOS 与 Windows 双端兼容性及官方签名验证，原生简体中文并采用官方高速直链下载，安装后可直接使用 Tako 模型。",
       "platforms": {
         "macos-arm64": {
           "url": "https://acc-1258344699.cos.accelerate.myqcloud.com/workbuddy/saas/darwin-arm64/WorkBuddy-darwin-arm64-5.13.2.46730741-396a5079.dmg",

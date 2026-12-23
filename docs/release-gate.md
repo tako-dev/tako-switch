@@ -53,8 +53,14 @@ python3 scripts/manage-releases.py verify-macos --app claude --update-baseline
 python3 scripts/manage-releases.py promote \
   --app claude \
   --candidate /tmp/upstream-candidates.json \
-  --gate-report /tmp/gate-claude.json
+  --gate-report /tmp/gate-claude.json \
+  --verification-audit "TestBench run-YYYYMMDD-xxx 双平台三门禁与差分详情..."
 ```
+
+> **用户可见文案与内部验收留痕隔离契约**：
+> - `compatibilityNote`、`releaseNotes`、`highlights` 会直接渲染给普通用户（如更新弹窗绿色盾牌提示框），**必须使用 1–2 句用户一眼看懂的中文人话**（说明已验证的系统、官方签名、中文支持/下载方式、开箱兼容 Tako），**严禁写入** `TestBench`、`run-20...`、`PASS`/`WARN`、`cleaned=true`、`app.asar`、`product.json`、`CustomModelsJSON`、`锚点`、`anomalyAudit`、`基线档案`、`COS`、`三门禁`、`解包差分`、ISO 时间戳等内部工程术语。
+> - 所有内部工程验收留痕统一通过 `--verification-audit` 写入 `manifest/pinned-versions.json` 的 `verificationAudit`（以及 `changelogSummary` / `gates`），`render-manifest` 与前端永不向外输出内部审计字段。
+> - `promote`、`render-manifest` 与 CI 均内置 `python3 scripts/manage-releases.py validate-copy` 黑话拦截门禁，命中上述术语或字段泄漏将直接阻断。
 
 提交 `manifest/pinned-versions.json`、`manifest/manifest.json`（及更新后的基线文件）到 `main` 后，在 GitHub Actions 手动运行 **Managed Desktop Release Pipeline** 并选择 `mode = mirror-pinned`，自动完成安装包及 `claude-code` 伴随二进制的国内 CDN 镜像与 `manifest.json` 同步。
 
