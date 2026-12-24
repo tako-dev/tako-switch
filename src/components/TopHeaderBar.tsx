@@ -102,6 +102,7 @@ function resolvePrimaryKeyLabel(account?: AccountStatus): string {
 
 function subpageTitle(route: NavRoute, isEnterprise = false): string {
   if (route === "general") return "通用设置";
+  if (route === "remote") return "手机远程协同";
   if (route === "mcp") return "MCP 能力中心";
   if (route === "webpage") return "网站托管 · Tako Web Page";
   if (route === "extensions") return "通用扩展中心";

@@ -84,6 +84,7 @@ interface GeneralSettingsPanelProps {
   selfUpdateView: SelfUpdateViewState;
   mcpEnabledCount: number;
   mcpTotalCount: number;
+  remoteHubAllowed?: boolean;
   onEnsureGateway: () => void;
   onOAuthLogin: () => void;
   onOpenKeyModal: () => void;
@@ -153,6 +154,7 @@ export function GeneralSettingsPanel({
   selfUpdateView,
   mcpEnabledCount,
   mcpTotalCount,
+  remoteHubAllowed = false,
   onEnsureGateway,
   onOAuthLogin,
   onOpenKeyModal,
@@ -1181,6 +1183,27 @@ export function GeneralSettingsPanel({
             </h2>
           </div>
           <div className="divide-y divide-[var(--border)] tako-panel-body flex-1">
+            {remoteHubAllowed === true && (
+              <div className="tako-setting-row flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                    手机远程协同
+                  </div>
+                  <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
+                    管理手机端 Tako Mobile 远程唤起本机 IDE、确认门禁与受控本地文档同步。
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  data-testid="general-open-remote-btn"
+                  onClick={() => onNavigate("remote")}
+                  className="text-[12px] font-semibold text-[var(--accent)] hover:underline cursor-pointer shrink-0"
+                >
+                  管理协同 →
+                </button>
+              </div>
+            )}
+
             <div className="tako-setting-row flex items-center justify-between gap-3">
               <div className="min-w-0">
                 <div className="text-[12.5px] font-medium text-[var(--text-primary)]">

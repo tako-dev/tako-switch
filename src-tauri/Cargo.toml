@@ -23,8 +23,11 @@ hex = "0.4"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+notify = "6"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream", "gzip", "system-proxy", "socks"] }
+rfd = "0.15"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rusty-leveldb = "4.0"
 ruzstd = "0.7"
 serde = { version = "1", features = ["derive"] }
@@ -37,7 +40,9 @@ tauri-plugin-process = "2"
 tauri-plugin-updater = "2"
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
 toml_edit = "0.22"
+uuid = { version = "1", features = ["v4"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(unix)'.dependencies]

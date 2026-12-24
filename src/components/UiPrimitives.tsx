@@ -16,6 +16,7 @@ export type NavRoute =
   | "overview"
   | "general"
   | "mcp"
+  | "remote"
   | "webpage"
   | "extensions"
   | "growth"
