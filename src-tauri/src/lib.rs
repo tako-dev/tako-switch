@@ -1141,11 +1141,119 @@ fn mode_label_for(app_id: AppId, mode: AppMode) -> &'static str {
     }
 }
 
+struct TrayRefreshGate {
+    scheduled: std::sync::atomic::AtomicBool,
+    dirty: std::sync::atomic::AtomicBool,
+    rebuild_menu: std::sync::atomic::AtomicBool,
+    in_progress: std::sync::atomic::AtomicBool,
+}
+
+impl TrayRefreshGate {
+    const fn new() -> Self {
+        Self {
+            scheduled: std::sync::atomic::AtomicBool::new(false),
+            dirty: std::sync::atomic::AtomicBool::new(false),
+            rebuild_menu: std::sync::atomic::AtomicBool::new(false),
+            in_progress: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Record a tray update request. Returns `true` when the caller should
+    /// enqueue a main-thread drain task via `app.run_on_main_thread`.
+    fn request(&self, rebuild_menu: bool) -> bool {
+        use std::sync::atomic::Ordering;
+        if rebuild_menu {
+            self.rebuild_menu.store(true, Ordering::SeqCst);
+        }
+        self.dirty.store(true, Ordering::SeqCst);
+        !self.scheduled.swap(true, Ordering::SeqCst)
+    }
+
+    /// Release the scheduled slot if enqueueing onto the main thread failed.
+    fn on_schedule_failed(&self) {
+        self.scheduled
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Enter the main-thread tray update critical section.
+    /// Returns `None` if a reentrant call is detected (keeping `dirty` set so
+    /// a follow-up drain will be scheduled once the outer frame finishes).
+    fn try_begin(&self) -> Option<bool> {
+        use std::sync::atomic::Ordering;
+        if self.in_progress.swap(true, Ordering::SeqCst) {
+            self.dirty.store(true, Ordering::SeqCst);
+            return None;
+        }
+        self.dirty.store(false, Ordering::SeqCst);
+        Some(self.rebuild_menu.swap(false, Ordering::SeqCst))
+    }
+
+    /// Leave the main-thread tray update critical section.
+    /// Returns `true` when another request arrived during execution and the
+    /// caller should enqueue one follow-up drain task on the next event-loop tick.
+    fn finish(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.in_progress.store(false, Ordering::SeqCst);
+        self.scheduled.store(false, Ordering::SeqCst);
+        if self.dirty.load(Ordering::SeqCst) {
+            !self.scheduled.swap(true, Ordering::SeqCst)
+        } else {
+            false
+        }
+    }
+}
+
+struct TrayFinishGuard<'a> {
+    gate: &'a TrayRefreshGate,
+    completed: bool,
+}
+
+impl Drop for TrayFinishGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            use std::sync::atomic::Ordering;
+            self.gate.in_progress.store(false, Ordering::SeqCst);
+            self.gate.scheduled.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+static TRAY_REFRESH_GATE: TrayRefreshGate = TrayRefreshGate::new();
+
 fn refresh_tray(app: &AppHandle, paths: &AppPaths) {
     update_tray(app, paths, true);
 }
 
+fn schedule_tray_drain(app: AppHandle, paths: AppPaths) {
+    let app_for_main = app.clone();
+    if app
+        .run_on_main_thread(move || {
+            let Some(rebuild_menu) = TRAY_REFRESH_GATE.try_begin() else {
+                return;
+            };
+            let mut guard = TrayFinishGuard {
+                gate: &TRAY_REFRESH_GATE,
+                completed: false,
+            };
+            apply_tray_update_on_main_thread(&app_for_main, &paths, rebuild_menu);
+            guard.completed = true;
+            if TRAY_REFRESH_GATE.finish() {
+                schedule_tray_drain(app_for_main, paths);
+            }
+        })
+        .is_err()
+    {
+        TRAY_REFRESH_GATE.on_schedule_failed();
+    }
+}
+
 fn update_tray(app: &AppHandle, paths: &AppPaths, rebuild_menu: bool) {
+    if TRAY_REFRESH_GATE.request(rebuild_menu) {
+        schedule_tray_drain(app.clone(), paths.clone());
+    }
+}
+
+fn apply_tray_update_on_main_thread(app: &AppHandle, paths: &AppPaths, rebuild_menu: bool) {
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         if rebuild_menu {
             if let Ok(menu) = build_tray_menu(app, paths) {
@@ -4214,19 +4322,136 @@ async fn ensure_default_tako_mode_before_launch(
     Ok(get_adapter(app_id).read_mode(paths) == activated)
 }
 
+const CODEX_PRE_SWITCH_QUIT_MAX_POLLS: usize = 17; // ~2.55s at 150ms per poll
+const CODEX_PRE_SWITCH_QUIT_POLL_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(150);
+
+fn should_quit_before_mode_switch(app_id: AppId, auto_restart: bool, is_test: bool) -> bool {
+    auto_restart && app_id == AppId::Codex && !is_test
+}
+
+fn wait_for_app_exit(
+    max_polls: usize,
+    poll_interval: std::time::Duration,
+    mut is_running: impl FnMut() -> bool,
+) -> bool {
+    if !is_running() {
+        return true;
+    }
+    for _ in 0..max_polls {
+        if !poll_interval.is_zero() {
+            std::thread::sleep(poll_interval);
+        }
+        if !is_running() {
+            return true;
+        }
+    }
+    false
+}
+
+fn prepare_mode_switch_with_quit<FRun, FQuit, FSelect>(
+    should_pre_quit: bool,
+    max_polls: usize,
+    poll_interval: std::time::Duration,
+    mut is_running: FRun,
+    quit_app: FQuit,
+    select: FSelect,
+) -> Result<bool, String>
+where
+    FRun: FnMut() -> bool,
+    FQuit: FnOnce() -> Result<(), String>,
+    FSelect: FnOnce() -> Result<(), String>,
+{
+    let was_running_before_switch = if should_pre_quit && is_running() {
+        quit_app()?;
+        let _ = wait_for_app_exit(max_polls, poll_interval, &mut is_running);
+        true
+    } else {
+        false
+    };
+    select()?;
+    Ok(was_running_before_switch)
+}
+
+fn classify_switch_failure_reason(
+    err: &str,
+    gateway_diag: Option<&agy_proxy::GatewayFailureDiagnosis>,
+) -> &'static str {
+    if err.contains("请先彻底退出")
+        || err.contains("关闭所有窗口")
+        || (err.contains("正在运行") && err.contains("退出"))
+    {
+        return "app_running_guard";
+    }
+    if gateway_diag.is_some()
+        || err.contains("本地网关未就绪")
+        || err.contains("网关未就绪")
+        || err.contains("Tako 本地网关")
+        || err.contains("端口被")
+        || err.contains("端口占用")
+    {
+        return "gateway_not_ready";
+    }
+    if err.contains("解析 ")
+        || err.contains("解析失败")
+        || err.contains("序列化")
+        || err.contains("必须为 JSON")
+        || err.contains("必须为 TOML")
+        || err.contains("格式错误")
+        || err.contains("格式无效")
+        || err.contains("语法错误")
+        || err.contains("TOML")
+        || err.contains("模型目录")
+    {
+        return "config_error";
+    }
+    let lower = err.to_ascii_lowercase();
+    if err.contains("读取 ")
+        || err.contains("写入")
+        || err.contains("落盘")
+        || err.contains("创建目录")
+        || err.contains("移除")
+        || err.contains("删除 ")
+        || err.contains("复制")
+        || err.contains("重命名")
+        || err.contains("替换")
+        || err.contains("打开注册表")
+        || err.contains("路径缺少父目录")
+        || err.contains("权限")
+        || err.contains("拒绝访问")
+        || lower.contains("os error ")
+        || lower.contains("permission denied")
+        || lower.contains("access is denied")
+    {
+        return "io_error";
+    }
+    "other"
+}
+
+fn should_report_switch_failure_error(reason: &str) -> bool {
+    reason != "app_running_guard"
+}
+
+fn format_switch_failure_location(app_id: AppId, reason: &str) -> String {
+    format!("switch:{}:{}", app_id.as_str(), reason)
+}
+
 fn build_switch_failure_telemetry(
     app_id: AppId,
     mode_str: &str,
     auto_restart: bool,
+    reason: &str,
     gateway_diag: Option<&agy_proxy::GatewayFailureDiagnosis>,
 ) -> (serde_json::Value, serde_json::Value) {
     let mut props = serde_json::json!({
         "mode": mode_str,
         "auto_restart": auto_restart,
+        "reason": reason,
     });
     let mut ctx = serde_json::json!({
         "app_id": app_id.as_str(),
         "mode": mode_str,
+        "reason": reason,
     });
     if let Some(diag) = gateway_diag {
         props["gateway_failure_reason"] = serde_json::json!(diag.reason);
@@ -4252,43 +4477,63 @@ async fn set_app_mode(
         AppMode::Official => "official",
         AppMode::Fusion => "fusion",
     };
+    // Clear any stale gateway failure from prior background tasks before starting this switch.
+    let _ = agy_proxy::take_last_gateway_failure();
     let paths_for_select = paths.clone();
     let select_res = tauri::async_runtime::spawn_blocking(move || {
-        select_mode(&paths_for_select, app_id, mode)
+        let should_pre_quit =
+            should_quit_before_mode_switch(app_id, auto_restart, paths_for_select.is_test);
+        let adapter = get_adapter(app_id);
+        prepare_mode_switch_with_quit(
+            should_pre_quit,
+            CODEX_PRE_SWITCH_QUIT_MAX_POLLS,
+            CODEX_PRE_SWITCH_QUIT_POLL_INTERVAL,
+            || adapter.is_running(&paths_for_select),
+            || adapter.quit_app(&paths_for_select),
+            || select_mode(&paths_for_select, app_id, mode),
+        )
     })
     .await
     .map_err(|e| format!("切换模式任务异常中断: {e}"))
     .and_then(|res| res);
-    if let Err(err) = select_res {
-        let gateway_diag = agy_proxy::take_last_gateway_failure();
-        let (props, ctx) = build_switch_failure_telemetry(
-            app_id,
-            mode_str,
-            auto_restart,
-            gateway_diag.as_ref(),
-        );
-        telemetry::track_event(
-            &paths,
-            "client_switch",
-            app_id.as_str(),
-            false,
-            0,
-            props,
-        );
-        telemetry::report_error(
-            &paths,
-            telemetry::ErrorReport {
-                source: "rust_error",
-                category: "switch",
-                error_type: "ClientSwitchFailed",
-                message: &err,
-                location: "lib.rs:set_app_mode",
-                stack: "",
-                context: ctx,
-            },
-        );
-        return Err(err);
-    }
+    let was_running_before_switch = match select_res {
+        Ok(was_running) => was_running,
+        Err(err) => {
+            let gateway_diag = agy_proxy::take_last_gateway_failure();
+            let reason = classify_switch_failure_reason(&err, gateway_diag.as_ref());
+            let (props, ctx) = build_switch_failure_telemetry(
+                app_id,
+                mode_str,
+                auto_restart,
+                reason,
+                gateway_diag.as_ref(),
+            );
+            telemetry::track_event(
+                &paths,
+                "client_switch",
+                app_id.as_str(),
+                false,
+                0,
+                props,
+            );
+            if should_report_switch_failure_error(reason) {
+                let location = format_switch_failure_location(app_id, reason);
+                telemetry::report_error(
+                    &paths,
+                    telemetry::ErrorReport {
+                        source: "rust_error",
+                        category: "switch",
+                        error_type: "ClientSwitchFailed",
+                        message: &err,
+                        location: &location,
+                        stack: "",
+                        context: ctx,
+                    },
+                );
+            }
+            return Err(err);
+        }
+    };
     telemetry::track_event(
         &paths,
         "client_switch",
@@ -4313,9 +4558,11 @@ async fn set_app_mode(
     if adapter.read_mode(&paths) != mode {
         return Ok(snapshot_app(&paths, app_id));
     }
-    if auto_restart && adapter.is_running(&paths) {
-        adapter.quit_app(&paths)?;
-        std::thread::sleep(std::time::Duration::from_millis(450));
+    if auto_restart && (was_running_before_switch || adapter.is_running(&paths)) {
+        if adapter.is_running(&paths) {
+            adapter.quit_app(&paths)?;
+            std::thread::sleep(std::time::Duration::from_millis(450));
+        }
         if app_id == AppId::WorkBuddy {
             let _ = adapters::workbuddy::WorkBuddyAdapter::flush_after_stop_or_before_launch(
                 &paths,
@@ -5346,8 +5593,20 @@ pub fn run() {
                             }
                         });
                     } else if let Some((app_id, mode)) = parse_tray_mode_id(id) {
-                        if let Ok(paths) = AppPaths::detect() {
-                            if select_mode(&paths, app_id, mode).is_ok() {
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let Ok(paths) = AppPaths::detect() else {
+                                return;
+                            };
+                            let paths_for_select = paths.clone();
+                            let ok = tauri::async_runtime::spawn_blocking(move || {
+                                select_mode(&paths_for_select, app_id, mode)
+                            })
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .is_some();
+                            if ok {
                                 let mode_str = match mode {
                                     AppMode::Tako => "tako",
                                     AppMode::Official => "official",
@@ -5364,16 +5623,16 @@ pub fn run() {
                                         "via": "tray",
                                     }),
                                 );
-                                refresh_tray(app, &paths);
+                                refresh_tray(&handle, &paths);
                                 if app_id == AppId::Claude && mode == AppMode::Tako {
                                     adapters::claude_code_seed::spawn_background_claude_code_seed(
                                         paths.clone(),
-                                        Some(app.clone()),
+                                        Some(handle.clone()),
                                     );
                                 }
-                                let _ = app.emit("state-changed", ());
+                                let _ = handle.emit("state-changed", ());
                             }
-                        }
+                        });
                     }
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -6973,15 +7232,103 @@ mod tests {
     }
 
     #[test]
-    fn switch_failure_telemetry_preserves_gateway_failure_diagnosis() {
+    fn tray_refresh_gate_coalesces_requests_upgrades_rebuild_and_blocks_reentrancy() {
+        let gate = TrayRefreshGate::new();
+
+        // First request schedules a main-thread drain; subsequent requests before drain coalesce
+        // and upgrade rebuild_menu from false -> true.
+        assert!(gate.request(false));
+        assert!(!gate.request(true));
+        assert!(!gate.request(false));
+        assert_eq!(gate.try_begin(), Some(true));
+
+        // Nested reentrant entry while executing is rejected, and a concurrent request
+        // marks the gate dirty so `finish()` schedules exactly one follow-up drain.
+        assert_eq!(gate.try_begin(), None);
+        assert!(!gate.request(false));
+        assert!(gate.finish());
+
+        // Follow-up drain executes with rebuild_menu=false and completes cleanly.
+        assert_eq!(gate.try_begin(), Some(false));
+        assert!(!gate.finish());
+
+        // Schedule failure releases the slot so the next request can re-enqueue.
+        assert!(gate.request(true));
+        gate.on_schedule_failed();
+        assert!(gate.request(false));
+        assert_eq!(gate.try_begin(), Some(true));
+        assert!(!gate.finish());
+    }
+
+    #[test]
+    fn switch_failure_classification_and_telemetry_separate_root_causes() {
         let diag = agy_proxy::GatewayFailureDiagnosis {
             reason: "port_occupied",
             detail: "bind 127.0.0.1:18419 AddrInUse".to_string(),
         };
-        let (props, ctx) = build_switch_failure_telemetry(AppId::Codex, "tako", true, Some(&diag));
+        assert_eq!(
+            classify_switch_failure_reason(
+                "Tako 本地网关未就绪：18419 端口被其他程序占用",
+                Some(&diag),
+            ),
+            "gateway_not_ready"
+        );
+        assert_eq!(
+            classify_switch_failure_reason(
+                "请先彻底退出 Codex（⌘Q / 关闭所有窗口）再切换模式，避免写到一半被客户端改回去",
+                Some(&diag),
+            ),
+            "app_running_guard"
+        );
+        assert_eq!(
+            classify_switch_failure_reason(
+                "解析 /Users/u/.codex/config.toml 失败: expected '='",
+                None,
+            ),
+            "config_error"
+        );
+        assert_eq!(
+            classify_switch_failure_reason("userSettings 必须为 JSON object", None),
+            "config_error"
+        );
+        assert_eq!(
+            classify_switch_failure_reason(
+                "写入临时文件 C:\\Users\\u\\.codex\\config.toml.tmp 失败: 拒绝访问。 (os error 5)",
+                None,
+            ),
+            "io_error"
+        );
+        assert_eq!(
+            classify_switch_failure_reason(
+                "请先登录 Tako 账号或填入 Key，再切换到全 Tako 模式",
+                None,
+            ),
+            "other"
+        );
+
+        assert!(!should_report_switch_failure_error("app_running_guard"));
+        for reported in ["gateway_not_ready", "config_error", "io_error", "other"] {
+            assert!(should_report_switch_failure_error(reported));
+        }
+        assert_eq!(
+            format_switch_failure_location(AppId::Codex, "gateway_not_ready"),
+            "switch:codex:gateway_not_ready"
+        );
+
+        let (props, ctx) = build_switch_failure_telemetry(
+            AppId::Codex,
+            "tako",
+            true,
+            "gateway_not_ready",
+            Some(&diag),
+        );
         assert_eq!(props["mode"], serde_json::json!("tako"));
         assert_eq!(props["auto_restart"], serde_json::json!(true));
-        assert_eq!(props["gateway_failure_reason"], serde_json::json!("port_occupied"));
+        assert_eq!(props["reason"], serde_json::json!("gateway_not_ready"));
+        assert_eq!(
+            props["gateway_failure_reason"],
+            serde_json::json!("port_occupied")
+        );
         assert_eq!(
             props["gateway_failure_detail"],
             serde_json::json!("bind 127.0.0.1:18419 AddrInUse")
@@ -6991,7 +7338,11 @@ mod tests {
             serde_json::json!(agy_proxy::LOCAL_GATEWAY_PORT)
         );
         assert_eq!(ctx["app_id"], serde_json::json!("codex"));
-        assert_eq!(ctx["gateway_failure_reason"], serde_json::json!("port_occupied"));
+        assert_eq!(ctx["reason"], serde_json::json!("gateway_not_ready"));
+        assert_eq!(
+            ctx["gateway_failure_reason"],
+            serde_json::json!("port_occupied")
+        );
         assert_eq!(
             ctx["gateway_failure_detail"],
             serde_json::json!("bind 127.0.0.1:18419 AddrInUse")
@@ -7001,10 +7352,92 @@ mod tests {
             serde_json::json!(agy_proxy::LOCAL_GATEWAY_PORT)
         );
 
-        let (plain_props, plain_ctx) =
-            build_switch_failure_telemetry(AppId::Claude, "official", false, None);
+        let (plain_props, plain_ctx) = build_switch_failure_telemetry(
+            AppId::Codex,
+            "official",
+            false,
+            "app_running_guard",
+            None,
+        );
+        assert_eq!(plain_props["reason"], serde_json::json!("app_running_guard"));
+        assert_eq!(plain_ctx["reason"], serde_json::json!("app_running_guard"));
         assert!(plain_props.get("gateway_failure_reason").is_none());
         assert!(plain_ctx.get("gateway_failure_reason").is_none());
+    }
+
+    #[test]
+    fn codex_mode_switch_quits_running_app_before_applying_when_auto_restart_enabled() {
+        assert!(should_quit_before_mode_switch(AppId::Codex, true, false));
+        assert!(!should_quit_before_mode_switch(AppId::Codex, false, false));
+        assert!(!should_quit_before_mode_switch(AppId::Codex, true, true));
+        assert!(!should_quit_before_mode_switch(AppId::Claude, true, false));
+
+        // 1. Running Codex + auto_restart=true -> quits, polls until stopped, then switches,
+        // and reports was_running_before_switch=true so caller relaunches it.
+        let polls_remaining = std::cell::Cell::new(3usize);
+        let quit_called = std::cell::Cell::new(false);
+        let selected_while_stopped = std::cell::Cell::new(false);
+        let was_running = prepare_mode_switch_with_quit(
+            true,
+            5,
+            std::time::Duration::ZERO,
+            || {
+                if !quit_called.get() {
+                    true
+                } else if polls_remaining.get() > 0 {
+                    polls_remaining.set(polls_remaining.get() - 1);
+                    true
+                } else {
+                    false
+                }
+            },
+            || {
+                quit_called.set(true);
+                Ok(())
+            },
+            || {
+                selected_while_stopped.set(polls_remaining.get() == 0);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(quit_called.get());
+        assert!(selected_while_stopped.get());
+        assert!(was_running);
+
+        // 2. Stopped Codex + auto_restart=true -> skips quit, returns was_running=false.
+        let mut quit_called_2 = false;
+        let was_running_2 = prepare_mode_switch_with_quit(
+            true,
+            5,
+            std::time::Duration::ZERO,
+            || false,
+            || {
+                quit_called_2 = true;
+                Ok(())
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(!quit_called_2);
+        assert!(!was_running_2);
+
+        // 3. Running Codex + auto_restart=false -> does not quit, surfaces guard error.
+        let mut quit_called_3 = false;
+        let err = prepare_mode_switch_with_quit(
+            false,
+            5,
+            std::time::Duration::ZERO,
+            || true,
+            || {
+                quit_called_3 = true;
+                Ok(())
+            },
+            || Err("请先彻底退出 Codex（⌘Q / 关闭所有窗口）再切换模式".to_string()),
+        )
+        .unwrap_err();
+        assert!(!quit_called_3);
+        assert_eq!(classify_switch_failure_reason(&err, None), "app_running_guard");
     }
 
     #[test]

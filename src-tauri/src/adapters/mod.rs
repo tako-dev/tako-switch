@@ -817,6 +817,231 @@ pub fn find_macos_app(paths: &AppPaths, candidates: &[&str], expected_bundle_id:
     }
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn is_access_denied_io_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(5)
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn is_windows_apps_path(path: &Path) -> bool {
+    let normalized = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    normalized.contains("\\windowsapps\\") || normalized.starts_with("windowsapps\\")
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn format_windows_apps_folder_target(aumid: &str) -> String {
+    let trimmed = aumid.trim();
+    if trimmed
+        .to_ascii_lowercase()
+        .starts_with("shell:appsfolder\\")
+    {
+        trimmed.to_string()
+    } else {
+        format!("shell:AppsFolder\\{trimmed}")
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn should_fallback_windows_apps_folder_spawn(err: &std::io::Error) -> bool {
+    is_access_denied_io_error(err) || err.kind() == std::io::ErrorKind::NotFound
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn launch_with_conditional_fallback<FPred, FPrimary, FFallback>(
+    app_label: &str,
+    should_fallback: FPred,
+    primary_spawn: FPrimary,
+    shell_fallback: FFallback,
+) -> Result<(), String>
+where
+    FPred: FnOnce(&std::io::Error) -> bool,
+    FPrimary: FnOnce() -> std::io::Result<()>,
+    FFallback: FnOnce() -> Result<(), String>,
+{
+    match primary_spawn() {
+        Ok(()) => Ok(()),
+        Err(err) if should_fallback(&err) => shell_fallback().map_err(|fb_err| {
+            format!("启动 {app_label} 失败: {err}（Windows Shell 回退也失败: {fb_err}）")
+        }),
+        Err(err) => Err(format!("启动 {app_label} 失败: {err}")),
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn launch_with_permission_denied_fallback<FPrimary, FFallback>(
+    app_label: &str,
+    primary_spawn: FPrimary,
+    shell_fallback: FFallback,
+) -> Result<(), String>
+where
+    FPrimary: FnOnce() -> std::io::Result<()>,
+    FFallback: FnOnce() -> Result<(), String>,
+{
+    launch_with_conditional_fallback(
+        app_label,
+        is_access_denied_io_error,
+        primary_spawn,
+        shell_fallback,
+    )
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn shell_execute_open_windows(
+    target: &std::ffi::OsStr,
+    working_dir: Option<&Path>,
+) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    const SW_SHOWNORMAL: i32 = 1;
+    let op: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+    let target_w: Vec<u16> = target.encode_wide().chain(Some(0)).collect();
+    let dir_w: Option<Vec<u16>> =
+        working_dir.map(|d| d.as_os_str().encode_wide().chain(Some(0)).collect());
+    let dir_ptr = dir_w.as_ref().map_or(std::ptr::null(), Vec::as_ptr);
+
+    // SAFETY: `op`, `target_w`, and optional `dir_w` are NUL-terminated UTF-16 buffers
+    // that remain alive for the entire duration of the `ShellExecuteW` call.
+    let ret = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            target_w.as_ptr(),
+            std::ptr::null(),
+            dir_ptr,
+            SW_SHOWNORMAL,
+        )
+    };
+    if ret > 32 {
+        Ok(())
+    } else {
+        Err(format!("ShellExecuteW={ret}"))
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn launch_windows_apps_folder(app_label: &str, aumid: &str) -> Result<(), String> {
+    let target = format_windows_apps_folder_target(aumid);
+    launch_with_conditional_fallback(
+        app_label,
+        should_fallback_windows_apps_folder_spawn,
+        || {
+            let mut cmd = std::process::Command::new("explorer.exe");
+            cmd.arg(&target);
+            crate::win_quiet::quiet(cmd).spawn().map(|_| ())
+        },
+        || {
+            let mut attempts = Vec::new();
+            match shell_execute_open_windows(std::ffi::OsStr::new(&target), None) {
+                Ok(()) => return Ok(()),
+                Err(e) => attempts.push(e),
+            }
+            if let Some(sys_root) = std::env::var_os("SystemRoot") {
+                let explorer_path = PathBuf::from(sys_root).join("explorer.exe");
+                if explorer_path.is_file() {
+                    let mut cmd = std::process::Command::new(&explorer_path);
+                    cmd.arg(&target);
+                    match crate::win_quiet::quiet(cmd).spawn() {
+                        Ok(_) => return Ok(()),
+                        Err(e) => attempts.push(format!("systemroot_explorer={e}")),
+                    }
+                }
+            }
+            Err(attempts.join("; "))
+        },
+    )
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn launch_windows_exe_with_fallback(
+    app_label: &str,
+    exe: &Path,
+    working_dir: Option<&Path>,
+    env_vars: &[(&str, Option<&str>)],
+    fallback_aumid: Option<&str>,
+) -> Result<(), String> {
+    launch_with_permission_denied_fallback(
+        app_label,
+        || {
+            use std::os::windows::process::CommandExt;
+            let mut cmd = std::process::Command::new(exe);
+            if let Some(dir) = working_dir {
+                cmd.current_dir(dir);
+            }
+            for (k, v) in env_vars {
+                if let Some(val) = v {
+                    cmd.env(k, val);
+                } else {
+                    cmd.env_remove(k);
+                }
+            }
+            cmd.creation_flags(
+                crate::win_quiet::CREATE_NO_WINDOW
+                    | crate::win_quiet::DETACHED_PROCESS
+                    | crate::win_quiet::CREATE_NEW_PROCESS_GROUP,
+            );
+            cmd.spawn().map(|_| ())
+        },
+        || {
+            let mut attempts = Vec::new();
+            let trimmed_aumid = fallback_aumid.map(str::trim).filter(|s| !s.is_empty());
+            let is_winapps = is_windows_apps_path(exe);
+
+            if let Some(aumid) = trimmed_aumid.filter(|_| is_winapps) {
+                let target = format_windows_apps_folder_target(aumid);
+                match shell_execute_open_windows(std::ffi::OsStr::new(&target), None) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => attempts.push(format!("apps_folder_shell={e}")),
+                }
+                let mut cmd = std::process::Command::new("explorer.exe");
+                cmd.arg(&target);
+                match crate::win_quiet::quiet(cmd).spawn() {
+                    Ok(_) => return Ok(()),
+                    Err(e) => attempts.push(format!("apps_folder_explorer={e}")),
+                }
+            }
+
+            match shell_execute_open_windows(exe.as_os_str(), working_dir) {
+                Ok(()) => return Ok(()),
+                Err(e) => attempts.push(e),
+            }
+
+            if let Some(aumid) = trimmed_aumid.filter(|_| !is_winapps) {
+                let target = format_windows_apps_folder_target(aumid);
+                match shell_execute_open_windows(std::ffi::OsStr::new(&target), None) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => attempts.push(format!("aumid_shell={e}")),
+                }
+            }
+
+            let mut cmd = std::process::Command::new("explorer.exe");
+            cmd.arg(exe);
+            match crate::win_quiet::quiet(cmd).spawn() {
+                Ok(_) => Ok(()),
+                Err(e) => {
+                    attempts.push(format!("explorer={e}"));
+                    Err(attempts.join("; "))
+                }
+            }
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -905,5 +1130,71 @@ mod tests {
         assert_eq!(parse_node_version(""), None);
         assert_eq!(parse_node_version("not-a-version"), None);
         assert_eq!(parse_node_version("v18.abc"), None);
+    }
+
+    #[test]
+    fn windows_launch_fallback_recovers_on_permission_denied_and_preserves_other_errors() {
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "拒绝访问。");
+        assert!(is_access_denied_io_error(&denied));
+        let os_err_5 = std::io::Error::from_raw_os_error(5);
+        assert!(is_access_denied_io_error(&os_err_5));
+        let not_found = std::io::Error::new(std::io::ErrorKind::NotFound, "missing");
+        assert!(!is_access_denied_io_error(&not_found));
+        assert!(should_fallback_windows_apps_folder_spawn(&denied));
+        assert!(should_fallback_windows_apps_folder_spawn(&not_found));
+
+        // Direct spawn PermissionDenied -> triggers Windows Shell fallback and succeeds.
+        let mut fallback_ran = false;
+        let res = launch_with_permission_denied_fallback(
+            "WorkBuddy",
+            || Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "拒绝访问。")),
+            || {
+                fallback_ran = true;
+                Ok(())
+            },
+        );
+        assert!(res.is_ok());
+        assert!(fallback_ran);
+
+        // When both direct spawn and Shell fallback fail, surface both diagnostics.
+        let both_err = launch_with_permission_denied_fallback(
+            "WorkBuddy",
+            || Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "拒绝访问。")),
+            || Err("ShellExecuteW=5; explorer=denied".to_string()),
+        )
+        .unwrap_err();
+        assert!(both_err.contains("启动 WorkBuddy 失败"));
+        assert!(both_err.contains("ShellExecuteW=5"));
+
+        // Non-permission errors must NOT trigger fallback.
+        let mut fallback_ran_not_found = false;
+        let nf_err = launch_with_permission_denied_fallback(
+            "WorkBuddy",
+            || Err(std::io::Error::new(std::io::ErrorKind::NotFound, "not found")),
+            || {
+                fallback_ran_not_found = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(!fallback_ran_not_found);
+        assert!(nf_err.contains("启动 WorkBuddy 失败"));
+        assert!(!nf_err.contains("Windows Shell 回退"));
+
+        // WindowsApps path detection & AppsFolder URI formatting.
+        assert!(is_windows_apps_path(Path::new(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1212.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe"
+        )));
+        assert!(!is_windows_apps_path(Path::new(
+            r"C:\Program Files\WorkBuddy\WorkBuddy.exe"
+        )));
+        assert_eq!(
+            format_windows_apps_folder_target("OpenAI.Codex_2p2nqsd0c76g0!App"),
+            "shell:AppsFolder\\OpenAI.Codex_2p2nqsd0c76g0!App"
+        );
+        assert_eq!(
+            format_windows_apps_folder_target("shell:AppsFolder\\OpenAI.Codex_2p2nqsd0c76g0!App"),
+            "shell:AppsFolder\\OpenAI.Codex_2p2nqsd0c76g0!App"
+        );
     }
 }

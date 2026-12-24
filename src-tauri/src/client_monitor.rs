@@ -15,6 +15,7 @@ const LIVENESS_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 const LIVENESS_POLL_ROUNDS: usize = 12; // 18 seconds
 const NEVER_STARTED_THRESHOLD_MS: u64 = 12_000;
 const EARLY_CRASH_THRESHOLD_MS: u64 = 15_000;
+const EARLY_CRASH_CONSECUTIVE_MISSING_ROUNDS: usize = 3;
 const DELAYED_LOG_SCAN_EXTRA_WAIT: Duration = Duration::from_secs(27); // ~45s after launch
 
 static LAST_MONITOR_START: OnceLock<Mutex<HashMap<AppId, Instant>>> = OnceLock::new();
@@ -83,11 +84,46 @@ fn ui_patch_str(status: UiPatchStatus) -> &'static str {
     }
 }
 
+fn normalize_client_version(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn format_client_location(app_id: AppId, client_ver: &str, suffix: Option<&str>) -> String {
+    let ver = normalize_client_version(client_ver).unwrap_or("unknown");
+    match suffix {
+        Some(s) if !s.is_empty() => format!("{}:{}:{}", app_id.as_str(), ver, s),
+        _ => format!("{}:{}", app_id.as_str(), ver),
+    }
+}
+
+fn format_client_crash_message(
+    app_id: AppId,
+    client_ver: &str,
+    exited_early: bool,
+    ms: u64,
+) -> String {
+    let label = match normalize_client_version(client_ver) {
+        Some(ver) => format!("{} v{ver}", app_id.display_name()),
+        None => app_id.display_name().to_string(),
+    };
+    if exited_early {
+        format!("{label} 启动后 {ms}ms 内闪退退出")
+    } else {
+        format!("{label} 启动命令返回成功但 {ms}ms 内未检测到运行进程")
+    }
+}
+
 fn report_launch_command_failure(paths: &AppPaths, app_id: AppId, trigger: &str, err: &str) {
     let snap = snapshot_app(paths, app_id);
     let client_ver = snap.install.version.clone().unwrap_or_default();
     let mode = mode_str(snap.mode);
     let patch_st = ui_patch_str(snap.ui_patch.status);
+    let location = format_client_location(app_id, &client_ver, Some(trigger));
     telemetry::track_event(
         paths,
         "client_launch",
@@ -109,7 +145,7 @@ fn report_launch_command_failure(paths: &AppPaths, app_id: AppId, trigger: &str,
             category: &format!("client_{}", app_id.as_str()),
             error_type: "LaunchCommandFailed",
             message: err,
-            location: &format!("{}:{}:{}", app_id.as_str(), client_ver, trigger),
+            location: &location,
             stack: "",
             context: serde_json::json!({
                 "app_id": app_id.as_str(),
@@ -888,6 +924,99 @@ fn evaluate_client_launch_outcome(
     (ok, event_error_type, log_error_type, log_error_count)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LivenessOutcome {
+    seen_running: bool,
+    first_seen_ms: Option<u64>,
+    exited_early: bool,
+    exited_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LivenessTracker {
+    was_running_at_baseline: bool,
+    seen_running: bool,
+    first_seen_ms: Option<u64>,
+    consecutive_missing: usize,
+    first_missing_ms: Option<u64>,
+    exited_early: bool,
+    exited_at_ms: Option<u64>,
+}
+
+impl LivenessTracker {
+    fn new(was_running_at_baseline: bool) -> Self {
+        Self {
+            was_running_at_baseline,
+            seen_running: was_running_at_baseline,
+            first_seen_ms: if was_running_at_baseline { Some(0) } else { None },
+            consecutive_missing: 0,
+            first_missing_ms: None,
+            exited_early: false,
+            exited_at_ms: None,
+        }
+    }
+
+    /// Observe one `(elapsed_ms, running)` liveness poll sample.
+    /// Requires `EARLY_CRASH_CONSECUTIVE_MISSING_ROUNDS` consecutive missing samples
+    /// (starting within `EARLY_CRASH_THRESHOLD_MS`) before declaring an early crash;
+    /// any running sample during the grace window resets the counter so Electron /
+    /// Squirrel / MSIX stub-to-main handoffs do not false-positive.
+    fn observe(&mut self, elapsed_ms: u64, running: bool) -> bool {
+        if self.exited_early {
+            return true;
+        }
+        if running {
+            if !self.seen_running {
+                self.seen_running = true;
+                self.first_seen_ms = Some(elapsed_ms);
+            }
+            self.consecutive_missing = 0;
+            self.first_missing_ms = None;
+            return false;
+        }
+
+        if self.seen_running && !self.was_running_at_baseline {
+            if self.consecutive_missing == 0 {
+                if elapsed_ms <= EARLY_CRASH_THRESHOLD_MS {
+                    self.consecutive_missing = 1;
+                    self.first_missing_ms = Some(elapsed_ms);
+                }
+            } else {
+                self.consecutive_missing += 1;
+                if self.consecutive_missing >= EARLY_CRASH_CONSECUTIVE_MISSING_ROUNDS {
+                    self.exited_early = true;
+                    self.exited_at_ms = self.first_missing_ms.or(Some(elapsed_ms));
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn outcome(self) -> LivenessOutcome {
+        LivenessOutcome {
+            seen_running: self.seen_running,
+            first_seen_ms: self.first_seen_ms,
+            exited_early: self.exited_early,
+            exited_at_ms: self.exited_at_ms,
+        }
+    }
+}
+
+#[cfg(test)]
+fn evaluate_liveness_samples(
+    was_running_at_baseline: bool,
+    samples: &[(u64, bool)],
+) -> LivenessOutcome {
+    let mut tracker = LivenessTracker::new(was_running_at_baseline);
+    for &(elapsed_ms, running) in samples {
+        if tracker.observe(elapsed_ms, running) {
+            break;
+        }
+    }
+    tracker.outcome()
+}
+
 pub fn spawn_post_launch_monitor(
     paths: AppPaths,
     app_id: AppId,
@@ -905,26 +1034,22 @@ pub fn spawn_post_launch_monitor(
         let start = Instant::now();
         let adapter = get_adapter(app_id);
 
-        let mut seen_running = baseline.was_running;
-        let mut first_seen_ms: Option<u64> = if baseline.was_running { Some(0) } else { None };
-        let mut exited_early = false;
-        let mut exited_at_ms: Option<u64> = None;
+        let mut tracker = LivenessTracker::new(baseline.was_running);
 
         for _ in 0..LIVENESS_POLL_ROUNDS {
             std::thread::sleep(LIVENESS_POLL_INTERVAL);
             let elapsed_ms = start.elapsed().as_millis() as u64;
             let running = adapter.is_running(&paths);
-            if running {
-                if !seen_running {
-                    seen_running = true;
-                    first_seen_ms = Some(elapsed_ms);
-                }
-            } else if seen_running && !baseline.was_running && elapsed_ms <= EARLY_CRASH_THRESHOLD_MS {
-                exited_early = true;
-                exited_at_ms = Some(elapsed_ms);
+            if tracker.observe(elapsed_ms, running) {
                 break;
             }
         }
+
+        let liveness = tracker.outcome();
+        let seen_running = liveness.seen_running;
+        let first_seen_ms = liveness.first_seen_ms;
+        let exited_early = liveness.exited_early;
+        let exited_at_ms = liveness.exited_at_ms;
 
         let elapsed_ms = start.elapsed().as_millis() as u64;
         let never_started = !seen_running && elapsed_ms >= NEVER_STARTED_THRESHOLD_MS;
@@ -979,19 +1104,14 @@ pub fn spawn_post_launch_monitor(
             } else if let Some(ref crash_summary) = os_crash {
                 format!("{}: {}", etype, crash_summary)
             } else if exited_early {
-                format!(
-                    "{} v{} 启动后 {}ms 内闪退退出",
-                    app_id.display_name(),
-                    client_ver,
-                    exited_at_ms.unwrap_or(elapsed_ms)
+                format_client_crash_message(
+                    app_id,
+                    &client_ver,
+                    true,
+                    exited_at_ms.unwrap_or(elapsed_ms),
                 )
             } else {
-                format!(
-                    "{} v{} 启动命令返回成功但 {}ms 内未检测到运行进程",
-                    app_id.display_name(),
-                    client_ver,
-                    elapsed_ms
-                )
+                format_client_crash_message(app_id, &client_ver, false, elapsed_ms)
             };
 
             let mut stack_parts = Vec::new();
@@ -1002,6 +1122,7 @@ pub fn spawn_post_launch_monitor(
                 stack_parts.push(format!("[log:{}]\n{}", finding.log_file, finding.excerpt));
             }
             let stack_combined = stack_parts.join("\n\n");
+            let crash_location = format_client_location(app_id, &client_ver, None);
 
             telemetry::report_error(
                 &paths,
@@ -1010,7 +1131,7 @@ pub fn spawn_post_launch_monitor(
                     category: &format!("client_{}", app_id.as_str()),
                     error_type: etype,
                     message: &msg,
-                    location: &format!("{}:{}", app_id.as_str(), client_ver),
+                    location: &crash_location,
                     stack: &stack_combined,
                     context: serde_json::json!({
                         "app_id": app_id.as_str(),
@@ -1031,6 +1152,8 @@ pub fn spawn_post_launch_monitor(
         let mut reported_stage1_error_type: Option<&'static str> = None;
 
         if let Some(ref finding) = log_finding {
+            let log_location =
+                format_client_location(app_id, &client_ver, Some(&finding.log_file));
             telemetry::report_error(
                 &paths,
                 ErrorReport {
@@ -1038,7 +1161,7 @@ pub fn spawn_post_launch_monitor(
                     category: &format!("client_{}", app_id.as_str()),
                     error_type: finding.error_type,
                     message: &finding.summary,
-                    location: &format!("{}:{}:{}", app_id.as_str(), client_ver, finding.log_file),
+                    location: &log_location,
                     stack: &finding.excerpt,
                     context: serde_json::json!({
                         "app_id": app_id.as_str(),
@@ -1060,6 +1183,8 @@ pub fn spawn_post_launch_monitor(
         std::thread::sleep(DELAYED_LOG_SCAN_EXTRA_WAIT);
         if let Some(delayed) = scan_client_log_deltas(&paths, app_id, &mut baseline) {
             if reported_stage1_error_type != Some(delayed.error_type) {
+                let delayed_location =
+                    format_client_location(app_id, &client_ver, Some(&delayed.log_file));
                 telemetry::report_error(
                     &paths,
                     ErrorReport {
@@ -1067,7 +1192,7 @@ pub fn spawn_post_launch_monitor(
                         category: &format!("client_{}", app_id.as_str()),
                         error_type: delayed.error_type,
                         message: &delayed.summary,
-                        location: &format!("{}:{}:{}", app_id.as_str(), client_ver, delayed.log_file),
+                        location: &delayed_location,
                         stack: &delayed.excerpt,
                         context: serde_json::json!({
                             "app_id": app_id.as_str(),
@@ -1304,5 +1429,117 @@ Please explain why ElectronAsarIntegrity fails during development.\n";
         assert!(!finding.excerpt.contains("private-repo"));
         assert!(!finding.excerpt.contains("secret user payload"));
         assert!(finding.summary.contains("Failed to load native addon"));
+    }
+
+    #[test]
+    fn liveness_state_machine_tolerates_stub_handoff_and_requires_three_consecutive_misses() {
+        // Single-round blip recovers cleanly -> not an early crash.
+        let single_blip = evaluate_liveness_samples(
+            false,
+            &[(1500, true), (3000, false), (4500, true), (6000, true)],
+        );
+        assert!(single_blip.seen_running);
+        assert_eq!(single_blip.first_seen_ms, Some(1500));
+        assert!(!single_blip.exited_early);
+        assert_eq!(single_blip.exited_at_ms, None);
+
+        // Two-round stub/re-exec gap recovers cleanly and resets consecutive counter.
+        let stub_handoff = evaluate_liveness_samples(
+            false,
+            &[
+                (1500, true),
+                (3000, false),
+                (4500, false),
+                (6000, true),
+                (7500, false),
+                (9000, false),
+                (10_500, true),
+            ],
+        );
+        assert!(stub_handoff.seen_running);
+        assert!(!stub_handoff.exited_early);
+        assert_eq!(stub_handoff.exited_at_ms, None);
+
+        // Three consecutive missing rounds starting within 15s -> confirmed early crash,
+        // timestamped at the first missing sample.
+        let real_crash = evaluate_liveness_samples(
+            false,
+            &[
+                (1500, true),
+                (3000, false),
+                (4500, false),
+                (6000, false),
+                (7500, true), // ignored after early crash break
+            ],
+        );
+        assert!(real_crash.seen_running);
+        assert!(real_crash.exited_early);
+        assert_eq!(real_crash.exited_at_ms, Some(3000));
+
+        // Crash starting at 13.5s (<= 15s) confirmed across rounds at 15.0s and 16.5s.
+        let boundary_crash = evaluate_liveness_samples(
+            false,
+            &[
+                (1500, true),
+                (13_500, false),
+                (15_000, false),
+                (16_500, false),
+            ],
+        );
+        assert!(boundary_crash.exited_early);
+        assert_eq!(boundary_crash.exited_at_ms, Some(13_500));
+
+        // Disappearing only after 15s threshold is not an early crash.
+        let late_close = evaluate_liveness_samples(
+            false,
+            &[
+                (1500, true),
+                (15_000, true),
+                (16_500, false),
+                (18_000, false),
+                (19_500, false),
+            ],
+        );
+        assert!(!late_close.exited_early);
+
+        // Already running at baseline -> never flagged as early crash.
+        let baseline_running = evaluate_liveness_samples(
+            true,
+            &[(1500, false), (3000, false), (4500, false)],
+        );
+        assert!(baseline_running.seen_running);
+        assert_eq!(baseline_running.first_seen_ms, Some(0));
+        assert!(!baseline_running.exited_early);
+
+        // Never seen running -> seen_running=false, exited_early=false.
+        let never = evaluate_liveness_samples(false, &[(1500, false), (3000, false), (4500, false)]);
+        assert!(!never.seen_running);
+        assert!(!never.exited_early);
+    }
+
+    #[test]
+    fn empty_client_version_normalizes_location_and_omits_dangling_v_prefix() {
+        assert_eq!(format_client_location(AppId::Codex, "", None), "codex:unknown");
+        assert_eq!(
+            format_client_location(AppId::Codex, "   ", Some("launch")),
+            "codex:unknown:launch"
+        );
+        assert_eq!(
+            format_client_location(AppId::Codex, "26.1212.0", Some("main.log")),
+            "codex:26.1212.0:main.log"
+        );
+
+        let never_empty = format_client_crash_message(AppId::Codex, "", false, 18_000);
+        assert_eq!(
+            never_empty,
+            "Codex Desktop 启动命令返回成功但 18000ms 内未检测到运行进程"
+        );
+        assert!(!never_empty.contains(" v "));
+
+        let early_empty = format_client_crash_message(AppId::WorkBuddy, "  ", true, 4500);
+        assert_eq!(early_empty, "WorkBuddy 启动后 4500ms 内闪退退出");
+
+        let early_ver = format_client_crash_message(AppId::Codex, "26.1212.0", true, 3000);
+        assert_eq!(early_ver, "Codex Desktop v26.1212.0 启动后 3000ms 内闪退退出");
     }
 }
