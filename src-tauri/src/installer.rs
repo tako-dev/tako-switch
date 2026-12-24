@@ -9,9 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use std::fs;
 use std::io::{Read, Write};
-use std::path::Path;
-#[cfg(any(target_os = "macos", test))]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -97,6 +95,10 @@ pub fn is_external_installer_handoff_message(message: &str) -> bool {
     message.contains("Windows 原生安装窗口")
         || message.contains("手动安装")
         || message.contains("MSIX 安装等待超时")
+}
+
+pub fn build_install_failure_location(app_id: AppId, err: &InstallError) -> String {
+    format!("installer:{}:{}", app_id.as_str(), err.stage)
 }
 
 pub fn build_install_failure_telemetry(
@@ -1355,6 +1357,316 @@ fn is_nsis_installer(package_path: &Path) -> bool {
     false
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn format_process_output_detail(stdout: &[u8], stderr: &[u8], max_chars: usize) -> String {
+    let normalize = |raw: &[u8]| -> String {
+        String::from_utf8_lossy(raw)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
+    let err_text = normalize(stderr);
+    let out_text = normalize(stdout);
+    let combined = match (err_text.is_empty(), out_text.is_empty()) {
+        (true, true) => return String::new(),
+        (false, true) => err_text,
+        (true, false) => out_text,
+        (false, false) if err_text == out_text => err_text,
+        (false, false) => format!("stderr: {err_text} | stdout: {out_text}"),
+    };
+    let mut out = String::new();
+    for (idx, ch) in combined.chars().enumerate() {
+        if idx >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn uses_nsis_silent_flag(args: &[String]) -> bool {
+    args.iter().any(|arg| arg.eq_ignore_ascii_case("/S"))
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_app_process_image_names(app_id: AppId) -> &'static [&'static str] {
+    match app_id {
+        AppId::DshTako => &["DSH Tako.exe"],
+        AppId::WorkBuddy => &["WorkBuddy.exe"],
+        AppId::Antigravity => &["Antigravity.exe"],
+        AppId::Claude => &["Claude.exe"],
+        // Packaged Codex ChatGPT.exe is handled path-safely by CodexAdapter::quit_app;
+        // never kill standalone ChatGPT.exe by bare image name.
+        AppId::Codex => &["Codex.exe"],
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn resolve_safe_install_dir(install_path: Option<&str>) -> Option<PathBuf> {
+    let raw = install_path?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let normalized = raw.replace('\\', "/");
+    let trimmed = normalized.trim_end_matches('/');
+    let dir_str = if trimmed.to_ascii_lowercase().ends_with(".exe") {
+        let (parent, _) = trimmed.rsplit_once('/')?;
+        parent.trim_end_matches('/')
+    } else {
+        trimmed
+    };
+    if dir_str.is_empty() {
+        return None;
+    }
+    let segments: Vec<&str> = dir_str
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    // Require at least `<drive-or-root>/<parent>/<app-dir>` so we never target broad system folders.
+    if segments.len() < 3 {
+        return None;
+    }
+    let leaf = segments.last()?.to_ascii_lowercase();
+    if matches!(
+        leaf.as_str(),
+        "program files"
+            | "program files (x86)"
+            | "programs"
+            | "local"
+            | "roaming"
+            | "appdata"
+            | "windows"
+            | "users"
+            | "system32"
+            | "applications"
+    ) {
+        return None;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Some(PathBuf::from(dir_str.replace('/', "\\")))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Some(PathBuf::from(dir_str))
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn build_install_dir_cleanup_ps_script(install_dir: &Path, self_pid: u32) -> String {
+    let raw = install_dir
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_string();
+    let escaped_prefix = format!("{raw}\\").replace('\'', "''");
+    format!(
+        "$ProgressPreference = 'SilentlyContinue'; \
+         $prefix = '{escaped_prefix}'; \
+         Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | \
+         Where-Object {{ \
+           $_.ProcessId -ne {self_pid} -and \
+           $_.Name -notlike 'tako-switch*' -and \
+           $_.ExecutablePath -and \
+           $_.ExecutablePath.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase) \
+         }} | \
+         ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
+    )
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn format_windows_exe_install_error(
+    app_id: AppId,
+    package_path: &Path,
+    exit_code: Option<i32>,
+    detail: &str,
+    launched_gui: bool,
+) -> String {
+    let code_str = exit_code.map_or_else(|| "unknown".to_string(), |c| c.to_string());
+    let detail_suffix = if detail.is_empty() {
+        String::new()
+    } else {
+        format!("（详情：{detail}）")
+    };
+    if launched_gui {
+        format!(
+            "自动静默安装 {} 失败 (exit {code_str})，可能因目标进程占用安装目录或需要管理员权限。已保留下载好的安装包并为你自动打开 Windows 原生安装窗口，请在弹出的安装界面中按提示完成安装；安装包位置：{}{detail_suffix}",
+            app_id.display_name(),
+            package_path.display()
+        )
+    } else if exit_code == Some(2) {
+        format!(
+            "静默安装 {} 失败 (exit {code_str})，可能因目标进程占用文件或需要管理员权限；已保留安装包避免重复下载，请关闭 {} 后双击手动安装：{}{detail_suffix}",
+            app_id.display_name(),
+            app_id.display_name(),
+            package_path.display()
+        )
+    } else if detail.is_empty() {
+        format!("静默安装 {} 失败 (exit {code_str})", app_id.display_name())
+    } else {
+        format!(
+            "静默安装 {} 失败 (exit {code_str}): {detail}",
+            app_id.display_name()
+        )
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SilentExeAttemptResult {
+    success: bool,
+    exit_code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn run_windows_exe_install_flow<FPrep, FExec, FForce, FGui>(
+    app_id: AppId,
+    package_path: &Path,
+    is_nsis_silent: bool,
+    mut prepare_processes: FPrep,
+    mut run_silent: FExec,
+    mut force_cleanup_processes: FForce,
+    mut launch_interactive: FGui,
+) -> Result<(), InstallError>
+where
+    FPrep: FnMut(),
+    FExec: FnMut() -> Result<SilentExeAttemptResult, String>,
+    FForce: FnMut(),
+    FGui: FnMut() -> bool,
+{
+    prepare_processes();
+
+    let first = run_silent()
+        .map_err(|e| InstallError::new("installer", format!("运行安装程序失败: {e}")))?;
+    if first.success {
+        return Ok(());
+    }
+
+    let final_attempt = if is_nsis_silent && first.exit_code == Some(2) {
+        force_cleanup_processes();
+        let second = run_silent()
+            .map_err(|e| InstallError::new("installer", format!("重试运行安装程序失败: {e}")))?;
+        if second.success {
+            return Ok(());
+        }
+        second
+    } else {
+        first
+    };
+
+    let detail = format_process_output_detail(&final_attempt.stdout, &final_attempt.stderr, 280);
+    if is_nsis_silent && final_attempt.exit_code == Some(2) {
+        let launched_gui = launch_interactive();
+        let msg = format_windows_exe_install_error(
+            app_id,
+            package_path,
+            final_attempt.exit_code,
+            &detail,
+            launched_gui,
+        );
+        return Err(InstallError::new("installer", msg)
+            .with_exit_code(final_attempt.exit_code)
+            .with_handoff(launched_gui));
+    }
+
+    let msg = format_windows_exe_install_error(
+        app_id,
+        package_path,
+        final_attempt.exit_code,
+        &detail,
+        false,
+    );
+    Err(InstallError::new("installer", msg).with_exit_code(final_attempt.exit_code))
+}
+
+#[cfg(target_os = "windows")]
+fn run_hidden_install_dir_cleanup(install_dir: &Path) {
+    use std::process::Stdio;
+    let script = build_install_dir_cleanup_ps_script(install_dir, std::process::id());
+    let mut cmd = std::process::Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        &script,
+    ]);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _ = crate::win_quiet::quiet(cmd).status();
+}
+
+#[cfg(target_os = "windows")]
+fn terminate_app_processes(paths: &AppPaths, app_id: AppId, force_only: bool) {
+    use std::process::Stdio;
+    let adapter = get_adapter(app_id);
+    let image_names = windows_app_process_image_names(app_id);
+    let install_dir = resolve_safe_install_dir(adapter.detect_install(paths).install_path.as_deref());
+    let initially_running = adapter.is_running(paths);
+
+    if !force_only && initially_running {
+        // Gentle close first so Electron/tray apps flush state and tear down helpers cleanly.
+        for image in image_names {
+            let mut cmd = std::process::Command::new("taskkill.exe");
+            cmd.args(["/IM", image]);
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let _ = crate::win_quiet::quiet(cmd).status();
+        }
+        for _ in 0..10 {
+            if !adapter.is_running(paths) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    if force_only || adapter.is_running(paths) {
+        let _ = adapter.quit_app(paths);
+        for image in image_names {
+            let mut cmd = std::process::Command::new("taskkill.exe");
+            cmd.args(["/IM", image, "/T", "/F"]);
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let _ = crate::win_quiet::quiet(cmd).status();
+        }
+    }
+
+    // Also stop lingering background/daemon/language_server helpers still locking files
+    // inside the app's install directory (excluding tako-switch itself).
+    if let Some(ref dir) = install_dir {
+        run_hidden_install_dir_cleanup(dir);
+    }
+
+    let max_polls = if force_only { 12 } else { 10 };
+    for _ in 0..max_polls {
+        if !adapter.is_running(paths) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    // Brief settle window so Windows releases open file handles on the install directory.
+    let settle_ms = if force_only {
+        1200
+    } else if initially_running || install_dir.is_some() {
+        600
+    } else {
+        150
+    };
+    std::thread::sleep(Duration::from_millis(settle_ms));
+}
+
 #[cfg(target_os = "windows")]
 fn install_platform_package(
     paths: &AppPaths,
@@ -1380,28 +1692,32 @@ fn install_platform_package(
             };
             let mut args: Vec<String> = artifact.silent_args.clone().unwrap_or(default_args);
             // Manifest silentArgs can lag a packaging-format switch; the sniffed binary is ground truth.
-            if app_id == AppId::Antigravity && is_nsis_installer(package_path) {
+            let sniffed_nsis = is_nsis_installer(package_path);
+            if app_id == AppId::Antigravity && sniffed_nsis {
                 args = vec!["/S".to_string()];
             }
-            let out = crate::win_quiet::quiet(std::process::Command::new(package_path))
-                .args(args)
-                .output()
-                .map_err(|e| InstallError::new("installer", format!("运行安装程序失败: {e}")))?;
-            if !out.status.success() {
-                let code = out
-                    .status
-                    .code()
-                    .map_or_else(|| "unknown".to_string(), |c| c.to_string());
-                return Err(InstallError::new(
-                    "installer",
-                    format!(
-                        "静默安装失败 (exit {code}): {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    ),
-                )
-                .with_exit_code(out.status.code()));
-            }
-            Ok(())
+            let is_nsis_silent = uses_nsis_silent_flag(&args) || sniffed_nsis;
+            run_windows_exe_install_flow(
+                app_id,
+                package_path,
+                is_nsis_silent,
+                || terminate_app_processes(paths, app_id, false),
+                || {
+                    let mut cmd = std::process::Command::new(package_path);
+                    cmd.args(&args);
+                    let out = crate::win_quiet::quiet(cmd)
+                        .output()
+                        .map_err(|e| e.to_string())?;
+                    Ok(SilentExeAttemptResult {
+                        success: out.status.success(),
+                        exit_code: out.status.code(),
+                        stdout: out.stdout,
+                        stderr: out.stderr,
+                    })
+                },
+                || terminate_app_processes(paths, app_id, true),
+                || open_file_with_windows_shell(package_path),
+            )
         }
         other => Err(InstallError::new(
             "installer",
@@ -2162,5 +2478,155 @@ mod tests {
         assert_eq!(ctx["route"], serde_json::json!("国内加速"));
         assert_eq!(ctx["exit_code"], serde_json::json!(1223));
         assert_eq!(ctx["handoff"], serde_json::json!(true));
+        assert_eq!(
+            build_install_failure_location(AppId::WorkBuddy, &err),
+            "installer:workbuddy:installer"
+        );
+    }
+
+    #[test]
+    fn windows_exe_nsis_exit2_retries_then_hands_off_to_interactive_gui() {
+        let pkg = PathBuf::from(r"C:\Users\demo\.tako\switch\downloads\workbuddy\WorkBuddy-setup.exe");
+        let mut prep_calls = 0usize;
+        let mut exec_calls = 0usize;
+        let mut force_calls = 0usize;
+        let mut gui_calls = 0usize;
+
+        // Case 1: exit 2 on first try, succeeds after secondary process cleanup.
+        let ok = run_windows_exe_install_flow(
+            AppId::WorkBuddy,
+            &pkg,
+            true,
+            || prep_calls += 1,
+            || {
+                exec_calls += 1;
+                if exec_calls == 1 {
+                    Ok(SilentExeAttemptResult {
+                        success: false,
+                        exit_code: Some(2),
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    })
+                } else {
+                    Ok(SilentExeAttemptResult {
+                        success: true,
+                        exit_code: Some(0),
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    })
+                }
+            },
+            || force_calls += 1,
+            || {
+                gui_calls += 1;
+                true
+            },
+        );
+        assert!(ok.is_ok());
+        assert_eq!((prep_calls, exec_calls, force_calls, gui_calls), (1, 2, 1, 0));
+
+        // Case 2: still exit 2 on retry -> gracefully launches interactive installer & marks handoff=true.
+        let mut attempts = 0usize;
+        let mut force_count = 0usize;
+        let mut gui_launched = 0usize;
+        let err = run_windows_exe_install_flow(
+            AppId::WorkBuddy,
+            &pkg,
+            true,
+            || {},
+            || {
+                attempts += 1;
+                Ok(SilentExeAttemptResult {
+                    success: false,
+                    exit_code: Some(2),
+                    stdout: b"Installer requires elevation".to_vec(),
+                    stderr: b"NSIS aborted".to_vec(),
+                })
+            },
+            || force_count += 1,
+            || {
+                gui_launched += 1;
+                true
+            },
+        )
+        .expect_err("persistent exit 2 must return handoff error");
+        assert_eq!((attempts, force_count, gui_launched), (2, 1, 1));
+        assert_eq!(err.stage, "installer");
+        assert_eq!(err.exit_code, Some(2));
+        assert!(err.handoff);
+        assert!(is_external_installer_handoff_message(&err.message));
+        assert!(err.message.contains("Windows 原生安装窗口"));
+        assert!(err.message.contains("NSIS aborted"));
+        assert!(err.message.contains("Installer requires elevation"));
+        assert_eq!(
+            build_install_failure_location(AppId::WorkBuddy, &err),
+            "installer:workbuddy:installer"
+        );
+
+        // Case 3: non-2 exit code does not retry or launch GUI, and preserves stdout+stderr detail.
+        let mut non2_attempts = 0usize;
+        let mut non2_gui = 0usize;
+        let non2_err = run_windows_exe_install_flow(
+            AppId::Antigravity,
+            &pkg,
+            true,
+            || {},
+            || {
+                non2_attempts += 1;
+                Ok(SilentExeAttemptResult {
+                    success: false,
+                    exit_code: Some(5),
+                    stdout: b"Access denied writing target".to_vec(),
+                    stderr: Vec::new(),
+                })
+            },
+            || panic!("must not force-retry non-exit-2 failure"),
+            || {
+                non2_gui += 1;
+                true
+            },
+        )
+        .expect_err("exit 5 must fail without handoff");
+        assert_eq!((non2_attempts, non2_gui), (1, 0));
+        assert_eq!(non2_err.exit_code, Some(5));
+        assert!(!non2_err.handoff);
+        assert!(non2_err.message.contains("Access denied writing target"));
+        assert_eq!(
+            build_install_failure_location(AppId::Antigravity, &non2_err),
+            "installer:antigravity:installer"
+        );
+    }
+
+    #[test]
+    fn process_output_detail_and_install_dir_cleanup_helpers_are_bounded_and_safe() {
+        assert_eq!(format_process_output_detail(b"", b"", 100), "");
+        assert_eq!(
+            format_process_output_detail(b"  line1 \r\n\r\n line2 ", b"err1", 100),
+            "stderr: err1 | stdout: line1 | line2"
+        );
+        // UTF-8 safe truncation
+        let long_cn = "中文报错信息".repeat(20);
+        let truncated = format_process_output_detail(long_cn.as_bytes(), b"", 10);
+        assert_eq!(truncated.chars().count(), 13); // 10 chars + "..."
+        assert!(truncated.ends_with("..."));
+
+        assert!(uses_nsis_silent_flag(&["/S".to_string()]));
+        assert!(uses_nsis_silent_flag(&["/s".to_string()]));
+        assert!(!uses_nsis_silent_flag(&["--silent".to_string()]));
+
+        // Safe install dir resolution rejects broad system roots and accepts app-specific dirs.
+        assert!(resolve_safe_install_dir(Some(r"C:\Program Files")).is_none());
+        assert!(resolve_safe_install_dir(Some(r"C:\Users\alice\AppData\Local\Programs")).is_none());
+        assert!(resolve_safe_install_dir(Some(r"C:\WorkBuddy.exe")).is_none());
+        let resolved = resolve_safe_install_dir(Some(
+            r"C:\Users\alice\AppData\Local\Programs\WorkBuddy\WorkBuddy.exe",
+        ))
+        .expect("app-specific exe parent must resolve");
+        assert!(resolved.to_string_lossy().ends_with("WorkBuddy"));
+
+        let ps = build_install_dir_cleanup_ps_script(&resolved, 4242);
+        assert!(ps.contains("ProcessId -ne 4242"));
+        assert!(ps.contains("tako-switch*"));
+        assert!(ps.contains("WorkBuddy\\"));
     }
 }

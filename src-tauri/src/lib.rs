@@ -3962,6 +3962,31 @@ async fn ensure_default_tako_mode_before_launch(
     Ok(get_adapter(app_id).read_mode(paths) == activated)
 }
 
+fn build_switch_failure_telemetry(
+    app_id: AppId,
+    mode_str: &str,
+    auto_restart: bool,
+    gateway_diag: Option<&agy_proxy::GatewayFailureDiagnosis>,
+) -> (serde_json::Value, serde_json::Value) {
+    let mut props = serde_json::json!({
+        "mode": mode_str,
+        "auto_restart": auto_restart,
+    });
+    let mut ctx = serde_json::json!({
+        "app_id": app_id.as_str(),
+        "mode": mode_str,
+    });
+    if let Some(diag) = gateway_diag {
+        props["gateway_failure_reason"] = serde_json::json!(diag.reason);
+        props["gateway_failure_detail"] = serde_json::json!(diag.detail);
+        props["gateway_port"] = serde_json::json!(agy_proxy::LOCAL_GATEWAY_PORT);
+        ctx["gateway_failure_reason"] = serde_json::json!(diag.reason);
+        ctx["gateway_failure_detail"] = serde_json::json!(diag.detail);
+        ctx["gateway_port"] = serde_json::json!(agy_proxy::LOCAL_GATEWAY_PORT);
+    }
+    (props, ctx)
+}
+
 #[tauri::command]
 async fn set_app_mode(
     app: AppHandle,
@@ -3975,17 +4000,28 @@ async fn set_app_mode(
         AppMode::Official => "official",
         AppMode::Fusion => "fusion",
     };
-    if let Err(err) = select_mode(&paths, app_id, mode) {
+    let paths_for_select = paths.clone();
+    let select_res = tauri::async_runtime::spawn_blocking(move || {
+        select_mode(&paths_for_select, app_id, mode)
+    })
+    .await
+    .map_err(|e| format!("切换模式任务异常中断: {e}"))
+    .and_then(|res| res);
+    if let Err(err) = select_res {
+        let gateway_diag = agy_proxy::take_last_gateway_failure();
+        let (props, ctx) = build_switch_failure_telemetry(
+            app_id,
+            mode_str,
+            auto_restart,
+            gateway_diag.as_ref(),
+        );
         telemetry::track_event(
             &paths,
             "client_switch",
             app_id.as_str(),
             false,
             0,
-            serde_json::json!({
-                "mode": mode_str,
-                "auto_restart": auto_restart,
-            }),
+            props,
         );
         telemetry::report_error(
             &paths,
@@ -3996,10 +4032,7 @@ async fn set_app_mode(
                 message: &err,
                 location: "lib.rs:set_app_mode",
                 stack: "",
-                context: serde_json::json!({
-                    "app_id": app_id.as_str(),
-                    "mode": mode_str,
-                }),
+                context: ctx,
             },
         );
         return Err(err);
@@ -4876,6 +4909,7 @@ async fn install_or_upgrade_app(
             }
             Err(err) if !err.is_cancelled() => {
                 let (props, ctx) = installer::build_install_failure_telemetry(app_id, err);
+                let location = installer::build_install_failure_location(app_id, err);
                 telemetry::track_event(
                     &paths,
                     "client_install_done",
@@ -4891,7 +4925,7 @@ async fn install_or_upgrade_app(
                         category: "installer",
                         error_type: "ClientInstallFailed",
                         message: &err.message,
-                        location: "lib.rs:install_or_upgrade_app",
+                        location: &location,
                         stack: "",
                         context: ctx,
                     },
@@ -5101,7 +5135,10 @@ pub fn run() {
                 || ide_plugins::any_ide_plugin_uses_local_gateway(&paths)
                 || cli_tools::any_cli_tool_uses_local_gateway(&paths);
             if any_gateway {
-                let _ = agy_proxy::ensure_gateway_service(&paths);
+                let gw_paths = paths.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _ = agy_proxy::ensure_gateway_service(&gw_paths);
+                });
             }
             adapters::claude_code_seed::spawn_background_claude_code_seed(
                 paths.clone(),
@@ -6399,5 +6436,50 @@ mod tests {
             .find(|row| row["slug"].as_str() == Some("claude-opus-5-5"))
             .unwrap();
         assert_eq!(opus_row["context_window"].as_u64(), Some(600_000));
+    }
+
+    #[test]
+    fn switch_failure_telemetry_preserves_gateway_failure_diagnosis() {
+        let diag = agy_proxy::GatewayFailureDiagnosis {
+            reason: "port_occupied",
+            detail: "bind 127.0.0.1:18419 AddrInUse".to_string(),
+        };
+        let (props, ctx) = build_switch_failure_telemetry(AppId::Codex, "tako", true, Some(&diag));
+        assert_eq!(props["mode"], serde_json::json!("tako"));
+        assert_eq!(props["auto_restart"], serde_json::json!(true));
+        assert_eq!(props["gateway_failure_reason"], serde_json::json!("port_occupied"));
+        assert_eq!(
+            props["gateway_failure_detail"],
+            serde_json::json!("bind 127.0.0.1:18419 AddrInUse")
+        );
+        assert_eq!(
+            props["gateway_port"],
+            serde_json::json!(agy_proxy::LOCAL_GATEWAY_PORT)
+        );
+        assert_eq!(ctx["app_id"], serde_json::json!("codex"));
+        assert_eq!(ctx["gateway_failure_reason"], serde_json::json!("port_occupied"));
+        assert_eq!(
+            ctx["gateway_failure_detail"],
+            serde_json::json!("bind 127.0.0.1:18419 AddrInUse")
+        );
+        assert_eq!(
+            ctx["gateway_port"],
+            serde_json::json!(agy_proxy::LOCAL_GATEWAY_PORT)
+        );
+
+        let (plain_props, plain_ctx) =
+            build_switch_failure_telemetry(AppId::Claude, "official", false, None);
+        assert!(plain_props.get("gateway_failure_reason").is_none());
+        assert!(plain_ctx.get("gateway_failure_reason").is_none());
+    }
+
+    #[test]
+    fn tauri_config_embeds_webview2_bootstrapper_on_windows() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(
+            conf["bundle"]["windows"]["webviewInstallMode"]["type"],
+            serde_json::json!("embedBootstrapper")
+        );
     }
 }
