@@ -1576,6 +1576,94 @@ export function parseOrganizeFailure(error: unknown): OrganizeFailure {
   };
 }
 
+
+export interface CloudSeatUser {
+  userId: number;
+  username: string;
+  group: string;
+  remainCny: number;
+}
+
+export interface CloudSeatLease {
+  id: number;
+  provider: string;
+  accountCode: string;
+  slotNo: number;
+  autoSwitch: boolean;
+  clientKind: string;
+  status: string;
+  expiresAt: string;
+}
+
+export interface CloudSeatSlot {
+  slotNo: number;
+  occupied: boolean;
+  reserved: boolean;
+  isMine: boolean;
+  memberBadge: string;
+}
+
+export interface CloudSeatVehicle {
+  accountCode: string;
+  provider: string;
+  tier: string;
+  tierLabel: string;
+  status: string;
+  visibility: string;
+  isExclusiveLocked: boolean;
+  isPinnedByMe: boolean;
+  isCurrentLease: boolean;
+  totalUnits: number;
+  soldUnits: number;
+  availableUnits: number;
+  minPurchaseUnits: number;
+  unitSeatPriceCny: number;
+  packagePriceCny: number;
+  maxCarpoolers: number;
+  activeCarpoolers: number;
+  myPurchasedUnits: number;
+  maxDevices: number;
+  quotaKnown: boolean;
+  window5hPct: number;
+  window5hResetAt: string;
+  window7dPct: number;
+  window7dResetAt: string;
+  claude5hPct?: number | null;
+  claude7dPct?: number | null;
+  mySharePct?: number | null;
+  myUsable5hPct?: number | null;
+  myUsable7dPct?: number | null;
+  slots: CloudSeatSlot[];
+}
+
+export interface CloudSeatSubscription {
+  id: number;
+  orderNo: string;
+  provider: string;
+  planCode: string;
+  seatsPurchased: number;
+  proUnitsEquiv: number;
+  pinnedAccountCode: string;
+  exclusiveLock: boolean;
+  priceCny: number;
+  expiresAt: string;
+}
+
+export interface CloudSeatsSnapshot {
+  allowed: boolean;
+  gatewayUrl: string;
+  seatsWebUrl: string;
+  takoCliInstalled: boolean;
+  takoCliVersion: string | null;
+  user: CloudSeatUser | null;
+  activeLeases: CloudSeatLease[];
+  vehicles: CloudSeatVehicle[];
+  activeSubscriptions: CloudSeatSubscription[];
+}
+
+export type CloudSeatLaunchTarget = "hub" | "cli" | "tui";
+export type CloudSeatActionKind = "switch" | "release";
+
 export const api = {
   getSkillsHubSnapshot: () => invoke<SkillsHubSnapshot>("get_skills_hub_snapshot"),
   toggleSkillPlatform: (id: string, platform: ExtPlatform, enabled: boolean) =>
@@ -1924,5 +2012,23 @@ export const api = {
       workDir: workDir ?? null,
       overrideModel: overrideModel ?? null,
       useSecondary: useSecondary ?? null,
+    }),
+  getCloudSeatsSnapshot: () =>
+    invoke<CloudSeatsSnapshot>("get_cloud_seats_snapshot"),
+  launchCloudSeatSession: (
+    target: CloudSeatLaunchTarget,
+    accountCode?: string | null,
+  ) =>
+    invoke<string>("launch_cloud_seat_session", {
+      target,
+      accountCode: accountCode ?? null,
+    }),
+  runCloudSeatAction: (
+    action: CloudSeatActionKind,
+    accountCode?: string | null,
+  ) =>
+    invoke<string>("run_cloud_seat_action", {
+      action,
+      accountCode: accountCode ?? null,
     }),
 };

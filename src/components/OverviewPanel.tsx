@@ -17,6 +17,7 @@ import {
   Globe2,
   GripVertical,
   Image as ImageIcon,
+  Laptop,
   LayoutGrid,
   Loader2,
   Power,
@@ -24,7 +25,9 @@ import {
   RotateCcw,
   RotateCw,
   SlidersHorizontal,
+  ShieldCheck,
   Sparkles,
+  Terminal,
   UserPlus,
 } from "lucide-react";
 import { formatUnsupportedPlatformMessage } from "../lib/install-progress";
@@ -38,6 +41,8 @@ import {
   type CliToolsSnapshot,
   type CliToolUpdateEntry,
   type CliUpdateInfo,
+  type CloudSeatLaunchTarget,
+  type CloudSeatsSnapshot,
   type DashboardPayload,
   type EdgeOneSiteRecord,
   type EdgeOneStatus,
@@ -70,6 +75,7 @@ import {
 } from "../lib/growth";
 import { AppBrandIcon, IdeEditorIcon, IdePluginIcon } from "./BrandIcons";
 import { CliToolsSection } from "./CliToolsSection";
+import { CloudSeatBrandMark } from "./CloudSeatsPanel";
 import type { McpToolKey } from "./McpInlineTheater";
 import {
   APP_DISPLAY_NAMES,
@@ -153,6 +159,10 @@ interface OverviewPanelProps {
   onSyncTakoCliAuth?: () => void;
   onLaunchCliInTerminal?: (toolId: CliToolId, terminalId?: string | null, workDir?: string | null) => void;
   onRefreshCliTools?: () => void;
+  cloudSeats?: CloudSeatsSnapshot | null;
+  busyCloudSeatKey?: string | null;
+  onOpenCloudSeats?: () => void;
+  onLaunchCloudSeat?: (target: CloudSeatLaunchTarget, accountCode?: string | null) => void;
 }
 
 const MODE_OPTIONS: { id: "official" | "tako"; label: string }[] = [
@@ -360,6 +370,10 @@ export function OverviewPanel({
   onSyncTakoCliAuth,
   onLaunchCliInTerminal,
   onRefreshCliTools,
+  cloudSeats = null,
+  busyCloudSeatKey = null,
+  onOpenCloudSeats,
+  onLaunchCloudSeat,
 }: OverviewPanelProps) {
   const appsById = new Map((dashboard?.apps ?? []).map((app) => [app.id, app]));
   const desktopOrder = normalizeOrder(dashboard?.state.desktopAppOrder, CLIENT_ORDER);
@@ -1564,6 +1578,93 @@ export function OverviewPanel({
           </section>
         );
       })}
+
+      {/* Whitelist-Only Cloud Seats Entry Strip (ZERO DOM for non-whitelisted users) */}
+      {cloudSeats?.allowed === true && (() => {
+        const activeLease = cloudSeats.activeLeases[0] ?? null;
+        const vehicleCount = cloudSeats.vehicles.length;
+        const remainCny = cloudSeats.user?.remainCny;
+        const summaryParts: string[] = [];
+        if (activeLease) {
+          summaryParts.push(`当前在线 ${activeLease.accountCode}`);
+        } else if (vehicleCount > 0) {
+          summaryParts.push(`${vehicleCount} 辆 Ultra 车舱就绪`);
+        } else {
+          summaryParts.push("支持一键优选高额度车舱");
+        }
+        if (typeof remainCny === "number") {
+          summaryParts.push(`余额 ¥${remainCny.toFixed(2)}`);
+        }
+        summaryParts.push("¥75/席 · 最低 5 席起");
+
+        return (
+          <section
+            data-testid="cloud-seats-entry-card"
+            aria-label="Antigravity 云端坐席"
+            className="tako-card-surface border border-[var(--accent-border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] px-[var(--density-card-px)] py-2.5 flex flex-wrap items-center justify-between gap-2.5 min-w-0 transition-colors"
+          >
+            <div className="flex items-center gap-2.5 min-w-0 flex-1">
+              <CloudSeatBrandMark className="h-7 w-7 shrink-0" />
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="text-[13px] font-semibold text-[var(--text-primary)]">
+                    Antigravity 云端坐席
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--accent-border)] shrink-0">
+                    <ShieldCheck className="h-2.5 w-2.5" />
+                    <span>白名单</span>
+                  </span>
+                  {activeLease && (
+                    <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[var(--success-soft)] text-[var(--success)] shrink-0">
+                      租约在线
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11.5px] text-[var(--text-secondary)] truncate mt-0.5 tabular-nums">
+                  {summaryParts.join(" · ")}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+              {onLaunchCloudSeat && (
+                <>
+                  <button
+                    type="button"
+                    data-testid="overview-cloud-seats-launch-hub"
+                    disabled={busyCloudSeatKey !== null || !cloudSeats.takoCliInstalled}
+                    onClick={() => onLaunchCloudSeat("hub")}
+                    className="tako-btn-press h-[28px] px-2.5 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11.5px] font-medium inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
+                  >
+                    <Laptop className="h-3 w-3 shrink-0" />
+                    <span>{busyCloudSeatKey === "hub:auto" ? "启动中..." : "启动桌面坐席"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="overview-cloud-seats-launch-tui"
+                    disabled={busyCloudSeatKey !== null || !cloudSeats.takoCliInstalled}
+                    onClick={() => onLaunchCloudSeat("tui")}
+                    className="tako-btn-press h-[28px] px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[11.5px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
+                  >
+                    <Terminal className="h-3 w-3 text-[var(--accent)] shrink-0" />
+                    <span>终端选车 TUI</span>
+                  </button>
+                </>
+              )}
+              {onOpenCloudSeats && (
+                <button
+                  type="button"
+                  data-testid="open-cloud-seats-panel"
+                  onClick={onOpenCloudSeats}
+                  className="tako-btn-press h-[28px] px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[11.5px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
+                >
+                  <span>坐席面板 →</span>
+                </button>
+              )}
+            </div>
+          </section>
+        );
+      })()}
 
       {/* Section 2: Three Equal-Tier Capability Entry Cards (Desktop Clients above untouched) */}
       {(() => {

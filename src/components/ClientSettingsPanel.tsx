@@ -7,11 +7,14 @@ import {
   Download,
   ExternalLink,
   Info,
+  Laptop,
   Loader2,
   Power,
   RefreshCw,
   RotateCw,
+  ShieldCheck,
   SlidersHorizontal,
+  Terminal,
 } from "lucide-react";
 import {
   api,
@@ -21,6 +24,8 @@ import {
   type AppUpdateStatus,
   type ClientModelOption,
   type ClaudePermissionMode,
+  type CloudSeatLaunchTarget,
+  type CloudSeatsSnapshot,
   type CodexLoginProbe,
   type DashboardPayload,
   type InstallProgressEvent,
@@ -29,6 +34,7 @@ import {
 } from "../lib/api";
 import { formatUnsupportedPlatformMessage } from "../lib/install-progress";
 import { AppBrandIcon } from "./BrandIcons";
+import { CloudSeatBrandMark } from "./CloudSeatsPanel";
 import {
   APP_DISPLAY_NAMES,
   APP_SUBTITLES,
@@ -69,6 +75,10 @@ interface ClientSettingsPanelProps {
   onRestoreAppUi: (app: AppSnapshot) => void;
   onOpenModelPicker: (appId: AppId) => void;
   onSaveInlineSettings: (patch: SettingsPatch, successMessage: string) => Promise<void>;
+  cloudSeats?: CloudSeatsSnapshot | null;
+  busyCloudSeatKey?: string | null;
+  onOpenCloudSeats?: () => void;
+  onLaunchCloudSeat?: (target: CloudSeatLaunchTarget, accountCode?: string | null) => void;
 }
 
 function getUiPatchPresentation(app: AppSnapshot): {
@@ -165,6 +175,10 @@ export function ClientSettingsPanel({
   onRestoreAppUi,
   onOpenModelPicker,
   onSaveInlineSettings,
+  cloudSeats = null,
+  busyCloudSeatKey = null,
+  onOpenCloudSeats,
+  onLaunchCloudSeat,
 }: ClientSettingsPanelProps) {
   const [diagOpen, setDiagOpen] = useState(false);
   const [recoverDismissed, setRecoverDismissed] = useState(false);
@@ -884,6 +898,81 @@ export function ClientSettingsPanel({
               </StatusPill>
             </div>
           )}
+
+          {/* Antigravity-only Whitelist Cloud Seats Control (ZERO DOM for non-whitelisted users) */}
+          {app.id === "antigravity" && cloudSeats?.allowed === true && (() => {
+            const activeLease = cloudSeats.activeLeases[0] ?? null;
+            return (
+              <div
+                data-testid="agy-cloud-seats-card"
+                className="tako-setting-row flex flex-col gap-2.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <CloudSeatBrandMark className="h-6 w-6 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="text-[13px] font-medium text-[var(--text-primary)]">
+                          Antigravity 云端坐席
+                        </span>
+                        <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--accent-border)]">
+                          <ShieldCheck className="h-2.5 w-2.5" />
+                          <span>白名单专享</span>
+                        </span>
+                        {activeLease && (
+                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[var(--success-soft)] text-[var(--success)] font-mono">
+                            在线 · {activeLease.accountCode}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5">
+                        {activeLease
+                          ? `当前使用车舱 ${activeLease.accountCode}（槽位 #${activeLease.slotNo}），支持零重启热切或退出还原个人号。`
+                          : `共 ${cloudSeats.vehicles.length} 辆 Ultra 车舱就绪，一键启动桌面端或终端选车 TUI。`}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {onLaunchCloudSeat && (
+                    <>
+                      <button
+                        type="button"
+                        data-testid="agy-cloud-seats-launch-hub"
+                        disabled={busyCloudSeatKey !== null || !cloudSeats.takoCliInstalled}
+                        onClick={() => onLaunchCloudSeat("hub")}
+                        className="tako-btn-press h-[30px] px-3 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
+                      >
+                        <Laptop className="h-3.5 w-3.5 shrink-0" />
+                        <span>{busyCloudSeatKey === "hub:auto" ? "启动中..." : "启动桌面坐席"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="agy-cloud-seats-launch-tui"
+                        disabled={busyCloudSeatKey !== null || !cloudSeats.takoCliInstalled}
+                        onClick={() => onLaunchCloudSeat("tui")}
+                        className="tako-btn-press h-[30px] px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
+                      >
+                        <Terminal className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
+                        <span>终端选车 TUI</span>
+                      </button>
+                    </>
+                  )}
+                  {onOpenCloudSeats && (
+                    <button
+                      type="button"
+                      data-testid="agy-open-cloud-seats-panel"
+                      onClick={onOpenCloudSeats}
+                      className="tako-btn-press h-[30px] px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+                    >
+                      <span>打开云端坐席面板 →</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Antigravity-only: Dedicated Agy Key & 32-slot note */}
           {app.id === "antigravity" && (

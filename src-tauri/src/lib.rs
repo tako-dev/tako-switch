@@ -5,6 +5,7 @@ pub mod auth;
 mod catalog_sync;
 pub mod cli_tools;
 pub mod client_monitor;
+pub mod cloud_seats;
 pub mod config;
 mod context_limits;
 pub mod edgeone;
@@ -5504,6 +5505,31 @@ async fn get_sanitized_diagnostics_preview() -> Result<serde_json::Value, String
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+
+#[tauri::command]
+async fn get_cloud_seats_snapshot() -> Result<cloud_seats::CloudSeatsSnapshot, String> {
+    let paths = AppPaths::detect()?;
+    Ok(cloud_seats::get_cloud_seats_snapshot_for_paths(&paths, None).await)
+}
+
+#[tauri::command]
+async fn launch_cloud_seat_session(
+    target: String,
+    account_code: Option<String>,
+) -> Result<String, String> {
+    let paths = AppPaths::detect()?;
+    cloud_seats::launch_cloud_seat_session_for_paths(&paths, target, account_code, None).await
+}
+
+#[tauri::command]
+async fn run_cloud_seat_action(
+    action: String,
+    account_code: Option<String>,
+) -> Result<String, String> {
+    let paths = AppPaths::detect()?;
+    cloud_seats::run_cloud_seat_action_for_paths(&paths, action, account_code, None).await
+}
+
 pub fn run() {
     telemetry::install_panic_hook();
     let initial_cache = AppPaths::detect()
@@ -5792,6 +5818,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_dashboard,
+            get_cloud_seats_snapshot,
+            launch_cloud_seat_session,
+            run_cloud_seat_action,
             get_running_states,
             login_oauth,
             login_with_key,
