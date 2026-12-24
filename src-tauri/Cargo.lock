@@ -4499,7 +4499,7 @@ dependencies = [
 
 [[package]]
 name = "tako-switch"
-version = "2.4.30"
+version = "2.4.31"
 dependencies = [
  "base64 0.22.1",
  "bytes",
