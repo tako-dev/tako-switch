@@ -9,7 +9,7 @@
     ],
     "notes": "所有桌面客户端与受控 CLI 工具（如 agy）版本由此锁文件统一管控。上线新版前须先拉取官方 changelog 分析并通过对应门禁验收（Desktop 三门禁 + Win-Lab；agy 须先在隔离测试台完成全平台真实 SHA-512 校验，并实测现役 Tako 网关模式与云端坐席代理模式），再由人工 promote 更新此文件并渲染 manifest/manifest.json 与 manifest/agy-cli/manifests/*.json。旧自研 agy-gateway 已退役，不再作为 agy 验收前置。"
   },
-  "updatedAt": "2026-12-23T18:29:12Z",
+  "updatedAt": "2026-12-24T06:45:08Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -184,10 +184,10 @@
     },
     "antigravity": {
       "displayName": "Google Antigravity",
-      "version": "2.43.0",
+      "version": "2.43.1",
       "status": "approved",
-      "approvedAt": "2026-12-23T00:33:45Z",
-      "changelogSummary": "2.43.0: 跟进上游正式版本例行晋级；updater yml 未附 releaseNotes。app.asar 解包差分（2.42.0→2.43.0，darwin-arm64，沙盒缓存真包 238396360→241389207 字节，SHA-512 校验一致，TestBench run-20261223-006）：1203→1204 文件，新增 1（dist/computer/hubWindowSpace.js）、删除 0、变更 29、未变 1174。变更集中在 dist/computerActuator (13)、dist/computer (7)、dist/desktopHost (3) 及 dist/main.js、dist/menu.js、dist/preload.js、dist/remote、dist/scriptJail.js、package.json；Info.plist 仅 CFBundleShortVersionString/CFBundleVersion（2.42.0→2.43.0）与 ElectronAsarIntegrity Resources/app.asar SHA-256 随包更新，隐私权限键与 default_app.asar 不变；自动更新端点 antigravity-hub-auto-updater (1→1) 与 ide-auto-updater (1→1) 计数不变，登录地区限制信号为 0 且 MCP 注入面无新增破坏项。双平台三门禁与真汉化实测通过（TestBench run-20261223-001 macos-sandbox / run-20261223-004 win11-sandbox，2026-12-23T00:29Z，exit 0，双端 3/3 PASS，包内版本 2.43.0，app.asar 1204 文件 / 830 JS，词典 4548 条，realPatch.ok=true，patchVersion=2.73bd0e27，macOS codesign=true，cleaned=true；Windows 异常审计 warn 仅因尚无 antigravity.windows.json 基线档案，按 2026-12-07 统一放行口径不构成阻塞）。",
+      "approvedAt": "2026-12-24T06:45:08Z",
+      "changelogSummary": "2.43.1: 跟进上游正式版本例行维护晋级；updater yml 未附 releaseNotes。app.asar 与完整 bundle 解包差分（2.43.0→2.43.1，darwin-arm64，沙盒缓存真包 241389207→241390574 字节，SHA-512 校验一致，TestBench run-20261224-035 / run-20261224-036，cleaned=true）：app.asar 1204→1204 文件（+0/-0/~1/=1203），仅 package.json 版本号变更（2.43.0→2.43.1），其余 1203 文件字节级一致；全 bundle 668→668 文件无增删，除 Assets.car（1912504→1912360，-144B）与重签元数据外，language_server / agy-desktop-helper / agy-desktop-rtc 等全部原生二进制体积零变化；Info.plist 仅 CFBundleShortVersionString/CFBundleVersion（2.43.0→2.43.1）与 ElectronAsarIntegrity Resources/app.asar SHA-256 随包更新，隐私权限键与 default_app.asar 不变；自动更新端点 antigravity-hub-auto-updater (1→1) 与 ide-auto-updater (1→1) 计数不变，登录地区限制信号为 0 且 MCP 注入面无新增破坏项。双平台三门禁与真汉化实测通过（TestBench run-20261224-031 macos-sandbox / run-20261224-032 win11-sandbox，2026-12-24T06:42Z，exit 0，双端 3/3 PASS，包内版本 2.43.1，app.asar 1204 文件 / 830 JS，词典 4548 条，realPatch.ok=true，patchVersion=2.73bd0e27，macOS codesign=true / Developer ID Application: Google LLC (EQHXZ8M8AV)，Windows Authenticode Valid / Google LLC，cleaned=true；Windows 异常审计 warn 仅因尚无 antigravity.windows.json 基线档案，按 2026-12-07 统一放行口径不构成阻塞）。",
       "gates": {
         "localization": "pass",
         "injection": "pass",
@@ -196,45 +196,45 @@
         "dualPlatform": true,
         "macosStatus": "pass",
         "windowsStatus": "warn",
-        "windowsAnomalyAuditNote": "尚无 antigravity.windows.json 基线档案，属首次建档空缺非异常项，按 2026-12-07 统一放行口径算 PASS（与 2.38/2.39/2.40/2.41.1/2.42.0 晋级一致）"
+        "windowsAnomalyAuditNote": "尚无 antigravity.windows.json 基线档案，属首次建档空缺非异常项，按 2026-12-07 统一放行口径算 PASS（与 2.38/2.39/2.40/2.41.1/2.42.0/2.43.0 晋级一致）"
       },
       "platforms": {
         "macos-arm64": {
-          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.43.0-5263520628080640/darwin-arm/Antigravity.zip",
-          "version": "2.43.0",
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.43.1-4643048328658944/darwin-arm/Antigravity.zip",
+          "version": "2.43.1",
           "installType": "zip",
-          "sha512": "52391ebced8dffe012f4f952749826e6e2b0271f5b7bbc0456a78bc68fdc0f3fb7952168c4d648b1696386208d34a6fac718a9831ceed7da6b53c8fe1950a1f4",
-          "size": 241389207,
+          "sha512": "7357347522197f6c4206d90a1775951424ceeb5cf5624b37e0551301620663daf878b337d19e53c61b140b00150cbabd3c2cb9dbcbb236c96fab1dfdaee8f4ba",
+          "size": 241390574,
           "appBundleName": "Antigravity.app"
         },
         "macos-x64": {
-          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.43.0-5263520628080640/darwin-x64/Antigravity.zip",
-          "version": "2.43.0",
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.43.1-4643048328658944/darwin-x64/Antigravity.zip",
+          "version": "2.43.1",
           "installType": "zip",
-          "sha512": "92b58093f5cc826463802ab71411680346e3add653d9d06a1d7d76e3bc17054760c41acfca1efc2f337d06dfd731bf2d776983f68ebf9c3bd50d922112861711",
-          "size": 247151586,
+          "sha512": "624e32a708d7394c008b5ae5d0ca97734931d704f931e3d35697a80322545cc1b05a39fdce415ea6d097c0f0354389287ca591447818b4b7a9b50ceab60f5b79",
+          "size": 247152886,
           "appBundleName": "Antigravity.app"
         },
         "windows-x64": {
-          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.43.0-5263520628080640/windows-x64/Antigravity-x64.exe",
-          "version": "2.43.0",
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.43.1-4643048328658944/windows-x64/Antigravity-x64.exe",
+          "version": "2.43.1",
           "installType": "exe",
-          "sha512": "3f63ecfd340b94f336ba698cd2f676d89d85d58ea5cb96c18084f64c944e91b1e285eb889e3c9f960eb84676910af0a093f8b14abb661b72981ecb1aee9f5c96",
-          "size": 195979688,
+          "sha512": "5f9105a2b2b06b34e72b2284cfefc479f5a3db5a7fb442e4a3f1c11f0f84997fac8e6e65dde0e1db642e677b1b00082e0f279b334d7d818cacb2dbbda2e39043",
+          "size": 196003072,
           "silentArgs": [
             "/S"
           ]
         }
       },
-      "releaseNotes": "Google Antigravity 2.43.0：同步官方最新稳定版本，优化桌面操控与窗口辅助体验，完整兼容 Tako 服务与简体中文界面。",
+      "releaseNotes": "Google Antigravity 2.43.1：同步官方最新稳定版本，包含例行维护与稳定性优化，完整兼容 Tako 服务与简体中文界面。",
       "highlights": [
-        "同步 Google Antigravity 2.43.0 官方正式版，常规升级桌面辅助与交互体验",
+        "同步 Google Antigravity 2.43.1 官方正式版，完成常规维护与稳定性优化",
         "完整支持简体中文界面，自动保留现有 Tako 连接与个人配置",
         "采用国内高速下载，升级后开箱即用"
       ],
-      "publishedAt": "2026-12-23T00:33:45Z",
+      "publishedAt": "2026-12-24T06:45:08Z",
       "compatibilityNote": "已通过 macOS 与 Windows 双端兼容性、官方签名与简体中文界面验证，采用国内高速下载，安装后可直接使用 Tako 模型。",
-      "verificationAudit": "已通过 macOS 与 Windows 双端沙箱三门禁验收（TestBench run-20261223-001 / run-20261223-004，2026-12-23T00:29Z），真汉化实测 realPatch.ok=true（macOS codesign=true，patchVersion=2.73bd0e27），清理回执 cleaned=true；解包差分（run-20261223-006）无隐私权限/登录地区/自动更新端点变化。Windows anomalyAudit 仅因尚无 antigravity.windows.json 基线档案提示 warn，属首次建档空缺，按 2026-12-07 统一放行口径不构成阻塞；win11 Hyper-V 母盘缺位，实机冷启动冒烟不阻塞放行。国内加速镜像待合入后由 mirror-pinned 流水线补齐。"
+      "verificationAudit": "已通过 macOS 与 Windows 双端沙盒三门禁验收（TestBench run-20261224-031 / run-20261224-032，2026-12-24T06:42Z，exit=0，双端 3/3 checks PASS），真汉化实测 realPatch.ok=true（macOS codesign=true，patchVersion=2.73bd0e27，词典 4548 条），清理回执 cleaned=true；解包差分（run-20261224-035 / run-20261224-036，0B 复用缓存）确认 app.asar 1204→1204 仅 package.json 版本号变更（2.43.0→2.43.1），其余 1203 文件零变化，Assets.car 微调 -144B，Info.plist 仅版本号与 ElectronAsarIntegrity hash 更新，隐私权限键、default_app.asar、原生二进制体积、自动更新端点（1→1）与登录地区信号（0→0）全不变。Windows anomalyAudit 仅因尚无 antigravity.windows.json 基线档案提示 warn，属首次建档空缺，按 2026-12-07 统一放行口径不构成阻塞；win11 Hyper-V 母盘缺位，实机冷启动冒烟不阻塞放行。国内加速镜像待合入后由 mirror-pinned 流水线补齐。"
     },
     "workbuddy": {
       "displayName": "WorkBuddy",
