@@ -10642,17 +10642,19 @@ mod tests {
         }
         impl Drop for ProxyEnvGuard {
             fn drop(&mut self) {
+                for (k, _) in &self.saved {
+                    std::env::remove_var(k);
+                }
                 for (k, v) in &self.saved {
-                    match v {
-                        Some(val) => std::env::set_var(k, val),
-                        None => std::env::remove_var(k),
+                    if let Some(val) = v {
+                        std::env::set_var(k, val);
                     }
                 }
                 crate::network::invalidate_auto_route_cache();
             }
         }
 
-        let _env_guard = ProxyEnvGuard::new(&[
+        const PROXY_ENV_KEYS: &[&str] = &[
             "HTTP_PROXY",
             "http_proxy",
             "HTTPS_PROXY",
@@ -10661,7 +10663,9 @@ mod tests {
             "all_proxy",
             "NO_PROXY",
             "no_proxy",
-        ]);
+            "REQUEST_METHOD",
+        ];
+        let _env_guard = ProxyEnvGuard::new(PROXY_ENV_KEYS);
 
         let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_addr = proxy_listener.local_addr().unwrap();
@@ -10681,14 +10685,12 @@ mod tests {
         });
 
         let proxy_url = format!("http://127.0.0.1:{}", proxy_addr.port());
+        // 先清空全部大小写变体再设值，兼容 Windows 环境变量大小写不敏感特性（避免 remove_var("http_proxy") 误删刚设好的 HTTP_PROXY）。
+        for key in PROXY_ENV_KEYS {
+            std::env::remove_var(key);
+        }
         std::env::set_var("HTTP_PROXY", &proxy_url);
-        std::env::remove_var("http_proxy");
-        std::env::remove_var("HTTPS_PROXY");
-        std::env::remove_var("https_proxy");
-        std::env::remove_var("ALL_PROXY");
-        std::env::remove_var("all_proxy");
         std::env::set_var("NO_PROXY", "127.0.0.1,localhost,::1");
-        std::env::remove_var("no_proxy");
 
         let tmp = tempfile::tempdir().unwrap();
         let paths = AppPaths::for_test(tmp.path());
