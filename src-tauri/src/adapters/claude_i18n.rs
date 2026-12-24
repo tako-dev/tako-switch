@@ -17,6 +17,15 @@ use crate::adapters::asar_patch::{
     patch_windows_pe_asar_integrity, probe_bundle_write_access, read_bundle_file_checked,
     update_info_plist_asar_key_hash, write_bundle_file_checked,
 };
+use crate::adapters::claude_i18n_catalog::{
+    has_supported_ion_i18n_catalog, patch_archive_frame_shell_i18n,
+    patch_ion_index_html_catalogs_meta, prepare_ion_catalog, translate_en_to_zh,
+    FrameShellPatchSpec, IonResolvedCatalog,
+};
+#[cfg(test)]
+use crate::adapters::claude_i18n_catalog::patch_frame_shell_html_meta;
+#[cfg(test)]
+use crate::adapters::claude_i18n_js_extract::extract_js_format_messages;
 use crate::adapters::{AppId, DesktopAppAdapter};
 use crate::config::{write_atomic, AppPaths};
 use serde::{Deserialize, Serialize};
@@ -39,7 +48,7 @@ const CLAUDE_UI_POLISH_STYLE_ID: &str = "tako-claude-code-landing-polish";
 
 /// Bump this only when Claude Desktop's patch engine / injected script / polish CSS changes
 /// independently of `claude_zh_dict.json` (dictionary edits auto-bump via content hash).
-pub const CLAUDE_UI_PATCH_ENGINE_REV: u32 = 4;
+pub const CLAUDE_UI_PATCH_ENGINE_REV: u32 = 5;
 pub const CLAUDE_ZH_DICT_RAW: &str = include_str!("claude_zh_dict.json");
 
 const KNOWN_DYNAMIC_EN: &[(&str, &str)] = &[
@@ -53,6 +62,10 @@ const KNOWN_DYNAMIC_EN: &[(&str, &str)] = &[
     ("4EGZ/Kv9qH", "Most efficient for everyday tasks"),
     ("4N8a6wReLf", "Best for math and coding challenges"),
     ("4RgMF5iUDm", "Extended"),
+    (
+        "5nUga8tagy",
+        "Big coding tasks. Claude plans and runs the workflow.",
+    ),
     ("6EhWLLZwj4", "Enable fast mode"),
     ("6eNkKSj+Er", "Web search"),
     ("8iuHf335Ey", "Always uses deep reasoning"),
@@ -81,6 +94,10 @@ const KNOWN_DYNAMIC_EN: &[(&str, &str)] = &[
         "May use excessive tokens resulting in long response times and may hit token limits. Use sparingly for the hardest tasks.",
     ),
     ("U0mtsR78v2", "Medium"),
+    (
+        "V79eYmgxZF",
+        "Higher effort means more thorough responses, but takes longer and uses more tokens.",
+    ),
     ("XBURx2a572", "For complex work and everyday tasks"),
     ("XPiJIxyAVt", "Recommended"),
     ("Xads8RoR+/", "Default"),
@@ -95,12 +112,17 @@ const KNOWN_DYNAMIC_EN: &[(&str, &str)] = &[
         "dapWFrcWv4",
         "Higher effort means more thorough responses, but takes longer and uses your limits faster.",
     ),
+    (
+        "eADSJD3H85",
+        "For the most demanding cybersecurity and life sciences research",
+    ),
     ("eAZhflTduv", "Match thinking to complexity"),
     ("g8BKYKpvDv", "Can think for more complex tasks"),
     (
         "gRa9I5BFc2",
         "Opus draws down usage faster than other models",
     ),
+    ("h3SeopimZQ", "Not Claude"),
     (
         "hahKOhzAYF",
         "Claude can search the internet to provide more up-to-date and relevant responses. Claude will automatically determine when to use web search if the topic requires current information. Web search is only available when using Claude 3.7 Sonnet.",
@@ -1403,239 +1425,6 @@ fn patch_ion_js_chunk(raw: &str) -> (String, usize, bool) {
     }
 }
 
-fn parse_js_quoted_string(slice: &str) -> Option<(String, usize)> {
-    let bytes = slice.as_bytes();
-    let quote = *bytes.first()?;
-    if quote != b'"' && quote != b'\'' {
-        return None;
-    }
-    let mut i = 1usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' {
-            i += 2;
-            continue;
-        }
-        if b == b'\n' || b == b'\r' {
-            return None;
-        }
-        if b == quote {
-            let raw_inner = &slice[1..i];
-            let decoded = if quote == b'"' {
-                let raw_literal = &slice[..=i];
-                serde_json::from_str::<String>(raw_literal).ok().or_else(|| {
-                    let sanitized = raw_inner.replace("\\'", "'");
-                    serde_json::from_str::<String>(&format!("\"{sanitized}\"")).ok()
-                })?
-            } else {
-                let mut json_buf = String::with_capacity(raw_inner.len() + 2);
-                json_buf.push('"');
-                let mut chars = raw_inner.chars().peekable();
-                while let Some(c) = chars.next() {
-                    if c == '\\' {
-                        if let Some(&next) = chars.peek() {
-                            if next == '\'' {
-                                chars.next();
-                                json_buf.push('\'');
-                            } else {
-                                json_buf.push('\\');
-                                json_buf.push(chars.next().unwrap());
-                            }
-                        } else {
-                            return None;
-                        }
-                    } else if c == '"' {
-                        json_buf.push_str("\\\"");
-                    } else {
-                        json_buf.push(c);
-                    }
-                }
-                json_buf.push('"');
-                serde_json::from_str::<String>(&json_buf).ok()?
-            };
-            return Some((decoded, i + 1));
-        }
-        i += 1;
-    }
-    None
-}
-
-fn is_valid_format_message_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 80
-        && !id.chars().any(|c| c.is_whitespace() || matches!(c, '{' | '}' | '"' | '\''))
-}
-
-fn skip_ws(s: &str) -> &str {
-    s.trim_start_matches(|c: char| c.is_ascii_whitespace())
-}
-
-fn try_parse_named_prop<'a>(s: &'a str, prop: &str) -> Option<(String, &'a str)> {
-    let rest = skip_ws(s);
-    let after_name = rest
-        .strip_prefix(prop)
-        .or_else(|| {
-            rest.strip_prefix('"')
-                .and_then(|r| r.strip_prefix(prop))
-                .and_then(|r| r.strip_prefix('"'))
-        })
-        .or_else(|| {
-            rest.strip_prefix('\'')
-                .and_then(|r| r.strip_prefix(prop))
-                .and_then(|r| r.strip_prefix('\''))
-        })?;
-    let after_colon = skip_ws(after_name).strip_prefix(':')?;
-    let val_slice = skip_ws(after_colon);
-    let (val, consumed) = parse_js_quoted_string(val_slice)?;
-    Some((val, &val_slice[consumed..]))
-}
-
-/// Extracts React-Intl `{ id, defaultMessage }` message descriptors from bundled JS
-/// chunks so messages omitted from `i18n/en-US.json` (or living in `frame-shell`)
-/// can still be translated into `zh-Hans.json`.
-fn extract_js_format_messages(src: &str, out: &mut HashMap<String, String>) {
-    let needle = "defaultMessage";
-    let mut search_from = 0usize;
-    while let Some(rel) = src[search_from..].find(needle) {
-        let key_pos = search_from + rel;
-        search_from = key_pos + needle.len();
-
-        // Ensure `defaultMessage` is a property key (preceded by `{`, `,`, quote, or whitespace)
-        if key_pos > 0 {
-            let prev = src.as_bytes()[key_pos - 1];
-            if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'$' {
-                continue;
-            }
-        }
-
-        let after_key = &src[key_pos + needle.len()..];
-        let after_key_trim = after_key
-            .strip_prefix('"')
-            .or_else(|| after_key.strip_prefix('\''))
-            .unwrap_or(after_key);
-        let Some(after_colon) = skip_ws(after_key_trim).strip_prefix(':') else {
-            continue;
-        };
-        let dm_slice = skip_ws(after_colon);
-        let Some((dm_val, dm_len)) = parse_js_quoted_string(dm_slice) else {
-            continue;
-        };
-        let after_dm = &dm_slice[dm_len..];
-
-        // Case 1: `defaultMessage: "...", [description: "...",] id: "..."`
-        let mut found_id: Option<String> = None;
-        if let Some(after_comma) = skip_ws(after_dm).strip_prefix(',') {
-            if let Some((id_val, _)) = try_parse_named_prop(after_comma, "id") {
-                found_id = Some(id_val);
-            } else if let Some((_, after_desc)) = try_parse_named_prop(after_comma, "description") {
-                if let Some(after_desc_comma) = skip_ws(after_desc).strip_prefix(',') {
-                    if let Some((id_val, _)) = try_parse_named_prop(after_desc_comma, "id") {
-                        found_id = Some(id_val);
-                    }
-                }
-            }
-        }
-
-        // Case 2: `id: "...", [description: "...",] defaultMessage: "..."`
-        if found_id.is_none() {
-            let lookback_start = key_pos.saturating_sub(320);
-            let mut safe_start = lookback_start;
-            while safe_start < key_pos && !src.is_char_boundary(safe_start) {
-                safe_start += 1;
-            }
-            let prefix = &src[safe_start..key_pos];
-            // Trim to after the closest `{` so we stay inside the same flat descriptor object.
-            let obj_prefix = match prefix.rfind('{') {
-                Some(b) => &prefix[b + 1..],
-                None => prefix,
-            };
-            if !obj_prefix.contains('}') {
-                if let Some((id_val, rest)) = try_parse_named_prop(obj_prefix, "id") {
-                    let after_id = skip_ws(rest);
-                    if let Some(after_comma) = after_id.strip_prefix(',') {
-                        let tail = skip_ws(after_comma);
-                        if tail.is_empty() || tail == "\"" || tail == "'" {
-                            found_id = Some(id_val);
-                        } else if let Some((_, after_desc)) =
-                            try_parse_named_prop(after_comma, "description")
-                        {
-                            if let Some(after_desc_comma) = skip_ws(after_desc).strip_prefix(',') {
-                                let tail2 = skip_ws(after_desc_comma);
-                                if tail2.is_empty() || tail2 == "\"" || tail2 == "'" {
-                                    found_id = Some(id_val);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Some(id) = found_id {
-            if is_valid_format_message_id(&id) {
-                out.entry(id).or_insert(dm_val);
-            }
-        }
-    }
-}
-
-fn patch_frame_shell_html_meta(html: &str, hash12: &str) -> (String, bool) {
-    let Some(meta_pos) = html.find("name=\"frame-shell-i18n\"") else {
-        return (html.to_string(), false);
-    };
-    let Some(tag_start) = html[..meta_pos].rfind('<') else {
-        return (html.to_string(), false);
-    };
-    let Some(tag_end_rel) = html[meta_pos..].find('>') else {
-        return (html.to_string(), false);
-    };
-    let tag_end = meta_pos + tag_end_rel + 1;
-    let orig_tag = &html[tag_start..tag_end];
-    let mut tag = orig_tag.to_string();
-
-    // 1. Ensure `zh-Hans` is listed in `data-shipped="..."`
-    if let Some(shipped_pos) = tag.find("data-shipped=\"") {
-        let val_start = shipped_pos + "data-shipped=\"".len();
-        if let Some(val_end_rel) = tag[val_start..].find('"') {
-            let val_end = val_start + val_end_rel;
-            let shipped_val = &tag[val_start..val_end];
-            if !shipped_val.split(',').any(|loc| loc == "zh-Hans") {
-                let sep = if shipped_val.is_empty() { "" } else { "," };
-                tag.insert_str(val_end, &format!("{sep}zh-Hans"));
-            }
-        }
-    }
-
-    // 2. Ensure `zh-Hans:<hash12>` is listed in `data-catalogs="..."`
-    if let Some(cat_pos) = tag.find("data-catalogs=\"") {
-        let val_start = cat_pos + "data-catalogs=\"".len();
-        if let Some(val_end_rel) = tag[val_start..].find('"') {
-            let val_end = val_start + val_end_rel;
-            let cat_val = &tag[val_start..val_end];
-            let mut entries: Vec<String> = cat_val
-                .split(',')
-                .filter(|e| !e.is_empty() && !e.starts_with("zh-Hans:"))
-                .map(str::to_string)
-                .collect();
-            entries.push(format!("zh-Hans:{hash12}"));
-            let next_cat = entries.join(",");
-            if next_cat != cat_val {
-                tag.replace_range(val_start..val_end, &next_cat);
-            }
-        }
-    }
-
-    if tag == orig_tag {
-        return (html.to_string(), false);
-    }
-
-    let mut out = String::with_capacity(html.len() + 32);
-    out.push_str(&html[..tag_start]);
-    out.push_str(&tag);
-    out.push_str(&html[tag_end..]);
-    (out, true)
-}
-
 fn patch_app_frame_shell_i18n(
     archive: &mut AsarArchive,
     app_en_map: &HashMap<String, String>,
@@ -1643,98 +1432,21 @@ fn patch_app_frame_shell_i18n(
     shell_en_to_zh: &HashMap<String, String>,
     dict: &HashMap<String, String>,
 ) -> Result<(), String> {
-    let html_path = "resources/frame/shell/frame-shell.html";
-    let Some(html_bytes) = archive.get_file(html_path) else {
-        return Ok(());
+    let spec = FrameShellPatchSpec {
+        html_path: "resources/frame/shell/frame-shell.html",
+        catalog_dir: "resources/frame/shell/i18n/frame-shell",
+        js_prefix: Some("resources/frame/shell/"),
+        require_html: true,
     };
-    let Ok(html_str) = std::str::from_utf8(html_bytes).map(str::to_string) else {
-        return Ok(());
-    };
-
-    let ref_catalog_path = archive
-        .file_paths()
-        .into_iter()
-        .find(|p| {
-            p.starts_with("resources/frame/shell/i18n/frame-shell/")
-                && p.ends_with(".json")
-                && !p.ends_with("/zh-Hans.json")
-        });
-    let Some(ref_catalog_path) = ref_catalog_path else {
-        return Ok(());
-    };
-    let Some(ref_bytes) = archive.get_file(&ref_catalog_path) else {
-        return Ok(());
-    };
-    let Ok(ref_map) = serde_json::from_slice::<Map<String, Value>>(ref_bytes) else {
-        return Ok(());
-    };
-
-    let mut frame_js_msgs: HashMap<String, String> = HashMap::new();
-    let frame_js_paths: Vec<String> = archive
-        .file_paths()
-        .into_iter()
-        .filter(|p| p.starts_with("resources/frame/shell/") && p.ends_with(".js"))
-        .collect();
-    for rel in frame_js_paths {
-        if let Some(raw) = archive.get_file(&rel) {
-            if let Ok(txt) = std::str::from_utf8(raw) {
-                extract_js_format_messages(txt, &mut frame_js_msgs);
-            }
-        }
-    }
-
-    let mut zh_map = Map::with_capacity(ref_map.len());
-    for key in ref_map.keys() {
-        let en_opt = ion_en_map
-            .get(key)
-            .or_else(|| frame_js_msgs.get(key))
-            .or_else(|| app_en_map.get(key));
-        if let Some(en_str) = en_opt {
-            let zh = translate_en_to_zh(en_str, shell_en_to_zh, dict);
-            zh_map.insert(key.clone(), Value::String(zh.to_string()));
-        }
-    }
-    for (key, en_str) in &frame_js_msgs {
-        if !zh_map.contains_key(key) {
-            let zh = translate_en_to_zh(en_str, shell_en_to_zh, dict);
-            if zh != en_str.as_str() {
-                zh_map.insert(key.clone(), Value::String(zh.to_string()));
-            }
-        }
-    }
-
-    if zh_map.is_empty() {
-        return Ok(());
-    }
-
-    let zh_bytes = serde_json::to_vec(&Value::Object(zh_map))
-        .map_err(|e| format!("序列化 frame-shell zh-Hans.json 失败: {e}"))?;
-    let hash12 = &sha256_hex(&zh_bytes)[..12];
-    archive.set_file("resources/frame/shell/i18n/frame-shell/zh-Hans.json", zh_bytes)?;
-
-    let (patched_html, changed) = patch_frame_shell_html_meta(&html_str, hash12);
-    if changed {
-        archive.set_file(html_path, patched_html.into_bytes())?;
-    }
+    let _ = patch_archive_frame_shell_i18n(
+        archive,
+        &spec,
+        ion_en_map,
+        Some(app_en_map),
+        shell_en_to_zh,
+        dict,
+    )?;
     Ok(())
-}
-
-fn translate_en_to_zh<'a>(
-    en: &'a str,
-    shell_en_to_zh: &'a HashMap<String, String>,
-    dict: &'a HashMap<String, String>,
-) -> &'a str {
-    if let Some(cand) = shell_en_to_zh.get(en) {
-        if validate_icu_compatibility(en, cand) {
-            return cand.as_str();
-        }
-    }
-    if let Some(cand) = dict.get(en) {
-        if validate_icu_compatibility(en, cand) {
-            return cand.as_str();
-        }
-    }
-    en
 }
 
 fn patch_app_asar_in_memory(
@@ -1862,6 +1574,7 @@ fn strip_legacy_ui_polish_style(raw: &str) -> (String, bool) {
     (raw.to_string(), false)
 }
 
+#[cfg(test)]
 fn patch_ion_asar_in_memory(
     archive: &mut AsarArchive,
     orig_sha256: &str,
@@ -1870,9 +1583,28 @@ fn patch_ion_asar_in_memory(
     shell_en_to_zh: &HashMap<String, String>,
     dict: &HashMap<String, String>,
 ) -> Result<(), String> {
+    let resolved = prepare_ion_catalog(archive)?;
+    patch_ion_asar_in_memory_with_catalog(
+        archive,
+        orig_sha256,
+        app_version,
+        target_patch_version,
+        shell_en_to_zh,
+        dict,
+        &resolved,
+    )
+}
 
-    // 1. Scan assets/**/*.js for 11-locale whitelist arrays, display name map, and any
-    //    inline FormatJS defaultMessage descriptors missing from i18n/en-US.json.
+fn patch_ion_asar_in_memory_with_catalog(
+    archive: &mut AsarArchive,
+    orig_sha256: &str,
+    app_version: Option<&str>,
+    target_patch_version: &str,
+    shell_en_to_zh: &HashMap<String, String>,
+    dict: &HashMap<String, String>,
+    resolved: &IonResolvedCatalog,
+) -> Result<(), String> {
+    // 1. Scan assets/**/*.js for 11-locale whitelist arrays and display name map.
     let js_paths: Vec<String> = archive
         .file_paths()
         .into_iter()
@@ -1880,7 +1612,6 @@ fn patch_ion_asar_in_memory(
         .collect();
 
     let mut total_whitelist_hits = 0usize;
-    let mut js_default_messages: HashMap<String, String> = HashMap::new();
     for rel in js_paths {
         let Some(raw_bytes) = archive.get_file(&rel) else {
             continue;
@@ -1888,7 +1619,6 @@ fn patch_ion_asar_in_memory(
         let Ok(raw_str) = std::str::from_utf8(raw_bytes) else {
             continue;
         };
-        extract_js_format_messages(raw_str, &mut js_default_messages);
         let (patched, hits, mutated) = patch_ion_js_chunk(raw_str);
         total_whitelist_hits += hits;
         if mutated {
@@ -1924,43 +1654,77 @@ fn patch_ion_asar_in_memory(
     }
     let dyn_zh_bytes = serde_json::to_vec(&Value::Object(dyn_zh))
         .map_err(|e| format!("序列化 i18n/dynamic/zh-Hans.json 失败: {e}"))?;
+    let dyn_zh_sha = sha256_hex(&dyn_zh_bytes);
     archive.set_file("i18n/dynamic/zh-Hans.json", dyn_zh_bytes)?;
 
-    // 3. Build & inject i18n/zh-Hans.json with 100% key parity to i18n/en-US.json
-    //    plus translations for any JS-only defaultMessage IDs omitted from en-US.json.
-    let en_bytes = archive
-        .get_file("i18n/en-US.json")
-        .ok_or_else(|| "ion-dist.asar 缺少 i18n/en-US.json 主语言目录".to_string())?;
-    let en_map: Map<String, Value> = serde_json::from_slice(en_bytes)
-        .map_err(|e| format!("解析 ion-dist.asar i18n/en-US.json 失败: {e}"))?;
-    let mut zh_map = Map::with_capacity(en_map.len() + js_default_messages.len().min(512));
-    for (k, v) in en_map {
-        if let Some(en_str) = v.as_str() {
-            let zh = translate_en_to_zh(en_str, shell_en_to_zh, dict);
-            zh_map.insert(k, Value::String(zh.to_string()));
-        } else {
-            zh_map.insert(k, v);
+    // 3. Build & inject i18n/zh-Hans.json:
+    //    - Legacy (`<= 19.39161.7`): 100% key parity with `i18n/en-US.json` + JS-only descriptors.
+    //    - Modern (`20.3155.1+`): translate keys from shipped reference catalog via JS-extracted
+    //      English source strings (never copying non-English strings into zh-Hans.json).
+    let mut zh_map = Map::with_capacity(
+        resolved.main_ref_keys.len() + resolved.js_only_messages.len().min(512),
+    );
+    if let Some(ref en_raw) = resolved.main_en_raw {
+        for (k, v) in en_raw {
+            if let Some(en_str) = v.as_str() {
+                let zh = translate_en_to_zh(en_str, shell_en_to_zh, dict);
+                zh_map.insert(k.clone(), Value::String(zh.to_string()));
+            } else {
+                zh_map.insert(k.clone(), v.clone());
+            }
         }
-    }
-    for (id, en_str) in js_default_messages {
-        if !zh_map.contains_key(&id) {
-            let zh = translate_en_to_zh(&en_str, shell_en_to_zh, dict);
-            if zh != en_str.as_str() {
-                zh_map.insert(id, Value::String(zh.to_string()));
+    } else {
+        for k in &resolved.main_ref_keys {
+            if let Some(en_str) = resolved.en_map.get(k) {
+                let zh = translate_en_to_zh(en_str, shell_en_to_zh, dict);
+                zh_map.insert(k.clone(), Value::String(zh.to_string()));
             }
         }
     }
+    for (id, en_str) in &resolved.js_only_messages {
+        if !zh_map.contains_key(id) {
+            let zh = translate_en_to_zh(en_str, shell_en_to_zh, dict);
+            if zh != en_str.as_str() {
+                zh_map.insert(id.clone(), Value::String(zh.to_string()));
+            }
+        }
+    }
+    if !resolved.has_en_us_catalog && !resolved.main_ref_keys.is_empty() && zh_map.is_empty() {
+        return Err(
+            "未能从 Claude Desktop ion-dist.asar 提取有效的英文基准词条，已安全中止修改"
+                .to_string(),
+        );
+    }
     let zh_bytes = serde_json::to_vec(&Value::Object(zh_map))
         .map_err(|e| format!("序列化 i18n/zh-Hans.json 失败: {e}"))?;
+    let zh_sha = sha256_hex(&zh_bytes);
     archive.set_file("i18n/zh-Hans.json", zh_bytes)?;
 
-    // 3b. 剥离历史注入的空状态美化样式残留（2026-12-21 起永不注入任何自定义 CSS：
-    //     上游每周改版，针对 epitaxy 内部选择器的布局覆写一旦失配即拆裂输入区）。
+    // 3a. Patch relocated frame-shell (`frame-shell.html` + `i18n/frame-shell/zh-Hans.json` in 20.3155.1+)
+    let ion_fs_spec = FrameShellPatchSpec {
+        html_path: "frame-shell.html",
+        catalog_dir: "i18n/frame-shell",
+        js_prefix: None,
+        require_html: false,
+    };
+    let _ = patch_archive_frame_shell_i18n(
+        archive,
+        &ion_fs_spec,
+        &resolved.en_map,
+        None,
+        shell_en_to_zh,
+        dict,
+    )?;
+
+    // 3b. 剥离历史注入的空状态美化样式残留（2026-12-21 起永不注入任何自定义 CSS），
+    //     并在 index.html `<meta name="i18n-catalogs">` 注册 `zh-Hans:<base12>.<dyn12>`。
     if let Some(html_bytes) = archive.get_file("index.html") {
-        if let Ok(html_str) = std::str::from_utf8(html_bytes) {
-            let (stripped_html, changed) = strip_legacy_ui_polish_style(html_str);
-            if changed {
-                archive.set_file("index.html", stripped_html.into_bytes())?;
+        if let Ok(html_str) = std::str::from_utf8(html_bytes).map(str::to_string) {
+            let (stripped_html, stripped) = strip_legacy_ui_polish_style(&html_str);
+            let (final_html, meta_changed) =
+                patch_ion_index_html_catalogs_meta(&stripped_html, &zh_sha, &dyn_zh_sha);
+            if stripped || meta_changed {
+                archive.set_file("index.html", final_html.into_bytes())?;
             }
         }
     }
@@ -2362,7 +2126,7 @@ pub fn inspect_claude_ui_patch(paths: &AppPaths) -> UiPatchInfo {
         };
     }
 
-    if !ion_index.has_packed_file("i18n/en-US.json") {
+    if !has_supported_ion_i18n_catalog(&ion_index) {
         return UiPatchInfo {
             status: UiPatchStatus::Unsupported,
             patch_version: None,
@@ -2370,7 +2134,7 @@ pub fn inspect_claude_ui_patch(paths: &AppPaths) -> UiPatchInfo {
             update_available: false,
             has_valid_backup: false,
             target_asar_path: Some(target_asar_str),
-            note: Some("当前 Claude Desktop 安装包缺少 i18n/en-US.json 语言目录".to_string()),
+            note: Some("当前 Claude Desktop 安装包缺少受支持的 i18n 语言目录".to_string()),
         };
     }
 
@@ -2606,30 +2370,23 @@ pub fn patch_claude_ui_for_paths(paths: &AppPaths) -> Result<UiPatchInfo, String
 
     // Mutate BOTH archives fully in memory BEFORE writing anything to disk!
     let effective_dict = load_effective_claude_zh_dict(paths);
-    let ion_en_strings: HashMap<String, String> = base_ion_archive
-        .get_file("i18n/en-US.json")
-        .and_then(|b| serde_json::from_slice::<Map<String, Value>>(b).ok())
-        .map(|m| {
-            m.into_iter()
-                .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
-                .collect()
-        })
-        .unwrap_or_default();
+    let ion_catalog = prepare_ion_catalog(&base_ion_archive)?;
     let shell_en_to_zh = patch_app_asar_in_memory(
         &mut base_app_archive,
         &orig_app_sha,
         app_version.as_deref(),
         &target_patch_version,
-        &ion_en_strings,
+        &ion_catalog.en_map,
         effective_dict.as_ref(),
     )?;
-    patch_ion_asar_in_memory(
+    patch_ion_asar_in_memory_with_catalog(
         &mut base_ion_archive,
         &orig_ion_sha,
         app_version.as_deref(),
         &target_patch_version,
         &shell_en_to_zh,
         effective_dict.as_ref(),
+        &ion_catalog,
     )?;
 
     let (patched_app_bytes, patched_app_header_json) = base_app_archive.pack()?;
