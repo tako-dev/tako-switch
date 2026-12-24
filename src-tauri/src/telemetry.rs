@@ -45,6 +45,87 @@ pub struct FrontendErrorInput {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct FrontendUiEventInput {
+    pub event_name: String,
+    #[serde(default)]
+    pub entry: Option<String>,
+    #[serde(default)]
+    pub ui_mode: Option<String>,
+}
+
+/// Strict allowlist of frontend-originated UI telemetry events accepted by
+/// `track_frontend_ui_event`. Any event name outside this list is rejected.
+pub const ALLOWED_FRONTEND_UI_EVENTS: &[&str] = &["feedback_open"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthLoginMethod {
+    OAuth,
+    ApiKey,
+    CliImport,
+    Register,
+}
+
+impl AuthLoginMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AuthLoginMethod::OAuth => "oauth",
+            AuthLoginMethod::ApiKey => "api_key",
+            AuthLoginMethod::CliImport => "cli_import",
+            AuthLoginMethod::Register => "register",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AuthLoginTelemetry<'a> {
+    pub method: AuthLoginMethod,
+    pub ok: bool,
+    pub cancelled: bool,
+    pub error_kind: Option<&'a str>,
+    pub duration_ms: u64,
+    pub ui_mode: config::UiMode,
+    pub manual_fallback: bool,
+    pub was_logged_in: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ModelSwitchTelemetry<'a> {
+    pub target_app: &'a str,
+    pub model: &'a str,
+    pub ui_mode: config::UiMode,
+    pub ok: bool,
+    pub surface: &'a str,
+    pub filter_mode: Option<&'a str>,
+    pub enabled_count: Option<usize>,
+    pub error_kind: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct McpToggleTelemetry<'a> {
+    pub mcp_name: &'a str,
+    pub enabled: bool,
+    pub target_app: &'a str,
+    pub ok: bool,
+    pub scope: &'a str,
+    pub ui_mode: config::UiMode,
+    pub batch: bool,
+    pub enabled_mcps: Option<&'a [&'static str]>,
+    pub web_page: Option<bool>,
+    pub error_kind: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FeedbackSubmitTelemetry<'a> {
+    pub ok: bool,
+    pub category: &'a str,
+    pub include_diagnostics: bool,
+    pub ui_mode: config::UiMode,
+    pub duration_ms: u64,
+    pub error_kind: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FeedbackSubmission {
     pub category: String,
     #[serde(default)]
@@ -332,9 +413,502 @@ fn is_sensitive_key(key: &str) -> bool {
         "auth",
         "credential",
         "authorization",
+        "email",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
+}
+
+fn is_email_local_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
+}
+
+fn is_email_domain_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')
+}
+
+fn redact_emails(input: &str) -> String {
+    let bytes = input.as_bytes();
+    if !bytes.contains(&b'@') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if is_email_local_char(bytes[i]) {
+            let start = i;
+            let mut j = i;
+            while j < bytes.len() && is_email_local_char(bytes[j]) {
+                j += 1;
+            }
+            if j > start && j < bytes.len() && bytes[j] == b'@' {
+                let dom_start = j + 1;
+                let mut k = dom_start;
+                while k < bytes.len() && is_email_domain_char(bytes[k]) {
+                    k += 1;
+                }
+                let domain = &input[dom_start..k];
+                let valid_domain = domain
+                    .rsplit_once('.')
+                    .is_some_and(|(host, tld)| {
+                        !host.is_empty()
+                            && !host.starts_with('.')
+                            && !host.ends_with('.')
+                            && tld.len() >= 2
+                            && tld.bytes().all(|b| b.is_ascii_alphabetic())
+                    });
+                if valid_domain {
+                    out.push_str("<redacted-email>");
+                    i = k;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Sanitizes an identifier (such as model ID or MCP server ID) before including
+/// it in analytics event props: strips secrets/paths/emails and caps length.
+pub fn sanitize_telemetry_identifier(input: &str, max_len: usize) -> String {
+    if max_len == 0 {
+        return String::new();
+    }
+    let cleaned = sanitize_text(input, max_len.saturating_mul(2).max(max_len));
+    let no_email = redact_emails(&cleaned);
+    if no_email.chars().count() <= max_len {
+        no_email
+    } else {
+        no_email.chars().take(max_len).collect()
+    }
+}
+
+/// Maps internal `UiMode` to product analytics labels (`"simple"` / `"pro"`).
+pub fn ui_mode_analytics_label(mode: config::UiMode) -> &'static str {
+    match mode {
+        config::UiMode::Simple => "simple",
+        config::UiMode::Developer => "pro",
+    }
+}
+
+pub fn normalize_feedback_category(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bug" => "bug",
+        "install" => "install",
+        "i18n" => "i18n",
+        "mcp" => "mcp",
+        "feature" => "feature",
+        _ => "other",
+    }
+}
+
+fn normalize_error_kind_token(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let cleaned: String = trimmed
+        .chars()
+        .take(48)
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_')
+        .collect();
+    if cleaned.is_empty() {
+        "unknown_error".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Classifies an authentication error string into `(cancelled, error_kind)`
+/// using only fixed, credential-free enum tokens.
+pub fn classify_auth_error(err: &str) -> (bool, &'static str) {
+    let lower = err.to_ascii_lowercase();
+    if err.contains("超时") || lower.contains("timed out") || lower.contains("timeout") {
+        return (true, "timeout");
+    }
+    if lower.contains("access_denied")
+        || lower.contains("user_cancelled")
+        || lower.contains("user_canceled")
+        || lower.contains("cancelled")
+        || lower.contains("canceled")
+        || err.contains("已取消")
+        || err.contains("取消")
+    {
+        return (true, "user_cancelled");
+    }
+    if err.contains("state 校验失败") || err.contains("state 不匹配") {
+        return (false, "oauth_state_mismatch");
+    }
+    if err.contains("浏览器授权返回错误") {
+        return (false, "oauth_callback_error");
+    }
+    if err.contains("绑定本地 OAuth 回调端口失败") || err.contains("读取本地监听端口失败") {
+        return (false, "bind_port_failed");
+    }
+    if err.contains("本地 OAuth 回调监听意外中断") || err.contains("本地 OAuth 回调任务失败") {
+        return (false, "callback_interrupted");
+    }
+    if err.contains("OAuth 兑换凭据失败") {
+        return (false, "token_exchange_failed");
+    }
+    if err.contains("API Key 不能为空") {
+        return (false, "empty_key");
+    }
+    if err.contains("打开浏览器失败")
+        || lower.contains("shellexecute")
+        || lower.contains("xdg-open")
+    {
+        return (false, "open_browser_failed");
+    }
+    if err.contains("网络失败")
+        || err.contains("请求失败")
+        || err.contains("无法连接")
+        || err.contains("创建网络客户端失败")
+        || lower.contains("dns")
+        || lower.contains("connection")
+        || lower.contains("tls")
+        || lower.contains("ssl")
+    {
+        return (false, "network_error");
+    }
+    if err.contains("解析") || err.contains("响应缺少") || lower.contains("data.key") {
+        return (false, "invalid_response");
+    }
+    if err.contains("无效")
+        || err.contains("过期")
+        || err.contains("禁用")
+        || lower.contains("invalid")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("expired")
+        || lower.contains("401")
+        || lower.contains("403")
+    {
+        return (false, "invalid_key");
+    }
+    if err.contains("凭据文件") || err.contains("写入") || err.contains("序列化") {
+        return (false, "storage_error");
+    }
+    (false, "unknown_error")
+}
+
+/// Classifies a feedback submission error into a fixed, content-free enum token.
+pub fn classify_feedback_error(err: &str) -> &'static str {
+    let lower = err.to_ascii_lowercase();
+    if err.contains("请填写问题描述") {
+        return "empty_description";
+    }
+    if err.contains("HTTP 4") {
+        return "http_4xx";
+    }
+    if err.contains("HTTP 5") {
+        return "http_5xx";
+    }
+    if err.contains("HTTP ") {
+        return "http_error";
+    }
+    if err.contains("解析反馈回执失败") {
+        return "invalid_response";
+    }
+    if err.contains("超时") || lower.contains("timed out") || lower.contains("timeout") {
+        return "timeout";
+    }
+    if err.contains("无法连接反馈服务")
+        || err.contains("创建网络客户端失败")
+        || lower.contains("connection")
+        || lower.contains("dns")
+    {
+        return "network_error";
+    }
+    "unknown_error"
+}
+
+/// Classifies a local settings/model/MCP operation error into a fixed enum token.
+pub fn classify_operation_error(err: &str) -> &'static str {
+    let lower = err.to_ascii_lowercase();
+    if err.contains("至少保留")
+        || err.contains("不能为空")
+        || err.contains("未找到")
+        || err.contains("须在")
+        || err.contains("无效")
+        || err.contains("非法")
+    {
+        return "validation_error";
+    }
+    if err.contains("权限") || lower.contains("permission") || lower.contains("denied") {
+        return "permission_denied";
+    }
+    if err.contains("同步失败") || err.contains("客户端同步") {
+        return "client_sync_failed";
+    }
+    if err.contains("序列化")
+        || err.contains("写入")
+        || err.contains("保存")
+        || err.contains("读取")
+    {
+        return "storage_error";
+    }
+    "unknown_error"
+}
+
+pub fn build_auth_login_done_props(event: &AuthLoginTelemetry<'_>) -> serde_json::Value {
+    let error_kind = if event.ok {
+        serde_json::Value::Null
+    } else {
+        serde_json::Value::String(normalize_error_kind_token(
+            event.error_kind.unwrap_or("unknown_error"),
+        ))
+    };
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "method".to_string(),
+        serde_json::Value::String(event.method.as_str().to_string()),
+    );
+    map.insert("ok".to_string(), serde_json::Value::Bool(event.ok));
+    map.insert(
+        "cancelled".to_string(),
+        serde_json::Value::Bool(event.cancelled),
+    );
+    map.insert("error_kind".to_string(), error_kind);
+    map.insert(
+        "ui_mode".to_string(),
+        serde_json::Value::String(ui_mode_analytics_label(event.ui_mode).to_string()),
+    );
+    if event.manual_fallback {
+        map.insert("manual_fallback".to_string(), serde_json::Value::Bool(true));
+    }
+    if let Some(was_logged_in) = event.was_logged_in {
+        map.insert(
+            "was_logged_in".to_string(),
+            serde_json::Value::Bool(was_logged_in),
+        );
+    }
+    serde_json::Value::Object(map)
+}
+
+pub fn track_auth_login_done(paths: &AppPaths, event: AuthLoginTelemetry<'_>) {
+    let props = build_auth_login_done_props(&event);
+    track_event(
+        paths,
+        "auth_login_done",
+        "tako-switch",
+        event.ok,
+        event.duration_ms,
+        props,
+    );
+}
+
+pub fn build_model_switch_done_props(event: &ModelSwitchTelemetry<'_>) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "target_app".to_string(),
+        serde_json::Value::String(sanitize_telemetry_identifier(event.target_app, 32)),
+    );
+    map.insert(
+        "model".to_string(),
+        serde_json::Value::String(sanitize_telemetry_identifier(event.model, 128)),
+    );
+    map.insert(
+        "ui_mode".to_string(),
+        serde_json::Value::String(ui_mode_analytics_label(event.ui_mode).to_string()),
+    );
+    map.insert("ok".to_string(), serde_json::Value::Bool(event.ok));
+    map.insert(
+        "surface".to_string(),
+        serde_json::Value::String(sanitize_telemetry_identifier(event.surface, 32)),
+    );
+    if let Some(filter_mode) = event.filter_mode {
+        map.insert(
+            "filter_mode".to_string(),
+            serde_json::Value::String(sanitize_telemetry_identifier(filter_mode, 32)),
+        );
+    }
+    if let Some(enabled_count) = event.enabled_count {
+        map.insert(
+            "enabled_count".to_string(),
+            serde_json::Value::Number(serde_json::Number::from(enabled_count)),
+        );
+    }
+    if !event.ok {
+        map.insert(
+            "error_kind".to_string(),
+            serde_json::Value::String(normalize_error_kind_token(
+                event.error_kind.unwrap_or("unknown_error"),
+            )),
+        );
+    }
+    serde_json::Value::Object(map)
+}
+
+pub fn track_model_switch_done(paths: &AppPaths, event: ModelSwitchTelemetry<'_>) {
+    let props = build_model_switch_done_props(&event);
+    track_event(
+        paths,
+        "model_switch_done",
+        &sanitize_telemetry_identifier(event.target_app, 32),
+        event.ok,
+        0,
+        props,
+    );
+}
+
+pub fn build_mcp_toggle_props(event: &McpToggleTelemetry<'_>) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "mcp_name".to_string(),
+        serde_json::Value::String(sanitize_telemetry_identifier(event.mcp_name, 80)),
+    );
+    map.insert("enabled".to_string(), serde_json::Value::Bool(event.enabled));
+    map.insert(
+        "target_app".to_string(),
+        serde_json::Value::String(sanitize_telemetry_identifier(event.target_app, 32)),
+    );
+    map.insert("ok".to_string(), serde_json::Value::Bool(event.ok));
+    map.insert(
+        "scope".to_string(),
+        serde_json::Value::String(sanitize_telemetry_identifier(event.scope, 32)),
+    );
+    map.insert(
+        "ui_mode".to_string(),
+        serde_json::Value::String(ui_mode_analytics_label(event.ui_mode).to_string()),
+    );
+    if event.batch {
+        map.insert("batch".to_string(), serde_json::Value::Bool(true));
+    }
+    if let Some(enabled_mcps) = event.enabled_mcps {
+        map.insert(
+            "enabled_mcps".to_string(),
+            serde_json::Value::Array(
+                enabled_mcps
+                    .iter()
+                    .map(|name| serde_json::Value::String((*name).to_string()))
+                    .collect(),
+            ),
+        );
+    }
+    if let Some(web_page) = event.web_page {
+        map.insert("web_page".to_string(), serde_json::Value::Bool(web_page));
+    }
+    if !event.ok {
+        map.insert(
+            "error_kind".to_string(),
+            serde_json::Value::String(normalize_error_kind_token(
+                event.error_kind.unwrap_or("unknown_error"),
+            )),
+        );
+    }
+    serde_json::Value::Object(map)
+}
+
+pub fn track_mcp_toggle(paths: &AppPaths, event: McpToggleTelemetry<'_>) {
+    let props = build_mcp_toggle_props(&event);
+    track_event(
+        paths,
+        "mcp_toggle",
+        &sanitize_telemetry_identifier(event.target_app, 32),
+        event.ok,
+        0,
+        props,
+    );
+}
+
+pub fn build_feedback_submit_done_props(event: &FeedbackSubmitTelemetry<'_>) -> serde_json::Value {
+    let error_kind = if event.ok {
+        serde_json::Value::Null
+    } else {
+        serde_json::Value::String(normalize_error_kind_token(
+            event.error_kind.unwrap_or("unknown_error"),
+        ))
+    };
+    serde_json::json!({
+        "ok": event.ok,
+        "category": normalize_feedback_category(event.category),
+        "include_diagnostics": event.include_diagnostics,
+        "ui_mode": ui_mode_analytics_label(event.ui_mode),
+        "error_kind": error_kind,
+    })
+}
+
+pub fn track_feedback_submit_done(paths: &AppPaths, event: FeedbackSubmitTelemetry<'_>) {
+    let props = build_feedback_submit_done_props(&event);
+    track_event(
+        paths,
+        "feedback_submit_done",
+        "tako-switch",
+        event.ok,
+        event.duration_ms,
+        props,
+    );
+}
+
+pub fn track_ui_mode_switch(paths: &AppPaths, from: config::UiMode, to: config::UiMode) {
+    if from == to {
+        return;
+    }
+    track_event(
+        paths,
+        "ui_mode_switch",
+        "tako-switch",
+        true,
+        0,
+        serde_json::json!({
+            "from_ui_mode": ui_mode_analytics_label(from),
+            "ui_mode": ui_mode_analytics_label(to),
+            "ok": true,
+        }),
+    );
+}
+
+fn normalize_feedback_open_entry(raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim) {
+        Some("status_bar") => "status_bar",
+        Some("general_settings") => "general_settings",
+        _ => "unknown",
+    }
+}
+
+fn normalize_ui_mode_override(raw: Option<&str>, fallback: config::UiMode) -> &'static str {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("simple") => "simple",
+        Some("pro") | Some("developer") => "pro",
+        _ => ui_mode_analytics_label(fallback),
+    }
+}
+
+/// Validates a frontend UI telemetry event against the strict allowlist and
+/// builds sanitized, bounded props. Rejects any unknown event name.
+pub fn resolve_frontend_ui_event(
+    paths: &AppPaths,
+    input: &FrontendUiEventInput,
+) -> Result<(&'static str, serde_json::Value), String> {
+    let event_name = input.event_name.trim();
+    if !ALLOWED_FRONTEND_UI_EVENTS.contains(&event_name) {
+        return Err("不支持的前端埋点事件".to_string());
+    }
+    let state_ui_mode = config::read_switch_state(paths).ui_mode;
+    match event_name {
+        "feedback_open" => {
+            let entry = normalize_feedback_open_entry(input.entry.as_deref());
+            let ui_mode = normalize_ui_mode_override(input.ui_mode.as_deref(), state_ui_mode);
+            Ok((
+                "feedback_open",
+                serde_json::json!({
+                    "entry": entry,
+                    "ui_mode": ui_mode,
+                }),
+            ))
+        }
+        _ => Err("不支持的前端埋点事件".to_string()),
+    }
+}
+
+pub fn track_frontend_ui_event(
+    paths: &AppPaths,
+    input: FrontendUiEventInput,
+) -> Result<(), String> {
+    let (event_name, props) = resolve_frontend_ui_event(paths, &input)?;
+    track_event(paths, event_name, "tako-switch", true, 0, props);
+    Ok(())
 }
 
 pub fn sanitize_json_value(value: serde_json::Value) -> serde_json::Value {
@@ -765,6 +1339,7 @@ pub fn track_launch_heartbeat(paths: &AppPaths) {
             "enabled_mcps": enabled_mcps,
             "logged_in": logged_in,
             "prefer_chinese_ui": state.prefer_chinese_ui,
+            "ui_mode": ui_mode_analytics_label(state.ui_mode),
         }),
     );
 }
@@ -948,12 +1523,7 @@ pub(crate) async fn submit_feedback_to_url(
     if desc.is_empty() {
         return Err("请填写问题描述后再提交".to_string());
     }
-    let category = match input.category.trim().to_ascii_lowercase().as_str() {
-        "bug" | "install" | "i18n" | "mcp" | "feature" | "other" => {
-            input.category.trim().to_ascii_lowercase()
-        }
-        _ => "other".to_string(),
-    };
+    let category = normalize_feedback_category(&input.category);
     let diagnostics = if input.include_diagnostics {
         build_sanitized_diagnostics(paths)
     } else {
@@ -1386,5 +1956,358 @@ mod tests {
         assert!(req.contains("2.4.28"));
         assert!(req.contains("gateway"));
         assert!(!req.contains("sk-secret12345678"));
+    }
+
+    #[test]
+    fn auth_login_done_props_and_error_classifier_are_credential_free() {
+        let (cancelled, kind) = classify_auth_error(
+            "等待浏览器授权超时（180s）。https://tako.example/auth?token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig1234567890",
+        );
+        assert!(cancelled);
+        assert_eq!(kind, "timeout");
+
+        let (cancelled, kind) =
+            classify_auth_error("浏览器授权返回错误: access_denied (user@example.com)");
+        assert!(cancelled);
+        assert_eq!(kind, "user_cancelled");
+
+        let (cancelled, kind) =
+            classify_auth_error("无效的 Tako API Key: sk-secretkey1234567890");
+        assert!(!cancelled);
+        assert_eq!(kind, "invalid_key");
+
+        let (cancelled, kind) =
+            classify_auth_error("OAuth 兑换凭据失败 (401 Unauthorized): Bearer secret_tok_999");
+        assert!(!cancelled);
+        assert_eq!(kind, "token_exchange_failed");
+
+        let (cancelled, kind) = classify_auth_error("校验 Key 网络失败: dns error");
+        assert!(!cancelled);
+        assert_eq!(kind, "network_error");
+
+        let (cancelled, kind) = classify_auth_error("API Key 不能为空");
+        assert!(!cancelled);
+        assert_eq!(kind, "empty_key");
+
+        for (method, expected_str) in [
+            (AuthLoginMethod::OAuth, "oauth"),
+            (AuthLoginMethod::ApiKey, "api_key"),
+            (AuthLoginMethod::CliImport, "cli_import"),
+            (AuthLoginMethod::Register, "register"),
+        ] {
+            let props = build_auth_login_done_props(&AuthLoginTelemetry {
+                method,
+                ok: true,
+                cancelled: false,
+                error_kind: Some("should_be_cleared_on_ok"),
+                duration_ms: 420,
+                ui_mode: config::UiMode::Simple,
+                manual_fallback: false,
+                was_logged_in: Some(false),
+            });
+            assert_eq!(props["method"], serde_json::json!(expected_str));
+            assert_eq!(props["ok"], serde_json::json!(true));
+            assert_eq!(props["cancelled"], serde_json::json!(false));
+            assert_eq!(props["error_kind"], serde_json::Value::Null);
+            assert_eq!(props["ui_mode"], serde_json::json!("simple"));
+            assert_eq!(props["was_logged_in"], serde_json::json!(false));
+        }
+
+        let fail_props = build_auth_login_done_props(&AuthLoginTelemetry {
+            method: AuthLoginMethod::OAuth,
+            ok: false,
+            cancelled: true,
+            error_kind: Some("timeout"),
+            duration_ms: 180_000,
+            ui_mode: config::UiMode::Developer,
+            manual_fallback: true,
+            was_logged_in: None,
+        });
+        assert_eq!(fail_props["method"], serde_json::json!("oauth"));
+        assert_eq!(fail_props["ok"], serde_json::json!(false));
+        assert_eq!(fail_props["cancelled"], serde_json::json!(true));
+        assert_eq!(fail_props["error_kind"], serde_json::json!("timeout"));
+        assert_eq!(fail_props["ui_mode"], serde_json::json!("pro"));
+        assert_eq!(fail_props["manual_fallback"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn model_switch_done_and_mcp_toggle_props_preserve_fields_and_sanitize_identifiers() {
+        let model_props = build_model_switch_done_props(&ModelSwitchTelemetry {
+            target_app: "claude-cli",
+            model: "claude-opus-5-5",
+            ui_mode: config::UiMode::Developer,
+            ok: true,
+            surface: "cli_tool",
+            filter_mode: None,
+            enabled_count: None,
+            error_kind: None,
+        });
+        assert_eq!(model_props["target_app"], serde_json::json!("claude-cli"));
+        assert_eq!(model_props["model"], serde_json::json!("claude-opus-5-5"));
+        assert_eq!(model_props["ui_mode"], serde_json::json!("pro"));
+        assert_eq!(model_props["ok"], serde_json::json!(true));
+        assert_eq!(model_props["surface"], serde_json::json!("cli_tool"));
+        assert!(model_props.get("error_kind").is_none());
+
+        let dirty_model = build_model_switch_done_props(&ModelSwitchTelemetry {
+            target_app: "workbuddy",
+            model: "alice@example.com sk-secret1234567890",
+            ui_mode: config::UiMode::Simple,
+            ok: false,
+            surface: "desktop_default_model",
+            filter_mode: Some("custom"),
+            enabled_count: Some(3),
+            error_kind: Some("storage_error"),
+        });
+        let clean_model = dirty_model["model"].as_str().unwrap();
+        assert!(!clean_model.contains("alice@example.com"));
+        assert!(!clean_model.contains("sk-secret1234567890"));
+        assert_eq!(dirty_model["ui_mode"], serde_json::json!("simple"));
+        assert_eq!(dirty_model["ok"], serde_json::json!(false));
+        assert_eq!(dirty_model["error_kind"], serde_json::json!("storage_error"));
+        assert_eq!(dirty_model["filter_mode"], serde_json::json!("custom"));
+        assert_eq!(dirty_model["enabled_count"], serde_json::json!(3));
+
+        // Scoped npm package names like @scope/server must not be mistaken for emails.
+        assert_eq!(
+            sanitize_telemetry_identifier("@modelcontextprotocol/server-filesystem", 80),
+            "@modelcontextprotocol/server-filesystem"
+        );
+
+        let builtin_mcp = build_mcp_toggle_props(&McpToggleTelemetry {
+            mcp_name: "image",
+            enabled: true,
+            target_app: "tako-switch",
+            ok: true,
+            scope: "builtin",
+            ui_mode: config::UiMode::Simple,
+            batch: false,
+            enabled_mcps: Some(&["image", "search"]),
+            web_page: Some(false),
+            error_kind: None,
+        });
+        assert_eq!(builtin_mcp["mcp_name"], serde_json::json!("image"));
+        assert_eq!(builtin_mcp["enabled"], serde_json::json!(true));
+        assert_eq!(builtin_mcp["target_app"], serde_json::json!("tako-switch"));
+        assert_eq!(builtin_mcp["ok"], serde_json::json!(true));
+        assert_eq!(builtin_mcp["scope"], serde_json::json!("builtin"));
+        assert_eq!(builtin_mcp["enabled_mcps"], serde_json::json!(["image", "search"]));
+        assert_eq!(builtin_mcp["web_page"], serde_json::json!(false));
+
+        let hub_mcp = build_mcp_toggle_props(&McpToggleTelemetry {
+            mcp_name: "filesystem",
+            enabled: false,
+            target_app: "claude",
+            ok: false,
+            scope: "extension_hub",
+            ui_mode: config::UiMode::Developer,
+            batch: false,
+            enabled_mcps: None,
+            web_page: None,
+            error_kind: Some("storage_error"),
+        });
+        assert_eq!(hub_mcp["mcp_name"], serde_json::json!("filesystem"));
+        assert_eq!(hub_mcp["enabled"], serde_json::json!(false));
+        assert_eq!(hub_mcp["target_app"], serde_json::json!("claude"));
+        assert_eq!(hub_mcp["ok"], serde_json::json!(false));
+        assert_eq!(hub_mcp["scope"], serde_json::json!("extension_hub"));
+        assert_eq!(hub_mcp["ui_mode"], serde_json::json!("pro"));
+        assert_eq!(hub_mcp["error_kind"], serde_json::json!("storage_error"));
+    }
+
+    #[test]
+    fn frontend_ui_event_allowlist_rejects_arbitrary_events_and_normalizes_props() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+
+        let mut st = config::read_switch_state(&paths);
+        st.ui_mode = config::UiMode::Developer;
+        config::save_switch_state(&paths, &st).unwrap();
+
+        let (ev_name, props) = resolve_frontend_ui_event(
+            &paths,
+            &FrontendUiEventInput {
+                event_name: "feedback_open".into(),
+                entry: Some("status_bar".into()),
+                ui_mode: Some("simple".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(ev_name, "feedback_open");
+        assert_eq!(props["entry"], serde_json::json!("status_bar"));
+        assert_eq!(props["ui_mode"], serde_json::json!("simple"));
+
+        // Unknown entry / omitted ui_mode falls back safely without echoing raw text.
+        let (ev_name, fallback_props) = resolve_frontend_ui_event(
+            &paths,
+            &FrontendUiEventInput {
+                event_name: "feedback_open".into(),
+                entry: Some("sk-injected-secret-entry user@corp.com".into()),
+                ui_mode: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(ev_name, "feedback_open");
+        assert_eq!(fallback_props["entry"], serde_json::json!("unknown"));
+        assert_eq!(fallback_props["ui_mode"], serde_json::json!("pro"));
+
+        // Arbitrary event names must be strictly rejected.
+        for injected in [
+            "",
+            "custom_event",
+            "auth_login_done",
+            "feedback_submit_done",
+            "growth_share",
+            "feedback_open;drop",
+        ] {
+            let err = resolve_frontend_ui_event(
+                &paths,
+                &FrontendUiEventInput {
+                    event_name: injected.into(),
+                    entry: Some("status_bar".into()),
+                    ui_mode: Some("simple".into()),
+                },
+            )
+            .unwrap_err();
+            assert!(!err.is_empty());
+        }
+    }
+
+    #[test]
+    fn feedback_submit_done_props_never_contain_user_text_and_classify_errors() {
+        assert_eq!(
+            classify_feedback_error("请填写问题描述后再提交"),
+            "empty_description"
+        );
+        assert_eq!(
+            classify_feedback_error("提交反馈失败 (HTTP 429): rate limited for alice@example.com"),
+            "http_4xx"
+        );
+        assert_eq!(
+            classify_feedback_error("提交反馈失败 (HTTP 502): bad gateway"),
+            "http_5xx"
+        );
+        assert_eq!(
+            classify_feedback_error("无法连接反馈服务，请稍后重试 (operation timed out)"),
+            "timeout"
+        );
+        assert_eq!(
+            classify_feedback_error("无法连接反馈服务，请稍后重试 (dns error)"),
+            "network_error"
+        );
+        assert_eq!(
+            classify_feedback_error("解析反馈回执失败: expected value"),
+            "invalid_response"
+        );
+
+        let ok_props = build_feedback_submit_done_props(&FeedbackSubmitTelemetry {
+            ok: true,
+            category: "BUG",
+            include_diagnostics: true,
+            ui_mode: config::UiMode::Simple,
+            duration_ms: 350,
+            error_kind: None,
+        });
+        assert_eq!(ok_props["ok"], serde_json::json!(true));
+        assert_eq!(ok_props["category"], serde_json::json!("bug"));
+        assert_eq!(ok_props["include_diagnostics"], serde_json::json!(true));
+        assert_eq!(ok_props["ui_mode"], serde_json::json!("simple"));
+        assert_eq!(ok_props["error_kind"], serde_json::Value::Null);
+        assert!(ok_props.get("description").is_none());
+        assert!(ok_props.get("title").is_none());
+        assert!(ok_props.get("contact").is_none());
+
+        let err_props = build_feedback_submit_done_props(&FeedbackSubmitTelemetry {
+            ok: false,
+            category: "unknown_custom_text",
+            include_diagnostics: false,
+            ui_mode: config::UiMode::Developer,
+            duration_ms: 1200,
+            error_kind: Some("http_5xx"),
+        });
+        assert_eq!(err_props["ok"], serde_json::json!(false));
+        assert_eq!(err_props["category"], serde_json::json!("other"));
+        assert_eq!(err_props["ui_mode"], serde_json::json!("pro"));
+        assert_eq!(err_props["error_kind"], serde_json::json!("http_5xx"));
+    }
+
+    #[tokio::test]
+    async fn envelope_redacts_email_keys_and_preserves_product_telemetry_fields() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+
+        let env = build_event_envelope(
+            &paths,
+            "auth_login_done",
+            "tako-switch",
+            false,
+            880,
+            serde_json::json!({
+                "method": "api_key",
+                "ok": false,
+                "cancelled": false,
+                "error_kind": "invalid_key",
+                "email": "private@example.com",
+                "api_key": "sk-mustneverleak123456"
+            }),
+        );
+        let serialized = serde_json::to_string(&env).unwrap();
+        assert!(!serialized.contains("private@example.com"));
+        assert!(!serialized.contains("sk-mustneverleak123456"));
+        assert_eq!(env["events"][0]["props"]["method"], serde_json::json!("api_key"));
+        assert_eq!(env["events"][0]["props"]["error_kind"], serde_json::json!("invalid_key"));
+
+        // Verify end-to-end wire payload for feedback_open + feedback_submit_done
+        // carries only normalized enum fields and never user-entered text.
+        let (open_name, open_props) = resolve_frontend_ui_event(
+            &paths,
+            &FrontendUiEventInput {
+                event_name: "feedback_open".into(),
+                entry: Some("general_settings".into()),
+                ui_mode: Some("pro".into()),
+            },
+        )
+        .unwrap();
+        let (ev_url, ev_rx) =
+            spawn_capture_server("202 Accepted", r#"{"ok":true,"accepted":1}"#).await;
+        let code = post_event_to_url(&paths, &ev_url, open_name, "tako-switch", true, 0, open_props)
+            .await
+            .unwrap();
+        assert_eq!(code, 202);
+        let req = ev_rx.await.unwrap();
+        assert!(req.contains("feedback_open"));
+        assert!(req.contains("general_settings"));
+        assert!(req.contains("\"ui_mode\":\"pro\""));
+
+        let submit_props = build_feedback_submit_done_props(&FeedbackSubmitTelemetry {
+            ok: false,
+            category: "install",
+            include_diagnostics: true,
+            ui_mode: config::UiMode::Simple,
+            duration_ms: 910,
+            error_kind: Some(classify_feedback_error(
+                "提交反馈失败 (HTTP 500): internal error secret=sk-leak99999999",
+            )),
+        });
+        let (ev_url2, ev_rx2) =
+            spawn_capture_server("202 Accepted", r#"{"ok":true,"accepted":1}"#).await;
+        let code2 = post_event_to_url(
+            &paths,
+            &ev_url2,
+            "feedback_submit_done",
+            "tako-switch",
+            false,
+            910,
+            submit_props,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code2, 202);
+        let req2 = ev_rx2.await.unwrap();
+        assert!(req2.contains("feedback_submit_done"));
+        assert!(req2.contains("\"category\":\"install\""));
+        assert!(req2.contains("\"error_kind\":\"http_5xx\""));
+        assert!(!req2.contains("sk-leak99999999"));
     }
 }

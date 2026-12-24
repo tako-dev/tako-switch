@@ -1136,23 +1136,126 @@ async fn sync_after_key_change(paths: &AppPaths) {
 
 #[tauri::command]
 async fn login_oauth(app: AppHandle) -> Result<AccountStatus, String> {
+    let started_at = std::time::Instant::now();
     let paths = AppPaths::detect()?;
-    let started = start_oauth_login_with_fallback(&paths).await?;
+    let ui_mode = read_switch_state(&paths).ui_mode;
+    let started = match start_oauth_login_with_fallback(&paths).await {
+        Ok(started) => started,
+        Err(err) => {
+            let (cancelled, error_kind) = telemetry::classify_auth_error(&err);
+            telemetry::track_auth_login_done(
+                &paths,
+                telemetry::AuthLoginTelemetry {
+                    method: telemetry::AuthLoginMethod::OAuth,
+                    ok: false,
+                    cancelled,
+                    error_kind: Some(error_kind),
+                    duration_ms: started_at.elapsed().as_millis() as u64,
+                    ui_mode,
+                    manual_fallback: false,
+                    was_logged_in: None,
+                },
+            );
+            return Err(err);
+        }
+    };
     if let Some(manual) = started.manual_completion {
         let app_for_manual = app.clone();
         let paths_for_manual = paths.clone();
         tokio::spawn(async move {
-            if let Ok(Ok(status)) = manual.await {
-                sync_after_key_change(&paths_for_manual).await;
-                update_account_and_tray(&app_for_manual, &paths_for_manual, status, true);
+            let manual_res = manual.await;
+            let elapsed_ms = started_at.elapsed().as_millis() as u64;
+            match manual_res {
+                Ok(Ok(status)) => {
+                    sync_after_key_change(&paths_for_manual).await;
+                    telemetry::track_auth_login_done(
+                        &paths_for_manual,
+                        telemetry::AuthLoginTelemetry {
+                            method: telemetry::AuthLoginMethod::OAuth,
+                            ok: true,
+                            cancelled: false,
+                            error_kind: None,
+                            duration_ms: elapsed_ms,
+                            ui_mode,
+                            manual_fallback: true,
+                            was_logged_in: None,
+                        },
+                    );
+                    update_account_and_tray(&app_for_manual, &paths_for_manual, status, true);
+                }
+                Ok(Err(err)) => {
+                    let (cancelled, error_kind) = telemetry::classify_auth_error(&err);
+                    telemetry::track_auth_login_done(
+                        &paths_for_manual,
+                        telemetry::AuthLoginTelemetry {
+                            method: telemetry::AuthLoginMethod::OAuth,
+                            ok: false,
+                            cancelled,
+                            error_kind: Some(error_kind),
+                            duration_ms: elapsed_ms,
+                            ui_mode,
+                            manual_fallback: true,
+                            was_logged_in: None,
+                        },
+                    );
+                }
+                Err(_) => {
+                    telemetry::track_auth_login_done(
+                        &paths_for_manual,
+                        telemetry::AuthLoginTelemetry {
+                            method: telemetry::AuthLoginMethod::OAuth,
+                            ok: false,
+                            cancelled: false,
+                            error_kind: Some("callback_interrupted"),
+                            duration_ms: elapsed_ms,
+                            ui_mode,
+                            manual_fallback: true,
+                            was_logged_in: None,
+                        },
+                    );
+                }
             }
         });
         return started.result;
     }
-    let status = started.result?;
-    sync_after_key_change(&paths).await;
-    update_account_and_tray(&app, &paths, status.clone(), false);
-    Ok(status)
+    let elapsed_ms = started_at.elapsed().as_millis() as u64;
+    match started.result {
+        Ok(status) => {
+            sync_after_key_change(&paths).await;
+            telemetry::track_auth_login_done(
+                &paths,
+                telemetry::AuthLoginTelemetry {
+                    method: telemetry::AuthLoginMethod::OAuth,
+                    ok: true,
+                    cancelled: false,
+                    error_kind: None,
+                    duration_ms: elapsed_ms,
+                    ui_mode,
+                    manual_fallback: false,
+                    was_logged_in: None,
+                },
+            );
+            update_account_and_tray(&app, &paths, status.clone(), false);
+            Ok(status)
+        }
+        Err(err) => {
+            let (cancelled, error_kind) = telemetry::classify_auth_error(&err);
+            telemetry::track_auth_login_done(
+                &paths,
+                telemetry::AuthLoginTelemetry {
+                    method: telemetry::AuthLoginMethod::OAuth,
+                    ok: false,
+                    cancelled,
+                    error_kind: Some(error_kind),
+                    duration_ms: elapsed_ms,
+                    ui_mode,
+                    manual_fallback: false,
+                    was_logged_in: None,
+                },
+            );
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]
@@ -1205,8 +1308,10 @@ async fn register_account(
     aff_code: Option<String>,
     turnstile_token: Option<String>,
 ) -> Result<AccountStatus, String> {
+    let started_at = std::time::Instant::now();
     let paths = AppPaths::detect()?;
-    let status = auth_register_account(
+    let ui_mode = read_switch_state(&paths).ui_mode;
+    let res = auth_register_account(
         &paths,
         username.as_deref().map(str::trim).filter(|v| !v.is_empty()),
         &password,
@@ -1224,19 +1329,92 @@ async fn register_account(
             .map(str::trim)
             .filter(|v| !v.is_empty()),
     )
-    .await?;
-    sync_after_key_change(&paths).await;
-    update_account_and_tray(&app, &paths, status.clone(), false);
-    Ok(status)
+    .await;
+    let elapsed_ms = started_at.elapsed().as_millis() as u64;
+    match res {
+        Ok(status) => {
+            sync_after_key_change(&paths).await;
+            telemetry::track_auth_login_done(
+                &paths,
+                telemetry::AuthLoginTelemetry {
+                    method: telemetry::AuthLoginMethod::Register,
+                    ok: true,
+                    cancelled: false,
+                    error_kind: None,
+                    duration_ms: elapsed_ms,
+                    ui_mode,
+                    manual_fallback: false,
+                    was_logged_in: Some(false),
+                },
+            );
+            update_account_and_tray(&app, &paths, status.clone(), false);
+            Ok(status)
+        }
+        Err(err) => {
+            let (cancelled, error_kind) = telemetry::classify_auth_error(&err);
+            telemetry::track_auth_login_done(
+                &paths,
+                telemetry::AuthLoginTelemetry {
+                    method: telemetry::AuthLoginMethod::Register,
+                    ok: false,
+                    cancelled,
+                    error_kind: Some(error_kind),
+                    duration_ms: elapsed_ms,
+                    ui_mode,
+                    manual_fallback: false,
+                    was_logged_in: Some(false),
+                },
+            );
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]
 async fn login_with_key(app: AppHandle, key: String) -> Result<AccountStatus, String> {
+    let started_at = std::time::Instant::now();
     let paths = AppPaths::detect()?;
-    let status = auth_login_with_key(&paths, &key).await?;
-    sync_after_key_change(&paths).await;
-    update_account_and_tray(&app, &paths, status.clone(), false);
-    Ok(status)
+    let ui_mode = read_switch_state(&paths).ui_mode;
+    let was_logged_in = config::read_main_api_key(&paths).is_some();
+    let res = auth_login_with_key(&paths, &key).await;
+    let elapsed_ms = started_at.elapsed().as_millis() as u64;
+    match res {
+        Ok(status) => {
+            sync_after_key_change(&paths).await;
+            telemetry::track_auth_login_done(
+                &paths,
+                telemetry::AuthLoginTelemetry {
+                    method: telemetry::AuthLoginMethod::ApiKey,
+                    ok: true,
+                    cancelled: false,
+                    error_kind: None,
+                    duration_ms: elapsed_ms,
+                    ui_mode,
+                    manual_fallback: false,
+                    was_logged_in: Some(was_logged_in),
+                },
+            );
+            update_account_and_tray(&app, &paths, status.clone(), false);
+            Ok(status)
+        }
+        Err(err) => {
+            let (cancelled, error_kind) = telemetry::classify_auth_error(&err);
+            telemetry::track_auth_login_done(
+                &paths,
+                telemetry::AuthLoginTelemetry {
+                    method: telemetry::AuthLoginMethod::ApiKey,
+                    ok: false,
+                    cancelled,
+                    error_kind: Some(error_kind),
+                    duration_ms: elapsed_ms,
+                    ui_mode,
+                    manual_fallback: false,
+                    was_logged_in: Some(was_logged_in),
+                },
+            );
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]
@@ -1246,11 +1424,53 @@ async fn add_saved_key(
     alias: Option<String>,
     activate: Option<bool>,
 ) -> Result<AccountStatus, String> {
+    let started_at = std::time::Instant::now();
     let paths = AppPaths::detect()?;
+    let ui_mode = read_switch_state(&paths).ui_mode;
+    let was_logged_in = config::read_main_api_key(&paths).is_some();
     let should_activate = activate.unwrap_or(true);
-    let status = auth_add_saved_key(&paths, &key, alias.as_deref(), should_activate).await?;
+    let is_login_attempt = !was_logged_in || should_activate;
+    let res = auth_add_saved_key(&paths, &key, alias.as_deref(), should_activate).await;
+    let elapsed_ms = started_at.elapsed().as_millis() as u64;
+    let status = match res {
+        Ok(status) => status,
+        Err(err) => {
+            if is_login_attempt {
+                let (cancelled, error_kind) = telemetry::classify_auth_error(&err);
+                telemetry::track_auth_login_done(
+                    &paths,
+                    telemetry::AuthLoginTelemetry {
+                        method: telemetry::AuthLoginMethod::ApiKey,
+                        ok: false,
+                        cancelled,
+                        error_kind: Some(error_kind),
+                        duration_ms: elapsed_ms,
+                        ui_mode,
+                        manual_fallback: false,
+                        was_logged_in: Some(was_logged_in),
+                    },
+                );
+            }
+            return Err(err);
+        }
+    };
     if should_activate || status.logged_in {
         sync_after_key_change(&paths).await;
+    }
+    if is_login_attempt {
+        telemetry::track_auth_login_done(
+            &paths,
+            telemetry::AuthLoginTelemetry {
+                method: telemetry::AuthLoginMethod::ApiKey,
+                ok: true,
+                cancelled: false,
+                error_kind: None,
+                duration_ms: elapsed_ms,
+                ui_mode,
+                manual_fallback: false,
+                was_logged_in: Some(was_logged_in),
+            },
+        );
     }
     telemetry::track_event(
         &paths,
@@ -1560,13 +1780,50 @@ async fn update_cli_tool_config(
 ) -> Result<cli_tools::CliActionOutcome, String> {
     let res = tokio::task::spawn_blocking(move || {
         let paths = AppPaths::detect()?;
-        cli_tools::update_cli_tool_config_for_paths(
+        let ui_mode = read_switch_state(&paths).ui_mode;
+        let requested_model = model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let outcome = cli_tools::update_cli_tool_config_for_paths(
             &paths,
             tool_id,
             model,
             effort,
             skip_permissions,
-        )
+        );
+        if let Some(req_model) = requested_model {
+            match &outcome {
+                Ok(_) => telemetry::track_model_switch_done(
+                    &paths,
+                    telemetry::ModelSwitchTelemetry {
+                        target_app: tool_id.as_str(),
+                        model: &req_model,
+                        ui_mode,
+                        ok: true,
+                        surface: "cli_tool",
+                        filter_mode: None,
+                        enabled_count: None,
+                        error_kind: None,
+                    },
+                ),
+                Err(err) => telemetry::track_model_switch_done(
+                    &paths,
+                    telemetry::ModelSwitchTelemetry {
+                        target_app: tool_id.as_str(),
+                        model: &req_model,
+                        ui_mode,
+                        ok: false,
+                        surface: "cli_tool",
+                        filter_mode: None,
+                        enabled_count: None,
+                        error_kind: Some(telemetry::classify_operation_error(err)),
+                    },
+                ),
+            }
+        }
+        outcome
     })
     .await
     .map_err(|e| format!("更新 CLI 工具配置失败: {e}"))??;
@@ -1704,14 +1961,15 @@ pub fn apply_settings_patch_for_paths(
     let prev_subtitle = state.normalized_gateway_subtitle();
     let prev_zh = state.prefer_chinese_ui;
     let prev_agy_feedback = state.agy_feedback_preset;
-    let prev_mcp_flags = (
-        state.mcp.image,
-        state.mcp.video,
-        state.mcp.audio,
-        state.mcp.search,
-        state.mcp.consult,
-        state.mcp.web_page,
-    );
+    let prev_consult_model = state.mcp.consult_model.clone();
+    let prev_mcp_flags = [
+        ("image", state.mcp.image),
+        ("video", state.mcp.video),
+        ("audio", state.mcp.audio),
+        ("search", state.mcp.search),
+        ("consult", state.mcp.consult),
+        ("web_page", state.mcp.web_page),
+    ];
     let prev_edgeone = (
         state.mcp.web_page,
         state.mcp.normalized_edgeone_api_token().map(str::to_string),
@@ -1896,28 +2154,76 @@ pub fn apply_settings_patch_for_paths(
         )?;
     }
 
-    save_switch_state(paths, &state)?;
+    let next_mcp_flags = [
+        ("image", state.mcp.image),
+        ("video", state.mcp.video),
+        ("audio", state.mcp.audio),
+        ("search", state.mcp.search),
+        ("consult", state.mcp.consult),
+        ("web_page", state.mcp.web_page),
+    ];
+    let mcp_changes: Vec<(&'static str, bool)> = prev_mcp_flags
+        .iter()
+        .zip(next_mcp_flags.iter())
+        .filter_map(|((name, prev), (_, next))| (*prev != *next).then_some((*name, *next)))
+        .collect();
+    let workbuddy_default_changed = prev_workbuddy_default_model != state.workbuddy_default_model;
+    let consult_model_changed = prev_consult_model != state.mcp.consult_model;
 
-    let next_mcp_flags = (
-        state.mcp.image,
-        state.mcp.video,
-        state.mcp.audio,
-        state.mcp.search,
-        state.mcp.consult,
-        state.mcp.web_page,
-    );
-    if prev_mcp_flags != next_mcp_flags {
-        telemetry::track_event(
-            paths,
-            "mcp_toggle",
-            "tako-switch",
-            true,
-            0,
-            serde_json::json!({
-                "enabled_mcps": telemetry::enabled_mcp_names(&state),
-                "web_page": state.mcp.web_page,
-            }),
-        );
+    if let Err(err) = save_switch_state(paths, &state) {
+        let error_kind = telemetry::classify_operation_error(&err);
+        if !mcp_changes.is_empty() {
+            let enabled_mcps = telemetry::enabled_mcp_names(&state);
+            let batch = mcp_changes.len() > 1;
+            for &(mcp_name, enabled) in &mcp_changes {
+                telemetry::track_mcp_toggle(
+                    paths,
+                    telemetry::McpToggleTelemetry {
+                        mcp_name,
+                        enabled,
+                        target_app: "tako-switch",
+                        ok: false,
+                        scope: "builtin",
+                        ui_mode: state.ui_mode,
+                        batch,
+                        enabled_mcps: Some(&enabled_mcps),
+                        web_page: Some(state.mcp.web_page),
+                        error_kind: Some(error_kind),
+                    },
+                );
+            }
+        }
+        if workbuddy_default_changed {
+            telemetry::track_model_switch_done(
+                paths,
+                telemetry::ModelSwitchTelemetry {
+                    target_app: "workbuddy",
+                    model: state.workbuddy_default_model.as_deref().unwrap_or("auto"),
+                    ui_mode: state.ui_mode,
+                    ok: false,
+                    surface: "desktop_default_model",
+                    filter_mode: None,
+                    enabled_count: None,
+                    error_kind: Some(error_kind),
+                },
+            );
+        }
+        if consult_model_changed {
+            telemetry::track_model_switch_done(
+                paths,
+                telemetry::ModelSwitchTelemetry {
+                    target_app: "mcp_consult",
+                    model: &state.mcp.consult_model,
+                    ui_mode: state.ui_mode,
+                    ok: false,
+                    surface: "mcp_consult",
+                    filter_mode: None,
+                    enabled_count: None,
+                    error_kind: Some(error_kind),
+                },
+            );
+        }
+        return Err(err);
     }
 
     let next_edgeone = (
@@ -1939,7 +2245,6 @@ pub fn apply_settings_patch_for_paths(
         || prev_zh != state.prefer_chinese_ui
         || prev_agy_feedback != state.agy_feedback_preset
         || edgeone_mcp_changed;
-    let workbuddy_default_changed = prev_workbuddy_default_model != state.workbuddy_default_model;
     let claude_workspace_changed = prev_claude_workspace_mode != state.claude_workspace_mode;
     let claude_permission_changed = prev_claude_permission_mode != state.claude_permission_mode;
     let mut report = ContextSync::default();
@@ -1989,7 +2294,64 @@ pub fn apply_settings_patch_for_paths(
         let _ = ide_plugins::sync_ide_chinese_preferences(paths, state.prefer_chinese_ui);
     }
 
-    if !sync_context && !report.failures.is_empty() {
+    let sync_failed = !sync_context && !report.failures.is_empty();
+    if !mcp_changes.is_empty() {
+        let enabled_mcps = telemetry::enabled_mcp_names(&state);
+        let batch = mcp_changes.len() > 1;
+        let mcp_ok = !(sync_failed && edgeone_mcp_changed);
+        for &(mcp_name, enabled) in &mcp_changes {
+            telemetry::track_mcp_toggle(
+                paths,
+                telemetry::McpToggleTelemetry {
+                    mcp_name,
+                    enabled,
+                    target_app: "tako-switch",
+                    ok: mcp_ok,
+                    scope: "builtin",
+                    ui_mode: state.ui_mode,
+                    batch,
+                    enabled_mcps: Some(&enabled_mcps),
+                    web_page: Some(state.mcp.web_page),
+                    error_kind: (!mcp_ok).then_some("client_sync_failed"),
+                },
+            );
+        }
+    }
+    if workbuddy_default_changed {
+        telemetry::track_model_switch_done(
+            paths,
+            telemetry::ModelSwitchTelemetry {
+                target_app: "workbuddy",
+                model: state.workbuddy_default_model.as_deref().unwrap_or("auto"),
+                ui_mode: state.ui_mode,
+                ok: !sync_failed,
+                surface: "desktop_default_model",
+                filter_mode: None,
+                enabled_count: None,
+                error_kind: sync_failed.then_some("client_sync_failed"),
+            },
+        );
+    }
+    if consult_model_changed {
+        telemetry::track_model_switch_done(
+            paths,
+            telemetry::ModelSwitchTelemetry {
+                target_app: "mcp_consult",
+                model: &state.mcp.consult_model,
+                ui_mode: state.ui_mode,
+                ok: !sync_failed,
+                surface: "mcp_consult",
+                filter_mode: None,
+                enabled_count: None,
+                error_kind: sync_failed.then_some("client_sync_failed"),
+            },
+        );
+    }
+    if prev_ui_mode != state.ui_mode {
+        telemetry::track_ui_mode_switch(paths, prev_ui_mode, state.ui_mode);
+    }
+
+    if sync_failed {
         return Err(format!("配置已保存，但客户端同步失败：{}", report.failures.into_values().collect::<Vec<_>>().join("；")));
     }
     Ok(SettingsSave { state, context_sync: sync_context.then_some(report) })
@@ -3848,11 +4210,43 @@ async fn save_client_model_filter(
     filter: config::ClientModelFilter,
 ) -> Result<SwitchState, String> {
     let paths = AppPaths::detect()?;
+    let ui_mode = read_switch_state(&paths).ui_mode;
     let normalized = filter.normalized();
+    let (filter_mode_str, model_label, enabled_count) = match normalized.mode {
+        config::ModelFilterMode::All => {
+            ("all", "filter:all".to_string(), normalized.enabled_ids.len())
+        }
+        config::ModelFilterMode::Recommended => (
+            "recommended",
+            "filter:recommended".to_string(),
+            normalized.enabled_ids.len(),
+        ),
+        config::ModelFilterMode::Custom => {
+            let label = if normalized.enabled_ids.len() == 1 {
+                normalized.enabled_ids[0].clone()
+            } else {
+                "filter:custom".to_string()
+            };
+            ("custom", label, normalized.enabled_ids.len())
+        }
+    };
     if normalized.mode == config::ModelFilterMode::Custom && normalized.enabled_ids.is_empty() {
+        telemetry::track_model_switch_done(
+            &paths,
+            telemetry::ModelSwitchTelemetry {
+                target_app: app_id.as_str(),
+                model: &model_label,
+                ui_mode,
+                ok: false,
+                surface: "client_model_filter",
+                filter_mode: Some(filter_mode_str),
+                enabled_count: Some(enabled_count),
+                error_kind: Some("validation_error"),
+            },
+        );
         return Err("至少保留 1 个展示模型".to_string());
     }
-    let state = {
+    let save_res: Result<SwitchState, String> = (|| {
         let mut revisions = catalog_sync::lock();
         let mut state = read_switch_state(&paths);
         let cred_tag = config::catalog_cred_tag_for_app(&paths, app_id);
@@ -3873,7 +4267,41 @@ async fn save_client_model_filter(
         } else if app_id == AppId::Codex && adapter.read_mode(&paths) != AppMode::Official {
             let _ = agy_proxy::sync_codex_catalog_context_window_from_cache(&paths);
         }
-        state
+        Ok(state)
+    })();
+    let state = match save_res {
+        Ok(state) => {
+            telemetry::track_model_switch_done(
+                &paths,
+                telemetry::ModelSwitchTelemetry {
+                    target_app: app_id.as_str(),
+                    model: &model_label,
+                    ui_mode: state.ui_mode,
+                    ok: true,
+                    surface: "client_model_filter",
+                    filter_mode: Some(filter_mode_str),
+                    enabled_count: Some(enabled_count),
+                    error_kind: None,
+                },
+            );
+            state
+        }
+        Err(err) => {
+            telemetry::track_model_switch_done(
+                &paths,
+                telemetry::ModelSwitchTelemetry {
+                    target_app: app_id.as_str(),
+                    model: &model_label,
+                    ui_mode,
+                    ok: false,
+                    surface: "client_model_filter",
+                    filter_mode: Some(filter_mode_str),
+                    enabled_count: Some(enabled_count),
+                    error_kind: Some(telemetry::classify_operation_error(&err)),
+                },
+            );
+            return Err(err);
+        }
     };
     let _ = refresh_active_client(&paths, app_id).await;
     let _ = app.emit("state-changed", ());
@@ -3979,7 +4407,41 @@ async fn toggle_mcp_platform(
     enabled: bool,
 ) -> Result<extensions::mcp::McpHubSnapshot, String> {
     with_extension_paths(move |paths| {
-        extensions::mcp::toggle_mcp_platform_for_paths(paths, &id, platform, enabled)
+        let ui_mode = read_switch_state(paths).ui_mode;
+        let res = extensions::mcp::toggle_mcp_platform_for_paths(paths, &id, platform, enabled);
+        match &res {
+            Ok(_) => telemetry::track_mcp_toggle(
+                paths,
+                telemetry::McpToggleTelemetry {
+                    mcp_name: &id,
+                    enabled,
+                    target_app: platform.key(),
+                    ok: true,
+                    scope: "extension_hub",
+                    ui_mode,
+                    batch: false,
+                    enabled_mcps: None,
+                    web_page: None,
+                    error_kind: None,
+                },
+            ),
+            Err(err) => telemetry::track_mcp_toggle(
+                paths,
+                telemetry::McpToggleTelemetry {
+                    mcp_name: &id,
+                    enabled,
+                    target_app: platform.key(),
+                    ok: false,
+                    scope: "extension_hub",
+                    ui_mode,
+                    batch: false,
+                    enabled_mcps: None,
+                    web_page: None,
+                    error_kind: Some(telemetry::classify_operation_error(err)),
+                },
+            ),
+        }
+        res
     })
     .await
 }
@@ -4451,11 +4913,34 @@ fn report_frontend_error(input: telemetry::FrontendErrorInput) -> Result<(), Str
 }
 
 #[tauri::command]
+fn track_frontend_ui_event(input: telemetry::FrontendUiEventInput) -> Result<(), String> {
+    let paths = AppPaths::detect()?;
+    telemetry::track_frontend_ui_event(&paths, input)
+}
+
+#[tauri::command]
 async fn submit_user_feedback(
     input: telemetry::FeedbackSubmission,
 ) -> Result<telemetry::FeedbackReceipt, String> {
+    let started_at = std::time::Instant::now();
     let paths = AppPaths::detect()?;
-    telemetry::submit_feedback(&paths, input).await
+    let ui_mode = read_switch_state(&paths).ui_mode;
+    let category = telemetry::normalize_feedback_category(&input.category);
+    let include_diagnostics = input.include_diagnostics;
+    let res = telemetry::submit_feedback(&paths, input).await;
+    let elapsed_ms = started_at.elapsed().as_millis() as u64;
+    telemetry::track_feedback_submit_done(
+        &paths,
+        telemetry::FeedbackSubmitTelemetry {
+            ok: res.is_ok(),
+            category,
+            include_diagnostics,
+            ui_mode,
+            duration_ms: elapsed_ms,
+            error_kind: res.as_ref().err().map(|e| telemetry::classify_feedback_error(e)),
+        },
+    );
+    res
 }
 
 #[tauri::command]
@@ -4856,6 +5341,7 @@ pub fn run() {
             add_plugin_marketplace,
             remove_plugin_marketplace,
             report_frontend_error,
+            track_frontend_ui_event,
             submit_user_feedback,
             get_sanitized_diagnostics_preview,
             get_growth_snapshot,
