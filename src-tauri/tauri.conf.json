@@ -48,6 +48,9 @@
       "minimumSystemVersion": "13.0"
     },
     "windows": {
+      "webviewInstallMode": {
+        "type": "embedBootstrapper"
+      },
       "nsis": {
         "installMode": "currentUser",
         "installerHooks": "./installer-hooks.nsh"

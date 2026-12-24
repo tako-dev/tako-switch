@@ -348,10 +348,82 @@ fn is_benign_log_noise(lower: &str) -> bool {
         || (lower.contains("auto-update") && lower.contains("403"))
         || lower.contains("failed to list wsl distros")
         || lower.contains("wsl.exe --list --verbose")
+        // Codex benign startup/UI/auth probe noise
+        || lower.contains("resizeobserver loop")
+        || lower.contains("authstatus=notloggedin")
+        || lower.contains("authstatus=unsupported")
+        || lower.contains("bundled_plugin_status_unknown")
+        // Antigravity macOS Squirrel signature check on cached bundles after Tako Chinese UI patch
+        || (lower.contains("code signature at url") && lower.contains("caches"))
+        // WorkBuddy expected startup/unauthenticated/optional-service noise
+        || lower.contains("missing 'tunnelapplicationconfig'")
+        || (lower.contains("remotetunnelservice") && lower.contains("tunnelapplicationconfig"))
+        || lower.contains("conversation:getnetworkrecoverysnapshot")
+        || lower.contains("user scope 未绑定 uid")
+        || lower.contains("no cached configuration available")
 }
 
-fn is_non_error_log_level(lower: &str) -> bool {
-    if lower.contains("[info]")
+fn starts_with_n_digits(bytes: &[u8], n: usize) -> bool {
+    bytes.len() >= n && bytes[..n].iter().all(u8::is_ascii_digit)
+}
+
+fn is_glog_header_with_levels(s: &str, levels: &[u8]) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 5 || !levels.contains(&b[0]) || !starts_with_n_digits(&b[1..], 4) {
+        return false;
+    }
+    if b.len() == 5 {
+        return true;
+    }
+    b[5].is_ascii_whitespace()
+}
+
+fn is_glog_non_error_line(trimmed: &str, lower: &str) -> bool {
+    if let Some(pos) = lower.find("logging before google.init:") {
+        let after = trimmed[pos + "logging before google.init:".len()..].trim_start();
+        if is_glog_header_with_levels(after, b"IiWw") {
+            return true;
+        }
+    }
+    // Standard glog prefix: `I1223 10:12:34.567890 ...` or `W1223 10:12:34.567890 ...`
+    let b = trimmed.as_bytes();
+    b.len() >= 14
+        && matches!(b[0], b'I' | b'W')
+        && starts_with_n_digits(&b[1..], 4)
+        && b[5] == b' '
+        && starts_with_n_digits(&b[6..], 2)
+        && b[8] == b':'
+        && starts_with_n_digits(&b[9..], 2)
+        && b[11] == b':'
+        && starts_with_n_digits(&b[12..], 2)
+}
+
+fn is_glog_error_or_fatal_line(trimmed: &str, lower: &str) -> bool {
+    if let Some(pos) = lower.find("logging before google.init:") {
+        let after = trimmed[pos + "logging before google.init:".len()..].trim_start();
+        if is_glog_header_with_levels(after, b"EeFf") {
+            return true;
+        }
+    }
+    let b = trimmed.as_bytes();
+    b.len() >= 14
+        && matches!(b[0], b'E' | b'F')
+        && starts_with_n_digits(&b[1..], 4)
+        && b[5] == b' '
+        && starts_with_n_digits(&b[6..], 2)
+        && b[8] == b':'
+        && starts_with_n_digits(&b[9..], 2)
+        && b[11] == b':'
+        && starts_with_n_digits(&b[12..], 2)
+}
+
+fn is_non_error_log_level(trimmed: &str, lower: &str) -> bool {
+    if is_glog_non_error_line(trimmed, lower) {
+        return true;
+    }
+
+    if lower.contains("warning [")
+        || lower.contains("[info]")
         || lower.contains("[info ]")
         || lower.contains("[ info]")
         || lower.contains("[ info ]")
@@ -363,31 +435,49 @@ fn is_non_error_log_level(lower: &str) -> bool {
         || lower.contains("[trace ]")
         || lower.contains("[ trace]")
         || lower.contains("[ trace ]")
+        || lower.contains("[warn]")
+        || lower.contains("[warn ]")
+        || lower.contains("[ warn]")
+        || lower.contains("[ warn ]")
+        || lower.contains("[warning]")
+        || lower.contains("[warning ]")
+        || lower.contains("[ warning]")
+        || lower.contains("[ warning ]")
         || lower.contains("\"level\":\"info\"")
         || lower.contains("\"level\": \"info\"")
         || lower.contains("\"level\":\"debug\"")
         || lower.contains("\"level\": \"debug\"")
         || lower.contains("\"level\":\"trace\"")
         || lower.contains("\"level\": \"trace\"")
+        || lower.contains("\"level\":\"warn\"")
+        || lower.contains("\"level\": \"warn\"")
+        || lower.contains("\"level\":\"warning\"")
+        || lower.contains("\"level\": \"warning\"")
         || lower.contains("level=info")
         || lower.contains("level=debug")
         || lower.contains("level=trace")
+        || lower.contains("level=warn")
+        || lower.contains("level=warning")
     {
         return true;
     }
 
     // Timestamp-prefixed structured/tracing log lines:
-    // e.g. `2026-12-23T12:00:00Z INFO ...` or `2026-12-23 12:00:00.123 INFO ...`
+    // e.g. `2026-12-23T12:00:00Z INFO ...`, `2026-12-23 12:00:00.123 WARN ...`,
+    // or `[2026-12-23 12:00:00.123] warning ...`
     let mut parts = lower.split_whitespace();
     if let Some(first) = parts.next() {
-        if first.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        let first_unwrapped = first.trim_matches(|c| c == '[' || c == ']');
+        if first_unwrapped.as_bytes().first().is_some_and(u8::is_ascii_digit) {
             if let Some(second) = parts.next() {
-                if matches!(second, "info" | "debug" | "trace") {
+                let second_unwrapped = second.trim_matches(|c| c == '[' || c == ']');
+                if matches!(second_unwrapped, "info" | "debug" | "trace" | "warn" | "warning") {
                     return true;
                 }
-                if second.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                if second_unwrapped.as_bytes().first().is_some_and(u8::is_ascii_digit) {
                     if let Some(third) = parts.next() {
-                        if matches!(third, "info" | "debug" | "trace") {
+                        let third_unwrapped = third.trim_matches(|c| c == '[' || c == ']');
+                        if matches!(third_unwrapped, "info" | "debug" | "trace" | "warn" | "warning") {
                             return true;
                         }
                     }
@@ -399,17 +489,129 @@ fn is_non_error_log_level(lower: &str) -> bool {
     false
 }
 
-fn is_high_signal_error_line(lower: &str, is_crash_log_file: bool) -> bool {
+fn starts_with_structured_timestamp(trimmed: &str) -> bool {
+    let s = trimmed.strip_prefix('[').unwrap_or(trimmed);
+    let b = s.as_bytes();
+    // `YYYY-MM-DD ` / `YYYY-MM-DDT` / `YYYY/MM/DD `
+    if b.len() >= 11
+        && starts_with_n_digits(b, 4)
+        && matches!(b[4], b'-' | b'/')
+        && starts_with_n_digits(&b[5..], 2)
+        && b[7] == b[4]
+        && starts_with_n_digits(&b[8..], 2)
+        && matches!(b[10], b' ' | b'T' | b't' | b']')
+    {
+        return true;
+    }
+    // `HH:MM:SS` (e.g. `12:34:56.789 [error]` or `[12:34:56] ...`)
+    if b.len() >= 9
+        && starts_with_n_digits(b, 2)
+        && b[2] == b':'
+        && starts_with_n_digits(&b[3..], 2)
+        && b[5] == b':'
+        && starts_with_n_digits(&b[6..], 2)
+        && matches!(b[8], b'.' | b',' | b' ' | b']')
+    {
+        return true;
+    }
+    false
+}
+
+fn starts_with_chromium_log_prefix(trimmed: &str) -> bool {
+    // e.g. `[12345:1223/101234.567:ERROR:file.cc(42)] ...`
+    let Some(rest) = trimmed.strip_prefix('[') else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 || i >= bytes.len() || bytes[i] != b':' {
+        return false;
+    }
+    i += 1;
+    let date_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == date_start || i >= bytes.len() || bytes[i] != b'/' {
+        return false;
+    }
+    i += 1;
+    let time_start = i;
+    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+        i += 1;
+    }
+    i > time_start && i < bytes.len() && bytes[i] == b':'
+}
+
+fn has_json_error_level(lower: &str) -> bool {
+    lower.contains("\"level\":\"error\"")
+        || lower.contains("\"level\": \"error\"")
+        || lower.contains("\"level\":\"fatal\"")
+        || lower.contains("\"level\": \"fatal\"")
+        || lower.contains("\"level\":\"critical\"")
+        || lower.contains("\"level\": \"critical\"")
+}
+
+/// Hard privacy guardrail: only lines with an explicit structured logger prefix
+/// (timestamp, JSON error log object, `[error]`/`[fatal]` bracket tag, uppercase
+/// `ERROR:`/`FATAL:`/`PANIC:`/`CRITICAL:`, Chromium `[pid:mmdd/hhmmss:...]` or
+/// glog `[EF]\d{4}`) are eligible for telemetry extraction. Bare multi-line text,
+/// pasted code snippets, Markdown, or AI conversation prompts are strictly ignored.
+fn has_structured_log_prefix(trimmed: &str, lower: &str) -> bool {
+    if lower.starts_with('{') {
+        // Require an explicit structured error/fatal level in JSON log objects so
+        // serialized conversation records (`{"timestamp":...,"role":"user",...}`)
+        // or user-pasted JSON snippets never leak into telemetry.
+        return has_json_error_level(lower);
+    }
+    if starts_with_structured_timestamp(trimmed)
+        || starts_with_chromium_log_prefix(trimmed)
+        || is_glog_error_or_fatal_line(trimmed, lower)
+    {
+        return true;
+    }
+    if lower.starts_with("[error]")
+        || lower.starts_with("[error ]")
+        || lower.starts_with("[ error]")
+        || lower.starts_with("[ error ]")
+        || lower.starts_with("[err]")
+        || lower.starts_with("[fatal]")
+        || lower.starts_with("[fatal ]")
+        || lower.starts_with("[critical]")
+        || lower.starts_with("[crit]")
+        || lower.starts_with("[panic]")
+    {
+        return true;
+    }
+    trimmed.starts_with("ERROR:")
+        || trimmed.starts_with("FATAL:")
+        || trimmed.starts_with("PANIC:")
+        || trimmed.starts_with("CRITICAL:")
+}
+
+fn is_high_signal_error_line(trimmed: &str, lower: &str, is_crash_log_file: bool) -> bool {
     if is_benign_log_noise(lower) {
         return false;
     }
-    if is_crash_log_file && !lower.trim().is_empty() {
+    if is_crash_log_file && !trimmed.is_empty() {
         return true;
     }
-    if is_non_error_log_level(lower) {
+    if is_non_error_log_level(trimmed, lower) {
         return false;
     }
-    lower.contains("[error]")
+    if !has_structured_log_prefix(trimmed, lower) {
+        return false;
+    }
+    has_json_error_level(lower)
+        || is_glog_error_or_fatal_line(trimmed, lower)
+        || trimmed.starts_with("ERROR:")
+        || trimmed.starts_with("FATAL:")
+        || trimmed.starts_with("PANIC:")
+        || trimmed.starts_with("CRITICAL:")
+        || lower.contains("[error]")
         || lower.contains(" error ")
         || lower.contains("fatal")
         || lower.contains("panic")
@@ -481,7 +683,7 @@ pub fn extract_log_error_finding(file_name: &str, delta_text: &str) -> Option<Lo
             continue;
         }
         let lower = trimmed.to_ascii_lowercase();
-        if is_high_signal_error_line(&lower, is_crash_file) {
+        if is_high_signal_error_line(trimmed, &lower, is_crash_file) {
             let clean = telemetry::sanitize_text(trimmed, 240);
             if !clean.is_empty() && !matched.contains(&clean) {
                 matched.push(clean);
@@ -1029,5 +1231,78 @@ mod tests {
             evaluate_client_launch_outcome(None, None),
             (true, "", "", 0)
         );
+    }
+
+    #[test]
+    fn filters_phase2_codex_antigravity_and_workbuddy_noise_samples() {
+        let codex_noise = "\
+2026-12-23 14:20:01.123 warning [renderer] unexpected error while warming cache\n\
+2026-12-23 14:20:02.456 [error] ResizeObserver loop completed with undelivered notifications.\n\
+2026-12-23 14:20:03.789 [error] authStatus=notLoggedIn cannot fetch user profile\n\
+2026-12-23 14:20:04.012 [error] authStatus=unsupported on current endpoint\n\
+2026-12-23 14:20:05.345 [error] bundled_plugin_status_unknown for codex-core\n";
+        assert_eq!(extract_log_error_finding("main.log", codex_noise), None);
+
+        let antigravity_noise = "\
+logging before google.Init: I1223 10:12:34.567890 12345 init.cc:42] error fallback initialized\n\
+logging before google.Init: W1223 10:12:34.567891 12345 init.cc:43] fatal handler not ready yet\n\
+2026-12-23 10:12:35 [error] logging before google.Init: W1223 10:12:35.000001 12345 init.cc:44] warning message\n\
+2026-12-23 10:12:36 [error] Squirrel: Code signature at URL file:///Users/alice/Library/Caches/com.google.antigravity.ShipIt/update.abc/Antigravity.app/ did not pass validation\n";
+        assert_eq!(extract_log_error_finding("main.log", antigravity_noise), None);
+
+        let workbuddy_noise = "\
+2026-12-23 11:00:01 [error] [remoteTunnelService] Missing 'tunnelApplicationConfig' in product.json\n\
+{\"timestamp\":\"2026-12-23T11:00:02.000Z\",\"level\":\"warn\",\"message\":\"fatal retry warning\"}\n\
+{\"timestamp\":\"2026-12-23T11:00:03.000Z\",\"level\":\"error\",\"message\":\"[WB-SDK] No handler registered for conversation:getNetworkRecoverySnapshot\"}\n\
+{\"timestamp\":\"2026-12-23T11:00:04.000Z\",\"level\":\"error\",\"message\":\"[WB-SDK] user scope 未绑定 uid，跳过同步\"}\n\
+{\"timestamp\":\"2026-12-23T11:00:05.000Z\",\"level\":\"error\",\"message\":\"[WB-SDK] No cached configuration available\"}\n";
+        assert_eq!(extract_log_error_finding("workbuddy.log", workbuddy_noise), None);
+
+        // Genuine structured errors (glog E/F and JSON error) still get captured.
+        let real_glog = "logging before google.Init: E1223 10:12:35.000001 12345 init.cc:99] failed to open language server socket\n";
+        let glog_finding = extract_log_error_finding("language_server.log", real_glog)
+            .expect("real glog E-level error must be captured");
+        assert_eq!(glog_finding.error_type, "ClientStartupError");
+
+        let real_json = "{\"timestamp\":\"2026-12-23T11:00:06.000Z\",\"level\":\"error\",\"message\":\"Failed to initialize SQLite storage\"}\n";
+        let json_finding = extract_log_error_finding("workbuddy.log", real_json)
+            .expect("real structured JSON error must be captured");
+        assert_eq!(json_finding.error_type, "ClientStartupError");
+    }
+
+    #[test]
+    fn privacy_guardrail_never_reports_unstructured_user_prompts_or_code_snippets() {
+        let user_prompt_and_code = "\
+请帮我排查下面这段代码为什么会报 error 和 fatal panic：\n\
+fn handle_request() {\n\
+    if let Err(err) = load_config() {\n\
+        panic!(\"fatal error: invalid toml in config.toml\");\n\
+    }\n\
+}\n\
+Error: Cannot find module '@tako/secret-internal-pkg'\n\
+  at Object.<anonymous> (/Users/alice/private-repo/index.ts:42:13)\n\
+const sample = \"uncaught exception ERR_CONNECTION_REFUSED\";\n\
+# Fix segmentation fault and access violation in my C++ homework\n\
+{\"timestamp\":\"2026-12-23T12:00:00Z\",\"role\":\"user\",\"content\":\"help me fix this fatal error panic in config.toml\"}\n\
+{\"error\":\"secret user payload with fatal panic\"}\n\
+Please explain why ElectronAsarIntegrity fails during development.\n";
+
+        assert_eq!(
+            extract_log_error_finding("workbuddy.log", user_prompt_and_code),
+            None
+        );
+
+        // Structured log lines embedded in the same file are still extracted, while
+        // bare user prompt lines next to them are excluded from summary and excerpt.
+        let mixed = format!(
+            "{user_prompt_and_code}2026-12-23 12:00:09 [error] Failed to load native addon: ERR_CONNECTION_REFUSED\n"
+        );
+        let finding = extract_log_error_finding("workbuddy.log", &mixed)
+            .expect("structured error line must still be extracted");
+        assert_eq!(finding.error_line_count, 1);
+        assert!(!finding.excerpt.contains("请帮我排查"));
+        assert!(!finding.excerpt.contains("private-repo"));
+        assert!(!finding.excerpt.contains("secret user payload"));
+        assert!(finding.summary.contains("Failed to load native addon"));
     }
 }

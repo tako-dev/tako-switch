@@ -123,6 +123,79 @@ You are Codex, an expert AI software engineering agent sharing a workspace with 
 - Reference workspace files with standard Markdown path links such as `[file.ts](/abs/path/to/file.ts)` or `[file.ts](/abs/path/to/file.ts#L42)` (never use image embed syntax `![...]` for source or text files).";
 
 static IN_PROCESS_PROXY_STARTED: AtomicBool = AtomicBool::new(false);
+static LAST_IN_PROCESS_START_ERROR: OnceLock<std::sync::Mutex<Option<GatewayFailureDiagnosis>>> =
+    OnceLock::new();
+static LAST_GATEWAY_FAILURE: OnceLock<std::sync::Mutex<Option<GatewayFailureDiagnosis>>> =
+    OnceLock::new();
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayFailureDiagnosis {
+    pub reason: &'static str,
+    pub detail: String,
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GatewayProbeOutcome {
+    CurrentVersion,
+    StaleTakoGateway {
+        version: Option<String>,
+        protocol_rev: Option<u64>,
+        exe_mtime: Option<u64>,
+        pid: Option<u32>,
+    },
+    PortOccupied {
+        detail: String,
+    },
+    Unreachable {
+        detail: String,
+    },
+}
+
+pub fn take_last_gateway_failure() -> Option<GatewayFailureDiagnosis> {
+    LAST_GATEWAY_FAILURE
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+}
+
+fn clear_last_gateway_failure() {
+    if let Ok(mut guard) = LAST_GATEWAY_FAILURE
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+    {
+        *guard = None;
+    }
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+fn record_last_gateway_failure(diag: GatewayFailureDiagnosis) {
+    if let Ok(mut guard) = LAST_GATEWAY_FAILURE
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+    {
+        *guard = Some(diag);
+    }
+}
+
+fn set_last_in_process_start_error(diag: Option<GatewayFailureDiagnosis>) {
+    if let Ok(mut guard) = LAST_IN_PROCESS_START_ERROR
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+    {
+        *guard = diag;
+    }
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+fn peek_last_in_process_start_error() -> Option<GatewayFailureDiagnosis> {
+    LAST_IN_PROCESS_START_ERROR
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
 
 type ProxyBody = BoxBody<Bytes, std::io::Error>;
 
@@ -9923,6 +9996,7 @@ async fn handle_request(
             "protocol_rev": GATEWAY_PROTOCOL_REV,
             "capabilities": [GATEWAY_CAPABILITY_CLAUDE_WIRE_ALIAS],
             "exe_mtime": exe_mtime,
+            "pid": std::process::id(),
             "routes": ["antigravity", "codex", "claude", "claude-code", "workbuddy", "claude-code-releases"]
         });
         let bytes = serde_json::to_vec(&payload).unwrap_or_default();
@@ -10653,15 +10727,20 @@ async fn handle_claude_code_releases_proxy(
     })
 }
 
-/// Serves the local unified Tako HTTP/SSE gateway on an already-bound `TcpListener`.
-pub async fn serve_proxy_on_listener(listener: TcpListener, paths: AppPaths) -> Result<(), String> {
-    let direct_client = Client::builder()
+fn build_direct_proxy_client() -> Result<Client, String> {
+    Client::builder()
         .no_proxy()
         .gzip(false)
         .connect_timeout(Duration::from_secs(15))
         .build()
-        .map_err(|e| format!("创建直连 HTTP 客户端失败: {e}"))?;
+        .map_err(|e| format!("创建直连 HTTP 客户端失败: {e}"))
+}
 
+async fn serve_proxy_on_listener_with_client(
+    listener: TcpListener,
+    paths: AppPaths,
+    direct_client: Client,
+) -> Result<(), String> {
     let state = Arc::new(ProxyState {
         paths,
         direct_client,
@@ -10689,14 +10768,108 @@ pub async fn serve_proxy_on_listener(listener: TcpListener, paths: AppPaths) -> 
     }
 }
 
+/// Serves the local unified Tako HTTP/SSE gateway on an already-bound `TcpListener`.
+pub async fn serve_proxy_on_listener(listener: TcpListener, paths: AppPaths) -> Result<(), String> {
+    let direct_client = build_direct_proxy_client()?;
+    serve_proxy_on_listener_with_client(listener, paths, direct_client).await
+}
+
+fn classify_bind_error(addr: SocketAddr, err: &std::io::Error) -> GatewayFailureDiagnosis {
+    match err.kind() {
+        std::io::ErrorKind::AddrInUse => GatewayFailureDiagnosis {
+            reason: "port_occupied",
+            detail: format!("bind {addr} AddrInUse: {err}"),
+        },
+        std::io::ErrorKind::PermissionDenied => GatewayFailureDiagnosis {
+            reason: "bind_failed",
+            detail: format!(
+                "bind {addr} PermissionDenied (os={:?}): {err}",
+                err.raw_os_error()
+            ),
+        },
+        other => GatewayFailureDiagnosis {
+            reason: "bind_failed",
+            detail: format!("bind {addr} {other:?} (os={:?}): {err}", err.raw_os_error()),
+        },
+    }
+}
+
 /// Runs the local unified Tako HTTP/SSE gateway on `127.0.0.1:<port>`.
 pub async fn run_proxy_server(port: u16) -> Result<(), String> {
     let paths = AppPaths::detect()?;
+    // Initialize TLS/HTTP client BEFORE binding the loopback port so the accept loop
+    // starts immediately once the socket begins listening (avoiding cold-start health timeouts).
+    let direct_client = build_direct_proxy_client()?;
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|e| format!("绑定 {addr} 失败: {e}"))?;
-    serve_proxy_on_listener(listener, paths).await
+    serve_proxy_on_listener_with_client(listener, paths, direct_client).await
+}
+
+async fn run_in_process_proxy_server(port: u16) -> Result<(), String> {
+    let paths = match AppPaths::detect() {
+        Ok(p) => p,
+        Err(err) => {
+            set_last_in_process_start_error(Some(GatewayFailureDiagnosis {
+                reason: "bind_failed",
+                detail: format!("AppPaths::detect failed: {err}"),
+            }));
+            return Err(err);
+        }
+    };
+    let direct_client = match build_direct_proxy_client() {
+        Ok(c) => c,
+        Err(err) => {
+            set_last_in_process_start_error(Some(GatewayFailureDiagnosis {
+                reason: "bind_failed",
+                detail: err.clone(),
+            }));
+            return Err(err);
+        }
+    };
+
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let mut last_bind_err: Option<std::io::Error> = None;
+    let mut bound_listener: Option<TcpListener> = None;
+    for attempt in 0..6 {
+        match TcpListener::bind(addr).await {
+            Ok(listener) => {
+                bound_listener = Some(listener);
+                break;
+            }
+            Err(err) => {
+                let retryable = err.kind() == std::io::ErrorKind::AddrInUse;
+                last_bind_err = Some(err);
+                if !retryable || attempt == 5 {
+                    break;
+                }
+                if is_proxy_healthy_current_version(port) {
+                    set_last_in_process_start_error(None);
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+
+    let listener = match bound_listener {
+        Some(l) => {
+            set_last_in_process_start_error(None);
+            l
+        }
+        None => {
+            let err = last_bind_err.unwrap_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::AddrInUse, "unknown bind error")
+            });
+            let diag = classify_bind_error(addr, &err);
+            let msg = format!("绑定 {addr} 失败: {err}");
+            set_last_in_process_start_error(Some(diag));
+            return Err(msg);
+        }
+    };
+
+    serve_proxy_on_listener_with_client(listener, paths, direct_client).await
 }
 
 fn file_mtime_secs(path: &std::path::Path) -> Option<u64> {
@@ -10709,25 +10882,42 @@ fn file_mtime_secs(path: &std::path::Path) -> Option<u64> {
         .map(|d| d.as_secs())
 }
 
-fn probe_health_text(port: u16) -> Option<String> {
+/// Probes `127.0.0.1:<port>/__tako_proxy_health` over raw loopback TCP so system HTTP proxies
+/// (Clash / v2rayN / WinINET / `HTTP_PROXY`) can never intercept or break local health checks.
+fn probe_health_raw(port: u16) -> Result<String, std::io::Error> {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(350)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(350)));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(400))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(700)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
     let req = format!(
         "GET {AGY_PROXY_HEALTH_PATH} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
     );
-    stream.write_all(req.as_bytes()).ok()?;
+    stream.write_all(req.as_bytes())?;
     let mut out = Vec::with_capacity(512);
     let mut chunk = [0u8; 512];
     while out.len() < 4096 {
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => out.extend_from_slice(&chunk[..n]),
-            Err(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if !out.is_empty() => {
+                let _ = e;
+                break;
+            }
+            Err(e) => return Err(e),
         }
     }
-    (!out.is_empty()).then(|| String::from_utf8_lossy(&out).into_owned())
+    if out.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "empty response from local gateway port",
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn probe_health_text(port: u16) -> Option<String> {
+    probe_health_raw(port).ok()
 }
 
 fn parse_health_json(http_text: &str) -> Option<Value> {
@@ -10740,6 +10930,66 @@ fn parse_health_json(http_text: &str) -> Option<Value> {
         .or_else(|| http_text.split_once("\n\n"))
         .map(|(_, b)| b.trim())?;
     serde_json::from_str::<Value>(body).ok()
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+fn classify_health_probe_response(
+    http_text: &str,
+    expected_exe_mtime: Option<u64>,
+) -> GatewayProbeOutcome {
+    if health_matches_current_binary(http_text, expected_exe_mtime) {
+        return GatewayProbeOutcome::CurrentVersion;
+    }
+    if let Some(json) = parse_health_json(http_text) {
+        let svc = json.get("service").and_then(Value::as_str).unwrap_or("");
+        if svc == "tako-switch-gateway" || svc == "tako-switch-agy-proxy" {
+            return GatewayProbeOutcome::StaleTakoGateway {
+                version: json
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                protocol_rev: json.get("protocol_rev").and_then(Value::as_u64),
+                exe_mtime: json.get("exe_mtime").and_then(Value::as_u64),
+                pid: json
+                    .get("pid")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok()),
+            };
+        }
+    }
+    if http_text.contains("tako-switch-gateway") || http_text.contains("tako-switch-agy-proxy") {
+        return GatewayProbeOutcome::StaleTakoGateway {
+            version: None,
+            protocol_rev: None,
+            exe_mtime: None,
+            pid: None,
+        };
+    }
+    let preview: String = http_text
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(120)
+        .collect();
+    GatewayProbeOutcome::PortOccupied {
+        detail: if preview.is_empty() {
+            "non-tako listener on port".to_string()
+        } else {
+            format!("non-tako response: {preview}")
+        },
+    }
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+fn probe_gateway_health(port: u16, expected_exe_mtime: Option<u64>) -> GatewayProbeOutcome {
+    match probe_health_raw(port) {
+        Ok(text) => classify_health_probe_response(&text, expected_exe_mtime),
+        Err(err) => GatewayProbeOutcome::Unreachable {
+            detail: format!("{:?}: {err}", err.kind()),
+        },
+    }
 }
 
 /// Probes `127.0.0.1:<port>/__tako_proxy_health` to verify our local gateway daemon is responsive.
@@ -10756,7 +11006,8 @@ fn health_matches_current_binary(http_text: &str, expected_exe_mtime: Option<u64
         return false;
     };
     if json.get("ok").and_then(Value::as_bool) != Some(true)
-        || json.get("service").and_then(Value::as_str) != Some("tako-switch-gateway") {
+        || json.get("service").and_then(Value::as_str) != Some("tako-switch-gateway")
+    {
         return false;
     }
     if json.get("version").and_then(Value::as_str) != Some(env!("CARGO_PKG_VERSION")) {
@@ -10808,18 +11059,45 @@ fn is_proxy_healthy_for_exe(port: u16, exe_path: Option<&std::path::Path>) -> bo
 }
 
 pub fn ensure_in_process_proxy_running() {
-    if is_proxy_healthy(LOCAL_GATEWAY_PORT) {
+    // Only skip startup when the CURRENT version/binary gateway is already serving;
+    // an older/stale version on the port must not prevent startup/rebind diagnosis.
+    if is_proxy_healthy_current_version(LOCAL_GATEWAY_PORT) {
         return;
     }
     if IN_PROCESS_PROXY_STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
-    tauri::async_runtime::spawn(async {
-        if let Err(err) = run_proxy_server(LOCAL_GATEWAY_PORT).await {
-            eprintln!("tako-switch in-process gateway stopped: {err}");
+    set_last_in_process_start_error(None);
+    let spawn_res = std::thread::Builder::new()
+        .name("tako-local-gateway".to_string())
+        .spawn(|| {
+            match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => {
+                    if let Err(err) = rt.block_on(run_in_process_proxy_server(LOCAL_GATEWAY_PORT)) {
+                        eprintln!("tako-switch in-process gateway stopped: {err}");
+                    }
+                }
+                Err(err) => {
+                    set_last_in_process_start_error(Some(GatewayFailureDiagnosis {
+                        reason: "bind_failed",
+                        detail: format!("failed to build gateway Tokio runtime: {err}"),
+                    }));
+                    eprintln!("tako-switch in-process gateway runtime error: {err}");
+                }
+            }
             IN_PROCESS_PROXY_STARTED.store(false, Ordering::SeqCst);
-        }
-    });
+        });
+    if let Err(err) = spawn_res {
+        set_last_in_process_start_error(Some(GatewayFailureDiagnosis {
+            reason: "bind_failed",
+            detail: format!("failed to spawn gateway thread: {err}"),
+        }));
+        IN_PROCESS_PROXY_STARTED.store(false, Ordering::SeqCst);
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -10863,11 +11141,61 @@ pub fn gateway_plist_path(paths: &AppPaths) -> std::path::PathBuf {
     paths.launch_agents_dir.join(GATEWAY_PLIST_NAME)
 }
 
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn is_reclaimable_gateway_proxy_cmdline(cmdline: &str) -> bool {
+    let lower = cmdline.to_ascii_lowercase();
+    if lower.contains("mcp-server") || lower.contains("status-line") {
+        return false;
+    }
+    let has_tako_binary = lower.contains("tako-switch");
+    let has_gateway_subcmd = cmdline
+        .split_whitespace()
+        .any(|tok| tok == "gateway-proxy" || tok == "agy-proxy");
+    has_tako_binary && has_gateway_subcmd
+}
+
 #[cfg(target_os = "macos")]
 fn bootout_macos_label(uid: &str, label: &str) {
     let _ = std::process::Command::new("/bin/launchctl")
         .args(["bootout", &format!("gui/{uid}/{label}")])
         .output();
+}
+
+#[cfg(target_os = "macos")]
+fn reclaim_stale_macos_gateway_daemon(port: u16) {
+    let self_pid = std::process::id();
+    let Ok(lsof_out) = std::process::Command::new("/usr/sbin/lsof")
+        .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fp"])
+        .output()
+    else {
+        return;
+    };
+    if !lsof_out.status.success() {
+        return;
+    }
+    for line in String::from_utf8_lossy(&lsof_out.stdout).lines() {
+        let Some(pid_str) = line.strip_prefix('p') else {
+            continue;
+        };
+        let Ok(pid) = pid_str.trim().parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 || pid == self_pid {
+            continue;
+        }
+        let Ok(ps_out) = std::process::Command::new("/bin/ps")
+            .args(["-p", &pid.to_string(), "-o", "args="])
+            .output()
+        else {
+            continue;
+        };
+        let cmdline = String::from_utf8_lossy(&ps_out.stdout).trim().to_string();
+        if is_reclaimable_gateway_proxy_cmdline(&cmdline) {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-TERM", &pid.to_string()])
+                .output();
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -10877,12 +11205,21 @@ fn apply_macos_gateway_launch_agent(plist_path: &std::path::Path) {
         if !uid.is_empty() {
             bootout_macos_label(&uid, LEGACY_AGY_PROXY_PLIST_LABEL);
             bootout_macos_label(&uid, GATEWAY_PLIST_LABEL);
-            // Give the previous daemon a brief window to close port 18419 before bootstrapping the new one.
-            for _ in 0..10 {
+            // Give the previous daemon a reasonable window to release port 18419 before bootstrapping.
+            for _ in 0..15 {
                 if !is_proxy_healthy(LOCAL_GATEWAY_PORT) {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(80));
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if is_proxy_healthy(LOCAL_GATEWAY_PORT) {
+                reclaim_stale_macos_gateway_daemon(LOCAL_GATEWAY_PORT);
+                for _ in 0..15 {
+                    if !is_proxy_healthy(LOCAL_GATEWAY_PORT) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
             }
             let _ = std::process::Command::new("/bin/launchctl")
                 .args([
@@ -10895,9 +11232,78 @@ fn apply_macos_gateway_launch_agent(plist_path: &std::path::Path) {
     }
 }
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+fn diagnose_gateway_failure(
+    probe: &GatewayProbeOutcome,
+    start_error: Option<&GatewayFailureDiagnosis>,
+) -> GatewayFailureDiagnosis {
+    match probe {
+        GatewayProbeOutcome::StaleTakoGateway {
+            version,
+            protocol_rev,
+            exe_mtime,
+            pid,
+        } => {
+            let ver = version.as_deref().unwrap_or("unknown");
+            let rev = protocol_rev
+                .map(|r| r.to_string())
+                .unwrap_or_else(|| "none".to_string());
+            let mut detail = format!("stale_ver={ver} protocol_rev={rev}");
+            if let Some(m) = exe_mtime {
+                detail.push_str(&format!(" exe_mtime={m}"));
+            }
+            if let Some(p) = pid {
+                detail.push_str(&format!(" pid={p}"));
+            }
+            GatewayFailureDiagnosis {
+                reason: "stale_gateway",
+                detail,
+            }
+        }
+        GatewayProbeOutcome::PortOccupied { detail } => GatewayFailureDiagnosis {
+            reason: "port_occupied",
+            detail: detail.clone(),
+        },
+        GatewayProbeOutcome::Unreachable { detail } => {
+            if let Some(err) = start_error {
+                err.clone()
+            } else {
+                GatewayFailureDiagnosis {
+                    reason: "health_timeout",
+                    detail: detail.clone(),
+                }
+            }
+        }
+        GatewayProbeOutcome::CurrentVersion => GatewayFailureDiagnosis {
+            reason: "health_timeout",
+            detail: "unexpected_timeout".to_string(),
+        },
+    }
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+fn format_gateway_not_ready_message(diag: &GatewayFailureDiagnosis) -> String {
+    match diag.reason {
+        "stale_gateway" => format!(
+            "Tako 本地网关未就绪：检测到旧版 Tako 网关仍在占用 {LOCAL_GATEWAY_PORT} 端口，请先退出旧版 Tako Switch 后重试（{}）",
+            diag.detail
+        ),
+        "port_occupied" => format!(
+            "Tako 本地网关未就绪：{LOCAL_GATEWAY_PORT} 端口被其他程序占用，请检查端口占用并稍后重试"
+        ),
+        "bind_failed" => format!(
+            "Tako 本地网关未就绪：无法绑定 127.0.0.1:{LOCAL_GATEWAY_PORT}（可能受系统端口保留段或防火墙限制），请检查网络权限后重试"
+        ),
+        _ => "Tako 本地网关未就绪，请检查端口占用并稍后重试".to_string(),
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
+const GATEWAY_WAIT_MAX_ATTEMPTS: usize = 40;
+
+#[cfg(test)]
 fn wait_for_gateway(mut ready: impl FnMut() -> bool, interval: Duration) -> Result<(), String> {
-    for _ in 0..15 {
+    for _ in 0..GATEWAY_WAIT_MAX_ATTEMPTS {
         if ready() {
             return Ok(());
         }
@@ -10906,8 +11312,49 @@ fn wait_for_gateway(mut ready: impl FnMut() -> bool, interval: Duration) -> Resu
     Err("Tako 本地网关未就绪，请检查端口占用并稍后重试".into())
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn wait_for_gateway_ready_or_diagnose<FProbe, FStartErr, FRetry>(
+    max_attempts: usize,
+    interval: Duration,
+    mut probe: FProbe,
+    mut read_start_error: FStartErr,
+    mut maybe_restart_in_process: FRetry,
+) -> Result<(), GatewayFailureDiagnosis>
+where
+    FProbe: FnMut() -> GatewayProbeOutcome,
+    FStartErr: FnMut() -> Option<GatewayFailureDiagnosis>,
+    FRetry: FnMut(),
+{
+    let mut last_probe = GatewayProbeOutcome::Unreachable {
+        detail: "not_probed".to_string(),
+    };
+    let mut last_start_err: Option<GatewayFailureDiagnosis> = None;
+
+    for attempt in 0..max_attempts {
+        last_probe = probe();
+        if last_probe == GatewayProbeOutcome::CurrentVersion {
+            return Ok(());
+        }
+        last_start_err = read_start_error();
+        if let Some(ref err) = last_start_err {
+            // Terminal non-retryable bind/permission failure: do not stall the full wait window.
+            if err.reason == "bind_failed" && attempt >= 2 {
+                break;
+            }
+        }
+        maybe_restart_in_process();
+        if attempt + 1 < max_attempts {
+            std::thread::sleep(interval);
+        }
+    }
+
+    Err(diagnose_gateway_failure(&last_probe, last_start_err.as_ref()))
+}
+
 /// Ensures the shared local gateway daemon (macOS LaunchAgent / Windows in-process server) is running.
 pub fn ensure_gateway_service(paths: &AppPaths) -> Result<(), String> {
+    clear_last_gateway_failure();
+
     #[cfg(not(target_os = "windows"))]
     {
         let exe = paths.mcp_server_exe();
@@ -10931,7 +11378,7 @@ pub fn ensure_gateway_service(paths: &AppPaths) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         if !paths.is_test {
             apply_macos_gateway_launch_agent(&plist_path);
-            for _ in 0..16 {
+            for _ in 0..24 {
                 if is_proxy_healthy_for_exe(LOCAL_GATEWAY_PORT, Some(&exe)) {
                     return Ok(());
                 }
@@ -10941,11 +11388,29 @@ pub fn ensure_gateway_service(paths: &AppPaths) -> Result<(), String> {
     }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     if !paths.is_test {
+        let expected_mtime = std::env::current_exe()
+            .ok()
+            .and_then(|p| file_mtime_secs(&p));
+        if probe_gateway_health(LOCAL_GATEWAY_PORT, expected_mtime)
+            == GatewayProbeOutcome::CurrentVersion
+        {
+            return Ok(());
+        }
         ensure_in_process_proxy_running();
-        return wait_for_gateway(
-            || is_proxy_healthy_current_version(LOCAL_GATEWAY_PORT),
-            Duration::from_millis(100),
-        );
+        if let Err(diag) = wait_for_gateway_ready_or_diagnose(
+            GATEWAY_WAIT_MAX_ATTEMPTS,
+            Duration::from_millis(150),
+            || probe_gateway_health(LOCAL_GATEWAY_PORT, expected_mtime),
+            peek_last_in_process_start_error,
+            || {
+                if !IN_PROCESS_PROXY_STARTED.load(Ordering::SeqCst) {
+                    ensure_in_process_proxy_running();
+                }
+            },
+        ) {
+            record_last_gateway_failure(diag.clone());
+            return Err(format_gateway_not_ready_message(&diag));
+        }
     }
     Ok(())
 }
@@ -11233,6 +11698,156 @@ mod tests {
         let mut attempts = 0;
         wait_for_gateway(|| { attempts += 1; attempts == 3 }, Duration::ZERO).unwrap();
         assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn gateway_wait_handles_slow_start_and_attributes_root_causes() {
+        // 1. Slow startup past the legacy 15-attempt window succeeds cleanly.
+        let mut slow_attempts = 0usize;
+        let res = wait_for_gateway_ready_or_diagnose(
+            40,
+            Duration::ZERO,
+            || {
+                slow_attempts += 1;
+                if slow_attempts == 25 {
+                    GatewayProbeOutcome::CurrentVersion
+                } else {
+                    GatewayProbeOutcome::Unreachable {
+                        detail: "ConnectionRefused".to_string(),
+                    }
+                }
+            },
+            || None,
+            || {},
+        );
+        assert!(res.is_ok());
+        assert_eq!(slow_attempts, 25);
+
+        // 2. Port occupied by non-Tako service -> `port_occupied`.
+        let occupied = wait_for_gateway_ready_or_diagnose(
+            3,
+            Duration::ZERO,
+            || GatewayProbeOutcome::PortOccupied {
+                detail: "non-tako response: HTTP/1.1 404 Not Found".to_string(),
+            },
+            || None,
+            || {},
+        )
+        .expect_err("occupied port must fail");
+        assert_eq!(occupied.reason, "port_occupied");
+        assert!(occupied.detail.contains("404"));
+        assert!(format_gateway_not_ready_message(&occupied).contains("端口被其他程序占用"));
+
+        // 3. Stale older Tako gateway holding port -> `stale_gateway` with version detail.
+        let stale = wait_for_gateway_ready_or_diagnose(
+            3,
+            Duration::ZERO,
+            || GatewayProbeOutcome::StaleTakoGateway {
+                version: Some("2.4.27".to_string()),
+                protocol_rev: Some(9),
+                exe_mtime: Some(1700000000),
+                pid: Some(9876),
+            },
+            || None,
+            || {},
+        )
+        .expect_err("stale gateway must fail with stale_gateway diagnosis");
+        assert_eq!(stale.reason, "stale_gateway");
+        assert!(stale.detail.contains("stale_ver=2.4.27"));
+        assert!(stale.detail.contains("pid=9876"));
+        assert!(format_gateway_not_ready_message(&stale).contains("旧版 Tako 网关"));
+
+        // 4. Terminal bind permission error fast-fails without stalling full wait window.
+        let mut bind_attempts = 0usize;
+        let bind_err = wait_for_gateway_ready_or_diagnose(
+            40,
+            Duration::ZERO,
+            || {
+                bind_attempts += 1;
+                GatewayProbeOutcome::Unreachable {
+                    detail: "ConnectionRefused".to_string(),
+                }
+            },
+            || {
+                Some(GatewayFailureDiagnosis {
+                    reason: "bind_failed",
+                    detail: "bind 127.0.0.1:18419 PermissionDenied (os=Some(10013))".to_string(),
+                })
+            },
+            || {},
+        )
+        .expect_err("terminal bind error must fail");
+        assert_eq!(bind_err.reason, "bind_failed");
+        assert_eq!(bind_attempts, 3);
+        assert!(bind_err.detail.contains("10013"));
+
+        // 5. Pure unreachable without bind error -> `health_timeout`.
+        let timeout_err = wait_for_gateway_ready_or_diagnose(
+            4,
+            Duration::ZERO,
+            || GatewayProbeOutcome::Unreachable {
+                detail: "TimedOut: operation timed out".to_string(),
+            },
+            || None,
+            || {},
+        )
+        .expect_err("unreachable gateway must time out");
+        assert_eq!(timeout_err.reason, "health_timeout");
+        assert!(timeout_err.detail.contains("TimedOut"));
+    }
+
+    #[tokio::test]
+    async fn gateway_health_probe_bypasses_system_proxy_and_serves_current_binary() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let _ = serve_proxy_on_listener(listener, paths).await;
+        });
+
+        let expected_mtime = std::env::current_exe()
+            .ok()
+            .and_then(|p| file_mtime_secs(&p));
+        let outcome = tokio::task::spawn_blocking(move || {
+            let mut last = GatewayProbeOutcome::Unreachable {
+                detail: "init".into(),
+            };
+            for _ in 0..20 {
+                last = probe_gateway_health(port, expected_mtime);
+                if last == GatewayProbeOutcome::CurrentVersion {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            (last, is_proxy_healthy(port), is_proxy_healthy_current_version(port))
+        })
+        .await
+        .unwrap();
+        server.abort();
+
+        assert_eq!(outcome.0, GatewayProbeOutcome::CurrentVersion);
+        assert!(outcome.1);
+        assert!(outcome.2);
+    }
+
+    #[test]
+    fn reclaimable_gateway_cmdline_guard_never_matches_mcp_or_gui_processes() {
+        assert!(is_reclaimable_gateway_proxy_cmdline(
+            "/Applications/Tako Switch.app/Contents/MacOS/tako-switch gateway-proxy"
+        ));
+        assert!(is_reclaimable_gateway_proxy_cmdline(
+            "/Applications/Tako Switch.app/Contents/MacOS/tako-switch agy-proxy --port 18419"
+        ));
+        assert!(!is_reclaimable_gateway_proxy_cmdline(
+            "/Applications/Tako Switch.app/Contents/MacOS/tako-switch mcp-server"
+        ));
+        assert!(!is_reclaimable_gateway_proxy_cmdline(
+            "/Applications/Tako Switch.app/Contents/MacOS/tako-switch"
+        ));
+        assert!(!is_reclaimable_gateway_proxy_cmdline(
+            "/usr/local/bin/other-server gateway-proxy"
+        ));
     }
 
     #[tokio::test]
