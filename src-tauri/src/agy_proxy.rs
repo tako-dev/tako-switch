@@ -134,7 +134,7 @@ pub struct GatewayFailureDiagnosis {
     pub detail: String,
 }
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum GatewayProbeOutcome {
     CurrentVersion,
@@ -169,7 +169,7 @@ fn clear_last_gateway_failure() {
     }
 }
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 fn record_last_gateway_failure(diag: GatewayFailureDiagnosis) {
     if let Ok(mut guard) = LAST_GATEWAY_FAILURE
         .get_or_init(|| std::sync::Mutex::new(None))
@@ -188,7 +188,7 @@ fn set_last_in_process_start_error(diag: Option<GatewayFailureDiagnosis>) {
     }
 }
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 fn peek_last_in_process_start_error() -> Option<GatewayFailureDiagnosis> {
     LAST_IN_PROCESS_START_ERROR
         .get_or_init(|| std::sync::Mutex::new(None))
@@ -10932,7 +10932,7 @@ fn parse_health_json(http_text: &str) -> Option<Value> {
     serde_json::from_str::<Value>(body).ok()
 }
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 fn classify_health_probe_response(
     http_text: &str,
     expected_exe_mtime: Option<u64>,
@@ -10982,7 +10982,7 @@ fn classify_health_probe_response(
     }
 }
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 fn probe_gateway_health(port: u16, expected_exe_mtime: Option<u64>) -> GatewayProbeOutcome {
     match probe_health_raw(port) {
         Ok(text) => classify_health_probe_response(&text, expected_exe_mtime),
@@ -11141,7 +11141,7 @@ pub fn gateway_plist_path(paths: &AppPaths) -> std::path::PathBuf {
     paths.launch_agents_dir.join(GATEWAY_PLIST_NAME)
 }
 
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn is_reclaimable_gateway_proxy_cmdline(cmdline: &str) -> bool {
     let lower = cmdline.to_ascii_lowercase();
     if lower.contains("mcp-server") || lower.contains("status-line") {
@@ -11232,7 +11232,7 @@ fn apply_macos_gateway_launch_agent(plist_path: &std::path::Path) {
     }
 }
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 fn diagnose_gateway_failure(
     probe: &GatewayProbeOutcome,
     start_error: Option<&GatewayFailureDiagnosis>,
@@ -11281,7 +11281,7 @@ fn diagnose_gateway_failure(
     }
 }
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 fn format_gateway_not_ready_message(diag: &GatewayFailureDiagnosis) -> String {
     match diag.reason {
         "stale_gateway" => format!(
