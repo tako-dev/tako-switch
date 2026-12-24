@@ -2250,22 +2250,7 @@ fn quit_windows_workbuddy() -> Result<(), String> {
 fn launch_windows_workbuddy(paths: &AppPaths) -> Result<(), String> {
     let (exe, _) = probe_windows_workbuddy(paths)
         .ok_or_else(|| "未检测到 WorkBuddy.exe，请先安装 WorkBuddy".to_string())?;
-    let mut cmd = std::process::Command::new(&exe);
-    if let Some(parent) = exe.parent() {
-        cmd.current_dir(parent);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(
-            crate::win_quiet::CREATE_NO_WINDOW
-                | crate::win_quiet::DETACHED_PROCESS
-                | crate::win_quiet::CREATE_NEW_PROCESS_GROUP,
-        );
-    }
-    cmd.spawn()
-        .map_err(|e| format!("启动 WorkBuddy 失败: {e}"))?;
-    Ok(())
+    super::launch_windows_exe_with_fallback("WorkBuddy", &exe, exe.parent(), &[], None)
 }
 
 #[cfg(test)]

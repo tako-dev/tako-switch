@@ -1868,34 +1868,18 @@ fn launch_windows_claude(paths: &AppPaths, env_vars: &[(String, String)]) -> Res
         .unwrap_or_else(|| paths.home.join("AppData").join("Local"));
     let exe = local_app_data.join("AnthropicClaude").join("Claude.exe");
     if exe.exists() {
-        // DETACHED_PROCESS: GUI 子进程不挂到父进程控制台上，更新重启后也能独立存活。
-        let mut cmd = std::process::Command::new(&exe);
-        for (k, v) in env_vars {
-            cmd.env(k, v);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(
-                crate::win_quiet::CREATE_NO_WINDOW
-                    | crate::win_quiet::DETACHED_PROCESS
-                    | crate::win_quiet::CREATE_NEW_PROCESS_GROUP,
-            );
-        }
-        cmd.spawn()
-            .map_err(|e| format!("启动 Claude 失败: {e}"))?;
-        return Ok(());
+        let env_refs: Vec<(&str, Option<&str>)> = env_vars
+            .iter()
+            .map(|(k, v)| (k.as_str(), Some(v.as_str())))
+            .collect();
+        return super::launch_windows_exe_with_fallback("Claude", &exe, None, &env_refs, None);
     }
     let app_id = ps_hidden(
         "(Get-StartApps | Where-Object { $_.AppID -like '*Claude*' } | Select-Object -First 1).AppID",
     )
     .filter(|s| !s.is_empty())
     .unwrap_or_else(|| "Claude_pzs8sxrjxfjjc!Claude".to_string());
-    crate::win_quiet::quiet(std::process::Command::new("explorer.exe"))
-        .arg(format!("shell:AppsFolder\\{app_id}"))
-        .spawn()
-        .map_err(|e| format!("启动 Claude 失败: {e}"))?;
-    Ok(())
+    super::launch_windows_apps_folder("Claude", &app_id)
 }
 
 #[cfg(test)]

@@ -1589,11 +1589,7 @@ fn launch_windows_codex() -> Result<(), String> {
     )
     .filter(|s| !s.is_empty())
     .unwrap_or_else(|| "OpenAI.Codex_2p2nqsd0c76g0!App".to_string());
-    crate::win_quiet::quiet(std::process::Command::new("explorer.exe"))
-        .arg(format!("shell:AppsFolder\\{app_id}"))
-        .spawn()
-        .map_err(|e| format!("启动 Codex 失败: {e}"))?;
-    Ok(())
+    super::launch_windows_apps_folder("Codex", &app_id)
 }
 
 #[cfg(test)]

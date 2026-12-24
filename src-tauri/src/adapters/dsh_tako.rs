@@ -624,19 +624,7 @@ fn quit_windows_dsh_tako() -> Result<(), String> {
 fn launch_windows_dsh_tako(paths: &AppPaths) -> Result<(), String> {
     let (_, exe_opt) = find_windows_dsh_tako_exe(paths);
     let exe = exe_opt.ok_or_else(|| "未找到 DeepSeek（DSH Tako.exe）安装路径".to_string())?;
-    let mut cmd = std::process::Command::new(&exe);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(
-            crate::win_quiet::CREATE_NO_WINDOW
-                | crate::win_quiet::DETACHED_PROCESS
-                | crate::win_quiet::CREATE_NEW_PROCESS_GROUP,
-        );
-    }
-    cmd.spawn()
-        .map_err(|e| format!("启动 DeepSeek 失败: {e}"))?;
-    Ok(())
+    super::launch_windows_exe_with_fallback("DeepSeek", &exe, None, &[], None)
 }
 
 #[cfg(test)]

@@ -1015,34 +1015,25 @@ fn launch_windows_antigravity(paths: &AppPaths) -> Result<(), String> {
         if gw_env.contains_key("AGY_LLM_GATEWAY_URL") {
             ensure_gateway_service(paths)?;
         }
-        let mut cmd = std::process::Command::new(exe);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(
-                crate::win_quiet::CREATE_NO_WINDOW
-                    | crate::win_quiet::DETACHED_PROCESS
-                    | crate::win_quiet::CREATE_NEW_PROCESS_GROUP,
-            );
-        }
+        let mut env_refs: Vec<(&str, Option<&str>)> = Vec::new();
         for key in [
             "AGY_LLM_GATEWAY_URL",
             "AGY_LLM_GATEWAY_API_KEY",
             "AGY_LLM_GATEWAY_WIRE_PROTOCOL",
             "AGY_CLI_DISABLE_AUTO_UPDATE",
         ] {
-            if let Some(val) = gw_env.get(key) {
-                cmd.env(key, val);
-            } else {
-                cmd.env_remove(key);
-            }
+            env_refs.push((key, gw_env.get(key).map(String::as_str)));
         }
         for key in STALE_AGY_ENV_KEYS {
-            cmd.env_remove(key);
+            env_refs.push((key, None));
         }
-        cmd.spawn()
-            .map_err(|e| format!("启动 Antigravity 失败: {e}"))?;
-        return Ok(());
+        return super::launch_windows_exe_with_fallback(
+            "Antigravity",
+            std::path::Path::new(&exe),
+            None,
+            &env_refs,
+            None,
+        );
     }
     Err("未找到 Antigravity 安装路径".to_string())
 }
