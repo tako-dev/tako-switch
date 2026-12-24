@@ -2,12 +2,14 @@
 """Prune obsolete v2.* GitHub Releases while retaining the newest N by SemVer.
 
 Legacy v4.* (and any non-v2.*) releases are never touched. The currently published
-tag is always retained even if its SemVer falls outside the top N.
+tag and any GitHub release marked ``isLatest=true`` are always retained even if
+their SemVer falls outside the top N.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 import json
 import re
@@ -92,39 +94,73 @@ def parse_semver_key(tag: str) -> _SemverKey:
     )
 
 
+@dataclass(frozen=True)
+class ReleaseInfo:
+    tag_name: str
+    is_latest: bool = False
+
+
 def select_v2_releases_to_prune(
-    all_tags: list[str],
+    all_releases: Sequence[str | ReleaseInfo],
     *,
     current_tag: str = "",
     keep: int = 5,
+    latest_tags: Iterable[str] = (),
 ) -> list[str]:
     """Return obsolete v2.* tags to delete, keeping the newest `keep` by SemVer descending.
 
-    Non-v2.* tags (such as legacy v4.*) are ignored. `current_tag` is always kept.
+    Non-v2.* tags (such as legacy v4.*) are ignored. `current_tag` and every release
+    marked `isLatest=true` (via `ReleaseInfo.is_latest` or `latest_tags`) are always
+    retained in union with the newest `keep` v2.* releases.
     """
     if keep < 1:
         raise ValueError(f"keep must be >= 1, got {keep}")
 
     seen: set[str] = set()
     v2_tags: list[str] = []
-    for raw in all_tags:
-        tag = raw.strip()
+    protected: set[str] = set()
+    for entry in all_releases:
+        if isinstance(entry, ReleaseInfo):
+            tag = entry.tag_name.strip()
+            if entry.is_latest and tag:
+                protected.add(tag)
+        else:
+            tag = str(entry).strip()
         if not tag or tag in seen:
             continue
         seen.add(tag)
         if tag.startswith("v2."):
             v2_tags.append(tag)
 
-    v2_sorted = sorted(v2_tags, key=parse_semver_key, reverse=True)
-    retained = set(v2_sorted[:keep])
+    for raw in latest_tags:
+        t = raw.strip()
+        if t:
+            protected.add(t)
+
     cur = current_tag.strip()
     if cur:
-        retained.add(cur)
+        protected.add(cur)
+
+    v2_sorted = sorted(v2_tags, key=parse_semver_key, reverse=True)
+    retained = set(v2_sorted[:keep]) | protected
 
     return [tag for tag in v2_sorted if tag not in retained]
 
 
-def list_release_tags(repo: str, *, limit: int = 100) -> list[str]:
+def parse_release_list_json(raw_json: str) -> list[ReleaseInfo]:
+    items = json.loads(raw_json or "[]")
+    releases: list[ReleaseInfo] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        tag = str(item.get("tagName") or "").strip()
+        if not tag:
+            continue
+        releases.append(ReleaseInfo(tag_name=tag, is_latest=bool(item.get("isLatest"))))
+    return releases
+
+
+def list_releases(repo: str, *, limit: int = 100) -> list[ReleaseInfo]:
     proc = subprocess.run(
         [
             "gh",
@@ -135,14 +171,17 @@ def list_release_tags(repo: str, *, limit: int = 100) -> list[str]:
             "--limit",
             str(limit),
             "--json",
-            "tagName",
+            "tagName,isLatest",
         ],
         check=True,
         capture_output=True,
         text=True,
     )
-    items = json.loads(proc.stdout or "[]")
-    return [str(item.get("tagName") or "") for item in items if isinstance(item, dict)]
+    return parse_release_list_json(proc.stdout)
+
+
+def list_release_tags(repo: str, *, limit: int = 100) -> list[str]:
+    return [rel.tag_name for rel in list_releases(repo, limit=limit)]
 
 
 def delete_release_tag(repo: str, tag: str) -> None:
@@ -160,8 +199,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Print tags that would be pruned without deleting")
     args = parser.parse_args(argv)
 
-    all_tags = list_release_tags(args.repo)
-    to_prune = select_v2_releases_to_prune(all_tags, current_tag=args.current_tag, keep=args.keep)
+    all_releases = list_releases(args.repo)
+    to_prune = select_v2_releases_to_prune(all_releases, current_tag=args.current_tag, keep=args.keep)
     if not to_prune:
         print(f"No obsolete v2.* releases to prune (keeping latest {args.keep}).")
         return 0
