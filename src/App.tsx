@@ -2429,6 +2429,14 @@ export default function App() {
     try {
       const { contextSync, ...saved } = await api.saveSettings(patch);
       setDashboard((prev) => (prev ? { ...prev, state: saved } : prev));
+      if (
+        (patch.proxyMode !== undefined ||
+          patch.bypassSystemProxy !== undefined ||
+          patch.baseUrl !== undefined) &&
+        dashboard.account.loggedIn
+      ) {
+        void refreshRemoteHubAccess(true, true);
+      }
       if (contextSync?.codexUpdated && dashboard.apps.some((app) => app.id === "codex" && app.running)) {
         setNeedsRestart((prev) => ({ ...prev, codex: true }));
       }
@@ -3475,6 +3483,7 @@ export default function App() {
               setActiveRoute("mcp");
             }}
             remoteHubAllowed={remoteHubAllowed}
+            remoteAccountIdentity={remoteAccountIdentity}
             onOpenRemote={() => navigate("remote")}
             onRemoteAccessRevoked={handleRemoteHubAccessRevoked}
             onToggleMainChineseUi={() => void handleToggleMainChineseUi()}
@@ -3656,7 +3665,7 @@ export default function App() {
 
         {activeRoute === "remote" && remoteHubAllowed && (
           <RemoteSyncPanel
-            key={growthAccountIdentity}
+            key={remoteAccountIdentity}
             uiMode={uiMode}
             onAccessRevoked={handleRemoteHubAccessRevoked}
           />

@@ -2744,6 +2744,7 @@ async fn save_settings(app: AppHandle, input: SettingsPatch) -> Result<SettingsS
     let prev_ui_mode = prev_state.ui_mode;
     let prev_bypass_proxy = prev_state.bypass_system_proxy;
     let prev_proxy_mode = prev_state.proxy_mode;
+    let prev_base_url = prev_state.base_url.clone();
     let theme_changed = input.theme_pref.is_some();
     // Apply the OS-level autostart registration first so a failing platform
     // operation aborts the whole save without persisting a divergent preference.
@@ -2751,7 +2752,10 @@ async fn save_settings(app: AppHandle, input: SettingsPatch) -> Result<SettingsS
         apply_auto_launch_registration(&app, desired)?;
     }
     let state = apply_settings_patch_for_paths(&paths, input)?;
-    if prev_bypass_proxy != state.bypass_system_proxy || prev_proxy_mode != state.proxy_mode {
+    if prev_bypass_proxy != state.bypass_system_proxy
+        || prev_proxy_mode != state.proxy_mode
+        || prev_base_url != state.base_url
+    {
         remote_bridge::clear_remote_hub_access_cache();
     }
     if prev_ui_mode != state.ui_mode {

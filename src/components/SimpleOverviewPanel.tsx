@@ -105,6 +105,7 @@ interface SimpleOverviewPanelProps {
   onToggleSimpleMcp?: () => void;
   onOpenMcpDetail?: (tab?: McpToolKey) => void;
   remoteHubAllowed?: boolean;
+  remoteAccountIdentity?: string;
   onOpenRemote?: () => void;
   onRemoteAccessRevoked?: () => void;
   onToggleMainChineseUi?: () => void;
@@ -263,6 +264,7 @@ export function SimpleOverviewPanel({
   onToggleSimpleMcp,
   onOpenMcpDetail,
   remoteHubAllowed = false,
+  remoteAccountIdentity,
   onOpenRemote,
   onRemoteAccessRevoked,
   onOpenGrowth,
@@ -968,9 +970,10 @@ export function SimpleOverviewPanel({
       {remoteHubAllowed === true && onOpenRemote && (
         <RemoteSyncStrip
           key={
-            dashboard?.account.loggedIn
-              ? (dashboard.account.activeKeyId ?? "logged-in")
-              : "guest"
+            remoteAccountIdentity ??
+            (dashboard?.account.loggedIn
+              ? `${dashboard.account.activeKeyId ?? ""}|${dashboard.account.maskedKey ?? ""}|${dashboard.state.baseUrl ?? ""}`
+              : "logged_out")
           }
           onOpenManage={onOpenRemote}
           onNotify={onNotify}

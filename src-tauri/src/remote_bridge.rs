@@ -483,16 +483,21 @@ fn should_block_network_in_test(paths: &AppPaths, hub_url: &str) -> bool {
     paths.is_test && !is_local_mock_hub_url(hub_url)
 }
 
-fn build_remote_http_client(timeout: Duration, bypass_system_proxy: bool) -> Result<Client, String> {
+async fn build_remote_http_client_for_paths(
+    paths: &AppPaths,
+    timeout: Duration,
+    hub_url: &str,
+) -> Result<Client, String> {
     install_rustls_provider();
-    crate::config::apply_proxy_policy(
-        Client::builder()
-            .timeout(timeout)
-            .user_agent(format!("TakoSwitch/{}", env!("CARGO_PKG_VERSION"))),
-        bypass_system_proxy,
-    )
-    .build()
-    .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
+    let builder = Client::builder()
+        .timeout(timeout)
+        .user_agent(format!("TakoSwitch/{}", env!("CARGO_PKG_VERSION")));
+    if paths.is_test && is_local_mock_hub_url(hub_url) {
+        return crate::config::apply_proxy_policy(builder, true)
+            .build()
+            .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"));
+    }
+    crate::network::build_http_client_for_paths(paths, builder, hub_url).await
 }
 
 /// 只读白名单探测：`GET {base_url}/api/desktop/access`。
@@ -544,7 +549,6 @@ async fn resolve_remote_hub_access(
     hub_url: &str,
     api_key: &str,
     key_id: &str,
-    bypass_system_proxy: bool,
     force_refresh: bool,
 ) -> bool {
     let trimmed_key = api_key.trim();
@@ -562,7 +566,8 @@ async fn resolve_remote_hub_access(
         return allowed;
     }
 
-    let Ok(client) = build_remote_http_client(REMOTE_HUB_ACCESS_TIMEOUT, bypass_system_proxy)
+    let Ok(client) =
+        build_remote_http_client_for_paths(paths, REMOTE_HUB_ACCESS_TIMEOUT, hub_url).await
     else {
         return false;
     };
@@ -2290,14 +2295,15 @@ pub fn is_auth_rejected_ws_error(err: &WsError) -> bool {
 /// 当 WS 握手返回 HTTP 403 但未包含明确 `device_revoked` 业务码（例如 chunked/TCP 分包导致空 body）时，
 /// 用本地当前密钥只读复查一次 `GET /api/desktop/access`，防止把灰度未命中误标成 `revoked`。
 async fn recheck_hub_access_after_ambiguous_ws_403(
-    cfg_path: &Path,
+    paths: &AppPaths,
     key_id: &str,
     ws_url: &str,
 ) -> Option<bool> {
     let hub_url = hub_url_from_ws_url(ws_url)?;
-    let switch_dir = cfg_path.parent()?;
-    let auth_raw = fs::read_to_string(switch_dir.join("auth.json")).ok()?;
-    let auth: crate::config::SwitchAuth = serde_json::from_str(&auth_raw).ok()?;
+    if should_block_network_in_test(paths, &hub_url) {
+        return None;
+    }
+    let auth = read_switch_auth(paths);
     let api_key = if auth.active_key_id.as_deref().map(str::trim) == Some(key_id) {
         auth.api_key
             .as_deref()
@@ -2325,13 +2331,10 @@ async fn recheck_hub_access_after_ambiguous_ws_403(
             .map(str::to_string)
     })?;
 
-    let bypass_proxy = fs::read_to_string(switch_dir.join("state.json"))
-        .ok()
-        .and_then(|raw| serde_json::from_str::<crate::config::SwitchState>(&raw).ok())
-        .map(|s| s.bypass_system_proxy)
-        .unwrap_or(true);
-
-    let client = build_remote_http_client(REMOTE_HUB_ACCESS_TIMEOUT, bypass_proxy).ok()?;
+    let client =
+        build_remote_http_client_for_paths(paths, REMOTE_HUB_ACCESS_TIMEOUT, &hub_url)
+            .await
+            .ok()?;
     Some(check_remote_hub_access(&client, &hub_url, &api_key).await)
 }
 
@@ -5286,6 +5289,7 @@ pub async fn run_ws_loop(
     ws_url: String,
     device_id: String,
     device_secret: String,
+    paths: AppPaths,
     cfg_path: PathBuf,
     idx_path: PathBuf,
     mut stop_rx: watch::Receiver<bool>,
@@ -5340,7 +5344,7 @@ pub async fn run_ws_loop(
                 }
                 if is_auth_rejected_ws_error(&e) {
                     if !is_explicit_device_revoked_ws_error(&e)
-                        && recheck_hub_access_after_ambiguous_ws_403(&cfg_path, &key_id, &ws_url)
+                        && recheck_hub_access_after_ambiguous_ws_403(&paths, &key_id, &ws_url)
                             .await
                             == Some(false)
                     {
@@ -5582,14 +5586,7 @@ async fn run_local_sync_internal(paths: &AppPaths) -> Result<(), String> {
         st.conn_id
     };
 
-    if !resolve_remote_hub_access(
-        paths,
-        &hub_url,
-        api_key,
-        key_id,
-        state.bypass_system_proxy,
-        false,
-    )
+    if !resolve_remote_hub_access(paths, &hub_url, api_key, key_id, false)
     .await
     {
         disconnect_active_ws_if_matches(paths, key_id, expected_conn_id, true).await;
@@ -5613,7 +5610,7 @@ async fn run_local_sync_internal(paths: &AppPaths) -> Result<(), String> {
     }
 
     let client_res =
-        build_remote_http_client(Duration::from_secs(30), state.bypass_system_proxy);
+        build_remote_http_client_for_paths(paths, Duration::from_secs(30), &hub_url).await;
     let sync_res = match client_res {
         Ok(client) => {
             sync_directories_once(
@@ -5800,14 +5797,6 @@ fn spawn_approval_poller(
     mut poll_stop_rx: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
-        let bypass_proxy = read_switch_state(&paths).bypass_system_proxy;
-        let Ok(client) = build_remote_http_client(APPROVAL_LONG_POLL_CLIENT_TIMEOUT, bypass_proxy)
-        else {
-            let mut st = runtime_state().lock_owned().await;
-            st.clear_approval_poller_if_current(my_conn_id, my_poll_id);
-            return;
-        };
-
         let start = tokio::time::Instant::now();
         let mut consecutive_errors: u32 = 0;
 
@@ -5845,6 +5834,24 @@ fn spawn_approval_poller(
                 }
                 return;
             }
+
+            let client = match build_remote_http_client_for_paths(
+                &paths,
+                APPROVAL_LONG_POLL_CLIENT_TIMEOUT,
+                &hub_url,
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(_) => {
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    let delay = compute_approval_error_backoff(consecutive_errors);
+                    tokio::select! {
+                        _ = poll_stop_rx.changed() => break,
+                        _ = tokio::time::sleep(delay) => continue,
+                    }
+                }
+            };
 
             let req_started = tokio::time::Instant::now();
             let bind_res = tokio::select! {
@@ -5889,6 +5896,7 @@ fn spawn_approval_poller(
                             binding.ws_url,
                             binding.device_id,
                             binding.device_secret,
+                            paths.clone(),
                             cfg_path,
                             idx_path,
                             stop_rx,
@@ -5995,14 +6003,7 @@ async fn ensure_ws_started_if_enabled(paths: &AppPaths) -> Result<(), String> {
     };
 
     // 白名单前置门禁（严格 fail-closed）：未开通内测白名单时立即停连且绝不写入红字错误或刷 403 重试风暴。
-    if !resolve_remote_hub_access(
-        paths,
-        &hub_url,
-        &api_key,
-        &key_id,
-        state.bypass_system_proxy,
-        false,
-    )
+    if !resolve_remote_hub_access(paths, &hub_url, &api_key, &key_id, false)
     .await
     {
         disconnect_active_ws_if_matches(paths, &key_id, expected_conn_id, true).await;
@@ -6035,7 +6036,7 @@ async fn ensure_ws_started_if_enabled(paths: &AppPaths) -> Result<(), String> {
         return Ok(());
     }
 
-    let client = build_remote_http_client(Duration::from_secs(15), state.bypass_system_proxy)?;
+    let client = build_remote_http_client_for_paths(paths, Duration::from_secs(15), &hub_url).await?;
 
     let bind_res = bind_if_needed(&client, &hub_url, &api_key, &key_id, &cfg_path).await;
 
@@ -6074,6 +6075,7 @@ async fn ensure_ws_started_if_enabled(paths: &AppPaths) -> Result<(), String> {
                         binding.ws_url,
                         binding.device_id,
                         binding.device_secret,
+                        paths.clone(),
                         cfg_path,
                         idx_path,
                         stop_rx,
@@ -6624,7 +6626,6 @@ async fn get_remote_state_for_paths(paths: &AppPaths, force_refresh: bool) -> Re
                 &remote_hub_url,
                 api_key,
                 &key_id,
-                state.bypass_system_proxy,
                 force_refresh,
             )
             .await;
@@ -6820,19 +6821,49 @@ pub async fn refresh_remote_access() -> Result<Value, String> {
     get_remote_state_for_paths(&paths, true).await
 }
 
-#[tauri::command]
-pub async fn set_remote_prefs(
+async fn require_remote_hub_access_for_paths(paths: &AppPaths) -> Result<(), String> {
+    let auth = read_switch_auth(paths);
+    let state = read_switch_state(paths);
+    let hub_url = state.normalized_remote_hub_url();
+    let api_key = auth
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "请先登录 Tako 账号".to_string())?;
+    let key_id = auth
+        .active_key_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "请先登录 Tako 账号".to_string())?;
+
+    let expected_conn_id = {
+        let rt = runtime_state();
+        let st = rt.lock().await;
+        st.conn_id
+    };
+
+    if !resolve_remote_hub_access(paths, &hub_url, api_key, key_id, false).await {
+        disconnect_active_ws_if_matches(paths, key_id, expected_conn_id, true).await;
+        return Err("手机远程协同当前仅对白名单用户开放".to_string());
+    }
+    Ok(())
+}
+
+async fn set_remote_prefs_for_paths(
+    paths: &AppPaths,
     remote_enabled: Option<bool>,
     require_confirm: Option<bool>,
 ) -> Result<Value, String> {
-    let paths = AppPaths::detect()?;
-    let cfg_path = device_config_path(&paths);
+    require_remote_hub_access_for_paths(paths).await?;
+    let cfg_path = device_config_path(paths);
     let mut cfg = load_or_init_device_config(&cfg_path);
     if let Some(en) = remote_enabled {
         cfg.remote_enabled = en;
         // 用户显式重新开启开关时，若当前账号已 revoked 则轮换全新 device_id 以免 W3 永久拒绝
         if en {
-            if let Some(key_id) = read_switch_auth(&paths).active_key_id {
+            if let Some(key_id) = read_switch_auth(paths).active_key_id {
                 if cfg.rotate_if_revoked(&key_id).is_some() {
                     let mut st = runtime_state().lock_owned().await;
                     st.binding_status = None;
@@ -6845,9 +6876,18 @@ pub async fn set_remote_prefs(
         cfg.require_confirm = rc;
     }
     save_device_config(&cfg_path, &cfg)?;
-    let _ = ensure_ws_started_if_enabled(&paths).await;
-    send_hello_if_online(&paths).await;
-    get_remote_state().await
+    let _ = ensure_ws_started_if_enabled(paths).await;
+    send_hello_if_online(paths).await;
+    get_remote_state_for_paths(paths, false).await
+}
+
+#[tauri::command]
+pub async fn set_remote_prefs(
+    remote_enabled: Option<bool>,
+    require_confirm: Option<bool>,
+) -> Result<Value, String> {
+    let paths = AppPaths::detect()?;
+    set_remote_prefs_for_paths(&paths, remote_enabled, require_confirm).await
 }
 
 #[tauri::command]
@@ -6857,47 +6897,58 @@ pub async fn cancel_remote_task(task_id: String) -> Result<Value, String> {
     get_remote_state().await
 }
 
-#[tauri::command]
-pub async fn pick_and_add_sync_dir() -> Result<Value, String> {
-    let picked = tokio::task::spawn_blocking(|| rfd::FileDialog::new().pick_folder())
-        .await
-        .map_err(|e| format!("打开目录选择框失败: {e}"))?;
-    let Some(folder) = picked else {
-        return get_remote_state().await;
-    };
+async fn add_sync_dir_for_paths(paths: &AppPaths, folder: PathBuf) -> Result<Value, String> {
+    require_remote_hub_access_for_paths(paths).await?;
     let canonical = fs::canonicalize(&folder).unwrap_or(folder);
     let dir_str = canonical.to_string_lossy().into_owned();
 
-    let paths = AppPaths::detect()?;
-    let cfg_path = device_config_path(&paths);
+    let cfg_path = device_config_path(paths);
     let mut cfg = load_or_init_device_config(&cfg_path);
     if !cfg.sync_dirs.contains(&dir_str) {
         cfg.sync_dirs.push(dir_str);
         save_device_config(&cfg_path, &cfg)?;
-        rebuild_sync_watcher_and_timer(&paths).await;
+        rebuild_sync_watcher_and_timer(paths).await;
         let paths_sync = paths.clone();
         tokio::spawn(async move {
             let _ = run_local_sync_internal(&paths_sync).await;
         });
     }
-    get_remote_state().await
+    get_remote_state_for_paths(paths, false).await
 }
 
 #[tauri::command]
-pub async fn remove_sync_dir(path: String) -> Result<Value, String> {
+pub async fn pick_and_add_sync_dir() -> Result<Value, String> {
     let paths = AppPaths::detect()?;
-    let cfg_path = device_config_path(&paths);
+    require_remote_hub_access_for_paths(&paths).await?;
+    let picked = tokio::task::spawn_blocking(|| rfd::FileDialog::new().pick_folder())
+        .await
+        .map_err(|e| format!("打开目录选择框失败: {e}"))?;
+    let Some(folder) = picked else {
+        return get_remote_state_for_paths(&paths, false).await;
+    };
+    add_sync_dir_for_paths(&paths, folder).await
+}
+
+async fn remove_sync_dir_for_paths(paths: &AppPaths, path: String) -> Result<Value, String> {
+    require_remote_hub_access_for_paths(paths).await?;
+    let cfg_path = device_config_path(paths);
     let mut cfg = load_or_init_device_config(&cfg_path);
     let target = path.trim();
     let before = cfg.sync_dirs.len();
     cfg.sync_dirs.retain(|d| d != target);
     if cfg.sync_dirs.len() != before {
         save_device_config(&cfg_path, &cfg)?;
-        rebuild_sync_watcher_and_timer(&paths).await;
+        rebuild_sync_watcher_and_timer(paths).await;
         // 立即触发同步以向云端上报被移除目录下的 deleted_local_refs
-        let _ = run_local_sync_internal(&paths).await;
+        let _ = run_local_sync_internal(paths).await;
     }
-    get_remote_state().await
+    get_remote_state_for_paths(paths, false).await
+}
+
+#[tauri::command]
+pub async fn remove_sync_dir(path: String) -> Result<Value, String> {
+    let paths = AppPaths::detect()?;
+    remove_sync_dir_for_paths(&paths, path).await
 }
 
 #[tauri::command]
@@ -10473,6 +10524,7 @@ mod tests {
                 ws_url,
                 "33333333-3333-4333-8333-333333333333".to_string(),
                 "ws-sec".to_string(),
+                paths.clone(),
                 cfg_path.clone(),
                 sync_index_path(&paths, &key_id),
                 stop_rx,
@@ -10548,6 +10600,7 @@ mod tests {
                 ws_url,
                 "44444444-4444-4444-8444-444444444444".to_string(),
                 "ws-sec".to_string(),
+                paths.clone(),
                 cfg_path.clone(),
                 sync_index_path(&paths, &key_id),
                 stop_rx,
@@ -10562,5 +10615,226 @@ mod tests {
                 Some("revoked")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn build_remote_http_client_for_paths_respects_auto_mode_system_route_and_direct_bypass()
+    {
+        let _guard = global_bridge_test_lock().lock().await;
+        clear_remote_hub_access_cache();
+        crate::network::invalidate_auto_route_cache();
+
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct ProxyEnvGuard {
+            saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        }
+        impl ProxyEnvGuard {
+            fn new(keys: &[&'static str]) -> Self {
+                let saved = keys
+                    .iter()
+                    .map(|k| (*k, std::env::var_os(k)))
+                    .collect();
+                Self { saved }
+            }
+        }
+        impl Drop for ProxyEnvGuard {
+            fn drop(&mut self) {
+                for (k, v) in &self.saved {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+                crate::network::invalidate_auto_route_cache();
+            }
+        }
+
+        let _env_guard = ProxyEnvGuard::new(&[
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "NO_PROXY",
+            "no_proxy",
+        ]);
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_srv = proxy_hits.clone();
+        let proxy_srv = tokio::spawn(async move {
+            let (mut sock, _) = proxy_listener.accept().await.unwrap();
+            proxy_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"ok":true,"allowed":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let proxy_url = format!("http://127.0.0.1:{}", proxy_addr.port());
+        std::env::set_var("HTTP_PROXY", &proxy_url);
+        std::env::remove_var("http_proxy");
+        std::env::remove_var("HTTPS_PROXY");
+        std::env::remove_var("https_proxy");
+        std::env::remove_var("ALL_PROXY");
+        std::env::remove_var("all_proxy");
+        std::env::set_var("NO_PROXY", "127.0.0.1,localhost,::1");
+        std::env::remove_var("no_proxy");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(paths.switch_dir()).unwrap();
+
+        // 1. ProxyMode::Auto（compat bypass_system_proxy 仍为 true）+ 路由缓存命中 EffectiveRoute::System：
+        //    必须通过系统代理路由命中 mock proxy，而不是硬编码 .no_proxy()。
+        let mut state = read_switch_state(&paths);
+        state.set_proxy_mode(crate::config::ProxyMode::Auto);
+        assert!(state.bypass_system_proxy);
+        save_switch_state(&paths, &state).unwrap();
+
+        let remote_origin = "http://remote-hub-auto-route-test.invalid";
+        let remote_hub = format!("{remote_origin}/hub");
+        let fallback = crate::network::note_route_failure_and_fallback(
+            &paths,
+            remote_origin,
+            crate::config::ProxyMode::Auto,
+            crate::network::EffectiveRoute::Direct,
+        )
+        .await;
+        assert_eq!(fallback, Some(crate::network::EffectiveRoute::System));
+
+        let auto_client = build_remote_http_client_for_paths(
+            &paths,
+            Duration::from_secs(5),
+            &remote_hub,
+        )
+        .await
+        .unwrap();
+        assert!(
+            check_remote_hub_access(&auto_client, &remote_hub, "sk-auto-system-route").await,
+            "ProxyMode::Auto with cached EffectiveRoute::System must route through system proxy"
+        );
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+        let _ = proxy_srv.await;
+
+        // 2. ProxyMode::Direct：即使 HTTP_PROXY 存在也绝不走代理
+        state.set_proxy_mode(crate::config::ProxyMode::Direct);
+        save_switch_state(&paths, &state).unwrap();
+        let direct_client = build_remote_http_client_for_paths(
+            &paths,
+            Duration::from_secs(2),
+            &remote_hub,
+        )
+        .await
+        .unwrap();
+        assert!(!check_remote_hub_access(&direct_client, &remote_hub, "sk-direct-route").await);
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+
+        // 3. 测试环境本地 loopback mock hub：保持 .no_proxy() 直连，不受代理环境变量干扰
+        let local_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = local_listener.local_addr().unwrap();
+        let local_hub = format!("http://127.0.0.1:{}/hub", local_addr.port());
+        let local_srv = tokio::spawn(async move {
+            let (mut sock, _) = local_listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"ok":true,"allowed":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let local_client = build_remote_http_client_for_paths(
+            &paths,
+            Duration::from_secs(3),
+            &local_hub,
+        )
+        .await
+        .unwrap();
+        assert!(check_remote_hub_access(&local_client, &local_hub, "sk-local-mock").await);
+        let _ = local_srv.await;
+    }
+
+    #[tokio::test]
+    async fn write_commands_fail_closed_when_not_whitelisted_or_logged_out() {
+        let _guard = global_bridge_test_lock().lock().await;
+        clear_remote_hub_access_cache();
+        disconnect_active_ws().await;
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(paths.switch_dir()).unwrap();
+        let sync_dir = tmp.path().join("docs-sync");
+        fs::create_dir_all(&sync_dir).unwrap();
+        let cfg_path = device_config_path(&paths);
+
+        // 1. 未登录：所有写命令 fail-closed 且绝不创建 device.json
+        assert!(set_remote_prefs_for_paths(&paths, Some(true), Some(false))
+            .await
+            .is_err());
+        assert!(add_sync_dir_for_paths(&paths, sync_dir.clone())
+            .await
+            .is_err());
+        assert!(remove_sync_dir_for_paths(&paths, sync_dir.to_string_lossy().into_owned())
+            .await
+            .is_err());
+        assert!(!cfg_path.exists());
+
+        // 2. 已登录但非白名单（/api/desktop/access 返回 allowed: false）：
+        //    全部写命令被拒绝且已有的 device.json 原封不动
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hub_url = format!("http://127.0.0.1:{}/hub", addr.port());
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"ok":true,"allowed":false,"reason":"gray_required"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        save_switch_auth(&paths, Some("sk-non-whitelist-guard"), None, Some("test")).unwrap();
+        let mut st = read_switch_state(&paths);
+        st.remote_hub_url = Some(hub_url.clone());
+        save_switch_state(&paths, &st).unwrap();
+
+        let mut initial_cfg = DeviceConfigFile::new_default();
+        initial_cfg.remote_enabled = false;
+        initial_cfg.require_confirm = true;
+        initial_cfg.sync_dirs = vec!["/existing/dir".to_string()];
+        save_device_config(&cfg_path, &initial_cfg).unwrap();
+        let before_raw = fs::read_to_string(&cfg_path).unwrap();
+
+        let err1 = set_remote_prefs_for_paths(&paths, Some(true), Some(false))
+            .await
+            .unwrap_err();
+        assert!(err1.contains("白名单"));
+        let err2 = add_sync_dir_for_paths(&paths, sync_dir.clone())
+            .await
+            .unwrap_err();
+        assert!(err2.contains("白名单"));
+        let err3 = remove_sync_dir_for_paths(&paths, "/existing/dir".to_string())
+            .await
+            .unwrap_err();
+        assert!(err3.contains("白名单"));
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), before_raw);
+        let _ = srv.await;
     }
 }
