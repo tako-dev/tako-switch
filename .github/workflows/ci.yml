@@ -49,6 +49,7 @@ jobs:
       - name: Validate manifest sync, release gates, and win-lab unit tests
         run: |
           python3 -m unittest -v scripts/test_sync_manifest.py
+          python3 -m unittest -v scripts/test_push_manifest_commit.py
           python3 -m unittest -v scripts/test_mirror_to_r2.py
           python3 -m unittest -v scripts/test_sync_release_cdn.py
           python3 -m unittest -v scripts/test_extract_release_notes.py

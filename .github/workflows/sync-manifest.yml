@@ -102,15 +102,10 @@ jobs:
 
       - name: Commit updated manifests if changed
         run: |
-          if git diff --quiet manifest/manifest.json manifest/agy-cli/manifests && [ -z "$(git ls-files --others --exclude-standard manifest/agy-cli/manifests)" ]; then
-            echo "No manifest changes after mirroring pinned versions."
-            exit 0
-          fi
-          git config user.name "tako-bot"
-          git config user.email "bot@shiroha.tech"
-          git add manifest/manifest.json manifest/agy-cli/manifests
-          git commit -m "chore(manifest): mirror approved pinned versions [skip ci]"
-          git push
+          python3 scripts/push_manifest_commit.py \
+            --message "chore(manifest): mirror approved pinned versions [skip ci]" \
+            --no-change-message "No manifest changes after mirroring pinned versions." \
+            --paths manifest/manifest.json manifest/agy-cli/manifests
 
       - name: Sync manifest.json & agy-cli manifests to China mirror bucket (optional)
         if: env.MIRROR_S3_BUCKET != ''
@@ -171,15 +166,10 @@ jobs:
 
       - name: Commit updated manifest-canary.json if changed
         run: |
-          if git diff --quiet manifest/manifest-canary.json && [ -z "$(git ls-files --others --exclude-standard manifest/manifest-canary.json)" ]; then
-            echo "No canary manifest changes after mirroring."
-            exit 0
-          fi
-          git config user.name "tako-bot"
-          git config user.email "bot@shiroha.tech"
-          git add manifest/manifest-canary.json
-          git commit -m "chore(manifest): mirror canary channel [skip ci]"
-          git push
+          python3 scripts/push_manifest_commit.py \
+            --message "chore(manifest): mirror canary channel [skip ci]" \
+            --no-change-message "No canary manifest changes after mirroring." \
+            --paths manifest/manifest-canary.json
 
       - name: Sync manifest-canary.json to China mirror bucket (optional)
         if: env.MIRROR_S3_BUCKET != ''
@@ -224,15 +214,10 @@ jobs:
 
       - name: Commit updated agy-cli manifests if changed
         run: |
-          if git diff --quiet manifest/agy-cli/manifests && [ -z "$(git ls-files --others --exclude-standard manifest/agy-cli/manifests)" ]; then
-            echo "No agy-cli manifest changes after mirroring."
-            exit 0
-          fi
-          git config user.name "tako-bot"
-          git config user.email "bot@shiroha.tech"
-          git add manifest/agy-cli/manifests
-          git commit -m "chore(agy-cli): mirror approved agy-cli manifests [skip ci]"
-          git push
+          python3 scripts/push_manifest_commit.py \
+            --message "chore(agy-cli): mirror approved agy-cli manifests [skip ci]" \
+            --no-change-message "No agy-cli manifest changes after mirroring." \
+            --paths manifest/agy-cli/manifests
 
       - name: Sync agy-cli manifests to China mirror bucket (optional)
         if: env.MIRROR_S3_BUCKET != ''
@@ -287,15 +272,10 @@ jobs:
 
       - name: Commit updated pinned-versions & agy-cli manifests if changed
         run: |
-          if git diff --quiet manifest/pinned-versions.json manifest/agy-cli/manifests && [ -z "$(git ls-files --others --exclude-standard manifest/agy-cli/manifests)" ]; then
-            echo "No agy-cli manifest changes after approval."
-            exit 0
-          fi
-          git config user.name "tako-bot"
-          git config user.email "bot@shiroha.tech"
-          git add manifest/pinned-versions.json manifest/agy-cli/manifests
-          git commit -m "chore(agy-cli): approve & mirror latest agy-cli [skip ci]"
-          git push
+          python3 scripts/push_manifest_commit.py \
+            --message "chore(agy-cli): approve & mirror latest agy-cli [skip ci]" \
+            --no-change-message "No agy-cli manifest changes after approval." \
+            --paths manifest/pinned-versions.json manifest/agy-cli/manifests
 
       - name: Sync agy-cli manifests to China mirror bucket (optional)
         if: env.MIRROR_S3_BUCKET != ''
@@ -355,15 +335,10 @@ jobs:
 
       - name: Commit updated pinned-versions & manifest.json if changed
         run: |
-          if git diff --quiet manifest/pinned-versions.json manifest/manifest.json; then
-            echo "No desktop manifest changes after approval."
-            exit 0
-          fi
-          git config user.name "tako-bot"
-          git config user.email "bot@shiroha.tech"
-          git add manifest/pinned-versions.json manifest/manifest.json
-          git commit -m "chore(antigravity): approve & mirror latest Antigravity Desktop [skip ci]"
-          git push
+          python3 scripts/push_manifest_commit.py \
+            --message "chore(antigravity): approve & mirror latest Antigravity Desktop [skip ci]" \
+            --no-change-message "No desktop manifest changes after approval." \
+            --paths manifest/pinned-versions.json manifest/manifest.json
 
       - name: Sync manifest.json to China mirror bucket (optional)
         if: env.MIRROR_S3_BUCKET != ''
@@ -432,15 +407,10 @@ jobs:
 
       - name: Commit updated pinned-versions & both manifests in ONE push (no parallel-push race)
         run: |
-          if git diff --quiet manifest/pinned-versions.json manifest/manifest.json manifest/agy-cli/manifests && [ -z "$(git ls-files --others --exclude-standard manifest/agy-cli/manifests)" ]; then
-            echo "No CLI or Desktop manifest changes after merged approval."
-            exit 0
-          fi
-          git config user.name "tako-bot"
-          git config user.email "bot@shiroha.tech"
-          git add manifest/pinned-versions.json manifest/manifest.json manifest/agy-cli/manifests
-          git commit -m "chore(release): approve & mirror latest agy-cli + Antigravity Desktop (approve-all) [skip ci]"
-          git push
+          python3 scripts/push_manifest_commit.py \
+            --message "chore(release): approve & mirror latest agy-cli + Antigravity Desktop (approve-all) [skip ci]" \
+            --no-change-message "No CLI or Desktop manifest changes after merged approval." \
+            --paths manifest/pinned-versions.json manifest/manifest.json manifest/agy-cli/manifests
 
       - name: Sync manifest.json & agy-cli manifests to China mirror bucket (optional)
         if: env.MIRROR_S3_BUCKET != ''
