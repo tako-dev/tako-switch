@@ -529,6 +529,7 @@ mod tests {
         run_git_checked(&repo_root, &["init", "-b", "main"]).unwrap();
         run_git_checked(&repo_root, &["config", "user.email", "test@example.com"]).unwrap();
         run_git_checked(&repo_root, &["config", "user.name", "Test User"]).unwrap();
+        run_git_checked(&repo_root, &["config", "core.autocrlf", "false"]).unwrap();
 
         fs::write(repo_root.join("README.md"), "# Base\nline2\n").unwrap();
         fs::write(repo_root.join(".gitignore"), "ignored.log\n").unwrap();
