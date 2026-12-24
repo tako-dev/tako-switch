@@ -1273,6 +1273,48 @@ pub fn build_self_update_install_done_props(
     })
 }
 
+pub const SELF_UPDATE_INSTALL_FLUSH_TIMEOUT_MS: u64 = 1500;
+
+/// Sends a single telemetry JSON payload synchronously on an isolated worker thread
+/// with a strict upper bound (`budget`) so callers inside a Tokio runtime or
+/// Windows `on_before_exit` hook never panic on nested `block_on` and never stall exit.
+pub(crate) fn flush_event_payload_blocking(
+    url: String,
+    payload: serde_json::Value,
+    bypass: bool,
+    budget: Duration,
+) -> bool {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
+    let _ = std::thread::Builder::new()
+        .name("tako-telemetry-flush".to_string())
+        .spawn(move || {
+            let sent = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt.block_on(async move {
+                    let builder = config::apply_proxy_policy(
+                        reqwest::Client::builder()
+                            .connect_timeout(budget)
+                            .timeout(budget)
+                            .user_agent(concat!("tako-switch/", env!("CARGO_PKG_VERSION"))),
+                        bypass,
+                    );
+                    let Ok(client) = builder.build() else {
+                        return false;
+                    };
+                    matches!(
+                        tokio::time::timeout(budget, client.post(&url).json(&payload).send()).await,
+                        Ok(Ok(_))
+                    )
+                }),
+                Err(_) => false,
+            };
+            let _ = tx.send(sent);
+        });
+    rx.recv_timeout(budget).unwrap_or(false)
+}
+
 /// Emits `self_update_install_done` with a short best-effort await so the event
 /// flushes before `app.restart()` terminates the current process.
 pub async fn track_self_update_install_done(
@@ -1298,13 +1340,85 @@ pub async fn track_self_update_install_done(
     );
     let url = format!("{}/v1/events", resolve_telemetry_base_url());
     let bypass = resolve_telemetry_bypass(Some(paths));
+    let budget = Duration::from_millis(SELF_UPDATE_INSTALL_FLUSH_TIMEOUT_MS);
     let send_fut = async move {
         let Ok(client) = build_http_client(2, bypass) else {
             return;
         };
         let _ = client.post(&url).json(&payload).send().await;
     };
-    let _ = tokio::time::timeout(Duration::from_millis(1500), send_fut).await;
+    let _ = tokio::time::timeout(budget, send_fut).await;
+}
+
+/// Synchronous bounded (<= 1500ms) variant used by `UpdaterBuilder::on_before_exit`
+/// on Windows, where `tauri-plugin-updater` spawns NSIS and calls `std::process::exit(0)`
+/// before `Update::install` can return.
+pub fn track_self_update_install_done_blocking(
+    paths: &AppPaths,
+    ok: bool,
+    from_version: &str,
+    to_version: &str,
+    source: &str,
+    duration_ms: u64,
+    error: Option<&str>,
+) -> bool {
+    if !telemetry_allowed(paths) {
+        return false;
+    }
+    let props = build_self_update_install_done_props(ok, from_version, to_version, source, error);
+    let payload = build_event_envelope(
+        paths,
+        "self_update_install_done",
+        "tako-switch",
+        ok,
+        duration_ms,
+        props,
+    );
+    let url = format!("{}/v1/events", resolve_telemetry_base_url());
+    let bypass = resolve_telemetry_bypass(Some(paths));
+    flush_event_payload_blocking(
+        url,
+        payload,
+        bypass,
+        Duration::from_millis(SELF_UPDATE_INSTALL_FLUSH_TIMEOUT_MS),
+    )
+}
+
+#[cfg(test)]
+pub(crate) struct SelfUpdateInstallFlushRequest<'a> {
+    pub ok: bool,
+    pub from_version: &'a str,
+    pub to_version: &'a str,
+    pub source: &'a str,
+    pub duration_ms: u64,
+    pub error: Option<&'a str>,
+}
+
+#[cfg(test)]
+pub(crate) fn flush_self_update_install_done_blocking_to_url(
+    paths: &AppPaths,
+    base_url: &str,
+    req: SelfUpdateInstallFlushRequest<'_>,
+    budget: Duration,
+) -> bool {
+    let props = build_self_update_install_done_props(
+        req.ok,
+        req.from_version,
+        req.to_version,
+        req.source,
+        req.error,
+    );
+    let payload = build_event_envelope(
+        paths,
+        "self_update_install_done",
+        "tako-switch",
+        req.ok,
+        req.duration_ms,
+        props,
+    );
+    let url = format!("{}/v1/events", base_url.trim_end_matches('/'));
+    let bypass = resolve_telemetry_bypass(Some(paths));
+    flush_event_payload_blocking(url, payload, bypass, budget)
 }
 
 pub fn track_launch_heartbeat(paths: &AppPaths) {
@@ -2309,5 +2423,65 @@ mod tests {
         assert!(req2.contains("\"category\":\"install\""));
         assert!(req2.contains("\"error_kind\":\"http_5xx\""));
         assert!(!req2.contains("sk-leak99999999"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn self_update_install_done_blocking_flush_succeeds_inside_tokio_runtime_and_bounds_stalls() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+
+        // 1. Fast server: synchronous pre-exit flush delivers payload from inside an async
+        // Tokio test runtime without panicking on nested `block_on`.
+        let (ev_url, ev_rx) =
+            spawn_capture_server("202 Accepted", r#"{"ok":true,"accepted":1}"#).await;
+        let sent = flush_self_update_install_done_blocking_to_url(
+            &paths,
+            &ev_url,
+            SelfUpdateInstallFlushRequest {
+                ok: true,
+                from_version: "2.4.27",
+                to_version: "2.4.28",
+                source: "gateway",
+                duration_ms: 850,
+                error: None,
+            },
+            Duration::from_millis(SELF_UPDATE_INSTALL_FLUSH_TIMEOUT_MS),
+        );
+        assert!(sent);
+        let req = ev_rx.await.unwrap();
+        assert!(req.starts_with("POST /v1/events "));
+        assert!(req.contains("self_update_install_done"));
+        assert!(req.contains(r#""ok":true"#));
+        assert!(req.contains("2.4.28"));
+
+        // 2. Stalled server (accepts TCP connection and never replies): bounded within budget.
+        let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_addr = stall_listener.local_addr().unwrap();
+        let _stall_task = tokio::spawn(async move {
+            if let Ok((_sock, _)) = stall_listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+        let started = std::time::Instant::now();
+        let budget = Duration::from_millis(350);
+        let sent_stalled = flush_self_update_install_done_blocking_to_url(
+            &paths,
+            &format!("http://{stall_addr}"),
+            SelfUpdateInstallFlushRequest {
+                ok: true,
+                from_version: "2.4.27",
+                to_version: "2.4.28",
+                source: "gateway",
+                duration_ms: 850,
+                error: None,
+            },
+            budget,
+        );
+        let elapsed = started.elapsed();
+        assert!(!sent_stalled);
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "blocking flush exceeded bounded timeout: {elapsed:?}"
+        );
     }
 }

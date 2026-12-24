@@ -53,6 +53,7 @@ jobs:
           python3 -m unittest -v scripts/test_sync_release_cdn.py
           python3 -m unittest -v scripts/test_extract_release_notes.py
           python3 -m unittest -v scripts/test_manage_releases.py
+          python3 -m unittest -v scripts/test_prune_old_releases.py
           python3 -m unittest -v scripts/test_testbench_run_gate.py
           python3 -m unittest -v scripts/test_trigger_testbench_gate.py
           python3 scripts/i18n-overlay.py validate

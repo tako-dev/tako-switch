@@ -146,9 +146,81 @@ impl Drop for InstallTaskPermit<'_> {
 pub struct CachedAccount(std::sync::Mutex<Option<AccountStatus>>);
 
 #[derive(Clone)]
+struct SelfUpdateInstallTelemetryCtx {
+    paths: Option<AppPaths>,
+    from_version: String,
+    to_version: String,
+    source: String,
+    started_at: std::time::Instant,
+}
+
+/// Coordinates at-most-once `self_update_install_done(ok=true)` telemetry across
+/// Windows (`UpdaterBuilder::on_before_exit`, invoked before `std::process::exit(0)`)
+/// and macOS/Linux (post-`Update::install` path before `app.restart()`).
+#[derive(Default)]
+struct SelfUpdatePreExitHook {
+    active: std::sync::Mutex<Option<SelfUpdateInstallTelemetryCtx>>,
+    reported_ok: std::sync::atomic::AtomicBool,
+}
+
+impl SelfUpdatePreExitHook {
+    fn arm(&self, ctx: SelfUpdateInstallTelemetryCtx) {
+        self.reported_ok
+            .store(false, std::sync::atomic::Ordering::Release);
+        if let Ok(mut guard) = self.active.lock() {
+            *guard = Some(ctx);
+        }
+    }
+
+    fn disarm(&self) {
+        if let Ok(mut guard) = self.active.lock() {
+            *guard = None;
+        }
+    }
+
+    fn try_claim_ok_report(&self) -> bool {
+        !self
+            .reported_ok
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    fn flush_on_before_exit(&self) {
+        self.flush_on_before_exit_with(|ctx, duration_ms| {
+            if let Some(ref paths) = ctx.paths {
+                telemetry::track_self_update_install_done_blocking(
+                    paths,
+                    true,
+                    &ctx.from_version,
+                    &ctx.to_version,
+                    &ctx.source,
+                    duration_ms,
+                    None,
+                );
+            }
+        });
+    }
+
+    fn flush_on_before_exit_with<F>(&self, emit: F)
+    where
+        F: FnOnce(&SelfUpdateInstallTelemetryCtx, u64),
+    {
+        let ctx = self.active.lock().ok().and_then(|mut guard| guard.take());
+        let Some(ctx) = ctx else {
+            return;
+        };
+        if !self.try_claim_ok_report() {
+            return;
+        }
+        let duration_ms = ctx.started_at.elapsed().as_millis() as u64;
+        emit(&ctx, duration_ms);
+    }
+}
+
+#[derive(Clone)]
 struct PendingSelfUpdateEntry {
     update: tauri_plugin_updater::Update,
     source: String,
+    pre_exit_hook: std::sync::Arc<SelfUpdatePreExitHook>,
 }
 
 pub struct PendingSelfUpdate(Mutex<Option<PendingSelfUpdateEntry>>);
@@ -433,11 +505,114 @@ fn plan_self_update_endpoints(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GatewayManifestProbeOutcome {
+    /// HTTP 200 with a valid Tauri updater manifest.
+    Valid((u64, u64, u64)),
+    /// Server responded over HTTP, but status != 200 or payload was invalid/non-manifest.
+    /// Direct retry would be redundant and add unnecessary latency.
+    InvalidResponse,
+    /// Transport failure (timeout, DNS, connect, TLS, broken proxy) before receiving HTTP response.
+    TransportError,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GatewayProbeResolution {
+    valid: bool,
+    use_direct: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TauriUpdaterCheckConfig {
+    endpoints: Vec<tauri::Url>,
+    use_direct: bool,
+    cache_control: &'static str,
+    timeout: std::time::Duration,
+}
+
+impl TauriUpdaterCheckConfig {
+    fn new(endpoints: Vec<tauri::Url>, use_direct: bool) -> Self {
+        Self {
+            endpoints,
+            use_direct,
+            cache_control: "no-cache",
+            timeout: std::time::Duration::from_secs(15),
+        }
+    }
+}
+
+fn self_update_probe_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(4))
+        .user_agent(concat!("tako-switch/", env!("CARGO_PKG_VERSION")))
+}
+
+fn extract_url_origin(url: &str) -> Option<String> {
+    let parsed = tauri::Url::parse(url).ok()?;
+    let host = parsed.host_str()?;
+    let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+    Some(format!("{}://{host}{port}", parsed.scheme()))
+}
+
+async fn build_self_update_probe_client(
+    paths_opt: Option<&AppPaths>,
+    target_url: &str,
+) -> Result<(reqwest::Client, bool), String> {
+    let Some(paths) = paths_opt else {
+        let client = self_update_probe_client_builder()
+            .no_proxy()
+            .build()
+            .map_err(|e| format!("创建更新探测客户端失败: {e}"))?;
+        return Ok((client, true));
+    };
+
+    let state = read_switch_state(paths);
+    let base_for_route =
+        extract_url_origin(target_url).unwrap_or_else(|| state.normalized_base_url());
+    let route = network::resolve_effective_route(paths, &base_for_route, state.proxy_mode).await;
+    match route {
+        network::EffectiveRoute::Direct => {
+            let client = network::build_client_for_route(
+                self_update_probe_client_builder(),
+                route,
+                None,
+                false,
+                paths.is_test,
+            )
+            .map_err(|e| format!("创建更新探测客户端失败: {e}"))?;
+            Ok((client, true))
+        }
+        network::EffectiveRoute::System => {
+            let (_, raw_proxy, bypassed, _) =
+                network::current_system_proxy_signature(paths, &base_for_route).await;
+            match network::build_client_for_route(
+                self_update_probe_client_builder(),
+                route,
+                raw_proxy.as_deref(),
+                bypassed,
+                paths.is_test,
+            ) {
+                Ok(client) => {
+                    let is_direct = !paths.is_test && bypassed;
+                    Ok((client, is_direct))
+                }
+                Err(_) => {
+                    let client = self_update_probe_client_builder()
+                        .no_proxy()
+                        .build()
+                        .map_err(|e| format!("创建更新探测客户端失败: {e}"))?;
+                    Ok((client, true))
+                }
+            }
+        }
+    }
+}
+
 async fn probe_gateway_updater_manifest(
     client: &reqwest::Client,
     url: &str,
-) -> Option<(u64, u64, u64)> {
-    let resp = tokio::time::timeout(
+) -> GatewayManifestProbeOutcome {
+    let resp = match tokio::time::timeout(
         std::time::Duration::from_secs(4),
         client
             .get(url)
@@ -445,13 +620,62 @@ async fn probe_gateway_updater_manifest(
             .send(),
     )
     .await
-    .ok()?
-    .ok()?;
+    {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(_)) | Err(_) => return GatewayManifestProbeOutcome::TransportError,
+    };
     if resp.status() != reqwest::StatusCode::OK {
-        return None;
+        return GatewayManifestProbeOutcome::InvalidResponse;
     }
-    let body = resp.json::<serde_json::Value>().await.ok()?;
-    validate_tauri_updater_manifest(&body)
+    let body_bytes = match tokio::time::timeout(std::time::Duration::from_secs(4), resp.bytes()).await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) | Err(_) => return GatewayManifestProbeOutcome::TransportError,
+    };
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(&body_bytes) else {
+        return GatewayManifestProbeOutcome::InvalidResponse;
+    };
+    match validate_tauri_updater_manifest(&body) {
+        Some(ver) => GatewayManifestProbeOutcome::Valid(ver),
+        None => GatewayManifestProbeOutcome::InvalidResponse,
+    }
+}
+
+async fn probe_gateway_with_optional_direct_fallback(
+    probe_client: &reqwest::Client,
+    probe_is_direct: bool,
+    direct_client: Option<&reqwest::Client>,
+    gw_url: &str,
+) -> GatewayProbeResolution {
+    match probe_gateway_updater_manifest(probe_client, gw_url).await {
+        GatewayManifestProbeOutcome::Valid(_) => GatewayProbeResolution {
+            valid: true,
+            use_direct: probe_is_direct,
+        },
+        GatewayManifestProbeOutcome::InvalidResponse => GatewayProbeResolution {
+            valid: false,
+            use_direct: probe_is_direct,
+        },
+        GatewayManifestProbeOutcome::TransportError => {
+            if !probe_is_direct {
+                if let Some(dc) = direct_client {
+                    if matches!(
+                        probe_gateway_updater_manifest(dc, gw_url).await,
+                        GatewayManifestProbeOutcome::Valid(_)
+                    ) {
+                        return GatewayProbeResolution {
+                            valid: true,
+                            use_direct: true,
+                        };
+                    }
+                }
+            }
+            GatewayProbeResolution {
+                valid: false,
+                use_direct: probe_is_direct,
+            }
+        }
+    }
 }
 
 async fn probe_release_version(client: &reqwest::Client, url: &str) -> Option<(u64, u64, u64)> {
@@ -474,22 +698,75 @@ async fn probe_release_version(client: &reqwest::Client, url: &str) -> Option<(u
         .and_then(parse_semver_tuple)
 }
 
+async fn probe_legacy_self_update_endpoints(
+    probe_client: &reqwest::Client,
+    probe_is_direct: bool,
+    direct_client: Option<&reqwest::Client>,
+    oss_endpoint: &str,
+    gh_endpoint: &str,
+) -> (ResolvedSelfUpdatePlan, bool) {
+    let (mut oss_ver, mut gh_ver) = tokio::join!(
+        probe_release_version(probe_client, oss_endpoint),
+        probe_release_version(probe_client, gh_endpoint),
+    );
+    let mut use_direct = probe_is_direct;
+    // Dead-port safety fallback: if both probes failed via non-direct client, retry once direct.
+    if oss_ver.is_none() && gh_ver.is_none() && !probe_is_direct {
+        if let Some(dc) = direct_client {
+            let (d_oss, d_gh) = tokio::join!(
+                probe_release_version(dc, oss_endpoint),
+                probe_release_version(dc, gh_endpoint),
+            );
+            if d_oss.is_some() || d_gh.is_some() {
+                oss_ver = d_oss;
+                gh_ver = d_gh;
+                use_direct = true;
+            }
+        }
+    }
+    let plan = plan_self_update_endpoints(None, false, oss_ver, gh_ver, oss_endpoint);
+    (plan, use_direct)
+}
+
 async fn run_tauri_updater_check(
     app: &AppHandle,
     endpoints: Vec<tauri::Url>,
-) -> Result<Option<tauri_plugin_updater::Update>, String> {
-    let updater = app
+    use_direct: bool,
+) -> Result<
+    (
+        Option<tauri_plugin_updater::Update>,
+        std::sync::Arc<SelfUpdatePreExitHook>,
+    ),
+    String,
+> {
+    let config = TauriUpdaterCheckConfig::new(endpoints, use_direct);
+    let pre_exit_hook = std::sync::Arc::new(SelfUpdatePreExitHook::default());
+    let hook_for_exit = std::sync::Arc::clone(&pre_exit_hook);
+
+    let mut builder = app
         .updater_builder()
-        .endpoints(endpoints)
+        .endpoints(config.endpoints)
         .map_err(|e| format!("配置软件更新源失败: {e}"))?
-        .timeout(std::time::Duration::from_secs(15))
+        .header("Cache-Control", config.cache_control)
+        .map_err(|e| format!("配置软件更新请求头失败: {e}"))?
+        .timeout(config.timeout)
+        .on_before_exit(move || {
+            hook_for_exit.flush_on_before_exit();
+        });
+    if config.use_direct {
+        builder = builder.no_proxy();
+    }
+
+    let updater = builder
         .build()
         .map_err(|e| format!("初始化软件更新器失败: {e}"))?;
 
-    updater
+    let update_opt = updater
         .check()
         .await
-        .map_err(|e| format!("检查 Tako Switch 更新失败: {e}"))
+        .map_err(|e| format!("检查 Tako Switch 更新失败: {e}"))?;
+
+    Ok((update_opt, pre_exit_hook))
 }
 
 async fn perform_self_update_check(app: &AppHandle) -> Result<SelfUpdateCheckResult, String> {
@@ -507,87 +784,61 @@ async fn perform_self_update_check(app: &AppHandle) -> Result<SelfUpdateCheckRes
         "stable",
     );
     let oss_endpoint = build_oss_self_update_endpoint();
-    let probe_builder = || {
-        reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(4))
-            .user_agent(concat!("tako-switch/", env!("CARGO_PKG_VERSION")))
-    };
     let gateway_probe_target = gateway_endpoint.as_deref().unwrap_or(&oss_endpoint);
-    let probe_client = match paths_opt.as_ref() {
-        Some(paths) => network::build_http_client_for_paths(paths, probe_builder(), gateway_probe_target)
-            .await
-            .or_else(|_| probe_builder().no_proxy().build().map_err(|e| e.to_string())),
-        None => probe_builder().no_proxy().build().map_err(|e| e.to_string()),
-    }
-    .map_err(|e| format!("创建更新探测客户端失败: {e}"))?;
+    let (probe_client, probe_is_direct) =
+        build_self_update_probe_client(paths_opt.as_ref(), gateway_probe_target).await?;
+    let direct_client = if probe_is_direct {
+        None
+    } else {
+        self_update_probe_client_builder().no_proxy().build().ok()
+    };
 
     // 1. Prefer the staged-rollout gateway feed as authoritative when it returns HTTP 200
-    //    with a valid Tauri updater manifest.
-    let mut gateway_valid = false;
+    //    with a valid Tauri updater manifest. Only retry direct on transport failure when
+    //    the initial client was not already direct, and propagate `use_direct` + `no-cache`
+    //    into `UpdaterBuilder`.
+    let mut gateway_outcome = None;
     if let Some(ref gw_url) = gateway_endpoint {
-        if probe_gateway_updater_manifest(&probe_client, gw_url).await.is_some() {
-            gateway_valid = true;
-        } else if let Ok(direct_client) = probe_builder().no_proxy().build() {
-            if probe_gateway_updater_manifest(&direct_client, gw_url).await.is_some() {
-                gateway_valid = true;
+        let resolution = probe_gateway_with_optional_direct_fallback(
+            &probe_client,
+            probe_is_direct,
+            direct_client.as_ref(),
+            gw_url,
+        )
+        .await;
+        if resolution.valid {
+            let gw_plan = plan_self_update_endpoints(
+                Some(gw_url.as_str()),
+                true,
+                None,
+                None,
+                &oss_endpoint,
+            );
+            if let Ok((update_opt, pre_exit_hook)) =
+                run_tauri_updater_check(app, gw_plan.endpoints, resolution.use_direct).await
+            {
+                gateway_outcome = Some((gw_plan.source, update_opt, pre_exit_hook));
             }
         }
     }
 
-    let (source, update_opt) = if gateway_valid {
-        let gw_plan = plan_self_update_endpoints(
-            gateway_endpoint.as_deref(),
-            true,
-            None,
-            None,
-            &oss_endpoint,
-        );
-        match run_tauri_updater_check(app, gw_plan.endpoints).await {
-            Ok(update_opt) => (gw_plan.source, update_opt),
-            Err(_) => {
-                // Transient failure during Tauri updater check against gateway:
-                // seamlessly fall back to legacy OSS + GitHub race.
-                let (mut oss_ver, mut gh_ver) = tokio::join!(
-                    probe_release_version(&probe_client, &oss_endpoint),
-                    probe_release_version(&probe_client, SELF_UPDATE_GITHUB_ENDPOINT),
-                );
-                if oss_ver.is_none() && gh_ver.is_none() {
-                    if let Ok(direct_client) = probe_builder().no_proxy().build() {
-                        let (d_oss, d_gh) = tokio::join!(
-                            probe_release_version(&direct_client, &oss_endpoint),
-                            probe_release_version(&direct_client, SELF_UPDATE_GITHUB_ENDPOINT),
-                        );
-                        oss_ver = d_oss;
-                        gh_ver = d_gh;
-                    }
-                }
-                let fallback_plan =
-                    plan_self_update_endpoints(None, false, oss_ver, gh_ver, &oss_endpoint);
-                let update_opt = run_tauri_updater_check(app, fallback_plan.endpoints).await?;
-                (fallback_plan.source, update_opt)
-            }
+    // 2. Gateway unreachable / non-200 / invalid JSON / transient updater check failure:
+    //    seamlessly fall back to the legacy dl.lven.asia latest.json + GitHub latest.json race.
+    let (source, update_opt, pre_exit_hook) = match gateway_outcome {
+        Some(ok) => ok,
+        None => {
+            let (fallback_plan, fallback_use_direct) = probe_legacy_self_update_endpoints(
+                &probe_client,
+                probe_is_direct,
+                direct_client.as_ref(),
+                &oss_endpoint,
+                SELF_UPDATE_GITHUB_ENDPOINT,
+            )
+            .await;
+            let (update_opt, pre_exit_hook) =
+                run_tauri_updater_check(app, fallback_plan.endpoints, fallback_use_direct).await?;
+            (fallback_plan.source, update_opt, pre_exit_hook)
         }
-    } else {
-        // 2. Gateway unreachable / non-200 / invalid JSON: seamlessly fall back to
-        //    the legacy dl.lven.asia latest.json + GitHub latest.json race.
-        let (mut oss_ver, mut gh_ver) = tokio::join!(
-            probe_release_version(&probe_client, &oss_endpoint),
-            probe_release_version(&probe_client, SELF_UPDATE_GITHUB_ENDPOINT),
-        );
-        // Dead-port safety fallback: if both probes failed (e.g. stale system proxy), retry once direct.
-        if oss_ver.is_none() && gh_ver.is_none() {
-            if let Ok(direct_client) = probe_builder().no_proxy().build() {
-                let (d_oss, d_gh) = tokio::join!(
-                    probe_release_version(&direct_client, &oss_endpoint),
-                    probe_release_version(&direct_client, SELF_UPDATE_GITHUB_ENDPOINT),
-                );
-                oss_ver = d_oss;
-                gh_ver = d_gh;
-            }
-        }
-        let fallback_plan = plan_self_update_endpoints(None, false, oss_ver, gh_ver, &oss_endpoint);
-        let update_opt = run_tauri_updater_check(app, fallback_plan.endpoints).await?;
-        (fallback_plan.source, update_opt)
     };
 
     if let Some(pending) = app.try_state::<PendingSelfUpdate>() {
@@ -595,6 +846,7 @@ async fn perform_self_update_check(app: &AppHandle) -> Result<SelfUpdateCheckRes
         *guard = update_opt.clone().map(|update| PendingSelfUpdateEntry {
             update,
             source: source.to_string(),
+            pre_exit_hook: std::sync::Arc::clone(&pre_exit_hook),
         });
     }
 
@@ -4703,6 +4955,7 @@ async fn install_self_update(
 
     let update = entry.update;
     let source = entry.source;
+    let pre_exit_hook = entry.pre_exit_hook;
     let from_version = env!("CARGO_PKG_VERSION");
     let to_version = update.version.clone();
     let started_at = std::time::Instant::now();
@@ -4784,7 +5037,20 @@ async fn install_self_update(
     #[cfg(target_os = "windows")]
     stop_auxiliary_windows_gateway_processes();
 
+    // Arm the pre-exit hook right before `update.install(&bytes)`:
+    // on Windows, `tauri-plugin-updater` spawns NSIS and calls `std::process::exit(0)`
+    // inside `Update::install`, so `on_before_exit` is the only reachable point to flush
+    // `self_update_install_done(ok=true)`.
+    pre_exit_hook.arm(SelfUpdateInstallTelemetryCtx {
+        paths: paths_opt.clone(),
+        from_version: from_version.to_string(),
+        to_version: to_version.clone(),
+        source: source.clone(),
+        started_at,
+    });
+
     if let Err(e) = update.install(&bytes) {
+        pre_exit_hook.disarm();
         let err_msg = format!("安装 Tako Switch 更新包失败: {e}");
         if let Some(ref paths) = paths_opt {
             telemetry::track_self_update_install_done(
@@ -4801,17 +5067,22 @@ async fn install_self_update(
         return Err(err_msg);
     }
 
-    if let Some(ref paths) = paths_opt {
-        telemetry::track_self_update_install_done(
-            paths,
-            true,
-            from_version,
-            &to_version,
-            &source,
-            started_at.elapsed().as_millis() as u64,
-            None,
-        )
-        .await;
+    pre_exit_hook.disarm();
+    // On macOS/Linux `on_before_exit` is not called, so claim the single `ok=true` report
+    // slot here and flush before `app.restart()`.
+    if pre_exit_hook.try_claim_ok_report() {
+        if let Some(ref paths) = paths_opt {
+            telemetry::track_self_update_install_done(
+                paths,
+                true,
+                from_version,
+                &to_version,
+                &source,
+                started_at.elapsed().as_millis() as u64,
+                None,
+            )
+            .await;
+        }
     }
 
     app.restart();
@@ -5624,21 +5895,284 @@ mod tests {
         .unwrap();
         assert_eq!(
             probe_gateway_updater_manifest(&client, &ok_url).await,
-            Some((2, 4, 28))
+            GatewayManifestProbeOutcome::Valid((2, 4, 28))
         );
         let raw_req = ok_rx.await.unwrap();
         let lower_req = raw_req.to_ascii_lowercase();
         assert!(raw_req.contains("device_id=anon-device-1"));
+        assert!(lower_req.contains("cache-control: no-cache"));
         assert!(!lower_req.contains("authorization:"));
         assert!(!lower_req.contains("api_key"));
 
-        // 2. Non-200 response -> None (triggers fallback).
+        // 2. Non-200 response -> InvalidResponse (distinct from transport error; no direct retry).
         let (err_base, _err_rx) = serve_once("502 Bad Gateway", valid_body).await;
-        assert_eq!(probe_gateway_updater_manifest(&client, &err_base).await, None);
+        assert_eq!(
+            probe_gateway_updater_manifest(&client, &err_base).await,
+            GatewayManifestProbeOutcome::InvalidResponse
+        );
 
-        // 3. 200 with invalid updater JSON (missing platforms) -> None (triggers fallback).
+        // 3. 200 with invalid updater JSON (missing platforms) -> InvalidResponse.
         let (bad_base, _bad_rx) = serve_once("200 OK", r#"{"version":"2.4.28"}"#).await;
-        assert_eq!(probe_gateway_updater_manifest(&client, &bad_base).await, None);
+        assert_eq!(
+            probe_gateway_updater_manifest(&client, &bad_base).await,
+            GatewayManifestProbeOutcome::InvalidResponse
+        );
+
+        // 4. Connection refused on dead local port -> TransportError.
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+        let dead_url = format!("http://{dead_addr}/tako-switch/updater.json");
+        assert_eq!(
+            probe_gateway_updater_manifest(&client, &dead_url).await,
+            GatewayManifestProbeOutcome::TransportError
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_probe_skips_redundant_double_probe_and_propagates_direct_fallback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_counting_server(
+            status_line: &'static str,
+            body: &'static str,
+        ) -> (String, std::sync::Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = std::sync::Arc::new(AtomicUsize::new(0));
+            let hits_bg = std::sync::Arc::clone(&hits);
+            let handle = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+            (format!("http://{addr}/tako-switch/updater.json"), hits, handle)
+        }
+
+        let direct_client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let valid_body = r#"{"version":"2.4.28","platforms":{"darwin-aarch64":{"signature":"sig","url":"https://dl.lven.asia/tako-switch/releases/v2.4.28/app.tar.gz"}}}"#;
+
+        // 1. Non-200 HTTP response from gateway: NEVER double-probes even when probe_is_direct=false.
+        let (err_url, err_hits, err_task) = spawn_counting_server("502 Bad Gateway", valid_body).await;
+        let res_err = probe_gateway_with_optional_direct_fallback(
+            &direct_client,
+            false,
+            Some(&direct_client),
+            &err_url,
+        )
+        .await;
+        assert_eq!(
+            res_err,
+            GatewayProbeResolution {
+                valid: false,
+                use_direct: false,
+            }
+        );
+        assert_eq!(err_hits.load(Ordering::SeqCst), 1);
+        err_task.abort();
+
+        // 2. Non-direct client routed through a dead proxy fails at transport layer ->
+        //    retries ONCE with direct_client and marks `use_direct=true` for UpdaterBuilder.
+        let (ok_url, ok_hits, ok_task) = spawn_counting_server("200 OK", valid_body).await;
+        let dead_proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_proxy_addr = dead_proxy_listener.local_addr().unwrap();
+        drop(dead_proxy_listener);
+        let broken_proxy_client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(format!("http://{dead_proxy_addr}")).unwrap())
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap();
+
+        let res_recovered = probe_gateway_with_optional_direct_fallback(
+            &broken_proxy_client,
+            false,
+            Some(&direct_client),
+            &ok_url,
+        )
+        .await;
+        assert_eq!(
+            res_recovered,
+            GatewayProbeResolution {
+                valid: true,
+                use_direct: true,
+            }
+        );
+        assert_eq!(ok_hits.load(Ordering::SeqCst), 1);
+
+        // 3. When initial probe is already direct and hits a transport error, do NOT retry again.
+        let res_direct_fail = probe_gateway_with_optional_direct_fallback(
+            &broken_proxy_client,
+            true,
+            Some(&direct_client),
+            &ok_url,
+        )
+        .await;
+        assert_eq!(
+            res_direct_fail,
+            GatewayProbeResolution {
+                valid: false,
+                use_direct: true,
+            }
+        );
+        // `direct_client` was never invoked, so server hit count stays at 1.
+        assert_eq!(ok_hits.load(Ordering::SeqCst), 1);
+        ok_task.abort();
+
+        // 4. Updater config propagates `use_direct` and `Cache-Control: no-cache`.
+        let cfg = TauriUpdaterCheckConfig::new(
+            vec![tauri::Url::parse(&ok_url).unwrap()],
+            res_recovered.use_direct,
+        );
+        assert!(cfg.use_direct);
+        assert_eq!(cfg.cache_control, "no-cache");
+        assert_eq!(cfg.timeout, std::time::Duration::from_secs(15));
+    }
+
+    #[tokio::test]
+    async fn legacy_self_update_probe_recovers_via_direct_fallback_and_propagates_no_proxy() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_manifest_server(
+            body: &'static str,
+        ) -> (String, std::sync::Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = std::sync::Arc::new(AtomicUsize::new(0));
+            let hits_bg = std::sync::Arc::clone(&hits);
+            let handle = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+            (format!("http://{addr}/latest.json"), hits, handle)
+        }
+
+        let (oss_url, oss_hits, oss_task) = spawn_manifest_server(r#"{"version":"2.4.28"}"#).await;
+        let (gh_url, gh_hits, gh_task) = spawn_manifest_server(r#"{"version":"2.4.29"}"#).await;
+
+        let dead_proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_proxy_addr = dead_proxy_listener.local_addr().unwrap();
+        drop(dead_proxy_listener);
+        let broken_proxy_client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(format!("http://{dead_proxy_addr}")).unwrap())
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let direct_client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (plan, use_direct) = probe_legacy_self_update_endpoints(
+            &broken_proxy_client,
+            false,
+            Some(&direct_client),
+            &oss_url,
+            &gh_url,
+        )
+        .await;
+        assert!(use_direct);
+        assert_eq!(plan.source, "github");
+        assert_eq!(oss_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(gh_hits.load(Ordering::SeqCst), 1);
+
+        oss_task.abort();
+        gh_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn self_update_pre_exit_hook_flushes_once_and_deduplicates_with_post_install_path() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+                let body = r#"{"ok":true,"accepted":1}"#;
+                let resp = format!(
+                    "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let hook = SelfUpdatePreExitHook::default();
+
+        // 1. Unarmed hook is a safe no-op and does not consume the report slot.
+        let mut called = 0usize;
+        hook.flush_on_before_exit_with(|_, _| called += 1);
+        assert_eq!(called, 0);
+
+        // 2. Windows path: armed -> `on_before_exit` flushes synchronously within <= 1500ms
+        //    and prevents duplicate post-install reporting.
+        hook.arm(SelfUpdateInstallTelemetryCtx {
+            paths: Some(paths.clone()),
+            from_version: "2.4.27".to_string(),
+            to_version: "2.4.28".to_string(),
+            source: "gateway".to_string(),
+            started_at: std::time::Instant::now(),
+        });
+        let base_url = format!("http://{addr}");
+        let mut flushed = false;
+        hook.flush_on_before_exit_with(|ctx, duration_ms| {
+            flushed = telemetry::flush_self_update_install_done_blocking_to_url(
+                ctx.paths.as_ref().unwrap(),
+                &base_url,
+                telemetry::SelfUpdateInstallFlushRequest {
+                    ok: true,
+                    from_version: &ctx.from_version,
+                    to_version: &ctx.to_version,
+                    source: &ctx.source,
+                    duration_ms,
+                    error: None,
+                },
+                std::time::Duration::from_millis(telemetry::SELF_UPDATE_INSTALL_FLUSH_TIMEOUT_MS),
+            );
+        });
+        assert!(flushed);
+        let req = rx.await.unwrap();
+        assert!(req.contains("self_update_install_done"));
+        assert!(req.contains(r#""ok":true"#));
+        assert!(req.contains("2.4.28"));
+        // Post-install path must NOT duplicate-report after pre-exit hook already flushed.
+        assert!(!hook.try_claim_ok_report());
+
+        // 3. macOS/Linux path (and retries after re-arm): `on_before_exit` never fires,
+        //    so disarm + `try_claim_ok_report()` claims exactly once.
+        hook.arm(SelfUpdateInstallTelemetryCtx {
+            paths: Some(paths),
+            from_version: "2.4.27".to_string(),
+            to_version: "2.4.28".to_string(),
+            source: "gateway".to_string(),
+            started_at: std::time::Instant::now(),
+        });
+        hook.disarm();
+        assert!(hook.try_claim_ok_report());
+        assert!(!hook.try_claim_ok_report());
     }
 
     #[test]

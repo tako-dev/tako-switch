@@ -114,6 +114,7 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 python3 -m unittest -v scripts/test_sync_manifest.py
 python3 -m unittest -v scripts/test_mirror_to_r2.py
 python3 -m unittest -v scripts/test_sync_release_cdn.py
+python3 -m unittest -v scripts/test_prune_old_releases.py
 python3 -m unittest -v scripts/test_extract_release_notes.py
 python3 scripts/extract_release_notes.py --changelog CHANGELOG.md --check-package-json package.json
 python3 -c 'import json; d=json.load(open("manifest/manifest.json")); assert set(d["apps"])=={"dsh-tako","codex","claude","antigravity","workbuddy"}'
