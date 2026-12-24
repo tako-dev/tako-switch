@@ -1680,6 +1680,16 @@ fn patch_ion_asar_in_memory_with_catalog(
                 zh_map.insert(k.clone(), Value::String(zh.to_string()));
             }
         }
+        let total = resolved.main_ref_keys.len();
+        let recovered = zh_map.len();
+        // A handful of server-only keys may lack an inlined English source and are
+        // omitted on purpose. Shipping a mostly empty catalog would leave the UI
+        // English while reporting success, so fail closed below 90% key recovery.
+        if total > 0 && recovered * 100 / total < 90 {
+            return Err(format!(
+                "Claude Desktop ion-dist.asar 英文基准词条提取覆盖率过低（{recovered}/{total}），已安全中止修改"
+            ));
+        }
     }
     for (id, en_str) in &resolved.js_only_messages {
         if !zh_map.contains_key(id) {

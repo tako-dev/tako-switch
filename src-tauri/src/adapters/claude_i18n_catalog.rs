@@ -372,14 +372,17 @@ pub(crate) fn patch_archive_frame_shell_i18n(
             }
         }
     }
-    for (k, v) in anchored.prio3_var {
-        frame_js_msgs.entry(k).or_insert(v);
+    // Object descriptors outrank compiled positional calls, which outrank hoisted
+    // variable pairs. `extract_js_format_messages` already filled high-confidence
+    // `{defaultMessage,id}` hits; do not let a lower tier overwrite a higher one.
+    for (k, v) in anchored.prio1_obj {
+        frame_js_msgs.insert(k, v);
     }
     for (k, v) in anchored.prio2_pos {
         frame_js_msgs.entry(k).or_insert(v);
     }
-    for (k, v) in anchored.prio1_obj {
-        frame_js_msgs.insert(k, v);
+    for (k, v) in anchored.prio3_var {
+        frame_js_msgs.entry(k).or_insert(v);
     }
 
     let mut zh_map = Map::with_capacity(ref_map.len());
