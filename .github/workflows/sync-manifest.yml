@@ -103,6 +103,7 @@ jobs:
       - name: Commit updated manifests if changed
         run: |
           python3 scripts/push_manifest_commit.py \
+            --branch "${{ github.ref_name }}" \
             --message "chore(manifest): mirror approved pinned versions [skip ci]" \
             --no-change-message "No manifest changes after mirroring pinned versions." \
             --paths manifest/manifest.json manifest/agy-cli/manifests
@@ -167,6 +168,7 @@ jobs:
       - name: Commit updated manifest-canary.json if changed
         run: |
           python3 scripts/push_manifest_commit.py \
+            --branch "${{ github.ref_name }}" \
             --message "chore(manifest): mirror canary channel [skip ci]" \
             --no-change-message "No canary manifest changes after mirroring." \
             --paths manifest/manifest-canary.json
@@ -215,6 +217,7 @@ jobs:
       - name: Commit updated agy-cli manifests if changed
         run: |
           python3 scripts/push_manifest_commit.py \
+            --branch "${{ github.ref_name }}" \
             --message "chore(agy-cli): mirror approved agy-cli manifests [skip ci]" \
             --no-change-message "No agy-cli manifest changes after mirroring." \
             --paths manifest/agy-cli/manifests
@@ -273,6 +276,7 @@ jobs:
       - name: Commit updated pinned-versions & agy-cli manifests if changed
         run: |
           python3 scripts/push_manifest_commit.py \
+            --branch "${{ github.ref_name }}" \
             --message "chore(agy-cli): approve & mirror latest agy-cli [skip ci]" \
             --no-change-message "No agy-cli manifest changes after approval." \
             --paths manifest/pinned-versions.json manifest/agy-cli/manifests
@@ -336,6 +340,7 @@ jobs:
       - name: Commit updated pinned-versions & manifest.json if changed
         run: |
           python3 scripts/push_manifest_commit.py \
+            --branch "${{ github.ref_name }}" \
             --message "chore(antigravity): approve & mirror latest Antigravity Desktop [skip ci]" \
             --no-change-message "No desktop manifest changes after approval." \
             --paths manifest/pinned-versions.json manifest/manifest.json
@@ -408,6 +413,7 @@ jobs:
       - name: Commit updated pinned-versions & both manifests in ONE push (no parallel-push race)
         run: |
           python3 scripts/push_manifest_commit.py \
+            --branch "${{ github.ref_name }}" \
             --message "chore(release): approve & mirror latest agy-cli + Antigravity Desktop (approve-all) [skip ci]" \
             --no-change-message "No CLI or Desktop manifest changes after merged approval." \
             --paths manifest/pinned-versions.json manifest/manifest.json manifest/agy-cli/manifests
