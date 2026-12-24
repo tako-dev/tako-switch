@@ -18,6 +18,9 @@ import {
   type CliToolsSnapshot,
   type CliToolUpdateEntry,
   type CliUpdateInfo,
+  type CloudSeatActionKind,
+  type CloudSeatLaunchTarget,
+  type CloudSeatsSnapshot,
   type CodexLoginProbe,
   type DashboardPayload,
   type EdgeOneSiteRecord,
@@ -74,6 +77,7 @@ import {
 } from "./components/ModelPickerModal";
 import { ModeOnboardingModal } from "./components/ModeOnboardingModal";
 import { NetworkDiagnosticsModal } from "./components/NetworkDiagnosticsModal";
+import { CloudSeatsPanel } from "./components/CloudSeatsPanel";
 import { OverviewPanel } from "./components/OverviewPanel";
 import {
   SimpleOverviewPanel,
@@ -293,8 +297,147 @@ function browserPreviewAnnouncements(): TakoAnnouncement[] {
   ];
 }
 
+
+function browserPreviewCloudSeats(params: URLSearchParams): CloudSeatsSnapshot {
+  const allowed = params.get("seats") === "1";
+  if (!allowed) {
+    return {
+      allowed: false,
+      gatewayUrl: "https://seat.shiroha.tech",
+      seatsWebUrl: "https://tako.shiroha.tech/seats",
+      takoCliInstalled: true,
+      takoCliVersion: "0.3.84",
+      user: null,
+      activeLeases: [],
+      vehicles: [],
+      activeSubscriptions: [],
+    };
+  }
+  const now = Date.now();
+  const in3h = new Date(now + 3 * 3600 * 1000).toISOString();
+  const in5d = new Date(now + 5 * 24 * 3600 * 1000).toISOString();
+  const in25d = new Date(now + 25 * 24 * 3600 * 1000).toISOString();
+  return {
+    allowed: true,
+    gatewayUrl: "https://seat.shiroha.tech",
+    seatsWebUrl: "https://tako.shiroha.tech/seats",
+    takoCliInstalled: params.get("cli") !== "0",
+    takoCliVersion: params.get("cli") !== "0" ? "0.3.84" : null,
+    user: {
+      userId: 1,
+      username: "shiroha",
+      group: "vip",
+      remainCny: 825.0,
+    },
+    activeLeases: [
+      {
+        id: 101,
+        provider: "antigravity",
+        accountCode: "ultra-own-s1",
+        slotNo: 1,
+        autoSwitch: true,
+        clientKind: "hub",
+        status: "active",
+        expiresAt: in3h,
+      },
+    ],
+    vehicles: [
+      {
+        accountCode: "ultra-own-s1",
+        provider: "antigravity",
+        tier: "ultra_20",
+        tierLabel: "Ultra 20",
+        status: "active",
+        visibility: "invite_only",
+        isExclusiveLocked: false,
+        isPinnedByMe: true,
+        isCurrentLease: true,
+        totalUnits: 20,
+        soldUnits: 10,
+        availableUnits: 10,
+        minPurchaseUnits: 5,
+        unitSeatPriceCny: 75,
+        packagePriceCny: 1500,
+        maxCarpoolers: 3,
+        activeCarpoolers: 2,
+        myPurchasedUnits: 5,
+        maxDevices: 8,
+        quotaKnown: true,
+        window5hPct: 88,
+        window5hResetAt: in3h,
+        window7dPct: 76,
+        window7dResetAt: in5d,
+        claude5hPct: 92,
+        claude7dPct: 81,
+        mySharePct: 25,
+        myUsable5hPct: 84,
+        myUsable7dPct: 72,
+        slots: [
+          { slotNo: 1, occupied: true, reserved: false, isMine: true, memberBadge: "我" },
+          { slotNo: 2, occupied: true, reserved: false, isMine: false, memberBadge: "拼友 A" },
+          { slotNo: 3, occupied: false, reserved: false, isMine: false, memberBadge: "" },
+        ],
+      },
+      {
+        accountCode: "ultra-own-s2",
+        provider: "antigravity",
+        tier: "ultra_20",
+        tierLabel: "Ultra 20",
+        status: "active",
+        visibility: "invite_only",
+        isExclusiveLocked: false,
+        isPinnedByMe: false,
+        isCurrentLease: false,
+        totalUnits: 20,
+        soldUnits: 5,
+        availableUnits: 15,
+        minPurchaseUnits: 5,
+        unitSeatPriceCny: 75,
+        packagePriceCny: 1500,
+        maxCarpoolers: 3,
+        activeCarpoolers: 1,
+        myPurchasedUnits: 0,
+        maxDevices: 8,
+        quotaKnown: true,
+        window5hPct: 96,
+        window5hResetAt: in3h,
+        window7dPct: 91,
+        window7dResetAt: in5d,
+        claude5hPct: 100,
+        claude7dPct: 94,
+        mySharePct: null,
+        myUsable5hPct: null,
+        myUsable7dPct: null,
+        slots: [
+          { slotNo: 1, occupied: true, reserved: false, isMine: false, memberBadge: "拼友 B" },
+          { slotNo: 2, occupied: false, reserved: false, isMine: false, memberBadge: "" },
+          { slotNo: 3, occupied: false, reserved: false, isMine: false, memberBadge: "" },
+        ],
+      },
+    ],
+    activeSubscriptions: [
+      {
+        id: 201,
+        orderNo: "SEAT-20261224-0001",
+        provider: "antigravity",
+        planCode: "carpool_5",
+        seatsPurchased: 5,
+        proUnitsEquiv: 5,
+        pinnedAccountCode: "ultra-own-s1",
+        exclusiveLock: false,
+        priceCny: 375,
+        expiresAt: in25d,
+      },
+    ],
+  };
+}
+
 function loadInitialTheme(): ThemePref {
   try {
+    if (isBrowserPreview()) {
+      const t = new URLSearchParams(window.location.search).get("theme");
+      if (t === "light" || t === "dark") return t;
+    }
     const saved = localStorage.getItem("tako-switch-theme");
     if (saved === "light" || saved === "dark" || saved === "system") return saved;
   } catch {
@@ -461,6 +604,10 @@ export default function App() {
   const [growthRefreshNonce, setGrowthRefreshNonce] = useState(0);
   const [growthAutoOpenPoster, setGrowthAutoOpenPoster] = useState(false);
   const growthSummarySeqRef = useRef(0);
+  const [cloudSeats, setCloudSeats] = useState<CloudSeatsSnapshot | null>(null);
+  const [cloudSeatsLoading, setCloudSeatsLoading] = useState(false);
+  const [busyCloudSeatKey, setBusyCloudSeatKey] = useState<string | null>(null);
+  const cloudSeatsSeqRef = useRef(0);
   const [ideSnapshot, setIdeSnapshot] = useState<IdePluginsSnapshot | null>(null);
   const [ideLoading, setIdeLoading] = useState(false);
   const [busyIdeKey, setBusyIdeKey] = useState<string | null>(null);
@@ -825,7 +972,14 @@ export default function App() {
         if (params.get("models") === "0" && preview.state.modelFilters?.codex) {
           preview.state.modelFilters.codex.enabledIds = [];
         }
+        const previewMode = params.get("mode");
+        if (previewMode === "simple" || previewMode === "developer") {
+          preview.state.uiMode = previewMode;
+          preview.state.uiModeSelected = true;
+        }
+        const previewSeats = browserPreviewCloudSeats(params);
         setDashboard(preview);
+        setCloudSeats(previewSeats);
         setCodexAuth(browserPreviewAuth(params));
         setCodexAuthLoading(params.get("loading") === "1");
         setNeedsRestart((prev) => ({ ...prev, codex: params.get("restart") === "1" }));
@@ -834,8 +988,15 @@ export default function App() {
             "写入 ~/.codex/config.toml 失败（EACCES）。已全部回滚，没有写一半；官方登录和历史都没动。",
           );
         }
-        // `route=overview` keeps the preview on the home dashboard for screenshots.
-        if (params.get("route") !== "overview") {
+        // Route selection for browser preview screenshots.
+        const previewRoute = params.get("route");
+        if (previewRoute === "overview") {
+          setActiveRoute("overview");
+        } else if (previewRoute === "antigravity") {
+          setActiveRoute("antigravity");
+        } else if (previewRoute === "cloud-seats") {
+          setActiveRoute(previewSeats.allowed ? "cloud-seats" : "overview");
+        } else {
           setActiveRoute("codex");
         }
         setErrorMsg(null);
@@ -1411,6 +1572,101 @@ export default function App() {
     void refreshGrowthSummary();
   }, [growthAccountIdentity, refreshGrowthSummary]);
 
+  const refreshCloudSeats = useCallback(async () => {
+    const seq = ++cloudSeatsSeqRef.current;
+    if (isBrowserPreview()) {
+      setCloudSeats(browserPreviewCloudSeats(new URLSearchParams(window.location.search)));
+      return;
+    }
+    if (!dashboard?.account.loggedIn) {
+      setCloudSeats(null);
+      return;
+    }
+    setCloudSeatsLoading(true);
+    try {
+      const snap = await api.getCloudSeatsSnapshot();
+      if (cloudSeatsSeqRef.current !== seq) return;
+      setCloudSeats(snap.allowed ? snap : { ...snap, allowed: false });
+    } catch {
+      if (cloudSeatsSeqRef.current !== seq) return;
+      setCloudSeats(null);
+    } finally {
+      if (cloudSeatsSeqRef.current === seq) {
+        setCloudSeatsLoading(false);
+      }
+    }
+  }, [dashboard?.account.loggedIn]);
+
+  useEffect(() => {
+    if (isBrowserPreview()) return;
+    setCloudSeats(null);
+    void refreshCloudSeats();
+  }, [growthAccountIdentity, refreshCloudSeats]);
+
+  useEffect(() => {
+    if (activeRoute === "cloud-seats" && cloudSeats?.allowed !== true) {
+      setActiveRoute("overview");
+    }
+  }, [activeRoute, cloudSeats?.allowed]);
+
+  const handleLaunchCloudSeat = useCallback(
+    async (target: CloudSeatLaunchTarget, accountCode?: string | null) => {
+      const key = `${target}:${accountCode ?? "auto"}`;
+      if (busyCloudSeatKey !== null) return;
+      if (isBrowserPreview()) {
+        const label =
+          target === "hub"
+            ? "Antigravity 桌面云端坐席"
+            : target === "tui"
+              ? "终端选车 TUI (tako agy seat)"
+              : "Antigravity CLI 云端坐席";
+        showTransientNote(`预览模式：已触发启动 ${label}${accountCode ? ` (${accountCode})` : ""}`);
+        return;
+      }
+      setBusyCloudSeatKey(key);
+      setErrorMsg(null);
+      try {
+        const msg = await api.launchCloudSeatSession(target, accountCode ?? null);
+        showTransientNote(msg);
+        window.setTimeout(() => {
+          void refreshCloudSeats();
+        }, 1200);
+      } catch (err) {
+        setErrorMsg(String(err));
+      } finally {
+        setBusyCloudSeatKey(null);
+      }
+    },
+    [busyCloudSeatKey, refreshCloudSeats],
+  );
+
+  const handleCloudSeatAction = useCallback(
+    async (action: CloudSeatActionKind, accountCode?: string | null) => {
+      const key = `${action}:${accountCode ?? "auto"}`;
+      if (busyCloudSeatKey !== null) return;
+      if (isBrowserPreview()) {
+        showTransientNote(
+          action === "release"
+            ? "预览模式：已归还坐席并还原个人号"
+            : `预览模式：已热切至${accountCode ?? "高额度车舱"}`,
+        );
+        return;
+      }
+      setBusyCloudSeatKey(key);
+      setErrorMsg(null);
+      try {
+        const msg = await api.runCloudSeatAction(action, accountCode ?? null);
+        showTransientNote(msg);
+        await refreshCloudSeats();
+      } catch (err) {
+        setErrorMsg(String(err));
+      } finally {
+        setBusyCloudSeatKey(null);
+      }
+    },
+    [busyCloudSeatKey, refreshCloudSeats],
+  );
+
   const handleRefresh = async () => {
     setRefreshing(true);
     const tasks: Promise<unknown>[] = [
@@ -1423,6 +1679,9 @@ export default function App() {
       setGrowthRefreshNonce((n) => n + 1);
     } else if (dashboard?.account.loggedIn) {
       tasks.push(refreshGrowthSummary());
+    }
+    if (dashboard?.account.loggedIn) {
+      tasks.push(refreshCloudSeats());
     }
     await Promise.all(tasks);
     setRefreshing(false);
@@ -1581,6 +1840,8 @@ export default function App() {
     try {
       growthSummarySeqRef.current += 1;
       setGrowthSummary(null);
+      cloudSeatsSeqRef.current += 1;
+      setCloudSeats(null);
       const updatedAccount = await api.logoutAccount();
       setDashboard((prev) => (prev ? { ...prev, account: updatedAccount } : prev));
       await loadDashboard(false);
@@ -1863,6 +2124,7 @@ export default function App() {
       activeRoute !== "growth" &&
       activeRoute !== "ide-plugins" &&
       activeRoute !== "model-square" &&
+      activeRoute !== "cloud-seats" &&
       !isCliDetailRoute(activeRoute) &&
       hiddenAppsSet.has(activeRoute)
     ) {
@@ -2940,6 +3202,7 @@ export default function App() {
       activeRoute === "growth" ||
       activeRoute === "ide-plugins" ||
       activeRoute === "model-square" ||
+      activeRoute === "cloud-seats" ||
       isCliDetailRoute(activeRoute)
     ) {
       return null;
@@ -3171,6 +3434,12 @@ export default function App() {
             onOpenParetoBoard={() => openModelSquarePage("pareto")}
             onOAuthLogin={() => void handleOAuthLogin()}
             onNotify={showTransientNote}
+            cloudSeats={cloudSeats}
+            busyCloudSeatKey={busyCloudSeatKey}
+            onOpenCloudSeats={() => navigate("cloud-seats")}
+            onLaunchCloudSeat={(target, accountCode) =>
+              void handleLaunchCloudSeat(target, accountCode)
+            }
           />
         )}
 
@@ -3259,6 +3528,12 @@ export default function App() {
               void handleLaunchCliInTerminal(toolId, terminalId, workDir)
             }
             onRefreshCliTools={() => void loadCliTools()}
+            cloudSeats={cloudSeats}
+            busyCloudSeatKey={busyCloudSeatKey}
+            onOpenCloudSeats={() => navigate("cloud-seats")}
+            onLaunchCloudSeat={(target, accountCode) =>
+              void handleLaunchCloudSeat(target, accountCode)
+            }
           />
         )}
 
@@ -3409,6 +3684,29 @@ export default function App() {
             onNavigate={navigate}
             onOpenModelSquare={(targetApp) => openModelSquarePage(targetApp)}
             onNotify={showTransientNote}
+          />
+        )}
+
+        {activeRoute === "cloud-seats" && cloudSeats?.allowed === true && (
+          <CloudSeatsPanel
+            snapshot={cloudSeats}
+            loading={cloudSeatsLoading}
+            busyKey={busyCloudSeatKey}
+            onRefresh={() => void refreshCloudSeats()}
+            onLaunch={(target, accountCode) =>
+              void handleLaunchCloudSeat(target, accountCode)
+            }
+            onAction={(action, accountCode) =>
+              void handleCloudSeatAction(action, accountCode)
+            }
+            onOpenWebSeats={(url) => {
+              if (isBrowserPreview()) {
+                window.open(url, "_blank", "noopener,noreferrer");
+                return;
+              }
+              void api.openUrl(url).catch((err) => setErrorMsg(String(err)));
+            }}
+            onGoCliSetup={() => navigate("overview")}
           />
         )}
 
@@ -3571,6 +3869,12 @@ export default function App() {
             onRestoreAppUi={(app) => void handleRestoreAppUi(app)}
             onOpenModelPicker={(id) => openModelSquarePage(id)}
             onSaveInlineSettings={async (patch, note) => { await handleSaveSettingsPatch(patch, note); }}
+            cloudSeats={cloudSeats}
+            busyCloudSeatKey={busyCloudSeatKey}
+            onOpenCloudSeats={() => navigate("cloud-seats")}
+            onLaunchCloudSeat={(target, accountCode) =>
+              void handleLaunchCloudSeat(target, accountCode)
+            }
           />
         )}
 
@@ -3582,6 +3886,7 @@ export default function App() {
           activeRoute !== "growth" &&
           activeRoute !== "ide-plugins" &&
           activeRoute !== "model-square" &&
+          activeRoute !== "cloud-seats" &&
           !selectedCliToolId &&
           !selectedClientApp && (
             <div className="w-full px-5 py-12 text-center text-[13px] text-[var(--text-muted)]">

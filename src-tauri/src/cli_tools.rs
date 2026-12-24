@@ -2444,6 +2444,88 @@ pub fn update_all_cli_tools_for_paths(paths: &AppPaths) -> CliToolsUpdateAllResu
     }
 }
 
+
+pub fn launch_custom_command_in_terminal_for_paths(
+    paths: &AppPaths,
+    launch_cmd: &str,
+    terminal_id: Option<String>,
+) -> Result<(), String> {
+    let state = read_switch_state(paths);
+    let snapshot = get_cli_tools_snapshot_for_paths(paths);
+    let term_id = terminal_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| snapshot.recommended_terminal_id.clone());
+    let term = snapshot
+        .terminals
+        .iter()
+        .find(|t| t.id == term_id && t.installed)
+        .or_else(|| snapshot.terminals.iter().find(|t| t.installed))
+        .ok_or_else(|| "未检测到可用终端".to_string())?;
+    let resolved_dir = expand_work_dir(paths, state.cli_work_dir.as_deref());
+    let dir_str = resolved_dir.to_string_lossy().to_string();
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = (&dir_str, term, launch_cmd);
+
+    if paths.is_test {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let shell_line = format!("cd {} && {}", sh_single_quote(&dir_str), launch_cmd);
+        match term.id.as_str() {
+            "iterm2" => {
+                let script = format!(
+                    "tell application \"iTerm\"\nactivate\ncreate window with default profile\ntell current session of current window to write text \"{}\"\nend tell",
+                    applescript_escape(&shell_line)
+                );
+                Command::new("/usr/bin/osascript")
+                    .args(["-e", &script])
+                    .spawn()
+                    .map_err(|e| format!("拉起 iTerm2 失败: {e}"))?;
+            }
+            "ghostty" => {
+                let wrapped = format!("{shell_line}; exec $SHELL -l");
+                Command::new("/usr/bin/open")
+                    .args(["-na", "Ghostty", "--args", "-e", "/bin/zsh", "-lc", &wrapped])
+                    .spawn()
+                    .map_err(|e| format!("拉起 Ghostty 失败: {e}"))?;
+            }
+            _ => {
+                let script = format!(
+                    "tell application \"Terminal\"\nactivate\ndo script \"{}\"\nend tell",
+                    applescript_escape(&shell_line)
+                );
+                Command::new("/usr/bin/osascript")
+                    .args(["-e", &script])
+                    .spawn()
+                    .map_err(|e| format!("拉起终端失败: {e}"))?;
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if term.id == "wt" {
+            crate::win_quiet::allow_visible_console(Command::new("wt"))
+                .args(["-d", &dir_str, "powershell", "-NoExit", "-Command", launch_cmd])
+                .spawn()
+                .map_err(|e| format!("拉起 Windows Terminal 失败: {e}"))?;
+        } else {
+            crate::win_quiet::allow_visible_console(Command::new("powershell"))
+                .args([
+                    "-NoExit",
+                    "-Command",
+                    &format!("Set-Location -LiteralPath '{}'; {launch_cmd}", dir_str.replace('\'', "''")),
+                ])
+                .spawn()
+                .map_err(|e| format!("拉起 PowerShell 失败: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

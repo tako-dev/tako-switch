@@ -21,6 +21,7 @@ export type NavRoute =
   | "growth"
   | "ide-plugins"
   | "model-square"
+  | "cloud-seats"
   | CliDetailRoute
   | AppId;
 export type ExtensionTab = "mcp" | "skills" | "plugins" | "prompts";

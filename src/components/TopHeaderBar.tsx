@@ -108,6 +108,7 @@ function subpageTitle(route: NavRoute, isEnterprise = false): string {
   if (route === "growth") return isEnterprise ? "当前密钥用量" : "用量与邀请";
   if (route === "ide-plugins") return "IDE 插件管理";
   if (route === "model-square") return "模型广场";
+  if (route === "cloud-seats") return "云端坐席";
   if (route === "overview") return "首页";
   if (isCliDetailRoute(route)) {
     const cliId = extractCliToolId(route);

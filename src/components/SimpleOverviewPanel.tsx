@@ -9,6 +9,7 @@ import {
   FileText,
   Gift,
   HelpCircle,
+  Laptop,
   LayoutGrid,
   Loader2,
   Power,
@@ -24,6 +25,8 @@ import {
   type AppUpdateStatus,
   type DashboardPayload,
   type EdgeOneSiteRecord,
+  type CloudSeatLaunchTarget,
+  type CloudSeatsSnapshot,
   type GrowthSnapshot,
   type InstallProgressEvent,
 } from "../lib/api";
@@ -39,6 +42,7 @@ import {
   resolveEnterpriseRemainUsd,
 } from "../lib/growth";
 import { AppBrandIcon } from "./BrandIcons";
+import { CloudSeatBrandMark } from "./CloudSeatsPanel";
 import type { McpToolKey } from "./McpInlineTheater";
 import {
   buildSimpleDynamicSubtitles,
@@ -107,6 +111,10 @@ interface SimpleOverviewPanelProps {
   onOpenParetoBoard?: () => void;
   onOAuthLogin: () => void;
   onNotify: (message: string) => void;
+  cloudSeats?: CloudSeatsSnapshot | null;
+  busyCloudSeatKey?: string | null;
+  onOpenCloudSeats?: () => void;
+  onLaunchCloudSeat?: (target: CloudSeatLaunchTarget, accountCode?: string | null) => void;
 }
 
 interface SimpleClientRowMeta {
@@ -256,6 +264,10 @@ export function SimpleOverviewPanel({
   onOpenParetoBoard,
   onOAuthLogin,
   onNotify,
+  cloudSeats = null,
+  busyCloudSeatKey = null,
+  onOpenCloudSeats,
+  onLaunchCloudSeat,
 }: SimpleOverviewPanelProps) {
   const [showGuide, setShowGuide] = useState(false);
   const [modelLabels, setModelLabels] = useState<SimpleModelLabelMap>({});
@@ -1002,6 +1014,63 @@ export function SimpleOverviewPanel({
           )}
         </div>
       </section>
+
+      {/* Whitelist-Only Cloud Seats Strip (ZERO DOM for non-whitelisted users) */}
+      {cloudSeats?.allowed === true && (() => {
+        const activeLease = cloudSeats.activeLeases[0] ?? null;
+        return (
+          <section
+            data-testid="simple-cloud-seats-card"
+            aria-label="Antigravity 云端坐席"
+            className="rounded-[10px] border border-[var(--accent-border)] bg-[var(--bg-subtle)]/75 hover:border-[var(--accent)] px-3 py-2 flex flex-wrap items-center justify-between gap-2 min-w-0 transition-colors"
+          >
+            <div className="flex items-center gap-2 min-w-0 flex-1">
+              <CloudSeatBrandMark className="h-4 w-4 shrink-0" />
+              <span className="text-[12px] font-medium text-[var(--text-primary)] shrink-0">
+                云端坐席
+              </span>
+              <span
+                className={`text-[10.5px] font-semibold px-1.5 py-0.5 rounded tabular-nums shrink-0 ${
+                  activeLease
+                    ? "bg-[var(--success-soft)] text-[var(--success)]"
+                    : "bg-[var(--accent-soft)] text-[var(--accent)]"
+                }`}
+              >
+                {activeLease ? `在线 · ${activeLease.accountCode}` : `${cloudSeats.vehicles.length} 辆可用`}
+              </span>
+              <span className="hidden min-[560px]:inline text-[11.5px] text-[var(--text-muted)] truncate">
+                · 白名单内测 · 自动优选高额度 Ultra 车舱
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              {onLaunchCloudSeat && (
+                <button
+                  type="button"
+                  data-testid="simple-cloud-seats-launch"
+                  disabled={busyCloudSeatKey !== null || !cloudSeats.takoCliInstalled}
+                  onClick={() => onLaunchCloudSeat("hub")}
+                  className="tako-btn-press h-6 px-2 rounded-[6px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11px] font-medium inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+                >
+                  <Laptop className="h-3 w-3 shrink-0" />
+                  <span>{busyCloudSeatKey === "hub:auto" ? "启动中..." : "桌面坐席"}</span>
+                </button>
+              )}
+              {onOpenCloudSeats && (
+                <button
+                  type="button"
+                  data-testid="simple-open-cloud-seats-btn"
+                  onClick={onOpenCloudSeats}
+                  className="tako-btn-press h-6 px-2 rounded-[6px] text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-card)] inline-flex items-center gap-0.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <span>进入面板</span>
+                  <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                </button>
+              )}
+            </div>
+          </section>
+        );
+      })()}
 
       {/* Slim Bottom Usage & Referral Strip (Enterprise: Token Usage Only) */}
       {showGrowthStrip && (
