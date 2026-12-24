@@ -19,7 +19,7 @@
           "url": "https://dl.lven.asia/apps/dsh-tako/macos-arm64/0.1.64/DSH-Tako-0.1.64-mac-arm64.dmg",
           "version": "0.1.64",
           "installType": "dmg",
-          "fallbackUrl": "https://dsh-tako-dl.oss-cn-shanghai.aliyuncs.com/releases/v0.1.64/DSH-Tako-0.1.64-mac-arm64.dmg",
+          "fallbackUrl": "https://github.com/tako-dev/dsh-tako-desktop/releases/download/v0.1.64/DSH-Tako-0.1.64-mac-arm64.dmg",
           "sha256": "b6b968005bd3c10e4784eba85c63d239fbce835f3746d6f8be36b9c16b2e73b2",
           "size": 296846160,
           "appBundleName": "DSH Tako.app"
@@ -28,7 +28,7 @@
           "url": "https://dl.lven.asia/apps/dsh-tako/windows-x64/0.1.64/DSH-Tako-0.1.64-win-x64.exe",
           "version": "0.1.64",
           "installType": "exe",
-          "fallbackUrl": "https://dsh-tako-dl.oss-cn-shanghai.aliyuncs.com/releases/v0.1.64/DSH-Tako-0.1.64-win-x64.exe",
+          "fallbackUrl": "https://github.com/tako-dev/dsh-tako-desktop/releases/download/v0.1.64/DSH-Tako-0.1.64-win-x64.exe",
           "sha256": "1e4a591371094f2a6bd13479f90f8254c0a342691b89139b62a761ef76962072",
           "size": 343962082,
           "silentArgs": [
