@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::os::unix::fs::PermissionsExt;
 
 pub const DEFAULT_TAKO_BASE_URL: &str = "https://tako.shiroha.tech";
+pub const DEFAULT_TAKO_HUB_URL: &str = "https://tako.shiroha.tech/hub";
 pub const DEFAULT_GATEWAY_DISPLAY_NAME: &str = "Tako";
 pub const DEFAULT_GATEWAY_DISPLAY_SUBTITLE: &str = "Tako AI Gateway";
 pub const DEFAULT_MANIFEST_URL: &str =
@@ -1459,6 +1460,8 @@ pub enum ReleaseChannel {
 pub struct SwitchState {
     pub base_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_hub_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agy_api_key: Option<String>,
     pub manifest_url: String,
     pub fallback_manifest_url: String,
@@ -1587,6 +1590,7 @@ impl SwitchState {
     pub fn default_for(paths: &AppPaths) -> Self {
         Self {
             base_url: DEFAULT_TAKO_BASE_URL.to_string(),
+            remote_hub_url: None,
             agy_api_key: None,
             manifest_url: DEFAULT_MANIFEST_URL.to_string(),
             fallback_manifest_url: DEFAULT_FALLBACK_MANIFEST_URL.to_string(),
@@ -1901,6 +1905,21 @@ impl SwitchState {
         }
     }
 
+    pub fn normalized_remote_hub_url(&self) -> String {
+        let env_val = std::env::var("TAKO_HUB_URL").ok();
+        self.normalized_remote_hub_url_with_env(env_val.as_deref())
+    }
+
+    pub(crate) fn normalized_remote_hub_url_with_env(&self, env_override: Option<&str>) -> String {
+        if let Some(valid) = env_override.and_then(normalize_http_hub_url) {
+            return valid;
+        }
+        if let Some(valid) = self.remote_hub_url.as_deref().and_then(normalize_http_hub_url) {
+            return valid;
+        }
+        DEFAULT_TAKO_HUB_URL.to_string()
+    }
+
     pub fn normalized_gateway_name(&self) -> String {
         let trimmed = self.gateway_display_name.trim();
         let effective = if trimmed.is_empty() {
@@ -1932,6 +1951,23 @@ impl SwitchState {
             Some(trimmed.chars().take(60).collect())
         }
     }
+}
+
+fn normalize_http_hub_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if parsed.host_str().is_none()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    Some(parsed.as_str().trim_end_matches('/').to_string())
 }
 
 pub fn apply_proxy_policy(
@@ -4440,5 +4476,57 @@ mod tests {
         assert_eq!(normalized.api_id.as_deref(), Some("7788"));
         assert_eq!(normalized.auth_source.as_deref(), Some("manual_key"));
         assert_eq!(read_main_api_id(&paths).as_deref(), Some("7788"));
+    }
+
+    #[test]
+    fn normalized_remote_hub_url_preserves_subpath_and_validates_scheme() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let mut state = SwitchState::default_for(&paths);
+
+        assert_eq!(
+            state.normalized_remote_hub_url_with_env(None),
+            "https://tako.shiroha.tech/hub"
+        );
+        assert_eq!(
+            state.normalized_remote_hub_url_with_env(Some("  https://tako.shiroha.tech/hub///  ")),
+            "https://tako.shiroha.tech/hub"
+        );
+
+        state.remote_hub_url = Some("https://tako.shiroha.tech/hub-preview///".to_string());
+        assert_eq!(
+            state.normalized_remote_hub_url_with_env(None),
+            "https://tako.shiroha.tech/hub-preview"
+        );
+        // 非法 scheme、query、fragment、userinfo 或畸形 URL 自动回落
+        assert_eq!(
+            state.normalized_remote_hub_url_with_env(Some("ftp://tako.shiroha.tech/hub")),
+            "https://tako.shiroha.tech/hub-preview"
+        );
+        assert_eq!(
+            state.normalized_remote_hub_url_with_env(Some("javascript:alert(1)")),
+            "https://tako.shiroha.tech/hub-preview"
+        );
+        assert_eq!(
+            state.normalized_remote_hub_url_with_env(Some("https://tako.shiroha.tech/hub?foo=1")),
+            "https://tako.shiroha.tech/hub-preview"
+        );
+        assert_eq!(
+            state.normalized_remote_hub_url_with_env(Some("https://tako.shiroha.tech/hub#top")),
+            "https://tako.shiroha.tech/hub-preview"
+        );
+        assert_eq!(
+            state.normalized_remote_hub_url_with_env(Some("https://user:pass@tako.shiroha.tech/hub")),
+            "https://tako.shiroha.tech/hub-preview"
+        );
+        assert_eq!(
+            state.normalized_remote_hub_url_with_env(Some("https://user@tako.shiroha.tech/hub")),
+            "https://tako.shiroha.tech/hub-preview"
+        );
+        state.remote_hub_url = Some("https://bad host/hub".to_string());
+        assert_eq!(
+            state.normalized_remote_hub_url_with_env(Some("wss://tako.shiroha.tech/hub")),
+            "https://tako.shiroha.tech/hub"
+        );
     }
 }

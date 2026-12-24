@@ -67,6 +67,22 @@ fn main() {
         return;
     }
 
+    if subcmd.as_deref() == Some("remote-bridge-daemon") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("failed to build Tokio runtime for remote-bridge-daemon");
+        if let Err(err) =
+            rt.block_on(tako_switch_lib::remote_bridge::run_remote_bridge_daemon(&args))
+        {
+            eprintln!("tako-switch remote-bridge-daemon error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if matches!(
         subcmd.as_deref(),
         Some("ui-patch-worker") | Some("--ui-patch-worker")

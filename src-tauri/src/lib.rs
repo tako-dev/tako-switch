@@ -15,11 +15,14 @@ pub mod growth;
 pub mod ide_plugins;
 pub mod installer;
 pub mod manifest;
+pub mod local_sync;
 pub mod mcp_bridge;
 pub mod mcp_server;
 pub mod network;
+pub mod remote_bridge;
 pub mod session_mesh;
 pub mod telemetry;
+pub mod worktree_approval;
 pub mod win_quiet;
 
 use adapters::{
@@ -1493,6 +1496,7 @@ async fn sync_after_key_change(paths: &AppPaths) {
         );
         sync_after_account_login(paths);
     }
+    remote_bridge::notify_auth_changed(paths.clone()).await;
 }
 
 #[tauri::command]
@@ -1873,8 +1877,12 @@ async fn remove_saved_key(app: AppHandle, key_id: String) -> Result<AccountStatu
     let paths = AppPaths::detect()?;
     let prev_active = config::read_switch_auth(&paths).active_key_id;
     let status = auth_remove_saved_key(&paths, &key_id).await?;
-    if prev_active.as_deref() == Some(key_id.trim()) && status.logged_in {
-        sync_after_key_change(&paths).await;
+    if prev_active.as_deref() == Some(key_id.trim()) {
+        if status.logged_in {
+            sync_after_key_change(&paths).await;
+        } else {
+            remote_bridge::notify_auth_changed(paths.clone()).await;
+        }
     }
     telemetry::track_event(
         &paths,
@@ -1906,6 +1914,7 @@ async fn rename_saved_key_alias(
 async fn logout_account(app: AppHandle) -> Result<AccountStatus, String> {
     let paths = AppPaths::detect()?;
     let status = auth_logout(&paths).await?;
+    remote_bridge::notify_auth_changed(paths.clone()).await;
     update_account_and_tray(&app, &paths, status.clone(), true);
     Ok(status)
 }
@@ -2731,7 +2740,11 @@ fn apply_auto_launch_registration(app: &AppHandle, enabled: bool) -> Result<(), 
 #[tauri::command]
 async fn save_settings(app: AppHandle, input: SettingsPatch) -> Result<SettingsSave, String> {
     let paths = AppPaths::detect()?;
-    let prev_ui_mode = read_switch_state(&paths).ui_mode;
+    let prev_state = read_switch_state(&paths);
+    let prev_ui_mode = prev_state.ui_mode;
+    let prev_bypass_proxy = prev_state.bypass_system_proxy;
+    let prev_proxy_mode = prev_state.proxy_mode;
+    let prev_base_url = prev_state.base_url.clone();
     let theme_changed = input.theme_pref.is_some();
     // Apply the OS-level autostart registration first so a failing platform
     // operation aborts the whole save without persisting a divergent preference.
@@ -2739,6 +2752,12 @@ async fn save_settings(app: AppHandle, input: SettingsPatch) -> Result<SettingsS
         apply_auto_launch_registration(&app, desired)?;
     }
     let state = apply_settings_patch_for_paths(&paths, input)?;
+    if prev_bypass_proxy != state.bypass_system_proxy
+        || prev_proxy_mode != state.proxy_mode
+        || prev_base_url != state.base_url
+    {
+        remote_bridge::clear_remote_hub_access_cache();
+    }
     if prev_ui_mode != state.ui_mode {
         let paths_bg = paths.clone();
         tauri::async_runtime::spawn(async move {
@@ -5796,6 +5815,13 @@ pub fn run() {
                 .await;
             });
 
+            // Initialize Tako Mobile <-> Switch remote bridge (outbound WSS & controlled local doc sync).
+            tauri::async_runtime::spawn(async move {
+                if let Ok(rb_paths) = AppPaths::detect() {
+                    remote_bridge::init_remote_bridge(rb_paths).await;
+                }
+            });
+
             if let Some(win) = app.get_webview_window("main") {
                 let init_state = read_switch_state(&paths);
                 #[cfg(target_os = "windows")]
@@ -5967,6 +5993,13 @@ pub fn run() {
             session_mesh::list_tako_mesh_sessions,
             session_mesh::set_tako_mesh_enabled,
             session_mesh::configure_tako_mesh_hub,
+            remote_bridge::get_remote_state,
+            remote_bridge::refresh_remote_access,
+            remote_bridge::set_remote_prefs,
+            remote_bridge::cancel_remote_task,
+            remote_bridge::pick_and_add_sync_dir,
+            remote_bridge::remove_sync_dir,
+            remote_bridge::trigger_local_sync,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Tako Switch");

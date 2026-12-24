@@ -78,6 +78,8 @@ import {
 import { ModeOnboardingModal } from "./components/ModeOnboardingModal";
 import { NetworkDiagnosticsModal } from "./components/NetworkDiagnosticsModal";
 import { CloudSeatsPanel } from "./components/CloudSeatsPanel";
+import { RemoteSyncPanel } from "./components/RemoteSyncPanel";
+import { getRemoteState, refreshRemoteAccess } from "./lib/remoteApi";
 import { OverviewPanel } from "./components/OverviewPanel";
 import {
   SimpleOverviewPanel,
@@ -604,6 +606,8 @@ export default function App() {
   const [growthRefreshNonce, setGrowthRefreshNonce] = useState(0);
   const [growthAutoOpenPoster, setGrowthAutoOpenPoster] = useState(false);
   const growthSummarySeqRef = useRef(0);
+  const [remoteHubAllowed, setRemoteHubAllowed] = useState(false);
+  const remoteHubSeqRef = useRef(0);
   const [cloudSeats, setCloudSeats] = useState<CloudSeatsSnapshot | null>(null);
   const [cloudSeatsLoading, setCloudSeatsLoading] = useState(false);
   const [busyCloudSeatKey, setBusyCloudSeatKey] = useState<string | null>(null);
@@ -1609,6 +1613,50 @@ export default function App() {
     }
   }, [activeRoute, cloudSeats?.allowed]);
 
+  const remoteAccountIdentity = dashboard?.account.loggedIn
+    ? `${dashboard.account.activeKeyId ?? ""}|${dashboard.account.maskedKey ?? ""}|${dashboard.state.baseUrl ?? ""}`
+    : "logged_out";
+
+  const refreshRemoteHubAccess = useCallback(
+    async (forceRefresh = false, loggedInOverride?: boolean) => {
+      const seq = ++remoteHubSeqRef.current;
+      const isLoggedIn = loggedInOverride ?? Boolean(dashboard?.account.loggedIn);
+      if (!isLoggedIn) {
+        setRemoteHubAllowed(false);
+        return;
+      }
+      try {
+        const state = forceRefresh
+          ? await refreshRemoteAccess()
+          : await getRemoteState();
+        if (remoteHubSeqRef.current !== seq) return;
+        setRemoteHubAllowed(state.hubAllowed === true);
+      } catch {
+        if (remoteHubSeqRef.current !== seq) return;
+        setRemoteHubAllowed(false);
+      }
+    },
+    [dashboard?.account.loggedIn],
+  );
+
+  const handleRemoteHubAccessRevoked = useCallback(() => {
+    remoteHubSeqRef.current += 1;
+    setRemoteHubAllowed(false);
+  }, []);
+
+  useEffect(() => {
+    remoteHubSeqRef.current += 1;
+    setRemoteHubAllowed(false);
+    if (!dashboard?.account.loggedIn) return;
+    void refreshRemoteHubAccess(false, true);
+  }, [remoteAccountIdentity, dashboard?.account.loggedIn, refreshRemoteHubAccess]);
+
+  useEffect(() => {
+    if (activeRoute === "remote" && !remoteHubAllowed) {
+      navigate("overview");
+    }
+  }, [activeRoute, remoteHubAllowed, navigate]);
+
   const handleLaunchCloudSeat = useCallback(
     async (target: CloudSeatLaunchTarget, accountCode?: string | null) => {
       const key = `${target}:${accountCode ?? "auto"}`;
@@ -1682,6 +1730,10 @@ export default function App() {
     }
     if (dashboard?.account.loggedIn) {
       tasks.push(refreshCloudSeats());
+      tasks.push(refreshRemoteHubAccess(true, true));
+    } else {
+      remoteHubSeqRef.current += 1;
+      setRemoteHubAllowed(false);
     }
     await Promise.all(tasks);
     setRefreshing(false);
@@ -1710,9 +1762,16 @@ export default function App() {
     setLoggingIn(true);
     setErrorMsg(null);
     setLoginFallbackUrl(null);
+    const prevRemoteIdentity = remoteAccountIdentity;
     try {
       await api.loginOAuth();
-      await loadDashboard(true);
+      const data = await loadDashboard(true);
+      const nextRemoteIdentity = data?.account.loggedIn
+        ? `${data.account.activeKeyId ?? ""}|${data.account.maskedKey ?? ""}|${data.state.baseUrl ?? ""}`
+        : "logged_out";
+      if (data?.account.loggedIn && nextRemoteIdentity === prevRemoteIdentity) {
+        void refreshRemoteHubAccess(true, true);
+      }
       showTransientNote("Tako 账号已登录");
     } catch (err) {
       const raw = String(err);
@@ -1842,6 +1901,8 @@ export default function App() {
       setGrowthSummary(null);
       cloudSeatsSeqRef.current += 1;
       setCloudSeats(null);
+      remoteHubSeqRef.current += 1;
+      setRemoteHubAllowed(false);
       const updatedAccount = await api.logoutAccount();
       setDashboard((prev) => (prev ? { ...prev, account: updatedAccount } : prev));
       await loadDashboard(false);
@@ -2118,6 +2179,7 @@ export default function App() {
     if (
       activeRoute !== "overview" &&
       activeRoute !== "general" &&
+      activeRoute !== "remote" &&
       activeRoute !== "mcp" &&
       activeRoute !== "webpage" &&
       activeRoute !== "extensions" &&
@@ -2367,6 +2429,14 @@ export default function App() {
     try {
       const { contextSync, ...saved } = await api.saveSettings(patch);
       setDashboard((prev) => (prev ? { ...prev, state: saved } : prev));
+      if (
+        (patch.proxyMode !== undefined ||
+          patch.bypassSystemProxy !== undefined ||
+          patch.baseUrl !== undefined) &&
+        dashboard.account.loggedIn
+      ) {
+        void refreshRemoteHubAccess(true, true);
+      }
       if (contextSync?.codexUpdated && dashboard.apps.some((app) => app.id === "codex" && app.running)) {
         setNeedsRestart((prev) => ({ ...prev, codex: true }));
       }
@@ -3196,6 +3266,7 @@ export default function App() {
       !dashboard ||
       activeRoute === "overview" ||
       activeRoute === "general" ||
+      activeRoute === "remote" ||
       activeRoute === "mcp" ||
       activeRoute === "webpage" ||
       activeRoute === "extensions" ||
@@ -3411,6 +3482,10 @@ export default function App() {
               setMcpInitialTab(tab ?? null);
               setActiveRoute("mcp");
             }}
+            remoteHubAllowed={remoteHubAllowed}
+            remoteAccountIdentity={remoteAccountIdentity}
+            onOpenRemote={() => navigate("remote")}
+            onRemoteAccessRevoked={handleRemoteHubAccessRevoked}
             onToggleMainChineseUi={() => void handleToggleMainChineseUi()}
             onOpenWebPage={() => {
               setWebPageAutoDeploy(false);
@@ -3565,6 +3640,7 @@ export default function App() {
             }}
             mcpEnabledCount={mcpEnabledCount}
             mcpTotalCount={5}
+            remoteHubAllowed={remoteHubAllowed}
             onEnsureGateway={() => void handleEnsureGateway()}
             onOAuthLogin={() => void handleOAuthLogin()}
             onOpenKeyModal={handleOpenKeyModal}
@@ -3572,7 +3648,10 @@ export default function App() {
             onRemoveKey={handleRequestRemoveSavedKey}
             onRenameKeyAlias={handleRenameSavedKeyAlias}
             onLogout={() => void handleLogout()}
-            onRefreshAccount={() => void loadDashboard(true)}
+            onRefreshAccount={() => {
+              void loadDashboard(true);
+              void refreshRemoteHubAccess(true);
+            }}
             onSavePatch={handleSaveSettingsPatch}
             onCheckUpdates={() => void runUpdateChecks(false)}
             onInstallSelfUpdate={requestSelfUpdate}
@@ -3581,6 +3660,14 @@ export default function App() {
             onOpenChangelog={() => setShowChangelogModal(true)}
             onOpenFeedback={() => handleOpenFeedbackModal("general_settings")}
             onNavigate={navigate}
+          />
+        )}
+
+        {activeRoute === "remote" && remoteHubAllowed && (
+          <RemoteSyncPanel
+            key={remoteAccountIdentity}
+            uiMode={uiMode}
+            onAccessRevoked={handleRemoteHubAccessRevoked}
           />
         )}
 
@@ -3880,6 +3967,7 @@ export default function App() {
 
         {activeRoute !== "overview" &&
           activeRoute !== "general" &&
+          activeRoute !== "remote" &&
           activeRoute !== "mcp" &&
           activeRoute !== "webpage" &&
           activeRoute !== "extensions" &&

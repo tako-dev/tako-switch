@@ -43,6 +43,7 @@ import {
 } from "../lib/growth";
 import { AppBrandIcon } from "./BrandIcons";
 import { CloudSeatBrandMark } from "./CloudSeatsPanel";
+import { RemoteSyncStrip } from "./RemoteSyncStrip";
 import type { McpToolKey } from "./McpInlineTheater";
 import {
   buildSimpleDynamicSubtitles,
@@ -103,6 +104,10 @@ interface SimpleOverviewPanelProps {
   onOpenChangelog?: () => void;
   onToggleSimpleMcp?: () => void;
   onOpenMcpDetail?: (tab?: McpToolKey) => void;
+  remoteHubAllowed?: boolean;
+  remoteAccountIdentity?: string;
+  onOpenRemote?: () => void;
+  onRemoteAccessRevoked?: () => void;
   onToggleMainChineseUi?: () => void;
   onOpenWebPage?: () => void;
   onOpenGrowth: (openPoster?: boolean) => void;
@@ -258,6 +263,10 @@ export function SimpleOverviewPanel({
   onOpenChangelog,
   onToggleSimpleMcp,
   onOpenMcpDetail,
+  remoteHubAllowed = false,
+  remoteAccountIdentity,
+  onOpenRemote,
+  onRemoteAccessRevoked,
   onOpenGrowth,
   onHideGrowthCard,
   onOpenModelSquare,
@@ -957,6 +966,21 @@ export function SimpleOverviewPanel({
         </div>
       </section>
 
+      {/* Whitelist-Only Remote Sync Strip (ZERO DOM for non-whitelisted users) */}
+      {remoteHubAllowed === true && onOpenRemote && (
+        <RemoteSyncStrip
+          key={
+            remoteAccountIdentity ??
+            (dashboard?.account.loggedIn
+              ? `${dashboard.account.activeKeyId ?? ""}|${dashboard.account.maskedKey ?? ""}|${dashboard.state.baseUrl ?? ""}`
+              : "logged_out")
+          }
+          onOpenManage={onOpenRemote}
+          onNotify={onNotify}
+          onAccessRevoked={onRemoteAccessRevoked}
+        />
+      )}
+
       {/* Subordinate Auxiliary Capability Strip: Tako Super MCP (visually below client cards) */}
       <section
         data-testid="simple-mcp-card"
@@ -1006,7 +1030,7 @@ export function SimpleOverviewPanel({
               type="button"
               data-testid="simple-open-mcp-btn"
               onClick={() => onOpenMcpDetail()}
-              className="tako-btn-press h-6 px-2 rounded-[6px] text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-card)] inline-flex items-center gap-0.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              className="tako-btn-press h-6 min-w-[82px] justify-end px-2 rounded-[6px] text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-card)] inline-flex items-center gap-0.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               <span>配置与演示</span>
               <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
