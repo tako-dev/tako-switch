@@ -115,6 +115,68 @@ sha512: akGKBoAWOxZmddrQyvSHDxmnCtaaLnz7jaBTDg+8g8vG/lytBldvIkHRPxXA+WWsm6Xq2FP+
         self.assertEqual(win["sha256"], "bc5a39a7")
         self.assertEqual(win["size"], 313575106)
 
+    def test_parse_dsh_tako_dl_lven_latest_json_and_github_fallback(self) -> None:
+        cdn_raw = json.dumps({
+            "tag": "v0.1.64",
+            "version": "0.1.64",
+            "assets": [
+                {
+                    "name": "DSH-Tako-0.1.64-mac-arm64.dmg",
+                    "platform": "macos-arm64",
+                    "role": "mac-arm64",
+                    "url": "https://dl.lven.asia/apps/dsh-tako/macos-arm64/0.1.64/DSH-Tako-0.1.64-mac-arm64.dmg",
+                    "githubUrl": "https://github.com/tako-dev/dsh-tako-desktop/releases/download/v0.1.64/DSH-Tako-0.1.64-mac-arm64.dmg",
+                    "sha256": "b6b96800",
+                    "size": 296846160,
+                },
+                {
+                    "name": "DSH-Tako-0.1.64-win-x64.exe",
+                    "platform": "windows-x64",
+                    "role": "win-x64",
+                    "url": "https://dl.lven.asia/apps/dsh-tako/windows-x64/0.1.64/DSH-Tako-0.1.64-win-x64.exe",
+                    "githubUrl": "https://github.com/tako-dev/dsh-tako-desktop/releases/download/v0.1.64/DSH-Tako-0.1.64-win-x64.exe",
+                    "sha256": "1e4a5913",
+                    "size": 343962082,
+                },
+            ],
+        })
+        parsed = mod.parse_dsh_tako_latest_json(cdn_raw)
+        self.assertEqual(parsed["version"], "0.1.64")
+        self.assertTrue(parsed["platforms"]["macos-arm64"]["url"].startswith("https://dl.lven.asia/apps/dsh-tako/"))
+        self.assertTrue(
+            parsed["platforms"]["macos-arm64"]["fallbackUrl"].startswith("https://github.com/tako-dev/dsh-tako-desktop/")
+        )
+
+        gh_newer_raw = json.dumps({
+            "tag_name": "v0.1.65",
+            "assets": [
+                {
+                    "name": "DSH-Tako-0.1.65-mac-arm64.dmg",
+                    "browser_download_url": "https://github.com/tako-dev/dsh-tako-desktop/releases/download/v0.1.65/DSH-Tako-0.1.65-mac-arm64.dmg",
+                    "size": 300,
+                },
+                {
+                    "name": "DSH-Tako-0.1.65-win-x64.exe",
+                    "browser_download_url": "https://github.com/tako-dev/dsh-tako-desktop/releases/download/v0.1.65/DSH-Tako-0.1.65-win-x64.exe",
+                    "size": 400,
+                },
+            ],
+        })
+        # When CDN manifest is behind GitHub Releases, prefer the newer GitHub release.
+        resolved = mod.fetch_dsh_tako_release(
+            fetcher=lambda u: cdn_raw if "dl.lven.asia" in u else gh_newer_raw
+        )
+        self.assertEqual(resolved["version"], "0.1.65")
+        # When versions match, preserve the dl.lven.asia primary URLs.
+        gh_same_raw = gh_newer_raw.replace("0.1.65", "0.1.64")
+        resolved_same = mod.fetch_dsh_tako_release(
+            fetcher=lambda u: cdn_raw if "dl.lven.asia" in u else gh_same_raw
+        )
+        self.assertEqual(resolved_same["version"], "0.1.64")
+        self.assertTrue(
+            resolved_same["platforms"]["macos-arm64"]["url"].startswith("https://dl.lven.asia/apps/dsh-tako/")
+        )
+
     def test_parse_workbuddy_download_history(self) -> None:
         html = """
         <a href="https://acc-1258344699.cos.ap-guangzhou.myqcloud.com/workbuddy/saas/darwin-arm64/WorkBuddy-darwin-arm64-5.11.2.43614525-fe9da600.dmg">old</a>

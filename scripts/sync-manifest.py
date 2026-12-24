@@ -20,7 +20,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
-DSH_TAKO_OSS_LATEST_URL = "https://dsh-tako-dl.oss-cn-shanghai.aliyuncs.com/latest.json"
+DSH_TAKO_CDN_LATEST_URL = "https://dl.lven.asia/apps/dsh-tako/latest.json"
 DSH_TAKO_GH_LATEST_API = "https://api.github.com/repos/tako-dev/dsh-tako-desktop/releases/latest"
 
 ANTIGRAVITY_FEEDS = {
@@ -227,9 +227,9 @@ def parse_dsh_tako_latest_json(raw: str) -> dict:
             continue
         name = str(asset.get("name") or "")
         role = str(asset.get("role") or "")
-        oss_url = str(asset.get("ossUrl") or "").strip()
+        cdn_url = str(asset.get("url") or asset.get("cdnUrl") or asset.get("ossUrl") or "").strip()
         gh_url = str(asset.get("githubUrl") or "").strip() or None
-        primary_url = oss_url or (gh_url or "")
+        primary_url = cdn_url or (gh_url or "")
         if not primary_url:
             continue
         sha256 = asset.get("sha256")
@@ -241,11 +241,11 @@ def parse_dsh_tako_latest_json(raw: str) -> dict:
 
         if role == "mac-arm64" or name.endswith("-mac-arm64.dmg"):
             platforms["macos-arm64"] = _dsh_tako_artifact(
-                primary_url, version, "dmg", fallback_url=gh_url if oss_url else None, sha256=sha256, size=size
+                primary_url, version, "dmg", fallback_url=gh_url if cdn_url else None, sha256=sha256, size=size
             )
         elif role == "win-x64" or name.endswith("-win-x64.exe"):
             platforms["windows-x64"] = _dsh_tako_artifact(
-                primary_url, version, "exe", fallback_url=gh_url if oss_url else None, sha256=sha256, size=size
+                primary_url, version, "exe", fallback_url=gh_url if cdn_url else None, sha256=sha256, size=size
             )
 
     if not platforms:
@@ -350,12 +350,40 @@ def apply_mirror(artifact: dict, mirror_base: str | None, app_id: str, plat: str
     return updated
 
 
-def build_manifest(mirror_base: str | None = None) -> dict:
-    # 0. DSH Tako Desktop (OSS primary + GitHub fallback from dsh-oss-sync contract)
+def fetch_dsh_tako_release(
+    *,
+    cdn_latest_url: str = DSH_TAKO_CDN_LATEST_URL,
+    gh_latest_api: str = DSH_TAKO_GH_LATEST_API,
+    fetcher=http_get_text,
+) -> dict:
+    """Resolve the newest DSH Tako release from dl.lven.asia latest.json and GitHub Releases."""
+    cdn_release = None
     try:
-        dsh_tako = parse_dsh_tako_latest_json(http_get_text(DSH_TAKO_OSS_LATEST_URL))
+        cdn_release = parse_dsh_tako_latest_json(fetcher(cdn_latest_url))
     except Exception:
-        dsh_tako = parse_dsh_tako_github_release(http_get_text(DSH_TAKO_GH_LATEST_API))
+        cdn_release = None
+
+    gh_release = None
+    try:
+        gh_release = parse_dsh_tako_github_release(fetcher(gh_latest_api))
+    except Exception:
+        gh_release = None
+
+    if cdn_release is None and gh_release is None:
+        raise RuntimeError("Failed to fetch DSH Tako release from both dl.lven.asia and GitHub")
+    if cdn_release is None:
+        assert gh_release is not None
+        return gh_release
+    if gh_release is not None and _workbuddy_version_key(gh_release["version"]) > _workbuddy_version_key(
+        cdn_release["version"]
+    ):
+        return gh_release
+    return cdn_release
+
+
+def build_manifest(mirror_base: str | None = None) -> dict:
+    # 0. DSH Tako Desktop (dl.lven.asia latest.json primary + GitHub Releases fallback)
+    dsh_tako = fetch_dsh_tako_release()
 
     # 1. Google Antigravity
     agy_platforms: dict[str, dict] = {}

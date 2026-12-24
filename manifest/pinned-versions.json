@@ -28,7 +28,7 @@
       },
       "platforms": {
         "macos-arm64": {
-          "url": "https://dsh-tako-dl.oss-cn-shanghai.aliyuncs.com/releases/v0.1.64/DSH-Tako-0.1.64-mac-arm64.dmg",
+          "url": "https://dl.lven.asia/apps/dsh-tako/macos-arm64/0.1.64/DSH-Tako-0.1.64-mac-arm64.dmg",
           "version": "0.1.64",
           "installType": "dmg",
           "fallbackUrl": "https://github.com/tako-dev/dsh-tako-desktop/releases/download/v0.1.64/DSH-Tako-0.1.64-mac-arm64.dmg",
@@ -37,7 +37,7 @@
           "appBundleName": "DSH Tako.app"
         },
         "windows-x64": {
-          "url": "https://dsh-tako-dl.oss-cn-shanghai.aliyuncs.com/releases/v0.1.64/DSH-Tako-0.1.64-win-x64.exe",
+          "url": "https://dl.lven.asia/apps/dsh-tako/windows-x64/0.1.64/DSH-Tako-0.1.64-win-x64.exe",
           "version": "0.1.64",
           "installType": "exe",
           "fallbackUrl": "https://github.com/tako-dev/dsh-tako-desktop/releases/download/v0.1.64/DSH-Tako-0.1.64-win-x64.exe",
@@ -57,7 +57,7 @@
       "publishedAt": "2026-12-23T16:37:35Z",
       "changelogUrl": "https://github.com/tako-dev/dsh-tako-desktop/releases",
       "compatibilityNote": "已通过 macOS 与 Windows 双端兼容性及签名验证，原生简体中文并采用国内高速下载，安装后可直接使用 Tako 模型。",
-      "verificationAudit": "已通过 macOS arm64 与 Windows x64 双平台沙盒三门禁验收（TestBench run-20261223-039 / run-20261223-040，2026-12-23T18:27Z–18:28Z，exit=0，cleaned=true）；自研原生简体中文客户端。Windows 异常审计仅因尚无 dsh-tako.windows.json 基线档案提示 warn，不构成放行阻塞；win11 Hyper-V 母盘未就位期间 Gate 4 冷启动按既定口径不阻塞。国内主链已指向上海 OSS，dl.lven.asia 加速镜像待合入后由 mirror-pinned 流水线补齐。"
+      "verificationAudit": "已通过 macOS arm64 与 Windows x64 双平台沙盒三门禁验收（TestBench run-20261223-039 / run-20261223-040，2026-12-23T18:27Z–18:28Z，exit=0，cleaned=true）；自研原生简体中文客户端。Windows 异常审计仅因尚无 dsh-tako.windows.json 基线档案提示 warn，不构成放行阻塞；win11 Hyper-V 母盘未就位期间 Gate 4 冷启动按既定口径不阻塞。国内主链统一指向 dl.lven.asia，回退地址指向 GitHub Releases。"
     },
     "codex": {
       "displayName": "Codex Desktop",
