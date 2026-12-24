@@ -275,9 +275,44 @@ pub fn cleanup_worktree_and_branch(target: &WorktreeTarget) -> Result<(), String
     }
 }
 
+fn branch_matches_work_prefix(branch: &str, branch_prefix: &str) -> bool {
+    branch == branch_prefix
+        || branch
+            .strip_prefix(branch_prefix)
+            .is_some_and(|rest| matches!(rest.as_bytes().first(), Some(b'-' | b'_')))
+}
+
+/// 校验孤儿分支清理前缀：
+/// - trim 后非空、`<= 128` 字符、不以 `'-'` 开头；
+/// - 仅允许 ASCII 字母/数字与 `-` `_`（严禁 `*`、`?`、`[`、`/`、`.` 等 glob 或路径元字符）；
+/// - 若以 `task-` 或 `task_` 开头，剥离该固定前缀后仍必须包含至少 1 个 ASCII 字母或数字，防止裸 `task-` 误清同仓其他并行任务分支。
+pub fn sanitize_orphan_work_name_prefix(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.starts_with('-') {
+        return None;
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return None;
+    }
+    let suffix = trimmed
+        .strip_prefix("task-")
+        .or_else(|| trimmed.strip_prefix("task_"))
+        .unwrap_or(trimmed);
+    if !suffix.chars().any(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(trimmed)
+}
+
 /// 扫描并清理指定任务前缀（例如 `task-abcd1234`）在取消后残留的孤儿 worktree 与临时分支。
 pub fn cleanup_orphan_task_worktrees(repo_hint: &Path, work_name_prefix: &str) -> Result<usize, String> {
-    if work_name_prefix.trim().is_empty() || !repo_hint.exists() {
+    let Some(safe_prefix) = sanitize_orphan_work_name_prefix(work_name_prefix) else {
+        return Ok(0);
+    };
+    if !repo_hint.exists() {
         return Ok(0);
     }
     let repo_dir = if repo_hint.is_dir() {
@@ -293,7 +328,7 @@ pub fn cleanup_orphan_task_worktrees(repo_hint: &Path, work_name_prefix: &str) -
         Err(_) => return Ok(0),
     };
     let repo_root = PathBuf::from(String::from_utf8_lossy(&top_raw).trim());
-    let branch_prefix = format!("mesh/{work_name_prefix}");
+    let branch_prefix = format!("mesh/{safe_prefix}");
     let mut cleaned = 0usize;
 
     if let Ok(wt_raw) = run_git_checked(&repo_root, &["worktree", "list", "--porcelain"]) {
@@ -317,7 +352,8 @@ pub fn cleanup_orphan_task_worktrees(repo_hint: &Path, work_name_prefix: &str) -
         }
         for (wt_path, branch_opt) in blocks {
             if let Some(branch) = branch_opt {
-                if branch.starts_with(&branch_prefix) && is_safe_worktree_path(&repo_root, &wt_path)
+                if branch_matches_work_prefix(&branch, &branch_prefix)
+                    && is_safe_worktree_path(&repo_root, &wt_path)
                 {
                     let target = WorktreeTarget {
                         repo_root: repo_root.clone(),
@@ -334,12 +370,14 @@ pub fn cleanup_orphan_task_worktrees(repo_hint: &Path, work_name_prefix: &str) -
     }
 
     if let Ok(branches_raw) =
-        run_git_checked(&repo_root, &["for-each-ref", "--format=%(refname:short)", &format!("refs/heads/{branch_prefix}*")])
+        run_git_checked(&repo_root, &["for-each-ref", "--format=%(refname:short)", "refs/heads/mesh"])
     {
         for line in String::from_utf8_lossy(&branches_raw).lines() {
             let b = line.trim();
-            if b.starts_with("mesh/") && b.starts_with(&branch_prefix) {
-                let _ = run_git_checked(&repo_root, &["branch", "-D", b]);
+            if b.starts_with("mesh/")
+                && branch_matches_work_prefix(b, &branch_prefix)
+                && run_git_checked(&repo_root, &["branch", "-D", b]).is_ok()
+            {
                 cleaned += 1;
             }
         }
@@ -735,5 +773,90 @@ mod tests {
         assert!(truncated.len() <= DIFF_PREVIEW_MAX_BYTES);
         let tiny = truncate_utf8_bytes("你好世界", 5);
         assert!(tiny.len() <= 5);
+    }
+
+    #[test]
+    fn cleanup_orphan_task_worktrees_blocks_wildcards_and_preserves_parallel_task_branches() {
+        let (tmp, target_a) = init_repo_with_worktree("task-abcd1234");
+        let repo_root = target_a.repo_root.clone();
+
+        // 同任务残留孤儿分支（无 worktree，带连字符后缀）
+        run_git_checked(
+            &repo_root,
+            &["branch", "mesh/task-abcd1234-retry", &target_a.base_commit],
+        )
+        .unwrap();
+        // 同仓并行任务分支 1（共享前缀 task-abcd1234 但紧接数字 5，非同一任务）
+        run_git_checked(
+            &repo_root,
+            &["branch", "mesh/task-abcd12345", &target_a.base_commit],
+        )
+        .unwrap();
+        // 同仓并行任务分支 2（活跃 worktree + 分支）
+        let sibling_wt = tmp.path().join(".mesh-worktrees").join("repo-task-efgh5678");
+        run_git_checked(
+            &repo_root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "mesh/task-efgh5678",
+                &sibling_wt.to_string_lossy(),
+                &target_a.base_commit,
+            ],
+        )
+        .unwrap();
+
+        // 空串、裸 task- 前缀、通配符 * / ? / [ ]、路径穿越与前导 '-' 一律拒绝且返回 0
+        for bad_prefix in [
+            "",
+            "   ",
+            "*",
+            "task-",
+            "task_",
+            "task---",
+            "task-___",
+            "task-*",
+            "task-abcd*",
+            "task-abcd?",
+            "task-[a-z]",
+            "../task-abcd1234",
+            "mesh/task-abcd1234",
+            "-task-abcd1234",
+        ] {
+            assert!(
+                sanitize_orphan_work_name_prefix(bad_prefix).is_none(),
+                "unsafe prefix must be rejected: {bad_prefix:?}"
+            );
+            let cleaned = cleanup_orphan_task_worktrees(&repo_root, bad_prefix).unwrap();
+            assert_eq!(cleaned, 0, "unsafe prefix must clean 0 items: {bad_prefix:?}");
+        }
+
+        assert!(target_a.worktree_path.exists());
+        assert!(sibling_wt.exists());
+
+        // 合法前缀仅清理自身 worktree 与同任务带分隔符残留分支，绝不误伤同仓其他并行任务分支
+        let cleaned = cleanup_orphan_task_worktrees(&repo_root, "task-abcd1234").unwrap();
+        assert_eq!(cleaned, 2);
+        assert!(!target_a.worktree_path.exists());
+        assert!(sibling_wt.exists());
+
+        let has_branch = |name: &str| {
+            git_cmd(&repo_root)
+                .args(["show-ref", "--verify", "--quiet", &format!("refs/heads/{name}")])
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(!has_branch("mesh/task-abcd1234"));
+        assert!(!has_branch("mesh/task-abcd1234-retry"));
+        assert!(
+            has_branch("mesh/task-abcd12345"),
+            "prefix-overlapping sibling branch must remain intact"
+        );
+        assert!(
+            has_branch("mesh/task-efgh5678"),
+            "parallel sibling task branch must remain intact"
+        );
     }
 }

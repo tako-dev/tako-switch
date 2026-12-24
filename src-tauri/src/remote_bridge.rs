@@ -46,6 +46,7 @@ pub const MAX_INTERACT_ID_CHARS: usize = 128;
 pub const MAX_INTERACT_MESSAGE_CHARS: usize = 2000;
 pub const MAX_INTERACT_ANSWERS_BYTES: usize = 16 * 1024;
 pub const MAX_LAUNCH_MODEL_CHARS: usize = 128;
+pub const MAX_TASK_ID_CHARS: usize = 128;
 pub const DEFAULT_WORKSPACE_DIR_NAME: &str = "TakoWorkspace";
 pub const FS_LIST_TIMEOUT: Duration = Duration::from_secs(5);
 pub const FS_MKDIR_TIMEOUT: Duration = Duration::from_secs(5);
@@ -235,6 +236,7 @@ pub struct RemoteTaskItem {
 
 #[derive(Debug, Clone)]
 struct ActiveTaskEntry {
+    conn_id: u64,
     info: RemoteTaskItem,
     work_name: String,
     worktree: Option<WorktreeTarget>,
@@ -1895,6 +1897,13 @@ pub fn is_same_hub_origin(ws_url: &str, base_url: &str) -> bool {
     let Ok(base) = reqwest::Url::parse(base_url.trim()) else {
         return false;
     };
+    if !ws.username().is_empty()
+        || ws.password().is_some()
+        || !base.username().is_empty()
+        || base.password().is_some()
+    {
+        return false;
+    }
     let ws_tls = match ws.scheme() {
         "wss" => true,
         "ws" => false,
@@ -1996,9 +2005,16 @@ pub async fn bind_if_needed_with_wait(
         let ws_url = data
             .get("ws_url")
             .and_then(|v| v.as_str())
+            .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "服务端未返回有效的 ws_url".to_string())?
             .to_string();
+        if !is_same_hub_origin(&ws_url, base_url) {
+            return Err(
+                "服务端返回的 ws_url 与当前 Hub 不同源或协议降级，已拒绝保存设备凭据"
+                    .to_string(),
+            );
+        }
         let returned_id = data
             .get("device_id")
             .and_then(|v| v.as_str())
@@ -2339,7 +2355,12 @@ async fn recheck_hub_access_after_ambiguous_ws_403(
 }
 
 /// 强制终止子进程及其整棵进程树。
+/// 入口强制拦截 `pid <= 1` 或超出 `i32::MAX` 的非法 PID，防止 Unix `kill(-(pid as i32), SIGKILL)`
+/// 误杀当前进程组（`pid == 0`）或当前用户全部进程（`pid == 1`）。
 pub fn kill_process_tree(pid: u32) {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return;
+    }
     #[cfg(unix)]
     {
         extern "C" {
@@ -3703,10 +3724,13 @@ fn spawn_mesh_heartbeat_refresh(
     );
 }
 
-async fn trigger_heartbeat_refresh_if_online(runtime: &Arc<Mutex<RemoteRuntimeState>>) {
+async fn trigger_heartbeat_refresh_if_online(
+    runtime: &Arc<Mutex<RemoteRuntimeState>>,
+    expected_conn_id: u64,
+) {
     let maybe_ctx = {
         let st = runtime.lock().await;
-        if !st.online {
+        if !st.online || st.conn_id != expected_conn_id {
             None
         } else {
             match (st.active_device_id.clone(), st.outbound_tx.clone()) {
@@ -3722,6 +3746,7 @@ async fn trigger_heartbeat_refresh_if_online(runtime: &Arc<Mutex<RemoteRuntimeSt
 
 async fn send_task_finished_and_refresh(
     runtime: &Arc<Mutex<RemoteRuntimeState>>,
+    expected_conn_id: u64,
     task_id: &str,
     status: &str,
     result_summary: impl Into<String>,
@@ -3737,27 +3762,38 @@ async fn send_task_finished_and_refresh(
     if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
         payload["session_id"] = Value::String(sid.to_string());
     }
-    let _ = send_json_via_runtime(runtime, payload).await;
-    trigger_heartbeat_refresh_if_online(runtime).await;
+    if send_json_via_runtime(runtime, expected_conn_id, payload).await {
+        trigger_heartbeat_refresh_if_online(runtime, expected_conn_id).await;
+    }
 }
 
 async fn send_json_frame(tx: &mpsc::Sender<Message>, frame: Value) {
     let _ = tx.send(Message::Text(frame.to_string())).await;
 }
 
-/// 动态从 runtime 取最新 `outbound_tx` 发送帧；遇到蓝绿 `1001 server_rollover` 重连窗口
-/// （`None` 或旧通道已关闭）时在 `OUTBOUND_RETRY_MAX_WAIT` 内每 `OUTBOUND_RETRY_INTERVAL` 重试。
+/// 动态从 runtime 取最新 `outbound_tx` 发送帧；每次取通道与重发前严格校验 `conn_id == expected_conn_id`，
+/// 保证同一账号 `1001 server_rollover` 重连（`conn_id` 不变）平滑续发，而切号/登出（`conn_id` 递增）立即中止防跨账号泄漏。
 async fn send_json_via_runtime(
     runtime: &Arc<Mutex<RemoteRuntimeState>>,
+    expected_conn_id: u64,
     frame: Value,
 ) -> bool {
     let text = frame.to_string();
     let deadline = tokio::time::Instant::now() + OUTBOUND_RETRY_MAX_WAIT;
     loop {
-        let tx_opt = runtime.lock().await.outbound_tx.clone();
+        let tx_opt = {
+            let st = runtime.lock().await;
+            if st.conn_id != expected_conn_id {
+                return false;
+            }
+            st.outbound_tx.clone()
+        };
         if let Some(tx) = tx_opt {
             if tx.send(Message::Text(text.clone())).await.is_ok() {
                 return true;
+            }
+            if runtime.lock().await.conn_id != expected_conn_id {
+                return false;
             }
         }
         let now = tokio::time::Instant::now();
@@ -3766,6 +3802,56 @@ async fn send_json_via_runtime(
         }
         let remain = deadline.saturating_duration_since(now);
         tokio::time::sleep(OUTBOUND_RETRY_INTERVAL.min(remain)).await;
+    }
+}
+
+/// 校验任务帧传入的 `task_id`（非空、`<= 128` 字符、不以 `'-'` 开头、至少含 1 个字母或数字，
+/// 且仅允许 ASCII 字母/数字与 `-` `_`，阻断通配符 `*`/`?`/`[`、路径分隔符与控制字符）。
+pub fn validate_task_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("任务标识不能为空".to_string());
+    }
+    if trimmed.chars().count() > MAX_TASK_ID_CHARS {
+        return Err(format!("任务标识长度不能超过 {MAX_TASK_ID_CHARS} 个字符"));
+    }
+    if trimmed.starts_with('-') {
+        return Err("任务标识不能以 '-' 开头".to_string());
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return Err("任务标识包含非法字符".to_string());
+    }
+    if !trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
+        return Err("任务标识必须包含字母或数字".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// 清洗 `task_id` 提取安全的 `short_id`（仅保留 ASCII 字母/数字与内部 `-`/`_`，剥离首尾连接符，
+/// 截断至最多 16 个字符并确保至少包含 1 个字母或数字，避免空串或通配符进入分支前缀）。
+pub fn sanitize_task_short_id(raw: &str) -> Option<String> {
+    let filtered: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    let trimmed = filtered.trim_matches(['-', '_']);
+    if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let short: String = trimmed
+        .chars()
+        .take(16)
+        .collect::<String>()
+        .trim_end_matches(['-', '_'])
+        .to_string();
+    if short.is_empty() || !short.chars().any(|c| c.is_ascii_alphanumeric()) {
+        None
+    } else {
+        Some(short)
     }
 }
 
@@ -3858,42 +3944,86 @@ fn build_launch_mesh_payload(
     obj
 }
 
+fn extract_worktree_target(val: &Value) -> Option<WorktreeTarget> {
+    if !val
+        .get("worktreeCreated")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    match (
+        val.get("repoRoot").and_then(|v| v.as_str()),
+        val.get("cwd").and_then(|v| v.as_str()),
+        val.get("branchName").and_then(|v| v.as_str()),
+        val.get("baseCommit").and_then(|v| v.as_str()),
+    ) {
+        (Some(repo_root), Some(wt_path), Some(branch), Some(base)) => Some(WorktreeTarget {
+            repo_root: PathBuf::from(repo_root),
+            worktree_path: PathBuf::from(wt_path),
+            branch_name: branch.to_string(),
+            base_commit: base.to_string(),
+        }),
+        _ => None,
+    }
+}
+
 async fn try_complete_async_launch(
     action: &str,
     val: &Value,
     task_id: &str,
     reply_summary: &str,
     resolved_session_id: Option<&str>,
+    conn_id: u64,
     runtime: &Arc<Mutex<RemoteRuntimeState>>,
 ) -> bool {
     if !is_async_launch_result(action, val) {
         return false;
     }
-    // 异步秒开托管：后台 Agent 正在 worktree 中执行，绝不能提前 inspect 或 cleanup worktree
-    runtime.lock().await.active_tasks.remove(task_id);
-    send_task_finished_and_refresh(
-        runtime,
-        task_id,
-        "done",
-        reply_summary.to_string(),
-        resolved_session_id,
-    )
-    .await;
+    // 异步秒开托管：后台 Agent 正在 worktree 中执行，绝不能提前 inspect 或 cleanup worktree；
+    // 若期间已切号（conn_id 改变），仅丢弃回报，不向新账号发送旧任务帧。
+    let should_send = {
+        let mut st = runtime.lock().await;
+        if st.conn_id != conn_id {
+            false
+        } else {
+            st.active_tasks.remove(task_id);
+            true
+        }
+    };
+    if should_send {
+        send_task_finished_and_refresh(
+            runtime,
+            conn_id,
+            task_id,
+            "done",
+            reply_summary.to_string(),
+            resolved_session_id,
+        )
+        .await;
+    }
     true
 }
 
 async fn handle_task_dispatch(
     frame: Value,
+    conn_id: u64,
     device_id: String,
     runtime: Arc<Mutex<RemoteRuntimeState>>,
 ) {
     let Some(task_id) = frame
         .get("task_id")
         .and_then(|v| v.as_str())
-        .map(ToString::to_string)
+        .and_then(|s| validate_task_id(s).ok())
     else {
         return;
     };
+    let Some(short_id) = sanitize_task_short_id(&task_id) else {
+        return;
+    };
+    if runtime.lock().await.conn_id != conn_id {
+        return;
+    }
     let origin = frame
         .get("origin")
         .and_then(|v| v.as_str())
@@ -3940,6 +4070,7 @@ async fn handle_task_dispatch(
         Err(_) => {
             let _ = send_json_via_runtime(
                 &runtime,
+                conn_id,
                 json!({
                     "type": "task.finished",
                     "ts": unix_now_millis(),
@@ -3983,6 +4114,7 @@ async fn handle_task_dispatch(
                     Ok(Err(err)) => {
                         let _ = send_json_via_runtime(
                             &runtime,
+                            conn_id,
                             json!({
                                 "type": "task.finished",
                                 "ts": unix_now_millis(),
@@ -4005,6 +4137,7 @@ async fn handle_task_dispatch(
     if action == "launch" && effective_cwd.is_none() {
         let _ = send_json_via_runtime(
             &runtime,
+            conn_id,
             json!({
                 "type": "task.finished",
                 "ts": unix_now_millis(),
@@ -4017,40 +4150,47 @@ async fn handle_task_dispatch(
         return;
     }
 
-    let short_id: String = task_id.chars().take(8).collect();
     let work_name = format!("task-{short_id}");
     let now = unix_now_secs();
 
-    let task_pgids = {
+    let Some(task_pgids) = ({
         let mut st = runtime.lock().await;
-        st.active_tasks.insert(
-            task_id.clone(),
-            ActiveTaskEntry {
-                info: RemoteTaskItem {
-                    id: task_id.clone(),
-                    device_id,
-                    origin,
-                    action: action.clone(),
-                    target_client: target_client.clone(),
-                    model: model.clone(),
-                    session_id: session_id.clone(),
-                    cwd: effective_cwd.clone(),
-                    instruction: instruction.clone(),
-                    status: "running".to_string(),
-                    approval_payload: None,
-                    result_summary: Some("正在本机启动任务…".to_string()),
-                    created_at: now,
-                    updated_at: now,
+        if st.conn_id != conn_id {
+            None
+        } else {
+            st.active_tasks.insert(
+                task_id.clone(),
+                ActiveTaskEntry {
+                    conn_id,
+                    info: RemoteTaskItem {
+                        id: task_id.clone(),
+                        device_id,
+                        origin,
+                        action: action.clone(),
+                        target_client: target_client.clone(),
+                        model: model.clone(),
+                        session_id: session_id.clone(),
+                        cwd: effective_cwd.clone(),
+                        instruction: instruction.clone(),
+                        status: "running".to_string(),
+                        approval_payload: None,
+                        result_summary: Some("正在本机启动任务…".to_string()),
+                        created_at: now,
+                        updated_at: now,
+                    },
+                    work_name: work_name.clone(),
+                    worktree: None,
                 },
-                work_name: work_name.clone(),
-                worktree: None,
-            },
-        );
-        st.task_pgids.clone()
+            );
+            Some(st.task_pgids.clone())
+        }
+    }) else {
+        return;
     };
 
     let _ = send_json_via_runtime(
         &runtime,
+        conn_id,
         json!({
             "type": "task.progress",
             "ts": unix_now_millis(),
@@ -4075,6 +4215,18 @@ async fn handle_task_dispatch(
     } else {
         false
     };
+
+    {
+        let st = runtime.lock().await;
+        if st.conn_id != conn_id
+            || st
+                .active_tasks
+                .get(&task_id)
+                .is_none_or(|e| e.conn_id != conn_id)
+        {
+            return;
+        }
+    }
 
     let tako_home = resolve_tako_home();
     let payload = match action.as_str() {
@@ -4133,10 +4285,20 @@ async fn handle_task_dispatch(
 
     let still_active = {
         let st = runtime.lock().await;
-        st.active_tasks.contains_key(&task_id)
+        st.conn_id == conn_id
+            && st
+                .active_tasks
+                .get(&task_id)
+                .is_some_and(|e| e.conn_id == conn_id)
     };
     if !still_active {
-        // 运行中被取消：扫描清理可能已经创建出来的残留 worktree / 分支
+        // 运行中被取消或已切号：立即清理可能已经创建出来的残留 worktree / 分支，且绝不向新连接发帧
+        if let Ok(ref val) = res {
+            if let Some(target) = extract_worktree_target(val) {
+                let _ = tokio::task::spawn_blocking(move || reject_and_cleanup(&target)).await;
+                return;
+            }
+        }
         if let Some(ref cwd_str) = effective_cwd {
             let cwd_path = PathBuf::from(cwd_str);
             let wn = work_name.clone();
@@ -4150,7 +4312,6 @@ async fn handle_task_dispatch(
     let val = match res {
         Ok(v) => v,
         Err(err) => {
-            runtime.lock().await.active_tasks.remove(&task_id);
             if let Some(ref cwd_str) = effective_cwd {
                 let cwd_path = PathBuf::from(cwd_str);
                 let wn = work_name.clone();
@@ -4159,14 +4320,25 @@ async fn handle_task_dispatch(
                 })
                 .await;
             }
-            send_task_finished_and_refresh(
-                &runtime,
-                &task_id,
-                "failed",
-                err,
-                session_id.as_deref(),
-            )
-            .await;
+            let should_send = {
+                let mut st = runtime.lock().await;
+                if st.conn_id != conn_id {
+                    false
+                } else {
+                    st.active_tasks.remove(&task_id).is_some()
+                }
+            };
+            if should_send {
+                send_task_finished_and_refresh(
+                    &runtime,
+                    conn_id,
+                    &task_id,
+                    "failed",
+                    err,
+                    session_id.as_deref(),
+                )
+                .await;
+            }
             return;
         }
     };
@@ -4177,6 +4349,7 @@ async fn handle_task_dispatch(
         &task_id,
         session_id.as_deref(),
         require_confirm,
+        conn_id,
         &runtime,
     )
     .await;
@@ -4188,6 +4361,7 @@ async fn finalize_task_dispatch_result(
     task_id: &str,
     fallback_session_id: Option<&str>,
     require_confirm: bool,
+    conn_id: u64,
     runtime: &Arc<Mutex<RemoteRuntimeState>>,
 ) {
     let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -4207,6 +4381,7 @@ async fn finalize_task_dispatch_result(
         task_id,
         &reply_summary,
         resolved_session_id.as_deref(),
+        conn_id,
         runtime,
     )
     .await
@@ -4214,64 +4389,98 @@ async fn finalize_task_dispatch_result(
         return;
     }
 
-    let wt_target = if val
-        .get("worktreeCreated")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
-        match (
-            val.get("repoRoot").and_then(|v| v.as_str()),
-            val.get("cwd").and_then(|v| v.as_str()),
-            val.get("branchName").and_then(|v| v.as_str()),
-            val.get("baseCommit").and_then(|v| v.as_str()),
-        ) {
-            (Some(repo_root), Some(wt_path), Some(branch), Some(base)) => Some(WorktreeTarget {
-                repo_root: PathBuf::from(repo_root),
-                worktree_path: PathBuf::from(wt_path),
-                branch_name: branch.to_string(),
-                base_commit: base.to_string(),
-            }),
-            _ => None,
-        }
-    } else {
-        None
+    let wt_target = extract_worktree_target(val);
+
+    let still_valid_entry = {
+        let st = runtime.lock().await;
+        st.conn_id == conn_id
+            && st
+                .active_tasks
+                .get(task_id)
+                .is_some_and(|e| e.conn_id == conn_id)
     };
+    if !still_valid_entry {
+        if let Some(target) = wt_target {
+            let _ = tokio::task::spawn_blocking(move || reject_and_cleanup(&target)).await;
+        }
+        return;
+    }
 
     if let Some(target) = wt_target {
         if !ok {
             let _ = tokio::task::spawn_blocking(move || reject_and_cleanup(&target)).await;
-            runtime.lock().await.active_tasks.remove(task_id);
-            send_task_finished_and_refresh(
-                runtime,
-                task_id,
-                "failed",
-                reply_summary,
-                resolved_session_id.as_deref(),
-            )
-            .await;
+            let should_send = {
+                let mut st = runtime.lock().await;
+                if st.conn_id != conn_id {
+                    false
+                } else {
+                    st.active_tasks.remove(task_id).is_some()
+                }
+            };
+            if should_send {
+                send_task_finished_and_refresh(
+                    runtime,
+                    conn_id,
+                    task_id,
+                    "failed",
+                    reply_summary,
+                    resolved_session_id.as_deref(),
+                )
+                .await;
+            }
             return;
         }
 
         let target_clone = target.clone();
         let inspected =
             tokio::task::spawn_blocking(move || inspect_worktree_changes(&target_clone)).await;
+
+        // inspect_worktree_changes 阻塞采样期间若发生切号/断连或任务被取消，立即丢弃并清理 worktree，
+        // 绝不写入 pending_approvals、绝不自动合入主仓、绝不向新账号连接发送 diff_preview 或摘要。
+        let still_valid_after_inspect = {
+            let st = runtime.lock().await;
+            st.conn_id == conn_id
+                && st
+                    .active_tasks
+                    .get(task_id)
+                    .is_some_and(|e| e.conn_id == conn_id)
+        };
+        if !still_valid_after_inspect {
+            let _ = tokio::task::spawn_blocking(move || reject_and_cleanup(&target)).await;
+            return;
+        }
+
         match inspected {
             Ok(Ok(InspectionResult::NoChanges)) => {
-                runtime.lock().await.active_tasks.remove(task_id);
-                send_task_finished_and_refresh(
-                    runtime,
-                    task_id,
-                    "done",
-                    reply_summary,
-                    resolved_session_id.as_deref(),
-                )
-                .await;
+                let should_send = {
+                    let mut st = runtime.lock().await;
+                    if st.conn_id != conn_id {
+                        false
+                    } else {
+                        st.active_tasks.remove(task_id).is_some()
+                    }
+                };
+                if should_send {
+                    send_task_finished_and_refresh(
+                        runtime,
+                        conn_id,
+                        task_id,
+                        "done",
+                        reply_summary,
+                        resolved_session_id.as_deref(),
+                    )
+                    .await;
+                }
             }
             Ok(Ok(InspectionResult::HasChanges(approval_payload))) => {
                 if require_confirm {
-                    let pending_map = {
+                    let Some(pending_map) = ({
                         let mut st = runtime.lock().await;
-                        if let Some(entry) = st.active_tasks.get_mut(task_id) {
+                        if st.conn_id != conn_id {
+                            None
+                        } else if let Some(entry) =
+                            st.active_tasks.get_mut(task_id).filter(|e| e.conn_id == conn_id)
+                        {
                             entry.info.status = "awaiting_approval".to_string();
                             entry.info.approval_payload = Some(approval_payload.clone());
                             entry.info.result_summary = Some(reply_summary.clone());
@@ -4280,106 +4489,205 @@ async fn finalize_task_dispatch_result(
                             }
                             entry.info.updated_at = unix_now_secs();
                             entry.worktree = Some(target.clone());
+                            Some(st.pending_approvals.clone())
+                        } else {
+                            None
                         }
-                        st.pending_approvals.clone()
+                    }) else {
+                        let _ =
+                            tokio::task::spawn_blocking(move || reject_and_cleanup(&target)).await;
+                        return;
                     };
-                    pending_map.insert(task_id.to_string(), target).await;
 
-                    send_approval_required(
+                    pending_map.insert(task_id.to_string(), target.clone()).await;
+                    if runtime.lock().await.conn_id != conn_id {
+                        let cleanup_target = pending_map.take(task_id).await.unwrap_or(target);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            reject_and_cleanup(&cleanup_target)
+                        })
+                        .await;
+                        return;
+                    }
+
+                    if !send_approval_required(
                         runtime,
+                        conn_id,
                         task_id,
                         &approval_payload,
                         resolved_session_id.as_deref(),
                     )
-                    .await;
+                    .await
+                        && runtime.lock().await.conn_id != conn_id
+                    {
+                        if let Some(stale) = pending_map.take(task_id).await {
+                            let _ =
+                                tokio::task::spawn_blocking(move || reject_and_cleanup(&stale))
+                                    .await;
+                        }
+                        return;
+                    }
 
                     let rt_timeout = runtime.clone();
                     let tid_timeout = task_id.to_string();
                     let sid_timeout = resolved_session_id.clone();
+                    let timeout_conn_id = conn_id;
                     tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_secs(APPROVAL_TIMEOUT_SECS)).await;
-                        let pending = rt_timeout.lock().await.pending_approvals.clone();
+                        let pending = {
+                            let st = rt_timeout.lock().await;
+                            if st.conn_id != timeout_conn_id {
+                                return;
+                            }
+                            st.pending_approvals.clone()
+                        };
                         if let Some(expired_target) = pending.take(&tid_timeout).await {
                             let _ = tokio::task::spawn_blocking(move || {
                                 reject_and_cleanup(&expired_target)
                             })
                             .await;
-                            rt_timeout.lock().await.active_tasks.remove(&tid_timeout);
-                            send_task_finished_and_refresh(
-                                &rt_timeout,
-                                &tid_timeout,
-                                "rejected",
-                                "审批超时（10 分钟），已自动丢弃临时修改",
-                                sid_timeout.as_deref(),
-                            )
-                            .await;
+                            let should_send = {
+                                let mut st = rt_timeout.lock().await;
+                                if st.conn_id != timeout_conn_id {
+                                    false
+                                } else {
+                                    st.active_tasks.remove(&tid_timeout);
+                                    true
+                                }
+                            };
+                            if should_send {
+                                send_task_finished_and_refresh(
+                                    &rt_timeout,
+                                    timeout_conn_id,
+                                    &tid_timeout,
+                                    "rejected",
+                                    "审批超时（10 分钟），已自动丢弃临时修改",
+                                    sid_timeout.as_deref(),
+                                )
+                                .await;
+                            }
                         }
                     });
                 } else {
+                    let can_apply = {
+                        let st = runtime.lock().await;
+                        st.conn_id == conn_id
+                            && st
+                                .active_tasks
+                                .get(task_id)
+                                .is_some_and(|e| e.conn_id == conn_id)
+                    };
+                    if !can_apply {
+                        let _ =
+                            tokio::task::spawn_blocking(move || reject_and_cleanup(&target)).await;
+                        return;
+                    }
                     let apply_res =
                         tokio::task::spawn_blocking(move || approve_and_apply(&target)).await;
-                    runtime.lock().await.active_tasks.remove(task_id);
-                    let (status, summary) = match apply_res {
-                        Ok(Ok(files)) => (
-                            "done",
-                            format!("{}（已自动合入 {} 个文件）", reply_summary, files.len()),
-                        ),
-                        Ok(Err(e)) => ("failed", e),
-                        Err(e) => ("failed", format!("合入线程异常: {e}")),
+                    let should_send = {
+                        let mut st = runtime.lock().await;
+                        if st.conn_id != conn_id {
+                            false
+                        } else {
+                            st.active_tasks.remove(task_id).is_some()
+                        }
                     };
+                    if should_send {
+                        let (status, summary) = match apply_res {
+                            Ok(Ok(files)) => (
+                                "done",
+                                format!("{}（已自动合入 {} 个文件）", reply_summary, files.len()),
+                            ),
+                            Ok(Err(e)) => ("failed", e),
+                            Err(e) => ("failed", format!("合入线程异常: {e}")),
+                        };
+                        send_task_finished_and_refresh(
+                            runtime,
+                            conn_id,
+                            task_id,
+                            status,
+                            summary,
+                            resolved_session_id.as_deref(),
+                        )
+                        .await;
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                let _ = tokio::task::spawn_blocking(move || reject_and_cleanup(&target)).await;
+                let should_send = {
+                    let mut st = runtime.lock().await;
+                    if st.conn_id != conn_id {
+                        false
+                    } else {
+                        st.active_tasks.remove(task_id).is_some()
+                    }
+                };
+                if should_send {
                     send_task_finished_and_refresh(
                         runtime,
+                        conn_id,
                         task_id,
-                        status,
-                        summary,
+                        "failed",
+                        format!("检测改动失败: {e}"),
                         resolved_session_id.as_deref(),
                     )
                     .await;
                 }
             }
-            Ok(Err(e)) => {
-                runtime.lock().await.active_tasks.remove(task_id);
-                send_task_finished_and_refresh(
-                    runtime,
-                    task_id,
-                    "failed",
-                    format!("检测改动失败: {e}"),
-                    resolved_session_id.as_deref(),
-                )
-                .await;
-            }
             Err(e) => {
-                runtime.lock().await.active_tasks.remove(task_id);
-                send_task_finished_and_refresh(
-                    runtime,
-                    task_id,
-                    "failed",
-                    format!("检测线程异常: {e}"),
-                    resolved_session_id.as_deref(),
-                )
-                .await;
+                let _ = tokio::task::spawn_blocking(move || reject_and_cleanup(&target)).await;
+                let should_send = {
+                    let mut st = runtime.lock().await;
+                    if st.conn_id != conn_id {
+                        false
+                    } else {
+                        st.active_tasks.remove(task_id).is_some()
+                    }
+                };
+                if should_send {
+                    send_task_finished_and_refresh(
+                        runtime,
+                        conn_id,
+                        task_id,
+                        "failed",
+                        format!("检测线程异常: {e}"),
+                        resolved_session_id.as_deref(),
+                    )
+                    .await;
+                }
             }
         }
         return;
     }
 
-    runtime.lock().await.active_tasks.remove(task_id);
-    send_task_finished_and_refresh(
-        runtime,
-        task_id,
-        if ok { "done" } else { "failed" },
-        reply_summary,
-        resolved_session_id.as_deref(),
-    )
-    .await;
+    let should_send = {
+        let mut st = runtime.lock().await;
+        if st.conn_id != conn_id {
+            false
+        } else {
+            st.active_tasks.remove(task_id).is_some()
+        }
+    };
+    if should_send {
+        send_task_finished_and_refresh(
+            runtime,
+            conn_id,
+            task_id,
+            if ok { "done" } else { "failed" },
+            reply_summary,
+            resolved_session_id.as_deref(),
+        )
+        .await;
+    }
 }
 
 async fn send_approval_required(
     runtime: &Arc<Mutex<RemoteRuntimeState>>,
+    expected_conn_id: u64,
     task_id: &str,
     payload: &ApprovalPayload,
     session_id: Option<&str>,
-) {
+) -> bool {
     let mut frame = json!({
         "type": "task.approval_required",
         "ts": unix_now_millis(),
@@ -4389,17 +4697,18 @@ async fn send_approval_required(
     if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
         frame["session_id"] = Value::String(sid.to_string());
     }
-    let _ = send_json_via_runtime(runtime, frame).await;
+    send_json_via_runtime(runtime, expected_conn_id, frame).await
 }
 
 async fn handle_task_decision(
     frame: Value,
+    conn_id: u64,
     runtime: Arc<Mutex<RemoteRuntimeState>>,
 ) {
     let Some(task_id) = frame
         .get("task_id")
         .and_then(|v| v.as_str())
-        .map(ToString::to_string)
+        .and_then(|s| validate_task_id(s).ok())
     else {
         return;
     };
@@ -4407,10 +4716,25 @@ async fn handle_task_decision(
         .get("decision")
         .and_then(|v| v.as_str())
         .unwrap_or("reject");
-    let pending = runtime.lock().await.pending_approvals.clone();
+    let pending = {
+        let st = runtime.lock().await;
+        if st.conn_id != conn_id
+            || st
+                .active_tasks
+                .get(&task_id)
+                .is_none_or(|e| e.conn_id != conn_id)
+        {
+            return;
+        }
+        st.pending_approvals.clone()
+    };
     let Some(target) = pending.take(&task_id).await else {
         return;
     };
+    if runtime.lock().await.conn_id != conn_id {
+        let _ = tokio::task::spawn_blocking(move || reject_and_cleanup(&target)).await;
+        return;
+    }
 
     let (status, summary) = if decision == "approve" {
         match tokio::task::spawn_blocking(move || approve_and_apply(&target)).await {
@@ -4426,14 +4750,29 @@ async fn handle_task_decision(
         }
     };
 
-    let removed_sid = runtime
-        .lock()
-        .await
-        .active_tasks
-        .remove(&task_id)
-        .and_then(|e| e.info.session_id);
-    send_task_finished_and_refresh(&runtime, &task_id, status, summary, removed_sid.as_deref())
+    let (should_send, removed_sid) = {
+        let mut st = runtime.lock().await;
+        if st.conn_id != conn_id {
+            (false, None)
+        } else {
+            let sid = st
+                .active_tasks
+                .remove(&task_id)
+                .and_then(|e| e.info.session_id);
+            (true, sid)
+        }
+    };
+    if should_send {
+        send_task_finished_and_refresh(
+            &runtime,
+            conn_id,
+            &task_id,
+            status,
+            summary,
+            removed_sid.as_deref(),
+        )
         .await;
+    }
 }
 
 fn build_rpc_ok_response(req_id: &str, data: Value) -> Value {
@@ -5044,20 +5383,41 @@ async fn handle_rpc_request(
 
 async fn cancel_task_internal(
     task_id: &str,
+    expected_conn_id: Option<u64>,
     runtime: Arc<Mutex<RemoteRuntimeState>>,
 ) -> bool {
-    let (entry_opt, recorded_pgid) = {
+    let Ok(valid_task_id) = validate_task_id(task_id) else {
+        return false;
+    };
+    let (entry_opt, recorded_pgid, target_conn_id) = {
         let mut st = runtime.lock().await;
-        let entry = st.active_tasks.remove(task_id);
+        if let Some(cid) = expected_conn_id {
+            if st.conn_id != cid {
+                return false;
+            }
+            if st
+                .active_tasks
+                .get(&valid_task_id)
+                .is_some_and(|e| e.conn_id != cid)
+            {
+                return false;
+            }
+        }
+        let entry = st.active_tasks.remove(&valid_task_id);
         let pgid = st
             .task_pgids
             .lock()
             .ok()
-            .and_then(|mut m| m.remove(task_id));
-        (entry, pgid)
+            .and_then(|mut m| m.remove(&valid_task_id));
+        let task_cid = entry
+            .as_ref()
+            .map(|e| e.conn_id)
+            .or(expected_conn_id)
+            .unwrap_or(st.conn_id);
+        (entry, pgid, task_cid)
     };
     let pending = runtime.lock().await.pending_approvals.clone();
-    let pending_wt = pending.take(task_id).await;
+    let pending_wt = pending.take(&valid_task_id).await;
 
     if entry_opt.is_none() && pending_wt.is_none() && recorded_pgid.is_none() {
         return false;
@@ -5079,7 +5439,8 @@ async fn cancel_task_internal(
 
     send_task_finished_and_refresh(
         &runtime,
-        task_id,
+        target_conn_id,
+        &valid_task_id,
         "cancelled",
         "任务已取消并清理现场",
         cancelled_sid.as_deref(),
@@ -5468,13 +5829,13 @@ pub async fn run_ws_loop(
                                         let rt_c = runtime.clone();
                                         let dev_id_c = device_id.clone();
                                         tokio::spawn(async move {
-                                            handle_task_dispatch(frame, dev_id_c, rt_c).await;
+                                            handle_task_dispatch(frame, my_conn_id, dev_id_c, rt_c).await;
                                         });
                                     }
                                     "task.decision" => {
                                         let rt_c = runtime.clone();
                                         tokio::spawn(async move {
-                                            handle_task_decision(frame, rt_c).await;
+                                            handle_task_decision(frame, my_conn_id, rt_c).await;
                                         });
                                     }
                                     "task.cancel" => {
@@ -5482,7 +5843,7 @@ pub async fn run_ws_loop(
                                             let tid = tid.to_string();
                                             let rt_c = runtime.clone();
                                             tokio::spawn(async move {
-                                                let _ = cancel_task_internal(&tid, rt_c).await;
+                                                let _ = cancel_task_internal(&tid, Some(my_conn_id), rt_c).await;
                                             });
                                         }
                                     }
@@ -5640,17 +6001,21 @@ async fn run_local_sync_internal(paths: &AppPaths) -> Result<(), String> {
     let outbound_tx = {
         let mut st = runtime_state().lock_owned().await;
         st.syncing = false;
-        match &sync_res {
-            Ok(SyncOutcome::Synced(summary)) => {
-                st.last_sync_at = Some(summary.last_sync_at);
-                st.last_error = None;
+        if st.conn_id == expected_conn_id {
+            match &sync_res {
+                Ok(SyncOutcome::Synced(summary)) => {
+                    st.last_sync_at = Some(summary.last_sync_at);
+                    st.last_error = None;
+                }
+                Ok(SyncOutcome::GrayNotAllowed) => {}
+                Err(e) => {
+                    st.last_error = Some(e.clone());
+                }
             }
-            Ok(SyncOutcome::GrayNotAllowed) => {}
-            Err(e) => {
-                st.last_error = Some(e.clone());
-            }
+            st.outbound_tx.clone()
+        } else {
+            None
         }
-        st.outbound_tx.clone()
     };
 
     let summary = match sync_res? {
@@ -6893,7 +7258,7 @@ pub async fn set_remote_prefs(
 #[tauri::command]
 pub async fn cancel_remote_task(task_id: String) -> Result<Value, String> {
     let rt = runtime_state();
-    let _ = cancel_task_internal(&task_id, rt).await;
+    let _ = cancel_task_internal(&task_id, None, rt).await;
     get_remote_state().await
 }
 
@@ -7205,6 +7570,7 @@ mod tests {
         let (new_tx, mut new_rx) = mpsc::channel::<Message>(4);
 
         let rt = Arc::new(Mutex::new(RemoteRuntimeState {
+            conn_id: 10,
             outbound_tx: Some(old_tx),
             ..Default::default()
         }));
@@ -7217,6 +7583,7 @@ mod tests {
 
         let delivered = send_json_via_runtime(
             &rt,
+            10,
             json!({ "type": "task.finished", "task_id": "t-rollover", "status": "done" }),
         )
         .await;
@@ -8848,6 +9215,7 @@ mod tests {
                     "instruction": "hello",
                     "model": bad_model,
                 }),
+                81,
                 "dev-1".to_string(),
                 rt.clone(),
             )
@@ -9612,6 +9980,7 @@ mod tests {
         rt.lock().await.active_tasks.insert(
             "task-async-wt".to_string(),
             ActiveTaskEntry {
+                conn_id: 95,
                 info: RemoteTaskItem {
                     id: "task-async-wt".to_string(),
                     device_id: "dev-1".to_string(),
@@ -9652,6 +10021,7 @@ mod tests {
             "task-async-wt",
             &summary,
             Some("claude:live-async-1"),
+            95,
             &rt,
         )
         .await;
@@ -9744,6 +10114,7 @@ mod tests {
         rt.lock().await.active_tasks.insert(
             "task-failed-async".to_string(),
             ActiveTaskEntry {
+                conn_id: 96,
                 info: RemoteTaskItem {
                     id: "task-failed-async".to_string(),
                     device_id: "dev-1".to_string(),
@@ -9782,6 +10153,7 @@ mod tests {
             "task-failed-async",
             None,
             true,
+            96,
             &rt,
         )
         .await;
@@ -10838,5 +11210,491 @@ mod tests {
         assert!(err3.contains("白名单"));
         assert_eq!(fs::read_to_string(&cfg_path).unwrap(), before_raw);
         let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn bind_if_needed_rejects_untrusted_origin_or_downgraded_ws_url_without_persisting_secret() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // HTTPS Hub 返回明文 ws:// 或带凭据 userinfo 的 ws_url 一律判定非同源
+        assert!(!is_same_hub_origin(
+            "ws://tako.shiroha.tech/hub/api/desktop/device/ws",
+            "https://tako.shiroha.tech/hub"
+        ));
+        assert!(!is_same_hub_origin(
+            "wss://user:pass@tako.shiroha.tech/hub/api/desktop/device/ws",
+            "https://tako.shiroha.tech/hub"
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+        let base_url = format!("http://127.0.0.1:{port}/hub");
+
+        let bad_ws_urls = vec![
+            format!("ws://evil.example:{port}/hub/api/desktop/device/ws"),
+            format!("ws://127.0.0.1:{}/hub/api/desktop/device/ws", port.wrapping_add(1)),
+            format!("ws://127.0.0.1:{port}/api/desktop/device/ws"),
+            format!("wss://127.0.0.1:{port}/hub/api/desktop/device/ws"),
+            format!("ws://user:pass@127.0.0.1:{port}/hub/api/desktop/device/ws"),
+        ];
+        let cases_len = bad_ws_urls.len();
+
+        let server = tokio::spawn(async move {
+            for bad_ws in bad_ws_urls {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = json!({
+                    "success": true,
+                    "data": {
+                        "device_id": "33333333-3333-4333-8333-333333333333",
+                        "device_secret": "should-never-be-saved",
+                        "ws_url": bad_ws,
+                    }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("device.json");
+        let client = Client::builder().no_proxy().build().unwrap();
+
+        for idx in 0..cases_len {
+            let key_id = format!("k-bad-ws-{idx}");
+            let res = if idx % 2 == 0 {
+                bind_if_needed(&client, &base_url, "sk-bind-origin", &key_id, &cfg_path).await
+            } else {
+                bind_if_needed_with_wait(
+                    &client,
+                    &base_url,
+                    "sk-bind-origin",
+                    &key_id,
+                    &cfg_path,
+                    10,
+                )
+                .await
+            };
+            let err = res.expect_err("untrusted or mismatched ws_url must fail closed");
+            assert!(
+                err.contains("ws_url"),
+                "unexpected bind error message: {err}"
+            );
+
+            let disk_cfg = load_or_init_device_config(&cfg_path);
+            if let Some(binding) = disk_cfg.binding_for_key(&key_id) {
+                assert_ne!(binding.status, "active");
+                assert!(
+                    binding.device_secret.is_empty(),
+                    "device_secret must never be persisted on ws_url origin mismatch"
+                );
+                assert!(
+                    binding.ws_url.is_empty(),
+                    "untrusted ws_url must never be persisted"
+                );
+            }
+        }
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn send_json_via_runtime_aborts_on_account_switch_conn_id_change_without_leaking() {
+        let (tx_b, mut rx_b) = mpsc::channel::<Message>(8);
+        let rt = Arc::new(Mutex::new(RemoteRuntimeState {
+            conn_id: 200,
+            outbound_tx: None,
+            ..Default::default()
+        }));
+
+        let rt_switch = rt.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let mut st = rt_switch.lock().await;
+            st.conn_id = 201;
+            st.outbound_tx = Some(tx_b);
+        });
+
+        let started = tokio::time::Instant::now();
+        let sent = send_json_via_runtime(
+            &rt,
+            200,
+            json!({
+                "type": "task.finished",
+                "task_id": "task-account-a",
+                "result_summary": "ACCOUNT_A_SECRET_SUMMARY"
+            }),
+        )
+        .await;
+        assert!(
+            !sent,
+            "stale conn_id must abort sending after account switch"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "conn_id mismatch must abort retry loop promptly instead of waiting full 5s"
+        );
+        assert!(
+            rx_b.try_recv().is_err(),
+            "Account B channel must receive zero frames from Account A"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_account_switch_isolates_task_pipeline_diff_decision_and_cleans_worktrees() {
+        let init_git_worktree = |root: &Path, slug: &str, diff_body: &str| -> (PathBuf, PathBuf, String) {
+            let repo_dir = root.join(format!("repo-{slug}"));
+            let wt_dir = repo_dir.join(".mesh-worktrees").join(slug);
+            fs::create_dir_all(&repo_dir).unwrap();
+
+            let git = |dir: &Path, args: &[&str]| {
+                let out = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(dir)
+                    .output()
+                    .expect("git must be installed");
+                assert!(
+                    out.status.success(),
+                    "git {:?} failed: {}",
+                    args,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            };
+
+            git(&repo_dir, &["init", "-q"]);
+            git(&repo_dir, &["config", "user.email", "test@tako.local"]);
+            git(&repo_dir, &["config", "user.name", "Tako Test"]);
+            git(&repo_dir, &["config", "core.autocrlf", "false"]);
+            fs::write(repo_dir.join("README.md"), "base-line\n").unwrap();
+            git(&repo_dir, &["add", "README.md"]);
+            git(&repo_dir, &["commit", "-q", "-m", "init"]);
+            let base_commit = git(&repo_dir, &["rev-parse", "HEAD"]);
+            fs::create_dir_all(repo_dir.join(".mesh-worktrees")).unwrap();
+            let branch = format!("mesh/{slug}");
+            git(
+                &repo_dir,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    &branch,
+                    wt_dir.to_str().unwrap(),
+                    &base_commit,
+                ],
+            );
+            fs::write(wt_dir.join("secret_change.txt"), diff_body).unwrap();
+            (repo_dir, wt_dir, base_commit)
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let confidential_diff = "ALICE_PRIVATE_DIFF_LINE\n".repeat(400);
+
+        // 1. require_confirm = true：inspect_worktree_changes 期间并发切号至账号 B，
+        //    必须丢弃审批帧、不入库 pending_approvals，并清理账号 A 的临时 worktree 与分支
+        let (repo_1, wt_1, base_1) =
+            init_git_worktree(tmp.path(), "task-switch-race1", &confidential_diff);
+        let (repo_2, wt_2, base_2) =
+            init_git_worktree(tmp.path(), "task-switch-race2", &confidential_diff);
+
+        let (tx_a, _rx_a) = mpsc::channel::<Message>(16);
+        let (tx_b, mut rx_b) = mpsc::channel::<Message>(16);
+        let rt = Arc::new(Mutex::new(RemoteRuntimeState {
+            conn_id: 300,
+            online: true,
+            active_device_id: Some("dev-alice".to_string()),
+            outbound_tx: Some(tx_a),
+            ..Default::default()
+        }));
+        for (tid, rdir) in [("task-switch-race1", &repo_1), ("task-switch-race2", &repo_2)] {
+            rt.lock().await.active_tasks.insert(
+                tid.to_string(),
+                ActiveTaskEntry {
+                    conn_id: 300,
+                    info: RemoteTaskItem {
+                        id: tid.to_string(),
+                        device_id: "dev-alice".to_string(),
+                        origin: "mobile_text".to_string(),
+                        action: "launch".to_string(),
+                        target_client: Some("claude".to_string()),
+                        model: None,
+                        session_id: Some("claude:alice".to_string()),
+                        cwd: Some(rdir.to_string_lossy().into_owned()),
+                        instruction: "edit code".to_string(),
+                        status: "running".to_string(),
+                        approval_payload: None,
+                        result_summary: None,
+                        created_at: 1,
+                        updated_at: 1,
+                    },
+                    work_name: tid.to_string(),
+                    worktree: None,
+                },
+            );
+        }
+
+        let val_1 = json!({
+            "ok": true,
+            "worktreeCreated": true,
+            "repoRoot": repo_1.to_string_lossy(),
+            "cwd": wt_1.to_string_lossy(),
+            "branchName": "mesh/task-switch-race1",
+            "baseCommit": base_1,
+        });
+        let val_2 = json!({
+            "ok": true,
+            "worktreeCreated": true,
+            "repoRoot": repo_2.to_string_lossy(),
+            "cwd": wt_2.to_string_lossy(),
+            "branchName": "mesh/task-switch-race2",
+            "baseCommit": base_2,
+        });
+
+        let rt_fin = rt.clone();
+        let rt_sw = rt.clone();
+        tokio::join!(
+            async move {
+                finalize_task_dispatch_result(
+                    "launch",
+                    &val_1,
+                    "task-switch-race1",
+                    Some("claude:alice"),
+                    true,
+                    300,
+                    &rt_fin,
+                )
+                .await;
+            },
+            async move {
+                tokio::task::yield_now().await;
+                let mut st = rt_sw.lock().await;
+                st.conn_id = 301;
+                st.active_device_id = Some("dev-bob".to_string());
+                st.outbound_tx = Some(tx_b);
+                // 模拟切号清空或保留残留项两种情形：保留 task-switch-race2 但其 conn_id 仍为 300 != 301
+                st.active_tasks.remove("task-switch-race1");
+                let pending = st.pending_approvals.clone();
+                drop(st);
+                for (_, stale_wt) in pending.drain_all().await {
+                    let _ =
+                        tokio::task::spawn_blocking(move || reject_and_cleanup(&stale_wt)).await;
+                }
+            }
+        );
+
+        // 确定性验证：即便 active_tasks 中仍有旧 conn_id=300 条目，当 st.conn_id 已升至 301 时也必须拦截并清理
+        finalize_task_dispatch_result(
+            "launch",
+            &val_2,
+            "task-switch-race2",
+            Some("claude:alice"),
+            true,
+            300,
+            &rt,
+        )
+        .await;
+
+        assert!(
+            rx_b.try_recv().is_err(),
+            "Account B must never receive Account A diff_preview or task frames"
+        );
+        let pending_ids = rt.lock().await.pending_approvals.list_task_ids().await;
+        assert!(
+            pending_ids.is_empty(),
+            "stale account worktree must not remain in pending_approvals: {pending_ids:?}"
+        );
+        assert!(!wt_1.exists(), "race1 worktree must be cleaned up");
+        assert!(!wt_2.exists(), "race2 worktree must be cleaned up");
+        for (repo, br) in [
+            (&repo_1, "mesh/task-switch-race1"),
+            (&repo_2, "mesh/task-switch-race2"),
+        ] {
+            let out = std::process::Command::new("git")
+                .args(["branch", "--list", br])
+                .current_dir(repo)
+                .output()
+                .unwrap();
+            assert!(
+                String::from_utf8_lossy(&out.stdout).trim().is_empty(),
+                "stale temporary branch {br} must be deleted"
+            );
+        }
+
+        // 2. require_confirm = false（自动合入分支）：切号后绝不把旧账号补丁合入主仓，且清理临时分支
+        let (repo_3, wt_3, base_3) =
+            init_git_worktree(tmp.path(), "task-switch-auto", "AUTO_APPLY_SHOULD_NOT_LAND\n");
+        let val_3 = json!({
+            "ok": true,
+            "worktreeCreated": true,
+            "repoRoot": repo_3.to_string_lossy(),
+            "cwd": wt_3.to_string_lossy(),
+            "branchName": "mesh/task-switch-auto",
+            "baseCommit": base_3,
+        });
+        finalize_task_dispatch_result(
+            "launch",
+            &val_3,
+            "task-switch-auto",
+            None,
+            false,
+            300,
+            &rt,
+        )
+        .await;
+        assert!(
+            !repo_3.join("secret_change.txt").exists(),
+            "stale conn_id must never auto-apply worktree changes to main repo"
+        );
+        assert!(!wt_3.exists(), "stale auto-apply worktree must be cleaned up");
+        assert!(rx_b.try_recv().is_err());
+
+        // 3. handle_task_decision 与 handle_task_dispatch 携带旧 conn_id=300 时必须静默丢弃
+        let (repo_4, wt_4, base_4) =
+            init_git_worktree(tmp.path(), "task-switch-dec", "DECISION_SHOULD_NOT_APPLY\n");
+        let target_4 = WorktreeTarget {
+            repo_root: repo_4.clone(),
+            worktree_path: wt_4.clone(),
+            branch_name: "mesh/task-switch-dec".to_string(),
+            base_commit: base_4,
+        };
+        {
+            let pending = rt.lock().await.pending_approvals.clone();
+            pending
+                .insert("task-switch-dec".to_string(), target_4.clone())
+                .await;
+        }
+        handle_task_decision(
+            json!({
+                "type": "task.decision",
+                "task_id": "task-switch-dec",
+                "decision": "approve",
+            }),
+            300,
+            rt.clone(),
+        )
+        .await;
+        assert!(
+            !repo_4.join("secret_change.txt").exists(),
+            "stale conn_id decision must not approve or apply changes"
+        );
+        let _ = reject_and_cleanup(&target_4);
+
+        handle_task_dispatch(
+            json!({
+                "type": "task.dispatch",
+                "task_id": "task-stale-dispatch",
+                "action": "launch",
+                "model": "--bad-flag",
+            }),
+            300,
+            "dev-alice".to_string(),
+            rt.clone(),
+        )
+        .await;
+        assert!(
+            rx_b.try_recv().is_err(),
+            "stale conn_id dispatch must not emit frames to Account B"
+        );
+    }
+
+    #[test]
+    fn kill_process_tree_guards_boundary_pids_and_terminates_isolated_child_group() {
+        // 边界非法 PID（0、1、i32::MAX+1 溢出边界、u32::MAX）必须安全空操作返回，绝不 panic 或误杀自身进程组
+        for invalid_pid in [0u32, 1u32, (i32::MAX as u32) + 1, u32::MAX] {
+            kill_process_tree(invalid_pid);
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            let mut child = std::process::Command::new("sh")
+                .args(["-c", "sleep 30"])
+                .process_group(0)
+                .spawn()
+                .expect("spawn isolated sleep process group");
+            let pid = child.id();
+            assert!(pid > 1 && pid <= i32::MAX as u32);
+            kill_process_tree(pid);
+            let status = child.wait().expect("wait killed child");
+            assert!(!status.success(), "killed child group must not exit 0");
+        }
+    }
+
+    #[tokio::test]
+    async fn validate_task_id_and_sanitize_short_id_prevent_empty_and_wildcard_injection() {
+        for valid in [
+            "550e8400-e29b-41d4-a716-446655440000",
+            " task_01234567-89ab-4cde-8f01-23456789abcd ",
+            "task-123_abc",
+            "a1",
+            &"t".repeat(MAX_TASK_ID_CHARS),
+        ] {
+            let checked = validate_task_id(valid).expect("valid task_id must pass");
+            assert_eq!(checked, valid.trim());
+            let short = sanitize_task_short_id(&checked).expect("short_id must be non-empty");
+            assert!(!short.is_empty() && short.len() <= 16);
+            assert!(short
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')));
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            "*",
+            "?",
+            "task-*",
+            "task-?",
+            "task-[a-z]",
+            "../escape",
+            "mesh/task-1",
+            "-leading-dash",
+            "---",
+            "___",
+            "-_-_",
+            "task id with spaces",
+            "task\nid",
+            "task\u{0000}id",
+            &"x".repeat(MAX_TASK_ID_CHARS + 1),
+        ] {
+            assert!(
+                validate_task_id(invalid).is_err(),
+                "invalid task_id must be rejected: {invalid:?}"
+            );
+        }
+
+        assert_eq!(sanitize_task_short_id("  **??--abc_123--** "), Some("abc_123".to_string()));
+        assert_eq!(sanitize_task_short_id("***???---___"), None);
+        assert_eq!(sanitize_task_short_id("   "), None);
+
+        let (tx, mut rx) = mpsc::channel::<Message>(8);
+        let rt = Arc::new(Mutex::new(RemoteRuntimeState {
+            conn_id: 401,
+            outbound_tx: Some(tx),
+            ..Default::default()
+        }));
+        for bad_tid in ["", "   ", "*", "task-*", "../evil", "---"] {
+            handle_task_dispatch(
+                json!({
+                    "type": "task.dispatch",
+                    "task_id": bad_tid,
+                    "action": "launch",
+                    "model": "--bad-model",
+                }),
+                401,
+                "dev-1".to_string(),
+                rt.clone(),
+            )
+            .await;
+        }
+        assert!(rt.lock().await.active_tasks.is_empty());
+        assert!(rx.try_recv().is_err());
     }
 }
