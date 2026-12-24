@@ -24,6 +24,15 @@ on:
         type: boolean
         required: false
         default: false
+      promote_latest:
+        description: "Promote this release to root dl.lven.asia/tako-switch/latest.json and GitHub Latest (set false for staged candidate rollout)"
+        type: boolean
+        required: false
+        default: true
+      promote_tag:
+        description: "Atomic promotion mode: skip builds, verify HTTP 206 on existing tag CDN assets, then switch root latest.json and GitHub --latest to this tag"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -52,7 +61,7 @@ jobs:
             updater_key: windows-x86_64
             asset_prefix: windows-x64
     runs-on: ${{ matrix.os }}
-    if: ${{ inputs.resync_tag == '' }}
+    if: ${{ inputs.resync_tag == '' && inputs.promote_tag == '' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -235,7 +244,7 @@ jobs:
 
   testbench-gate:
     name: TestBench Dual-Platform Gate (Win11 + macOS)
-    if: ${{ inputs.resync_tag == '' && inputs.skip_testbench_gate != true }}
+    if: ${{ inputs.resync_tag == '' && inputs.promote_tag == '' && inputs.skip_testbench_gate != true }}
     uses: ./.github/workflows/testbench-gate.yml
     with:
       app: claude
@@ -245,14 +254,14 @@ jobs:
       name_prefix: release-${{ inputs.tag || github.ref_name }}
 
   publish:
-    name: Publish Release, Checksums & Latest-Only Prune
+    name: Publish Release, Checksums & Retain Last 5 v2 Releases
     needs: [build, testbench-gate]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     concurrency:
       group: tako-switch-release-publish
       cancel-in-progress: false
-    if: ${{ !cancelled() && inputs.resync_tag == '' && needs.build.result == 'success' && (needs.testbench-gate.result == 'success' || needs.testbench-gate.result == 'skipped') }}
+    if: ${{ !cancelled() && inputs.resync_tag == '' && inputs.promote_tag == '' && needs.build.result == 'success' && (needs.testbench-gate.result == 'success' || needs.testbench-gate.result == 'skipped') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -263,10 +272,11 @@ jobs:
           path: collected
           pattern: assets-*
 
-      - name: Generate latest.json, SHA256SUMS.txt, publish Release & prune old v2 releases
+      - name: Generate latest.json, SHA256SUMS.txt, publish Release & retain last 5 v2 releases
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_INPUT: ${{ inputs.tag }}
+          PROMOTE_LATEST: ${{ github.event_name != 'workflow_dispatch' || inputs.promote_latest != false }}
         run: |
           set -euo pipefail
           tag="${TAG_INPUT:-${GITHUB_REF_NAME}}"
@@ -315,24 +325,26 @@ jobs:
           open("release-files/SHA256SUMS.txt", "w", encoding="utf-8").writelines(sums)
           PY
 
-          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$tag" release-files/* -R "$GITHUB_REPOSITORY" --clobber
-            gh release edit "$tag" -R "$GITHUB_REPOSITORY" --notes-file release-notes.md
+          if [ "$PROMOTE_LATEST" = "true" ]; then
+            if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release upload "$tag" release-files/* -R "$GITHUB_REPOSITORY" --clobber
+              gh release edit "$tag" -R "$GITHUB_REPOSITORY" --notes-file release-notes.md --prerelease=false --latest
+            else
+              gh release create "$tag" release-files/* -R "$GITHUB_REPOSITORY" --title "Tako Switch $tag" --notes-file release-notes.md --latest
+            fi
           else
-            gh release create "$tag" release-files/* -R "$GITHUB_REPOSITORY" --title "Tako Switch $tag" --notes-file release-notes.md --latest
+            echo "=== Staged candidate release ($tag): publishing as prerelease without overriding GitHub Latest ==="
+            if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release upload "$tag" release-files/* -R "$GITHUB_REPOSITORY" --clobber
+              gh release edit "$tag" -R "$GITHUB_REPOSITORY" --notes-file release-notes.md --prerelease --latest=false
+            else
+              gh release create "$tag" release-files/* -R "$GITHUB_REPOSITORY" --title "Tako Switch $tag" --notes-file release-notes.md --prerelease --latest=false
+            fi
           fi
 
-          # Retain only the newest v2.* release on GitHub Releases (never touch legacy v4.* releases).
-          gh release list -R "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName' | while read -r old_tag; do
-            case "$old_tag" in
-              v2.*)
-                if [ "$old_tag" != "$tag" ]; then
-                  echo "Pruning obsolete v2 release: $old_tag"
-                  gh release delete "$old_tag" -R "$GITHUB_REPOSITORY" --yes || true
-                fi
-                ;;
-            esac
-          done
+          # Retain the 5 newest v2.* releases by semver descending (never touch legacy v4.* releases)
+          # so dual-version staged rollouts and instant rollbacks always have intact release artifacts.
+          python3 scripts/prune_old_releases.py --repo "$GITHUB_REPOSITORY" --current-tag "$tag" --keep 5
 
   sync-cdn:
     name: Sync China CDN (R2 + DogeCloud OSS -> dl.lven.asia)
@@ -342,7 +354,7 @@ jobs:
     concurrency:
       group: tako-switch-cdn-sync
       cancel-in-progress: false
-    if: ${{ always() && (inputs.resync_tag != '' || needs.publish.result == 'success') }}
+    if: ${{ always() && inputs.promote_tag == '' && (inputs.resync_tag != '' || needs.publish.result == 'success') }}
     steps:
       - uses: actions/checkout@v4
 
@@ -380,6 +392,7 @@ jobs:
         env:
           TAG_INPUT: ${{ inputs.tag }}
           RESYNC_TAG: ${{ inputs.resync_tag }}
+          PROMOTE_LATEST: ${{ github.event_name != 'workflow_dispatch' || inputs.promote_latest != false }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           R2_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -393,8 +406,82 @@ jobs:
         run: |
           set -euo pipefail
           tag="${RESYNC_TAG:-${TAG_INPUT:-$GITHUB_REF_NAME}}"
-          python3 scripts/sync-release-cdn.py --tag "$tag" --require r2 --require doge --verify
+          extra_args=()
+          if [ "$PROMOTE_LATEST" != "true" ]; then
+            echo "=== Staged candidate CDN sync ($tag): skipping root tako-switch/latest.json ==="
+            extra_args+=(--skip-root-latest)
+          fi
+          python3 scripts/sync-release-cdn.py --tag "$tag" --require r2 --require doge --verify "${extra_args[@]}"
 
       - name: Clean temporary release artifacts on self-hosted runner
+        if: always()
+        run: rm -rf release-files latest-cn.json
+
+  promote:
+    name: Promote Existing Tag to Latest (CDN 206 Gate + GitHub Latest)
+    runs-on: ${{ vars.CDN_SYNC_RUNNER || 'tako-cdn-sync' }}
+    timeout-minutes: 20
+    concurrency:
+      group: tako-switch-cdn-sync
+      cancel-in-progress: false
+    if: ${{ inputs.promote_tag != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download latest.json from target GitHub Release & build latest-cn.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROMOTE_TAG: ${{ inputs.promote_tag }}
+        run: |
+          set -euo pipefail
+          tag="$PROMOTE_TAG"
+          rm -rf release-files latest-cn.json
+          mkdir -p release-files
+          gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null
+          gh release download "$tag" -R "$GITHUB_REPOSITORY" --pattern "latest.json" --dir release-files --clobber
+          SYNC_TAG="$tag" python3 - <<'PY'
+          import json, os
+          tag = os.environ["SYNC_TAG"]
+          gh_base = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{tag}"
+          cn_base = f"https://dl.lven.asia/tako-switch/releases/{tag}"
+          data = json.load(open("release-files/latest.json", encoding="utf-8"))
+          if data.get("version") != tag.lstrip("v"):
+              raise SystemExit(f"latest.json version {data.get('version')} does not match tag {tag}; refusing to promote")
+          for plat in (data.get("platforms") or {}).values():
+              url = str(plat.get("url") or "")
+              if not url.startswith(gh_base + "/"):
+                  raise SystemExit(f"unexpected upstream platform url {url}; refusing to rewrite")
+              plat["url"] = cn_base + url[len(gh_base):]
+          json.dump(data, open("latest-cn.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+          PY
+          echo "=== promote payload ($tag) ==="
+          cat latest-cn.json
+
+      - name: Verify CDN 206 & atomically switch root latest.json to target tag
+        env:
+          PROMOTE_TAG: ${{ inputs.promote_tag }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          DOGE_ACCESS_KEY: ${{ secrets.DOGE_ACCESS_KEY }}
+          DOGE_SECRET_KEY: ${{ secrets.DOGE_SECRET_KEY }}
+          DOGE_OSS_BUCKET: ${{ secrets.DOGE_OSS_BUCKET }}
+        run: |
+          set -euo pipefail
+          python3 scripts/sync-release-cdn.py --tag "$PROMOTE_TAG" --latest-cn latest-cn.json --promote-only --require r2 --require doge --verify
+
+      - name: Mark GitHub Release as Latest (non-prerelease)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROMOTE_TAG: ${{ inputs.promote_tag }}
+        run: |
+          set -euo pipefail
+          gh release edit "$PROMOTE_TAG" -R "$GITHUB_REPOSITORY" --prerelease=false --latest
+
+      - name: Clean temporary promote artifacts on self-hosted runner
         if: always()
         run: rm -rf release-files latest-cn.json

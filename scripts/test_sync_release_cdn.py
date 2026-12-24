@@ -105,17 +105,22 @@ class SyncReleaseCdnTests(unittest.TestCase):
             latest = write_latest_cn(tmp, ["https://dl.lven.asia/tako-switch/releases/v9.9.9/app.dmg"])
             fake = FakeS3("mybucket")
             keys = mod.sync_release_to_bucket(fake, tag="v9.9.9", files=files, latest_cn=latest)
-            # Binaries land before latest.json so clients never see a pointer to 404 artifacts.
+            # Binaries land before per-version latest-cn.json and root latest.json so clients never see 404 artifacts.
             self.assertEqual(
                 keys,
                 [
                     "tako-switch/releases/v9.9.9/SHA256SUMS.txt",
                     "tako-switch/releases/v9.9.9/app.dmg",
+                    "tako-switch/releases/v9.9.9/latest-cn.json",
                     "tako-switch/latest.json",
                 ],
             )
             by_key = {k: (cc, ct) for k, cc, ct in fake.uploaded}
             self.assertEqual(by_key["tako-switch/releases/v9.9.9/app.dmg"], (mod.BINARY_CACHE_CONTROL, None))
+            self.assertEqual(
+                by_key["tako-switch/releases/v9.9.9/latest-cn.json"],
+                (mod.LATEST_CACHE_CONTROL, mod.LATEST_CONTENT_TYPE),
+            )
             self.assertEqual(
                 by_key["tako-switch/latest.json"],
                 (mod.LATEST_CACHE_CONTROL, mod.LATEST_CONTENT_TYPE),
@@ -131,8 +136,11 @@ class SyncReleaseCdnTests(unittest.TestCase):
             key = "tako-switch/releases/v9.9.9/app.dmg"
             fake.heads[key] = {"ContentLength": len("blob-app.dmg")}
             keys = mod.sync_release_to_bucket(fake, tag="v9.9.9", files=files, latest_cn=latest)
-            self.assertEqual(keys, [key, "tako-switch/latest.json"])
-            self.assertEqual([k for k, _, _ in fake.uploaded], ["tako-switch/latest.json"])
+            self.assertEqual(keys, [key, "tako-switch/releases/v9.9.9/latest-cn.json", "tako-switch/latest.json"])
+            self.assertEqual(
+                [k for k, _, _ in fake.uploaded],
+                ["tako-switch/releases/v9.9.9/latest-cn.json", "tako-switch/latest.json"],
+            )
 
     def test_sync_release_to_bucket_optional_binary_warns(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -147,7 +155,11 @@ class SyncReleaseCdnTests(unittest.TestCase):
             )
             self.assertEqual(
                 keys,
-                ["tako-switch/releases/v9.9.9/app2.dmg", "tako-switch/latest.json"],
+                [
+                    "tako-switch/releases/v9.9.9/app2.dmg",
+                    "tako-switch/releases/v9.9.9/latest-cn.json",
+                    "tako-switch/latest.json",
+                ],
             )
 
     def test_sync_release_to_bucket_binary_failure_raises(self) -> None:
@@ -682,11 +694,205 @@ class SyncReleaseCdnTests(unittest.TestCase):
             self.assertEqual(
                 events,
                 [
-                    "refresh:url:['https://dl.lven.asia/tako-switch/latest.json']",
+                    "refresh:url:['https://dl.lven.asia/tako-switch/latest.json', 'https://dl.lven.asia/tako-switch/releases/v2.4.27/latest-cn.json']",
                     "verify_platforms",
+                    "verify_latest:https://dl.lven.asia/tako-switch/releases/v2.4.27/latest-cn.json:True",
                     "verify_latest:https://dl.lven.asia/tako-switch/latest.json:True",
                 ],
             )
+
+    def test_skip_root_latest_uploads_versioned_manifest_without_touching_root(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            make_release_dir(tmp, ["app.dmg"])
+            latest = write_latest_cn(
+                tmp,
+                ["https://dl.lven.asia/tako-switch/releases/v2.4.28/app.dmg"],
+                version="2.4.28",
+            )
+            fake_s3 = FakeS3("doge-bucket")
+            refreshed: list[list[str]] = []
+            verified_urls: list[str] = []
+
+            def fake_refresh(ak, sk, urls, *, rtype="url", **kwargs):
+                refreshed.append(list(urls))
+                return mod.CdnRefreshResult(ok=True, urls=urls, task_id="REFRESH.TX.2", count=len(urls), code=200)
+
+            def fake_verify_latest(path, **kwargs):
+                verified_urls.append(str(kwargs.get("latest_url")))
+                return mod.LatestVerifyResult(
+                    expected_version="2.4.28",
+                    origin_url=str(kwargs.get("latest_url")) + "?cb=1",
+                    origin_version="2.4.28",
+                    edge_url=str(kwargs.get("latest_url")),
+                    edge_version="2.4.28",
+                    edge_fresh=True,
+                )
+
+            env = {
+                "DOGE_ACCESS_KEY": "ak_test",
+                "DOGE_SECRET_KEY": "sk_test",
+                "DOGE_OSS_BUCKET": "doge-bucket",
+                "R2_BUCKET": "",
+                "R2_ENDPOINT_URL": "",
+            }
+            with mock.patch.dict("os.environ", env, clear=False):
+                with mock.patch.object(mod, "build_targets", return_value=[("dogecloud", fake_s3)]):
+                    with mock.patch.object(mod, "refresh_dogecloud_cdn_urls", side_effect=fake_refresh):
+                        with mock.patch.object(mod, "verify_platform_urls", return_value=["https://dl.lven.asia/tako-switch/releases/v2.4.28/app.dmg"]):
+                            with mock.patch.object(mod, "verify_latest_json", side_effect=fake_verify_latest):
+                                rc = mod.main([
+                                    "--tag", "v2.4.28",
+                                    "--release-dir", str(tmp / "release-files"),
+                                    "--latest-cn", str(latest),
+                                    "--skip-root-latest",
+                                    "--verify",
+                                ])
+            self.assertEqual(rc, 0)
+            uploaded_keys = [k for k, _, _ in fake_s3.uploaded]
+            self.assertEqual(
+                uploaded_keys,
+                [
+                    "tako-switch/releases/v2.4.28/app.dmg",
+                    "tako-switch/releases/v2.4.28/latest-cn.json",
+                ],
+            )
+            self.assertNotIn("tako-switch/latest.json", uploaded_keys)
+            self.assertEqual(
+                refreshed,
+                [["https://dl.lven.asia/tako-switch/releases/v2.4.28/latest-cn.json"]],
+            )
+            self.assertEqual(
+                verified_urls,
+                ["https://dl.lven.asia/tako-switch/releases/v2.4.28/latest-cn.json"],
+            )
+
+    def test_promote_only_verifies_206_before_switching_root_latest(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            # Notice: no release-files/ directory at all in promote-only mode!
+            latest = write_latest_cn(
+                tmp,
+                ["https://dl.lven.asia/tako-switch/releases/v2.4.28/app.dmg"],
+                version="2.4.28",
+            )
+            fake_s3 = FakeS3("doge-bucket")
+            events: list[str] = []
+
+            def fake_206(path, **kwargs):
+                # Must execute BEFORE any upload to S3.
+                self.assertEqual(fake_s3.uploaded, [])
+                events.append("verify_206")
+                return ["https://dl.lven.asia/tako-switch/releases/v2.4.28/app.dmg"]
+
+            def fake_refresh(ak, sk, urls, *, rtype="url", **kwargs):
+                events.append(f"refresh:{urls}")
+                return mod.CdnRefreshResult(ok=True, urls=urls, task_id="REFRESH.TX.3", count=len(urls), code=200)
+
+            def fake_verify_latest(path, **kwargs):
+                events.append(f"verify_latest:{kwargs.get('latest_url')}")
+                return mod.LatestVerifyResult(
+                    expected_version="2.4.28",
+                    origin_url=str(kwargs.get("latest_url")) + "?cb=1",
+                    origin_version="2.4.28",
+                    edge_url=str(kwargs.get("latest_url")),
+                    edge_version="2.4.28",
+                    edge_fresh=True,
+                )
+
+            env = {
+                "DOGE_ACCESS_KEY": "ak_test",
+                "DOGE_SECRET_KEY": "sk_test",
+                "DOGE_OSS_BUCKET": "doge-bucket",
+                "R2_BUCKET": "",
+                "R2_ENDPOINT_URL": "",
+            }
+            with mock.patch.dict("os.environ", env, clear=False):
+                with mock.patch.object(mod, "build_targets", return_value=[("dogecloud", fake_s3)]):
+                    with mock.patch.object(mod, "verify_platform_urls_range_206", side_effect=fake_206):
+                        with mock.patch.object(mod, "refresh_dogecloud_cdn_urls", side_effect=fake_refresh):
+                            with mock.patch.object(mod, "verify_latest_json", side_effect=fake_verify_latest):
+                                rc = mod.main([
+                                    "--tag", "v2.4.28",
+                                    "--release-dir", str(tmp / "nonexistent-dir"),
+                                    "--latest-cn", str(latest),
+                                    "--promote-only",
+                                    "--verify",
+                                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                [k for k, _, _ in fake_s3.uploaded],
+                [
+                    "tako-switch/releases/v2.4.28/latest-cn.json",
+                    "tako-switch/latest.json",
+                ],
+            )
+            self.assertEqual(
+                events,
+                [
+                    "verify_206",
+                    "refresh:['https://dl.lven.asia/tako-switch/latest.json', 'https://dl.lven.asia/tako-switch/releases/v2.4.28/latest-cn.json']",
+                    "verify_latest:https://dl.lven.asia/tako-switch/releases/v2.4.28/latest-cn.json",
+                    "verify_latest:https://dl.lven.asia/tako-switch/latest.json",
+                ],
+            )
+
+    def test_promote_only_aborts_if_206_check_fails_and_rejects_flag_conflict(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            latest = write_latest_cn(
+                tmp,
+                ["https://dl.lven.asia/tako-switch/releases/v2.4.28/app.dmg"],
+                version="2.4.28",
+            )
+            fake_s3 = FakeS3("doge-bucket")
+            with mock.patch.object(mod, "build_targets", return_value=[("dogecloud", fake_s3)]):
+                with mock.patch.object(
+                    mod,
+                    "verify_platform_urls_range_206",
+                    side_effect=RuntimeError("CDN 206 range verification failed"),
+                ):
+                    with self.assertRaises(RuntimeError):
+                        mod.main([
+                            "--tag", "v2.4.28",
+                            "--latest-cn", str(latest),
+                            "--promote-only",
+                        ])
+            self.assertEqual(fake_s3.uploaded, [])
+
+            with self.assertRaises(RuntimeError):
+                mod.main([
+                    "--tag", "v2.4.28",
+                    "--latest-cn", str(latest),
+                    "--promote-only",
+                    "--skip-root-latest",
+                ])
+
+    def test_verify_platform_urls_range_206_checks_range_header_and_status(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            latest = write_latest_cn(
+                Path(td),
+                ["https://dl.lven.asia/tako-switch/releases/v2.4.28/app.dmg"],
+                version="2.4.28",
+            )
+            seen_ranges: list[str | None] = []
+            responses = iter([FakeResp(200, b"x"), FakeResp(206, b"x")])
+
+            def opener(req, timeout=None):
+                seen_ranges.append(req.get_header("Range"))
+                return next(responses)
+
+            urls = mod.verify_platform_urls_range_206(latest, retries=2, delay=0, opener=opener)
+            self.assertEqual(urls, ["https://dl.lven.asia/tako-switch/releases/v2.4.28/app.dmg"])
+            self.assertEqual(seen_ranges, ["bytes=0-0", "bytes=0-0"])
+
+            with self.assertRaises(RuntimeError):
+                mod.verify_platform_urls_range_206(
+                    latest,
+                    retries=1,
+                    delay=0,
+                    opener=lambda req, timeout=None: FakeResp(404, b""),
+                )
 
     def test_main_skip_and_strict_cdn_refresh_flags(self) -> None:
         with tempfile.TemporaryDirectory() as td:

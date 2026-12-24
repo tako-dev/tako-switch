@@ -297,7 +297,7 @@ export function UpdatePreviewModal({
     ? null
     : formatShortDate(target.update.publishedAt);
   const sourceLabel = isSelf
-    ? target.source === "oss"
+    ? target.source === "gateway" || target.source === "oss"
       ? "国内高速镜像"
       : "GitHub Releases"
     : null;
