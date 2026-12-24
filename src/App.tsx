@@ -23,6 +23,7 @@ import {
   type EdgeOneSiteRecord,
   type EdgeOneStatus,
   type ExtensionsSummary,
+  type FeedbackOpenEntry,
   type GrowthSnapshot,
   type IdeEditorId,
   type IdePluginId,
@@ -2511,6 +2512,18 @@ export default function App() {
 
   const uiMode: UiMode = dashboard?.state.uiMode ?? "simple";
 
+  const handleOpenFeedbackModal = useCallback(
+    (entry: FeedbackOpenEntry) => {
+      setShowFeedbackModal(true);
+      void api.trackFrontendUiEvent({
+        eventName: "feedback_open",
+        entry,
+        uiMode: uiMode === "simple" ? "simple" : "pro",
+      });
+    },
+    [uiMode],
+  );
+
   const handleChangeUiMode = useCallback(
     (nextMode: UiMode, note?: string) => {
       setShowModeGuide(false);
@@ -3291,7 +3304,7 @@ export default function App() {
             onInstallOrUpgrade={requestInstallOrUpgrade}
             onCancelInstall={(id) => void handleCancelAppInstall(id)}
             onOpenChangelog={() => setShowChangelogModal(true)}
-            onOpenFeedback={() => setShowFeedbackModal(true)}
+            onOpenFeedback={() => handleOpenFeedbackModal("general_settings")}
             onNavigate={navigate}
           />
         )}
@@ -3648,7 +3661,7 @@ export default function App() {
           <span className="h-3 w-px bg-[var(--border)]" />
           <button
             type="button"
-            onClick={() => setShowFeedbackModal(true)}
+            onClick={() => handleOpenFeedbackModal("status_bar")}
             className="inline-flex items-center gap-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] transition cursor-pointer"
           >
             <MessageSquare className="h-3 w-3" />

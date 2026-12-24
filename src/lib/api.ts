@@ -1217,6 +1217,18 @@ export interface FrontendErrorInput {
   context?: Record<string, unknown>;
 }
 
+export type FrontendUiEventName = "feedback_open";
+
+export type FeedbackOpenEntry = "status_bar" | "general_settings";
+
+export type AnalyticsUiMode = "simple" | "pro";
+
+export interface FrontendUiEventInput {
+  eventName: FrontendUiEventName;
+  entry?: FeedbackOpenEntry;
+  uiMode?: AnalyticsUiMode;
+}
+
 export type FeedbackCategory =
   | "bug"
   | "install"
@@ -1826,6 +1838,10 @@ export const api = {
   reportFrontendError: (input: FrontendErrorInput) =>
     invoke<void>("report_frontend_error", { input }).catch(() => {
       // Telemetry error capture must never disrupt the UI.
+    }),
+  trackFrontendUiEvent: (input: FrontendUiEventInput) =>
+    invoke<void>("track_frontend_ui_event", { input }).catch(() => {
+      // Telemetry UI tracking must never disrupt user flows.
     }),
   submitUserFeedback: (input: FeedbackSubmission) =>
     invoke<FeedbackReceipt>("submit_user_feedback", { input }),
