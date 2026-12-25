@@ -9,14 +9,14 @@
     ],
     "notes": "所有桌面客户端与受控 CLI 工具（如 agy）版本由此锁文件统一管控。上线新版前须先拉取官方 changelog 分析并通过对应门禁验收（Desktop 三门禁 + Win-Lab；agy 须先在隔离测试台完成全平台真实 SHA-512 校验，并实测现役 Tako 网关模式与云端坐席代理模式），再由人工 promote 更新此文件并渲染 manifest/manifest.json 与 manifest/agy-cli/manifests/*.json。旧自研 agy-gateway 已退役，不再作为 agy 验收前置。"
   },
-  "updatedAt": "2026-12-24T11:16:55Z",
+  "updatedAt": "2026-12-25T15:07:42Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
-      "version": "0.1.64",
+      "version": "0.1.65",
       "status": "approved",
-      "approvedAt": "2026-12-23T18:29:12Z",
-      "changelogSummary": "0.1.64：默认生图模型升级至 gpt-image-2.6-sunburst（PR #77，显式指定 gpt-image-2 仍原样兼容）；产品版本同步至 0.1.64 并更新新装/升级插件 pin 至 dsh-tako@0.7.3（PR #78），内置 DSH 运行时保持 0.3.0-rc.4，无配置或凭据兼容破坏性变更。macOS arm64 三门禁全 pass（TestBench run-20261223-039，2026-12-23T18:27Z，exit 0，3/3 PASS，sha256 b6b96800 与官方 SHA256SUMS 及 OSS latest.json 一致，cleaned=true），Windows x64 汉化与注入 pass、异常审计 warn（run-20261223-040，2026-12-23T18:28Z，exit 0，sha256 1e4a5913 一致，cleaned=true；warn 仅因仓库尚无 dsh-tako.windows.json 基线档案，不构成放行阻塞）。",
+      "approvedAt": "2026-12-25T15:07:42Z",
+      "changelogSummary": "0.1.65：国内下载通道改直发 dl.lven.asia 并支持自动清理过期安装包（PR #79 / #81）；新装/升级插件 pin 同步升级至 dsh-tako@0.7.4（PR #80，含自动压缩修复）；桌面端与托盘图标统一替换为小章鱼骑小鲸鱼主视觉（PR #82）；产品版本同步至 0.1.65（PR #83），无配置或凭据兼容破坏性变更。macOS arm64 三门禁全 pass（TestBench run-20261225-003，2026-12-25T14:11Z，exit 0，3/3 PASS，sha256 4732f150 与官方 SHA256SUMS 及 dl.lven.asia 产物字节核验一致，cleaned=true），Windows x64 汉化与注入 pass、异常审计 warn（TestBench run-20261225-012，2026-12-25T15:04Z，exit 0，sha256 91f6a13c 一致，cleaned=true；warn 仅因仓库尚无 dsh-tako.windows.json 基线档案，不构成放行阻塞）。",
       "gates": {
         "localization": "pass",
         "injection": "pass",
@@ -28,36 +28,36 @@
       },
       "platforms": {
         "macos-arm64": {
-          "url": "https://dl.lven.asia/apps/dsh-tako/macos-arm64/0.1.64/DSH-Tako-0.1.64-mac-arm64.dmg",
-          "version": "0.1.64",
+          "url": "https://dl.lven.asia/apps/dsh-tako/macos-arm64/0.1.65/DSH-Tako-0.1.65-mac-arm64.dmg",
+          "version": "0.1.65",
           "installType": "dmg",
-          "fallbackUrl": "https://github.com/tako-dev/dsh-tako-desktop/releases/download/v0.1.64/DSH-Tako-0.1.64-mac-arm64.dmg",
-          "sha256": "b6b968005bd3c10e4784eba85c63d239fbce835f3746d6f8be36b9c16b2e73b2",
-          "size": 296846160,
+          "fallbackUrl": "https://github.com/tako-dev/dsh-tako-desktop/releases/download/v0.1.65/DSH-Tako-0.1.65-mac-arm64.dmg",
+          "sha256": "4732f1502a4c006362334c4eaeaf42105cd4a65450ae10aded95088775c3b542",
+          "size": 297243993,
           "appBundleName": "DSH Tako.app"
         },
         "windows-x64": {
-          "url": "https://dl.lven.asia/apps/dsh-tako/windows-x64/0.1.64/DSH-Tako-0.1.64-win-x64.exe",
-          "version": "0.1.64",
+          "url": "https://dl.lven.asia/apps/dsh-tako/windows-x64/0.1.65/DSH-Tako-0.1.65-win-x64.exe",
+          "version": "0.1.65",
           "installType": "exe",
-          "fallbackUrl": "https://github.com/tako-dev/dsh-tako-desktop/releases/download/v0.1.64/DSH-Tako-0.1.64-win-x64.exe",
-          "sha256": "1e4a591371094f2a6bd13479f90f8254c0a342691b89139b62a761ef76962072",
-          "size": 343962082,
+          "fallbackUrl": "https://github.com/tako-dev/dsh-tako-desktop/releases/download/v0.1.65/DSH-Tako-0.1.65-win-x64.exe",
+          "sha256": "91f6a13cc2a51086e31fcfd545b51e2633a22790f49b1cf59ec69b5f6736b28a",
+          "size": 344076519,
           "silentArgs": [
             "/S"
           ]
         }
       },
-      "releaseNotes": "DeepSeek（原 DSH Tako）0.1.64：默认生图模型升级至 gpt-image-2.6-sunburst，同步更新内置插件至 0.7.3，保留原有 Tako 登录与配置。",
+      "releaseNotes": "DeepSeek（原 DSH Tako）0.1.65：焕新桌面与托盘主视觉图标，内置插件升级至 0.7.4 并优化长对话自动压缩体验，保留原有 Tako 登录与配置。",
       "highlights": [
-        "默认生图模型升级至 gpt-image-2.6-sunburst，同时兼容显式指定旧模型",
-        "新装与升级同步内置插件至 0.7.3，优化整体稳定性",
-        "平滑升级并完整保留现有 Tako 登录状态、模型目录与个人配置"
+        "焕新桌面应用与系统托盘图标为小章鱼骑小鲸鱼主视觉，视觉识别更统一",
+        "新装与升级同步内置插件至 0.7.4，优化长对话自动压缩与整体稳定性",
+        "国内高速下载通道全面升级，平滑升级并完整保留现有 Tako 登录状态与个人配置"
       ],
-      "publishedAt": "2026-12-23T16:37:35Z",
+      "publishedAt": "2026-12-25T12:26:00Z",
       "changelogUrl": "https://github.com/tako-dev/dsh-tako-desktop/releases",
       "compatibilityNote": "已通过 macOS 与 Windows 双端兼容性及签名验证，原生简体中文并采用国内高速下载，安装后可直接使用 Tako 模型。",
-      "verificationAudit": "已通过 macOS arm64 与 Windows x64 双平台沙盒三门禁验收（TestBench run-20261223-039 / run-20261223-040，2026-12-23T18:27Z–18:28Z，exit=0，cleaned=true）；自研原生简体中文客户端。Windows 异常审计仅因尚无 dsh-tako.windows.json 基线档案提示 warn，不构成放行阻塞；win11 Hyper-V 母盘未就位期间 Gate 4 冷启动按既定口径不阻塞。国内主链统一指向 dl.lven.asia，回退地址指向 GitHub Releases。"
+      "verificationAudit": "已通过 macOS arm64 与 Windows x64 双平台沙盒三门禁验收（TestBench run-20261225-003 / run-20261225-012，2026-12-25T14:11Z–15:04Z，exit=0，cleaned=true）；自研原生简体中文客户端。Windows 异常审计仅因尚无 dsh-tako.windows.json 基线档案提示 warn，不构成放行阻塞；win11 Hyper-V 母盘未就位期间 Gate 4 冷启动按既定口径不阻塞。国内主链统一指向 dl.lven.asia（双端 0.1.65 安装包实测 HEAD 200 + Range 206 且大小与头尾字节与 GitHub Releases 一致），回退地址指向 GitHub Releases。"
     },
     "codex": {
       "displayName": "Codex Desktop",
