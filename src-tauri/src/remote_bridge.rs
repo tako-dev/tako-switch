@@ -3855,9 +3855,10 @@ pub fn sanitize_task_short_id(raw: &str) -> Option<String> {
     }
 }
 
-/// 校验 `task.dispatch` 传入的 `model` 参数（本机最后一道防线，防 CLI flag / 参数注入）：
+/// 校验 `task.dispatch` 传入的 `model` 参数（本机最后一道防线，防 CLI flag / 路径穿越 / 参数注入）：
 /// - trim 后非空且 `<= 128` 字符
-/// - 绝不以 `-` 开头
+/// - 绝不以 `-` 开头，且首字符必须为 ASCII 字母或数字（拦前导 `/`、`.`）
+/// - 禁止 `..` 与 `//`
 /// - 仅允许 ASCII 字母/数字及 `.` `_` `-` `:` `/` `@`
 pub fn validate_launch_model(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
@@ -3871,6 +3872,20 @@ pub fn validate_launch_model(raw: &str) -> Result<String, String> {
     }
     if trimmed.starts_with('-') {
         return Err("模型标识不能以 '-' 开头".to_string());
+    }
+    if trimmed.starts_with('/')
+        || trimmed.starts_with('.')
+        || trimmed.contains("..")
+        || trimmed.contains("//")
+    {
+        return Err("模型标识包含非法路径片段".to_string());
+    }
+    if !trimmed
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+    {
+        return Err("模型标识必须以字母或数字开头".to_string());
     }
     if !trimmed
         .chars()
@@ -3936,6 +3951,20 @@ fn build_launch_mesh_payload(
         "async": async_mode,
         "isolate_worktree": isolate_worktree,
         "name": work_name,
+        "timeout_ms": DEFAULT_REMOTE_TIMEOUT_MS,
+    });
+    if let Some(m) = model {
+        obj["model"] = Value::String(m.to_string());
+    }
+    obj
+}
+
+fn build_chat_mesh_payload(session_id: &str, message: &str, model: Option<&str>) -> Value {
+    let mut obj = json!({
+        "session_id": session_id,
+        "message": message,
+        "wait": true,
+        "no_envelope": true,
         "timeout_ms": DEFAULT_REMOTE_TIMEOUT_MS,
     });
     if let Some(m) = model {
@@ -4239,13 +4268,11 @@ async fn handle_task_dispatch(
             &work_name,
             model.as_deref(),
         ),
-        "chat" => json!({
-            "session_id": session_id.as_deref().unwrap_or(""),
-            "message": instruction,
-            "wait": true,
-            "no_envelope": true,
-            "timeout_ms": DEFAULT_REMOTE_TIMEOUT_MS,
-        }),
+        "chat" => build_chat_mesh_payload(
+            session_id.as_deref().unwrap_or(""),
+            &instruction,
+            model.as_deref(),
+        ),
         "read" => json!({
             "session_id": session_id.as_deref().unwrap_or(""),
             "since_turn": 0,
@@ -9174,6 +9201,12 @@ mod tests {
             "claude;rm -rf /",
             "claude`whoami`",
             "模型-1",
+            "../../etc/passwd",
+            "foo/../bar",
+            "/etc/passwd",
+            "./model",
+            "a//b",
+            ":leading-colon",
             &"a".repeat(MAX_LAUNCH_MODEL_CHARS + 1),
         ] {
             assert!(
@@ -9238,6 +9271,59 @@ mod tests {
                 "rejected task must never enter active_tasks ({case_name})"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn chat_mesh_payload_passes_optional_model_and_dispatch_rejects_invalid_chat_model() {
+        let with_model = build_chat_mesh_payload("claude:sess-1", "继续实现", Some("claude-opus-4-6"));
+        assert_eq!(with_model["session_id"], "claude:sess-1");
+        assert_eq!(with_model["message"], "继续实现");
+        assert_eq!(with_model["wait"], true);
+        assert_eq!(with_model["no_envelope"], true);
+        assert_eq!(with_model["timeout_ms"], DEFAULT_REMOTE_TIMEOUT_MS);
+        assert_eq!(with_model["model"], "claude-opus-4-6");
+
+        let without_model = build_chat_mesh_payload("codex:sess-2", "看下日志", None);
+        assert_eq!(without_model["session_id"], "codex:sess-2");
+        assert_eq!(without_model["message"], "看下日志");
+        assert!(without_model.get("model").is_none());
+
+        // action == "chat" 传入恶意模型标识时，必须在 spawn 前拒绝
+        let (tx, mut rx) = mpsc::channel::<Message>(8);
+        let rt = Arc::new(Mutex::new(RemoteRuntimeState {
+            conn_id: 92,
+            outbound_tx: Some(tx),
+            ..Default::default()
+        }));
+        handle_task_dispatch(
+            json!({
+                "type": "task.dispatch",
+                "task_id": "task-chat-bad-model",
+                "origin": "mobile_text",
+                "action": "chat",
+                "session_id": "codex:sess-2",
+                "instruction": "hello",
+                "model": "--dangerously-bypass-approvals-and-sandbox",
+            }),
+            92,
+            "dev-1".to_string(),
+            rt.clone(),
+        )
+        .await;
+
+        let msg = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("expected immediate failure frame for invalid chat model")
+            .expect("channel open");
+        let parsed: Value = match msg {
+            Message::Text(s) => serde_json::from_str(&s).unwrap(),
+            other => panic!("unexpected ws frame: {other:?}"),
+        };
+        assert_eq!(parsed["type"], "task.finished");
+        assert_eq!(parsed["task_id"], "task-chat-bad-model");
+        assert_eq!(parsed["status"], "failed");
+        assert_eq!(parsed["result_summary"], "非法的模型标识，已拒绝拉起");
+        assert!(rt.lock().await.active_tasks.is_empty());
     }
 
     #[test]
