@@ -96,18 +96,16 @@ jobs:
           filters: |
             rust:
               - 'src-tauri/**'
-              - 'Cargo.toml'
-              - 'Cargo.lock'
-              - 'package.json'
-              - 'package-lock.json'
+              - 'manifest/manifest.json'
               - '.github/workflows/ci.yml'
 
   rust-check:
     name: Rust (${{ matrix.os }})
     needs: [changes]
-    # Pure frontend / manifest / script PRs skip 3-OS Rust compilation (already covered by frontend-and-scripts);
-    # main push, workflow_dispatch, and Rust/Tauri PRs always run the full 3-OS matrix.
-    if: ${{ always() && (github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true') }}
+    # Pure frontend / script / docs PRs skip 3-OS Rust compilation (already covered by frontend-and-scripts);
+    # manifest/manifest.json is compile-time embedded via include_str! in src-tauri/src/manifest.rs so it stays gated in.
+    # main push, workflow_dispatch, and Rust/manifest PRs always run the full 3-OS matrix.
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (needs.changes.result == 'success' && needs.changes.outputs.rust == 'true')) }}
     strategy:
       fail-fast: false
       matrix:
