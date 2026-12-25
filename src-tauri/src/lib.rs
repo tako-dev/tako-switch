@@ -746,6 +746,7 @@ async fn run_tauri_updater_check(
     let config = TauriUpdaterCheckConfig::new(endpoints, use_direct);
     let pre_exit_hook = std::sync::Arc::new(SelfUpdatePreExitHook::default());
     let hook_for_exit = std::sync::Arc::clone(&pre_exit_hook);
+    let app_for_exit = app.clone();
 
     let mut builder = app
         .updater_builder()
@@ -756,6 +757,10 @@ async fn run_tauri_updater_check(
         .timeout(config.timeout)
         .on_before_exit(move || {
             hook_for_exit.flush_on_before_exit();
+            // On Windows, `tauri-plugin-updater` spawns NSIS and calls `std::process::exit(0)`
+            // directly, bypassing `AppHandle::cleanup_before_exit`. Release the single-instance
+            // lock here so the upgraded app can launch cleanly without colliding.
+            tauri_plugin_single_instance::destroy(&app_for_exit);
         });
     if config.use_direct {
         builder = builder.no_proxy();
@@ -1373,12 +1378,83 @@ fn update_account_and_tray(
     }
 }
 
-fn show_main_window(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
+trait FocusableWindow {
+    fn is_minimized_state(&self) -> bool;
+    fn restore_unminimize(&self);
+    fn restore_show(&self);
+    fn restore_focus(&self);
+}
+
+impl<R: tauri::Runtime> FocusableWindow for tauri::WebviewWindow<R> {
+    fn is_minimized_state(&self) -> bool {
+        self.is_minimized().unwrap_or(false)
     }
+
+    fn restore_unminimize(&self) {
+        let _ = self.unminimize();
+    }
+
+    fn restore_show(&self) {
+        let _ = self.show();
+    }
+
+    fn restore_focus(&self) {
+        let _ = self.set_focus();
+    }
+}
+
+fn restore_and_focus_window<W: FocusableWindow>(win: &W) {
+    if win.is_minimized_state() {
+        win.restore_unminimize();
+    }
+    win.restore_show();
+    win.restore_focus();
+}
+
+/// Bring the existing Tako Switch main window to the foreground.
+///
+/// Unhides the app on macOS, restores the window only if it is currently minimized
+/// (preserving maximized state), shows a tray-hidden window, and focuses it.
+pub fn focus_existing_main_window<R: tauri::Runtime>(app: &AppHandle<R>) {
+    #[cfg(target_os = "macos")]
+    let _ = app.show();
+
+    let target_win = app
+        .get_webview_window("main")
+        .or_else(|| app.webview_windows().into_values().next());
+    if let Some(win) = target_win {
+        restore_and_focus_window(&win);
+    }
+}
+
+fn show_main_window(app: &AppHandle) {
+    focus_existing_main_window(app);
+}
+
+/// Event emitted on the running primary instance whenever a duplicate launch is
+/// intercepted and redirected to focus the existing window.
+pub const SINGLE_INSTANCE_FOCUSED_EVENT: &str = "single-instance-focused";
+
+/// Build the single-instance plugin used by Tako Switch's desktop GUI entry point.
+///
+/// Registered first in `tauri::Builder` so duplicate GUI launches immediately notify
+/// the running instance to focus its main window and exit before initializing trays,
+/// background pollers, or local services.
+pub fn build_single_instance_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        focus_existing_main_window(app);
+        let _ = app.emit(SINGLE_INSTANCE_FOCUSED_EVENT, ());
+    })
+}
+
+/// Handle top-level Tauri runtime lifecycle events.
+pub fn handle_run_event<R: tauri::Runtime>(app_handle: &AppHandle<R>, event: &tauri::RunEvent) {
+    #[cfg(target_os = "macos")]
+    if let tauri::RunEvent::Reopen { .. } = event {
+        focus_existing_main_window(app_handle);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (app_handle, event);
 }
 
 fn parse_tray_mode_id(id: &str) -> Option<(AppId, AppMode)> {
@@ -5556,7 +5632,10 @@ pub fn run() {
         .and_then(|p| read_balance_cache(&p))
         .map(|c| c.status);
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
+        // Register single-instance first so secondary GUI launches focus the existing
+        // window and exit before initializing tray icons, gateways, or background tasks.
+        .plugin(build_single_instance_plugin())
         .manage(InstallGuard::new())
         .manage(CachedAccount(std::sync::Mutex::new(initial_cache)))
         .manage(PendingSelfUpdate(Mutex::new(None)))
@@ -6001,13 +6080,84 @@ pub fn run() {
             remote_bridge::remove_sync_dir,
             remote_bridge::trigger_local_sync,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Tako Switch");
+        .build(tauri::generate_context!())
+        .expect("error while building Tako Switch");
+
+    app.run(|app_handle, event| {
+        handle_run_event(app_handle, &event);
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct FakeWindow {
+        minimized: std::cell::Cell<bool>,
+        visible: std::cell::Cell<bool>,
+        maximized: std::cell::Cell<bool>,
+        focused: std::cell::Cell<bool>,
+        calls: std::cell::RefCell<Vec<&'static str>>,
+    }
+
+    impl FakeWindow {
+        fn new(minimized: bool, visible: bool, maximized: bool) -> Self {
+            Self {
+                minimized: std::cell::Cell::new(minimized),
+                visible: std::cell::Cell::new(visible),
+                maximized: std::cell::Cell::new(maximized),
+                focused: std::cell::Cell::new(false),
+                calls: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl FocusableWindow for FakeWindow {
+        fn is_minimized_state(&self) -> bool {
+            self.minimized.get()
+        }
+
+        fn restore_unminimize(&self) {
+            self.calls.borrow_mut().push("unminimize");
+            self.minimized.set(false);
+            self.maximized.set(false);
+        }
+
+        fn restore_show(&self) {
+            self.calls.borrow_mut().push("show");
+            self.visible.set(true);
+        }
+
+        fn restore_focus(&self) {
+            self.calls.borrow_mut().push("focus");
+            self.focused.set(true);
+        }
+    }
+
+    #[test]
+    fn restore_and_focus_window_preserves_maximized_and_unminimizes_only_when_minimized() {
+        // Hidden in tray, not minimized -> show then focus without touching unminimize.
+        let tray_hidden = FakeWindow::new(false, false, false);
+        restore_and_focus_window(&tray_hidden);
+        assert_eq!(*tray_hidden.calls.borrow(), vec!["show", "focus"]);
+        assert!(tray_hidden.visible.get());
+        assert!(tray_hidden.focused.get());
+
+        // Minimized and hidden -> unminimize first, then show, then focus.
+        let minimized = FakeWindow::new(true, false, false);
+        restore_and_focus_window(&minimized);
+        assert_eq!(*minimized.calls.borrow(), vec!["unminimize", "show", "focus"]);
+        assert!(!minimized.minimized.get());
+        assert!(minimized.visible.get());
+        assert!(minimized.focused.get());
+
+        // Maximized and visible -> must NOT call unminimize (which would unmaximize on Windows).
+        let maximized = FakeWindow::new(false, true, true);
+        restore_and_focus_window(&maximized);
+        assert_eq!(*maximized.calls.borrow(), vec!["show", "focus"]);
+        assert!(maximized.maximized.get());
+        assert!(maximized.focused.get());
+    }
 
     #[test]
     fn choose_self_update_endpoints_prefers_github_when_ahead() {
