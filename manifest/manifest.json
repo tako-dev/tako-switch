@@ -1,36 +1,36 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-24T07:52:51Z",
+  "generatedAt": "2026-12-25T15:07:42Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
-      "version": "0.1.64",
-      "releaseNotes": "DeepSeek（原 DSH Tako）0.1.64：默认生图模型升级至 gpt-image-2.6-sunburst，同步更新内置插件至 0.7.3，保留原有 Tako 登录与配置。",
+      "version": "0.1.65",
+      "releaseNotes": "DeepSeek（原 DSH Tako）0.1.65：焕新桌面与托盘主视觉图标，内置插件升级至 0.7.4 并优化长对话自动压缩体验，保留原有 Tako 登录与配置。",
       "highlights": [
-        "默认生图模型升级至 gpt-image-2.6-sunburst，同时兼容显式指定旧模型",
-        "新装与升级同步内置插件至 0.7.3，优化整体稳定性",
-        "平滑升级并完整保留现有 Tako 登录状态、模型目录与个人配置"
+        "焕新桌面应用与系统托盘图标为小章鱼骑小鲸鱼主视觉，视觉识别更统一",
+        "新装与升级同步内置插件至 0.7.4，优化长对话自动压缩与整体稳定性",
+        "国内高速下载通道全面升级，平滑升级并完整保留现有 Tako 登录状态与个人配置"
       ],
-      "publishedAt": "2026-12-23T16:37:35Z",
+      "publishedAt": "2026-12-25T12:26:00Z",
       "changelogUrl": "https://github.com/tako-dev/dsh-tako-desktop/releases",
       "compatibilityNote": "已通过 macOS 与 Windows 双端兼容性及签名验证，原生简体中文并采用国内高速下载，安装后可直接使用 Tako 模型。",
       "platforms": {
         "macos-arm64": {
-          "url": "https://dl.lven.asia/apps/dsh-tako/macos-arm64/0.1.64/DSH-Tako-0.1.64-mac-arm64.dmg",
-          "version": "0.1.64",
+          "url": "https://dl.lven.asia/apps/dsh-tako/macos-arm64/0.1.65/DSH-Tako-0.1.65-mac-arm64.dmg",
+          "version": "0.1.65",
           "installType": "dmg",
-          "fallbackUrl": "https://github.com/tako-dev/dsh-tako-desktop/releases/download/v0.1.64/DSH-Tako-0.1.64-mac-arm64.dmg",
-          "sha256": "b6b968005bd3c10e4784eba85c63d239fbce835f3746d6f8be36b9c16b2e73b2",
-          "size": 296846160,
+          "fallbackUrl": "https://github.com/tako-dev/dsh-tako-desktop/releases/download/v0.1.65/DSH-Tako-0.1.65-mac-arm64.dmg",
+          "sha256": "4732f1502a4c006362334c4eaeaf42105cd4a65450ae10aded95088775c3b542",
+          "size": 297243993,
           "appBundleName": "DSH Tako.app"
         },
         "windows-x64": {
-          "url": "https://dl.lven.asia/apps/dsh-tako/windows-x64/0.1.64/DSH-Tako-0.1.64-win-x64.exe",
-          "version": "0.1.64",
+          "url": "https://dl.lven.asia/apps/dsh-tako/windows-x64/0.1.65/DSH-Tako-0.1.65-win-x64.exe",
+          "version": "0.1.65",
           "installType": "exe",
-          "fallbackUrl": "https://github.com/tako-dev/dsh-tako-desktop/releases/download/v0.1.64/DSH-Tako-0.1.64-win-x64.exe",
-          "sha256": "1e4a591371094f2a6bd13479f90f8254c0a342691b89139b62a761ef76962072",
-          "size": 343962082,
+          "fallbackUrl": "https://github.com/tako-dev/dsh-tako-desktop/releases/download/v0.1.65/DSH-Tako-0.1.65-win-x64.exe",
+          "sha256": "91f6a13cc2a51086e31fcfd545b51e2633a22790f49b1cf59ec69b5f6736b28a",
+          "size": 344076519,
           "silentArgs": [
             "/S"
           ]
