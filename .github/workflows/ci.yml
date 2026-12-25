@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
@@ -78,8 +79,33 @@ jobs:
             --manifest manifest/manifest.json \
             --pinned manifest/pinned-versions.json
 
+  changes:
+    name: Detect changed paths
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+    steps:
+      - name: Filter changed paths
+        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
+        id: filter
+        with:
+          filters: |
+            rust:
+              - 'src-tauri/**'
+              - 'manifest/manifest.json'
+              - '.github/workflows/ci.yml'
+
   rust-check:
     name: Rust (${{ matrix.os }})
+    needs: [changes]
+    # Pure frontend / script / docs PRs skip 3-OS Rust compilation (already covered by frontend-and-scripts);
+    # manifest/manifest.json is compile-time embedded via include_str! in src-tauri/src/manifest.rs so it stays gated in.
+    # main push, workflow_dispatch, and Rust/manifest PRs always run the full 3-OS matrix.
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (needs.changes.result == 'success' && needs.changes.outputs.rust == 'true')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -89,11 +115,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -109,10 +130,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev
 
-      - name: Build frontend dist for Tauri embed check
+      - name: Create placeholder frontend dist for Tauri embed check
+        # Real frontend typecheck + bundle build already runs in frontend-and-scripts;
+        # tauri::generate_context!() only needs frontendDist (../dist) to exist.
+        shell: bash
         run: |
-          npm ci
-          npm run build
+          mkdir -p dist
+          printf '<!doctype html>\n' > dist/index.html
 
       - name: Run cargo test
         run: cargo test --manifest-path src-tauri/Cargo.toml
