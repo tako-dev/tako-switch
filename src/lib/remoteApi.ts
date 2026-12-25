@@ -561,23 +561,113 @@ export function normalizeRemoteState(raw: unknown): RemoteDeviceState {
 }
 
 const DEFAULT_REMOTE_HUB_URL = "https://tako.shiroha.tech/hub";
+const CONTROL_OR_QUOTE_RE = /[\u0000-\u001f\u007f'"]/;
+const HTTP_SCHEME_PREFIX_RE = /^https?:\/\/[^/]/i;
 
-export function buildRemoteAuthorizeUrl(baseUrl?: string | null): string {
-  const fallback = `${DEFAULT_REMOTE_HUB_URL}/?open=devices`;
-  const candidate = (baseUrl ?? "").trim() || DEFAULT_REMOTE_HUB_URL;
+function isValidHttpHostname(hostname: string): boolean {
+  const h = hostname.trim();
+  if (
+    !h ||
+    h === "." ||
+    h === ".." ||
+    h.startsWith("-") ||
+    h.endsWith("-") ||
+    h.includes("_")
+  ) {
+    return false;
+  }
+  if (h.toLowerCase() === "localhost") {
+    return true;
+  }
+  // IPv6 literal (WHATWG URL retains surrounding brackets)
+  if (h.startsWith("[") && h.endsWith("]")) {
+    const inner = h.slice(1, -1);
+    return (
+      inner.length >= 2 &&
+      inner.length <= 45 &&
+      inner.includes(":") &&
+      !inner.includes(":::") &&
+      /^[0-9a-fA-F:.]+$/.test(inner)
+    );
+  }
+  // IPv4 literal: exactly 4 octets in 0..255
+  if (/^\d+(?:\.\d+)*$/.test(h)) {
+    const parts = h.split(".");
+    if (parts.length !== 4) return false;
+    return parts.every(
+      (part) => /^(?:0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255,
+    );
+  }
+  // Valid FQDN
+  if (h.length > 253 || h.startsWith(".") || h.endsWith(".") || h.includes("..")) {
+    return false;
+  }
+  const labels = h.split(".");
+  if (labels.length < 2) return false;
+  const validLabels = labels.every((label) =>
+    /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label),
+  );
+  if (!validLabels) return false;
+  const tld = labels[labels.length - 1];
+  return /^(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$/i.test(tld);
+}
+
+function parseValidatedRemoteHttpUrl(baseUrl?: string | null): URL | null {
+  const candidate = (baseUrl ?? "").trim();
+  if (
+    !candidate ||
+    CONTROL_OR_QUOTE_RE.test(candidate) ||
+    !HTTP_SCHEME_PREFIX_RE.test(candidate)
+  ) {
+    return null;
+  }
+  const rawAuthority = candidate.replace(/^https?:\/\//i, "").split(/[/?#]/, 1)[0] ?? "";
+  if (!rawAuthority || rawAuthority.includes("@")) {
+    return null;
+  }
+  const rawHost = rawAuthority.startsWith("[")
+    ? rawAuthority.slice(0, rawAuthority.indexOf("]") + 1)
+    : rawAuthority.split(":", 1)[0];
+  if (!isValidHttpHostname(rawHost)) {
+    return null;
+  }
   try {
     const parsed = new URL(candidate);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return fallback;
+      return null;
     }
-    const prefix = parsed.pathname.replace(/\/+$/, "");
-    parsed.pathname = `${prefix}/`;
-    parsed.hash = "";
-    parsed.searchParams.set("open", "devices");
-    return parsed.toString();
+    if (parsed.username || parsed.password) {
+      return null;
+    }
+    if (!isValidHttpHostname(parsed.hostname)) {
+      return null;
+    }
+    return parsed;
   } catch {
-    return fallback;
+    return null;
   }
+}
+
+export function buildRemoteHubUrl(baseUrl?: string | null): string {
+  const parsed = parseValidatedRemoteHttpUrl(baseUrl);
+  if (!parsed) {
+    return DEFAULT_REMOTE_HUB_URL;
+  }
+  const prefix = parsed.pathname.replace(/\/+$/, "");
+  parsed.pathname = prefix || "/hub";
+  parsed.search = "";
+  parsed.hash = "";
+  return parsed.toString();
+}
+
+export function buildRemoteAuthorizeUrl(baseUrl?: string | null): string {
+  const parsed = new URL(buildRemoteHubUrl(baseUrl));
+  const prefix = parsed.pathname.replace(/\/+$/, "");
+  parsed.pathname = `${prefix}/`;
+  parsed.search = "";
+  parsed.hash = "";
+  parsed.searchParams.set("open", "devices");
+  return parsed.toString();
 }
 
 export function extractProjectFolderName(cwd?: string | null): string {

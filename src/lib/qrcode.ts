@@ -281,7 +281,7 @@ export function encodeQrMatrix(text: string): QrMatrix {
     for (let i = 9; i < 15; i++) grid[14 - i][8] = ((bits15 >>> (14 - i)) & 1) === 1;
 
     for (let i = 0; i < 8; i++) grid[8][size - 1 - i] = ((bits15 >>> i) & 1) === 1;
-    for (let i = 0; i < 7; i++) grid[size - 7 + i][8] = ((bits15 >>> (14 - i)) & 1) === 1;
+    for (let i = 0; i < 7; i++) grid[size - 1 - i][8] = ((bits15 >>> (14 - i)) & 1) === 1;
   };
 
   const penalty = (grid: boolean[][]): number => {
