@@ -4,6 +4,8 @@ pub mod asar_patch;
 pub mod claude;
 pub mod claude_code_seed;
 pub mod claude_i18n;
+pub(crate) mod claude_i18n_catalog;
+pub(crate) mod claude_i18n_js_extract;
 pub mod codex;
 pub mod dsh_tako;
 pub mod i18n_packs;
