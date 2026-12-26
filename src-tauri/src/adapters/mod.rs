@@ -764,6 +764,51 @@ pub fn launch_macos_app(app_path: Option<&Path>, fallback_bundle_id: &str) -> Re
 }
 
 #[cfg(target_os = "macos")]
+pub fn reopen_and_activate_macos_bundle_id(bundle_id: &str) -> Result<(), String> {
+    let script = format!("tell application id \"{bundle_id}\"\nreopen\nactivate\nend tell");
+    let out = std::process::Command::new("/usr/bin/osascript")
+        .arg("-e")
+        .arg(script)
+        .output()
+        .map_err(|e| format!("唤醒应用窗口失败: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "唤醒应用窗口失败: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn combine_macos_activate_results(
+    open_res: Result<(), String>,
+    reopen_res: Result<(), String>,
+) -> Result<(), String> {
+    match (open_res, reopen_res) {
+        (Ok(()), _) | (_, Ok(())) => Ok(()),
+        (Err(open_err), Err(reopen_err)) => Err(format!("{open_err}（{reopen_err}）")),
+    }
+}
+
+/// Launch a macOS app normally when stopped, or explicitly reopen and activate
+/// its foreground window when it is already running in the background (e.g.
+/// all windows closed or hidden).
+#[cfg(target_os = "macos")]
+pub fn activate_or_launch_macos_app(
+    app_path: Option<&Path>,
+    bundle_id: &str,
+) -> Result<(), String> {
+    if !is_macos_bundle_id_running(bundle_id) {
+        return launch_macos_app(app_path, bundle_id);
+    }
+    let open_res = launch_macos_app(app_path, bundle_id);
+    let reopen_res = reopen_and_activate_macos_bundle_id(bundle_id);
+    combine_macos_activate_results(open_res, reopen_res)
+}
+
+#[cfg(target_os = "macos")]
 pub fn launch_macos_app_with_env(
     app_path: Option<&Path>,
     fallback_bundle_id: &str,
@@ -844,6 +889,69 @@ pub(crate) fn format_windows_apps_folder_target(aumid: &str) -> String {
     } else {
         format!("shell:AppsFolder\\{trimmed}")
     }
+}
+
+/// Derive the main MSIX AUMID (`OpenAI.Codex_<publisherId>!App`) directly from a
+/// running WindowsApps executable path without spawning PowerShell `Get-StartApps`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn derive_windows_codex_aumid_from_exe_path(path: &Path) -> Option<String> {
+    let raw = path.to_string_lossy();
+    let mut parts = raw.split(['\\', '/']).filter(|seg| !seg.is_empty());
+    while let Some(seg) = parts.next() {
+        if !seg.eq_ignore_ascii_case("WindowsApps") {
+            continue;
+        }
+        let pkg_dir = parts.next()?;
+        let lower = pkg_dir.to_ascii_lowercase();
+        if !lower.starts_with("openai.codex_") {
+            return None;
+        }
+        let (pkg_name, rest) = pkg_dir.split_once('_')?;
+        let publisher_id = rest.rsplit('_').next()?;
+        if publisher_id.is_empty() || !publisher_id.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return None;
+        }
+        return Some(format!("{pkg_name}_{publisher_id}!App"));
+    }
+    None
+}
+
+/// Pure eligibility predicate for a visible top-level desktop window that can
+/// be restored and brought directly to the foreground on Windows.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn is_eligible_visible_main_window(
+    is_visible: bool,
+    has_owner: bool,
+    is_tool_window: bool,
+    is_iconic: bool,
+    width: i32,
+    height: i32,
+) -> bool {
+    is_visible && !has_owner && !is_tool_window && (is_iconic || (width > 0 && height > 0))
+}
+
+/// Pure eligibility predicate for a hidden Electron main window (`SW_HIDE`, e.g.
+/// closed to tray) used only as a last-resort fallback after MSIX activation
+/// produces no visible window. Strictly requires Chromium's `Chrome_WidgetWin_1`
+/// class, a non-empty title, and main-window dimensions so helper/offscreen
+/// windows are never revealed.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn is_eligible_hidden_electron_main_window(
+    is_visible: bool,
+    has_owner: bool,
+    is_tool_window: bool,
+    class_name: &str,
+    title_len: i32,
+    width: i32,
+    height: i32,
+) -> bool {
+    !is_visible
+        && !has_owner
+        && !is_tool_window
+        && class_name == "Chrome_WidgetWin_1"
+        && title_len > 0
+        && width >= 200
+        && height >= 150
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -933,6 +1041,18 @@ pub(crate) fn shell_execute_open_windows(
         Ok(())
     } else {
         Err(format!("ShellExecuteW={ret}"))
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn activate_windows_apps_folder(app_label: &str, aumid: &str) -> Result<(), String> {
+    let target = format_windows_apps_folder_target(aumid);
+    // Prefer ShellExecuteW in the foreground caller context so Windows transfers
+    // foreground activation rights to an already-running MSIX/Electron instance.
+    match shell_execute_open_windows(std::ffi::OsStr::new(&target), None) {
+        Ok(()) => Ok(()),
+        Err(shell_err) => launch_windows_apps_folder(app_label, aumid)
+            .map_err(|fallback_err| format!("{fallback_err}（ShellExecuteW 优先激活失败: {shell_err}）")),
     }
 }
 
@@ -1198,5 +1318,122 @@ mod tests {
             format_windows_apps_folder_target("shell:AppsFolder\\OpenAI.Codex_2p2nqsd0c76g0!App"),
             "shell:AppsFolder\\OpenAI.Codex_2p2nqsd0c76g0!App"
         );
+    }
+
+    #[test]
+    fn derive_windows_codex_aumid_handles_msix_and_rejects_standalone_or_non_winapps() {
+        assert_eq!(
+            derive_windows_codex_aumid_from_exe_path(Path::new(
+                r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe"
+            )),
+            Some("OpenAI.Codex_2p2nqsd0c76g0!App".to_string())
+        );
+        assert_eq!(
+            derive_windows_codex_aumid_from_exe_path(Path::new(
+                "C:/Program Files/WindowsApps/OpenAI.Codex_26.1220.1.0_arm64__2p2nqsd0c76g0/app/Codex.exe"
+            )),
+            Some("OpenAI.Codex_2p2nqsd0c76g0!App".to_string())
+        );
+        // Must never misclassify standalone ChatGPT Desktop or CLI binaries.
+        assert_eq!(
+            derive_windows_codex_aumid_from_exe_path(Path::new(
+                r"C:\Program Files\WindowsApps\OpenAI.ChatGPT-Desktop_1.2026.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe"
+            )),
+            None
+        );
+        assert_eq!(
+            derive_windows_codex_aumid_from_exe_path(Path::new(
+                r"C:\Users\alice\.local\bin\codex.exe"
+            )),
+            None
+        );
+        assert_eq!(
+            derive_windows_codex_aumid_from_exe_path(Path::new(
+                r"C:\Program Files\WindowsApps\OpenAI.Codex_invalid!\app\ChatGPT.exe"
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn combine_macos_activate_results_tolerates_single_channel_failure() {
+        assert!(combine_macos_activate_results(Ok(()), Ok(())).is_ok());
+        // Automation permission denied on osascript must not fail a working `open` call.
+        assert!(combine_macos_activate_results(Ok(()), Err("osascript denied".into())).is_ok());
+        // If `open` failed but AppleScript reopen+activate succeeded, treat as success.
+        assert!(combine_macos_activate_results(Err("open failed".into()), Ok(())).is_ok());
+        let err =
+            combine_macos_activate_results(Err("open failed".into()), Err("reopen failed".into()))
+                .unwrap_err();
+        assert!(err.contains("open failed"));
+        assert!(err.contains("reopen failed"));
+    }
+
+    #[test]
+    fn windows_main_window_eligibility_predicates_filter_helper_windows() {
+        // Normal visible or minimized top-level window is eligible.
+        assert!(is_eligible_visible_main_window(true, false, false, false, 1280, 800));
+        assert!(is_eligible_visible_main_window(true, false, false, true, 0, 0));
+        // Invisible, owned, tool, or zero-size non-iconic windows are excluded.
+        assert!(!is_eligible_visible_main_window(false, false, false, false, 1280, 800));
+        assert!(!is_eligible_visible_main_window(true, true, false, false, 1280, 800));
+        assert!(!is_eligible_visible_main_window(true, false, true, false, 1280, 800));
+        assert!(!is_eligible_visible_main_window(true, false, false, false, 0, 0));
+
+        // Hidden Electron main window fallback only admits titled Chrome_WidgetWin_1 with real size.
+        assert!(is_eligible_hidden_electron_main_window(
+            false,
+            false,
+            false,
+            "Chrome_WidgetWin_1",
+            5,
+            1024,
+            720
+        ));
+        assert!(!is_eligible_hidden_electron_main_window(
+            false,
+            false,
+            false,
+            "Chrome_WidgetWin_0",
+            5,
+            1024,
+            720
+        ));
+        assert!(!is_eligible_hidden_electron_main_window(
+            false,
+            false,
+            false,
+            "Chrome_WidgetWin_1",
+            0,
+            1024,
+            720
+        ));
+        assert!(!is_eligible_hidden_electron_main_window(
+            false,
+            false,
+            false,
+            "Chrome_WidgetWin_1",
+            5,
+            120,
+            100
+        ));
+        assert!(!is_eligible_hidden_electron_main_window(
+            false,
+            true,
+            false,
+            "Chrome_WidgetWin_1",
+            5,
+            1024,
+            720
+        ));
+        assert!(!is_eligible_hidden_electron_main_window(
+            false,
+            false,
+            true,
+            "Chrome_WidgetWin_1",
+            5,
+            1024,
+            720
+        ));
     }
 }

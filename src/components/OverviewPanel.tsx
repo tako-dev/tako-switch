@@ -1068,17 +1068,43 @@ export function OverviewPanel({
                           <span>重启生效</span>
                         </button>
                       ) : app.running ? (
-                        <button
-                          type="button"
-                          data-testid={`overview-action-${app.id}`}
-                          disabled={isBusy}
-                          onClick={() => onCloseApp(app.id)}
-                          title={`关闭 ${APP_DISPLAY_NAMES[app.id]}`}
-                          className="w-full tako-ctrl-h rounded-[9px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] text-[12px] font-medium flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-60"
-                        >
-                          <Power className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-                          <span>{isBusy ? "关闭中" : "关闭"}</span>
-                        </button>
+                        app.id === "codex" ? (
+                          <>
+                            <button
+                              type="button"
+                              data-testid={`overview-activate-${app.id}`}
+                              disabled={isBusy}
+                              onClick={() => onLaunchApp(app.id)}
+                              title={`唤醒或打开 ${APP_DISPLAY_NAMES[app.id]}`}
+                              className="tako-ctrl-h flex-1 mr-1.5 rounded-[9px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium inline-flex items-center justify-center transition cursor-pointer disabled:opacity-60"
+                            >
+                              打开
+                            </button>
+                            <button
+                              type="button"
+                              data-testid={`overview-action-${app.id}`}
+                              disabled={isBusy}
+                              onClick={() => onCloseApp(app.id)}
+                              title={`关闭 ${APP_DISPLAY_NAMES[app.id]}`}
+                              aria-label={`关闭 ${APP_DISPLAY_NAMES[app.id]}`}
+                              className="w-8 tako-ctrl-h rounded-[9px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] text-[12px] font-medium inline-flex items-center justify-center transition cursor-pointer disabled:opacity-60 shrink-0"
+                            >
+                              <Power className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            data-testid={`overview-action-${app.id}`}
+                            disabled={isBusy}
+                            onClick={() => onCloseApp(app.id)}
+                            title={`关闭 ${APP_DISPLAY_NAMES[app.id]}`}
+                            className="w-full tako-ctrl-h rounded-[9px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] text-[12px] font-medium flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-60"
+                          >
+                            <Power className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+                            <span>{isBusy ? "关闭中" : "关闭"}</span>
+                          </button>
+                        )
                       ) : (
                         <button
                           type="button"

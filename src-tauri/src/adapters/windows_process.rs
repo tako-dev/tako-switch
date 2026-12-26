@@ -1,7 +1,14 @@
 //! Read process image names from one Toolhelp snapshot without launching a shell.
 
-use super::AppId;
-use std::{collections::BTreeMap, ffi::c_void, io, mem::size_of};
+use super::{
+    is_eligible_hidden_electron_main_window, is_eligible_visible_main_window, AppId,
+};
+use std::{
+    collections::{BTreeMap, HashSet},
+    ffi::c_void,
+    io,
+    mem::size_of,
+};
 
 const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
@@ -9,7 +16,23 @@ const ERROR_NO_MORE_FILES: i32 = 18;
 const MAX_PATH: usize = 260;
 
 type Handle = *mut c_void;
+type Hwnd = *mut c_void;
 const INVALID_HANDLE_VALUE: Handle = -1_isize as Handle;
+
+const ASFW_ANY: u32 = u32::MAX;
+const GW_OWNER: u32 = 4;
+const GWL_EXSTYLE: i32 = -20;
+const WS_EX_TOOLWINDOW: i32 = 0x0000_0080;
+const SW_SHOW: i32 = 5;
+const SW_RESTORE: i32 = 9;
+
+#[repr(C)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
 
 // Mirrors PROCESSENTRY32W, including the pointer-sized ULONG_PTR field.
 #[repr(C)]
@@ -39,6 +62,26 @@ extern "system" {
         size: *mut u32,
     ) -> i32;
     fn CloseHandle(handle: Handle) -> i32;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn AllowSetForegroundWindow(process_id: u32) -> i32;
+    fn EnumWindows(
+        enum_func: unsafe extern "system" fn(Hwnd, isize) -> i32,
+        lparam: isize,
+    ) -> i32;
+    fn GetWindowThreadProcessId(hwnd: Hwnd, process_id: *mut u32) -> u32;
+    fn IsWindowVisible(hwnd: Hwnd) -> i32;
+    fn IsIconic(hwnd: Hwnd) -> i32;
+    fn GetWindow(hwnd: Hwnd, cmd: u32) -> Hwnd;
+    fn GetWindowLongW(hwnd: Hwnd, index: i32) -> i32;
+    fn GetWindowTextLengthW(hwnd: Hwnd) -> i32;
+    fn GetClassNameW(hwnd: Hwnd, class_name: *mut u16, max_count: i32) -> i32;
+    fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+    fn ShowWindow(hwnd: Hwnd, cmd_show: i32) -> i32;
+    fn BringWindowToTop(hwnd: Hwnd) -> i32;
+    fn SetForegroundWindow(hwnd: Hwnd) -> i32;
 }
 
 struct Snapshot(Handle);
@@ -142,6 +185,151 @@ fn matches_app_process(id: AppId, image: &[u16], process_id: u32) -> bool {
 
 pub(super) fn is_running(id: AppId) -> bool {
     find_process(|image, pid| matches_app_process(id, image, pid)).unwrap_or(false)
+}
+
+fn matching_process_ids(id: AppId) -> HashSet<u32> {
+    let mut pids = HashSet::new();
+    let _ = find_process(|image, pid| {
+        if matches_app_process(id, image, pid) {
+            pids.insert(pid);
+        }
+        false
+    });
+    pids
+}
+
+struct WindowSearchState<'a> {
+    pids: &'a HashSet<u32>,
+    visible_titled: Option<Hwnd>,
+    visible_fallback: Option<Hwnd>,
+    hidden_electron_main: Option<Hwnd>,
+}
+
+unsafe extern "system" fn enum_app_windows_cb(hwnd: Hwnd, lparam: isize) -> i32 {
+    // SAFETY: `lparam` points to the live `WindowSearchState` owned by `find_app_windows`.
+    let state = &mut *(lparam as *mut WindowSearchState<'_>);
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid == 0 || !state.pids.contains(&pid) {
+        return 1;
+    }
+
+    let has_owner = !GetWindow(hwnd, GW_OWNER).is_null();
+    let is_tool = (GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0;
+    let is_visible = IsWindowVisible(hwnd) != 0;
+    let is_iconic = IsIconic(hwnd) != 0;
+    let title_len = GetWindowTextLengthW(hwnd);
+    let mut rect = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let has_rect = GetWindowRect(hwnd, &mut rect) != 0;
+    let (width, height) = if has_rect {
+        (rect.right - rect.left, rect.bottom - rect.top)
+    } else {
+        (0, 0)
+    };
+
+    if is_eligible_visible_main_window(is_visible, has_owner, is_tool, is_iconic, width, height) {
+        if title_len > 0 {
+            if state.visible_titled.is_none() {
+                state.visible_titled = Some(hwnd);
+            }
+        } else if state.visible_fallback.is_none() {
+            state.visible_fallback = Some(hwnd);
+        }
+        return 1;
+    }
+
+    if state.hidden_electron_main.is_none() && !is_visible && !has_owner && !is_tool {
+        let mut class_buf = [0u16; 64];
+        let class_len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+        if class_len > 0 {
+            let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+            if is_eligible_hidden_electron_main_window(
+                is_visible,
+                has_owner,
+                is_tool,
+                &class_name,
+                title_len,
+                width,
+                height,
+            ) {
+                state.hidden_electron_main = Some(hwnd);
+            }
+        }
+    }
+
+    1
+}
+
+fn find_app_windows(pids: &HashSet<u32>) -> (Option<Hwnd>, Option<Hwnd>) {
+    if pids.is_empty() {
+        return (None, None);
+    }
+    let mut state = WindowSearchState {
+        pids,
+        visible_titled: None,
+        visible_fallback: None,
+        hidden_electron_main: None,
+    };
+    let state_ptr = (&mut state as *mut WindowSearchState<'_>) as isize;
+    // SAFETY: `state` stays pinned on the stack for the entire synchronous `EnumWindows` call.
+    unsafe {
+        EnumWindows(enum_app_windows_cb, state_ptr);
+    }
+    let visible = state.visible_titled.or(state.visible_fallback);
+    (visible, state.hidden_electron_main)
+}
+
+fn bring_window_to_foreground(hwnd: Hwnd, reveal_hidden: bool) -> bool {
+    let mut pid = 0u32;
+    // SAFETY: `hwnd` came from `EnumWindows` in this call chain.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != 0 {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        if reveal_hidden {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        if IsIconic(hwnd) != 0 {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else if !reveal_hidden {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        let _ = BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd) != 0 || IsWindowVisible(hwnd) != 0
+    }
+}
+
+pub(super) fn allow_foreground_for_app(id: AppId) {
+    let pids = matching_process_ids(id);
+    // SAFETY: `AllowSetForegroundWindow` only grants permission to take focus.
+    unsafe {
+        for pid in pids {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+}
+
+pub(super) fn focus_visible_window(id: AppId) -> bool {
+    let pids = matching_process_ids(id);
+    let (visible, _) = find_app_windows(&pids);
+    visible.is_some_and(|hwnd| bring_window_to_foreground(hwnd, false))
+}
+
+pub(super) fn restore_hidden_main_window(id: AppId) -> bool {
+    let pids = matching_process_ids(id);
+    let (visible, hidden) = find_app_windows(&pids);
+    if let Some(hwnd) = visible {
+        return bring_window_to_foreground(hwnd, false);
+    }
+    hidden.is_some_and(|hwnd| bring_window_to_foreground(hwnd, true))
 }
 
 pub(super) fn running_exe_path(id: AppId) -> Option<std::path::PathBuf> {
@@ -250,5 +438,12 @@ mod tests {
         let resolved = query_process_image_path(std::process::id())
             .expect("current test binary image path must be queryable");
         assert!(std::path::Path::new(&resolved).is_file());
+    }
+
+    #[test]
+    fn empty_pid_set_yields_no_windows() {
+        let (visible, hidden) = find_app_windows(&HashSet::new());
+        assert!(visible.is_none());
+        assert!(hidden.is_none());
     }
 }

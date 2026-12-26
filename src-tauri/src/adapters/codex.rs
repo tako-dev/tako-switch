@@ -17,7 +17,7 @@ use toml_edit::{Array, DocumentMut, Item, Table, Value as TomlValue};
 
 #[cfg(target_os = "macos")]
 use crate::adapters::{
-    find_macos_app, is_macos_bundle_id_running, launch_macos_app, quit_macos_bundle_id,
+    activate_or_launch_macos_app, find_macos_app, is_macos_bundle_id_running, quit_macos_bundle_id,
     read_macos_app_bundle_version, sync_macos_apple_languages,
 };
 
@@ -1077,7 +1077,7 @@ impl DesktopAppAdapter for CodexAdapter {
         {
             let app_path =
                 find_macos_app(paths, &["ChatGPT.app", "Codex.app"], CODEX_MACOS_BUNDLE_ID);
-            launch_macos_app(app_path.as_deref(), CODEX_MACOS_BUNDLE_ID)
+            activate_or_launch_macos_app(app_path.as_deref(), CODEX_MACOS_BUNDLE_ID)
         }
         #[cfg(target_os = "windows")]
         {
@@ -1576,20 +1576,51 @@ fn quit_windows_process(name: &str) -> Result<(), String> {
 }
 
 #[cfg(target_os = "windows")]
-fn launch_windows_codex() -> Result<(), String> {
+fn resolve_windows_codex_aumid() -> String {
+    if let Some(aumid) = super::windows_process::running_exe_path(AppId::Codex)
+        .as_deref()
+        .and_then(super::derive_windows_codex_aumid_from_exe_path)
+    {
+        return aumid;
+    }
     // OpenAI.Codex AppxManifest registers multiple <Application> entries
     // (`!App`, `!CodexChromeNativeHost`, `!CodexCoreCommandRunner`).
     // Always prefer the main GUI entrypoint (`*!App`) so we never launch a helper
     // process that exits immediately.
-    let app_id = ps_hidden(
+    ps_hidden(
         "$apps = Get-StartApps | Where-Object { $_.AppID -like 'OpenAI.Codex*' }; \
          $main = $apps | Where-Object { $_.AppID -like '*!App' } | Select-Object -First 1; \
          if (-not $main) { $main = $apps | Select-Object -First 1 }; \
          if ($main) { Write-Output $main.AppID }",
     )
     .filter(|s| !s.is_empty())
-    .unwrap_or_else(|| "OpenAI.Codex_2p2nqsd0c76g0!App".to_string());
-    super::launch_windows_apps_folder("Codex", &app_id)
+    .unwrap_or_else(|| "OpenAI.Codex_2p2nqsd0c76g0!App".to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn launch_windows_codex() -> Result<(), String> {
+    let was_running = super::windows_process::is_running(AppId::Codex);
+    if was_running && super::windows_process::focus_visible_window(AppId::Codex) {
+        return Ok(());
+    }
+
+    // Grant foreground activation rights before triggering MSIX activation so an
+    // already-running background instance (e.g. closed to tray with no visible
+    // window) can show and focus its recreated/restored window immediately.
+    super::windows_process::allow_foreground_for_app(AppId::Codex);
+    let app_id = resolve_windows_codex_aumid();
+    super::activate_windows_apps_folder("Codex", &app_id)?;
+
+    if was_running {
+        for _ in 0..12 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if super::windows_process::focus_visible_window(AppId::Codex) {
+                return Ok(());
+            }
+        }
+        let _ = super::windows_process::restore_hidden_main_window(AppId::Codex);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
