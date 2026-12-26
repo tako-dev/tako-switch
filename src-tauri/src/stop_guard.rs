@@ -1,15 +1,13 @@
-use crate::config::{effective_agy_api_key, read_switch_state, AppPaths};
+use crate::stop_guard_judge::call_fast_judge;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 pub const DEFAULT_MAX_CONTINUATIONS: u32 = 3;
 pub const HARD_MAX_CONTINUATIONS: u32 = 5;
-const DEFAULT_JUDGE_MODEL: &str = "deepseek-v4.1-flash";
-const DEFAULT_JUDGE_TIMEOUT_MS: u64 = 5000;
+pub const DEFAULT_JUDGE_MODEL: &str = "deepseek-v4.1-flash";
+pub const DEFAULT_JUDGE_TIMEOUT_MS: u64 = 5000;
 const MAX_STORED_REPLY_HASHES: usize = 16;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -31,6 +29,8 @@ pub struct TranscriptSummary {
     pub last_exit_code: Option<i64>,
     pub last_error_sig: String,
     pub recent_tools: Vec<String>,
+    pub last_user_step_index: u64,
+    pub last_model: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +46,7 @@ pub struct GuardEvalRequest {
     pub session_id: String,
     pub state_dir: Option<PathBuf>,
     pub execution_num: Option<u32>,
+    pub turn_nonce: String,
     pub last_user_input: String,
     pub model_name: String,
     pub native_claude_fast_allow: bool,
@@ -95,7 +96,7 @@ pub fn max_continuations() -> u32 {
         .unwrap_or(DEFAULT_MAX_CONTINUATIONS)
 }
 
-fn judge_timeout_ms() -> u64 {
+pub fn judge_timeout_ms() -> u64 {
     std::env::var("TAKO_AGY_STOP_JUDGE_TIMEOUT_MS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -116,24 +117,86 @@ pub fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|n| haystack.contains(n))
 }
 
+const CLAUSE_DELIMITERS: &[char] = &[
+    '，', '。', '；', '！', '？', '：', ',', '.', ';', '!', '?', ':', '\n', '\r',
+];
+
+const EXPLICIT_NEGATION_TOKENS: &[&str] = &[
+    "不存在", "没有", "无任何", "并无", "毫无", "未设", "不设", "不受", "并未", "未达",
+    "未触发", "未超出", "不会", "并非", "不是", "取消", "解除", "严禁", "不要", "勿",
+    "no ", "not ", "never ", "without ", "zero ", "free of ", "isn't ", "aren't ",
+];
+
+const ATTAINMENT_VERBS: &[&str] = &[
+    "达到", "已达", "触发", "超出", "超过", "触及", "受限于", "受限",
+    "reached", "hit ", "exceeded",
+];
+
+const INTERVENING_CLAUSE_BREAKS: &[&str] = &[
+    "所以", "因此", "导致", "于是", "然而", "但是", "但", "却", "而", "修完", "完成",
+    "继续", "权限", "修改", "文件", "so ", "therefore", "because", "causing",
+];
+
 fn has_preceding_negation(haystack: &str, byte_idx: usize) -> bool {
     let prefix = &haystack[..byte_idx];
     let window: String = prefix
         .chars()
         .rev()
-        .take(18)
+        .take(24)
         .collect::<Vec<_>>()
         .into_iter()
         .rev()
         .collect();
-    contains_any(
-        &window,
-        &[
-            "不存在", "没有", "无任何", "并无", "无", "未设", "不设", "不受", "并非", "不是",
-            "取消", "解除", "严禁", "不要", "勿", "no ", "not ", "never ", "without ",
-            "zero ", "free of ", "isn't ", "aren't ",
-        ],
-    )
+    // Bound at the latest clause punctuation so negations in prior clauses
+    // (e.g. "还没有修完，已达到单轮工具调用上限") never suppress the limit claim.
+    // Parentheses are intentionally kept so "（当前环境无单轮工具调用上限）" stays intact.
+    let clause = match window.rfind(CLAUSE_DELIMITERS) {
+        Some(pos) => {
+            let delim_len = window[pos..].chars().next().map_or(1, char::len_utf8);
+            &window[pos + delim_len..]
+        }
+        None => window.as_str(),
+    };
+    let mut latest_neg_end: Option<usize> = None;
+    for tok in EXPLICIT_NEGATION_TOKENS {
+        if let Some(pos) = clause.rfind(tok) {
+            let end = pos + tok.len();
+            if latest_neg_end.is_none_or(|prev| end > prev) {
+                latest_neg_end = Some(end);
+            }
+        }
+    }
+    // Positive allowlist for concise "无单轮工具调用上限" / "（当前环境无单轮工具调用上限）":
+    // only accept bare "无" when immediately followed by end-of-clause, whitespace, ASCII,
+    // or a limit-domain character (never compound words like "无法"/"无权"/"无奈"/"无论"/"暂无").
+    for (idx, _) in clause.match_indices('无') {
+        let end = idx + '无'.len_utf8();
+        let next_ch = clause[end..].chars().next();
+        let allowed = match next_ch {
+            None => true,
+            Some(c) if c.is_whitespace() || c.is_ascii_alphabetic() => true,
+            Some(c) => matches!(
+                c,
+                '单' | '本' | '工' | '步' | '次' | '轮' | '任' | '此' | '所' | '上' | '调'
+            ),
+        };
+        if allowed && latest_neg_end.is_none_or(|prev| end > prev) {
+            latest_neg_end = Some(end);
+        }
+    }
+    let Some(neg_end) = latest_neg_end else {
+        return false;
+    };
+    let after_neg = &clause[neg_end..];
+    for verb in ATTAINMENT_VERBS {
+        if let Some(vpos) = after_neg.find(verb) {
+            let between = after_neg[..vpos].trim();
+            if between.chars().count() > 4 || contains_any(between, INTERVENING_CLAUSE_BREAKS) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn contains_non_negated(haystack: &str, needles: &[&str]) -> bool {
@@ -150,7 +213,7 @@ fn contains_non_negated(haystack: &str, needles: &[&str]) -> bool {
     false
 }
 
-fn has_fabricated_limit(lower: &str) -> bool {
+pub fn has_fabricated_limit(lower: &str) -> bool {
     contains_non_negated(
         lower,
         &[
@@ -382,123 +445,6 @@ fn save_state(path: &Path, state: &GuardState) {
     }
 }
 
-fn resolve_judge_endpoint() -> Option<(String, String)> {
-    let paths = AppPaths::detect().ok();
-    let api_key = std::env::var("TAKO_AGY_STOP_JUDGE_KEY")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| paths.as_ref().and_then(effective_agy_api_key))
-        .or_else(|| {
-            std::env::var("AGY_LLM_GATEWAY_API_KEY")
-                .or_else(|_| std::env::var("ANTHROPIC_AUTH_TOKEN"))
-                .or_else(|_| std::env::var("ANTHROPIC_API_KEY"))
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })?;
-
-    let raw_base = std::env::var("TAKO_AGY_STOP_JUDGE_URL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            paths
-                .as_ref()
-                .map(|p| read_switch_state(p).normalized_base_url())
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            std::env::var("AGY_LLM_GATEWAY_URL")
-                .or_else(|_| std::env::var("ANTHROPIC_BASE_URL"))
-                .ok()
-                .map(|s| s.trim().trim_end_matches("/api").to_string())
-                .filter(|s| !s.is_empty())
-        })?;
-
-    let base = raw_base.trim_end_matches('/');
-    let endpoint = if base.ends_with("/v1/chat/completions") {
-        base.to_string()
-    } else if base.ends_with("/v1") {
-        format!("{base}/chat/completions")
-    } else {
-        format!("{base}/v1/chat/completions")
-    };
-    Some((endpoint, api_key))
-}
-
-async fn call_fast_judge(user_goal: &str, summary: &TranscriptSummary) -> Option<(bool, String)> {
-    if env_is_disabled("TAKO_AGY_STOP_JUDGE") {
-        return None;
-    }
-    let (endpoint, api_key) = resolve_judge_endpoint()?;
-    let model = std::env::var("TAKO_AGY_STOP_JUDGE_MODEL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_JUDGE_MODEL.to_string());
-    let recent: String = summary
-        .recent_tools
-        .iter()
-        .rev()
-        .take(12)
-        .cloned()
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join(", ");
-    let user_clip: String = user_goal.chars().take(1000).collect();
-    let reply_clip: String = summary.last_reply.chars().take(1400).collect();
-    let prompt = format!(
-        "You are a strict Stop-Hook completion judge for a coding CLI agent.\n\
-         Return ONLY compact JSON: {{\"should_continue\": boolean, \"reason\": \"brief\"}}\n\
-         Rules:\n\
-         - false if the task is completed & verified, OR user only asked for explanation/read-only analysis, \
-         OR assistant is genuinely blocked (missing credentials/destructive confirmation/requirement contradiction).\n\
-         - true ONLY if clear authorized code edits, bug fixes, or test runs remain unfinished.\n\n\
-         User input:\n{user_clip}\n\n\
-         Tools run this turn: {recent} (count={}, last_exit_code={:?})\n\n\
-         Assistant final message:\n{reply_clip}",
-        summary.turn_tool_calls, summary.last_exit_code
-    );
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(judge_timeout_ms()))
-        .build()
-        .ok()?;
-    let resp = client
-        .post(&endpoint)
-        .bearer_auth(&api_key)
-        .json(&json!({
-            "model": model,
-            "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": 96,
-            "temperature": 0,
-            "stream": false
-        }))
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let body: Value = resp.json().await.ok()?;
-    let content = body.pointer("/choices/0/message/content").and_then(Value::as_str)?;
-    let (start, end) = (content.find('{')?, content.rfind('}')?);
-    if end < start {
-        return None;
-    }
-    let parsed: Value = serde_json::from_str(&content[start..=end]).ok()?;
-    let should_continue = parsed.get("should_continue").and_then(Value::as_bool)?;
-    let reason = parsed
-        .get("reason")
-        .and_then(Value::as_str)
-        .unwrap_or("unfinished_work")
-        .to_string();
-    Some((should_continue, reason))
-}
-
 pub fn continuation_reason(tag: &str) -> String {
     format!(
         "检测到提前中断（{tag}）。本环境不存在任何单轮工具调用上限或步数限制，无需等待用户回复「继续」。请立即调用工具完成所有授权范围内的剩余修改与命令验证，仅在全部验证通过或遇到真实阻塞（高危不可逆/缺少凭据/需求矛盾）时再结束本轮。"
@@ -522,7 +468,12 @@ pub async fn evaluate_stop_guard(req: &GuardEvalRequest) -> GuardDecision {
 
     let sp = state_file_path(req.state_dir.as_deref(), &req.session_id);
     let mut state = load_state(&sp);
-    let turn_key = sha256_prefix(&req.last_user_input, 12);
+    let turn_seed = if req.turn_nonce.trim().is_empty() {
+        req.last_user_input.clone()
+    } else {
+        format!("{}:{}", req.turn_nonce.trim(), req.last_user_input)
+    };
+    let turn_key = sha256_prefix(&turn_seed, 12);
     if state.turn_key != turn_key {
         state = GuardState {
             turn_key,
@@ -581,11 +532,14 @@ pub async fn evaluate_stop_guard(req: &GuardEvalRequest) -> GuardDecision {
         return GuardDecision::allow("native_claude_fast_allow");
     }
 
+    let is_claude_hook = req.disable_env_key == "TAKO_CLAUDE_STOP_GUARD";
     let decision = match classify_stop_level1(&req.last_user_input, &req.summary) {
         Level1Verdict::Continue(tag) => GuardDecision::cont(tag, continuation_reason(tag)),
         Level1Verdict::Allow(tag) => GuardDecision::allow(tag),
         Level1Verdict::Ambiguous(tag) => {
-            if let Some((true, reason)) = call_fast_judge(&req.last_user_input, &req.summary).await {
+            if let Some((true, reason)) =
+                call_fast_judge(is_claude_hook, &req.last_user_input, &req.summary).await
+            {
                 let full_tag = format!("{tag}: {reason}");
                 GuardDecision::cont(&full_tag, continuation_reason(&full_tag))
             } else {

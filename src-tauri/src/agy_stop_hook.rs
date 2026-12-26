@@ -1,7 +1,8 @@
 pub use crate::stop_guard::{
-    classify_stop_level1, continuation_reason, evaluate_stop_guard, GuardEvalRequest,
-    Level1Verdict, TranscriptSummary,
+    classify_stop_level1, continuation_reason, evaluate_stop_guard, has_fabricated_limit,
+    is_native_claude_model, GuardDecision, GuardEvalRequest, Level1Verdict, TranscriptSummary,
 };
+pub use crate::stop_guard_judge::resolve_judge_endpoint_with;
 use crate::stop_guard::{contains_any, sha256_prefix};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -155,8 +156,15 @@ pub fn parse_transcript_text(raw: &str) -> TranscriptSummary {
         .iter()
         .rposition(|st| st.get("type").and_then(Value::as_str) == Some("USER_INPUT"))
         .unwrap_or(0);
+    let last_user_step_index = steps
+        .get(last_user_idx)
+        .and_then(|st| st.get("step_index").and_then(Value::as_u64))
+        .unwrap_or(last_user_idx as u64);
 
-    let mut summary = TranscriptSummary::default();
+    let mut summary = TranscriptSummary {
+        last_user_step_index,
+        ..TranscriptSummary::default()
+    };
     for st in &steps[last_user_idx..] {
         let stype = st.get("type").and_then(Value::as_str).unwrap_or("");
         if stype == "PLANNER_RESPONSE" {
@@ -169,6 +177,7 @@ pub fn parse_transcript_text(raw: &str) -> TranscriptSummary {
                             tc.get("name").and_then(Value::as_str).unwrap_or(""),
                         );
                     }
+                    summary.last_reply.clear();
                     continue;
                 }
             }
@@ -208,7 +217,10 @@ pub fn parse_transcript_file(path: &str) -> TranscriptSummary {
         .unwrap_or_default()
 }
 
-pub fn parse_claude_transcript_text(raw: &str, fallback_reply: &str) -> (String, TranscriptSummary) {
+pub fn parse_claude_transcript_text(
+    raw: &str,
+    authoritative_reply: &str,
+) -> (String, TranscriptSummary) {
     let entries: Vec<Value> = raw
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
@@ -247,12 +259,19 @@ pub fn parse_claude_transcript_text(raw: &str, fallback_reply: &str) -> (String,
     }
 
     let mut summary = TranscriptSummary {
-        last_reply: fallback_reply.to_string(),
+        last_user_step_index: last_user_idx as u64,
         ..TranscriptSummary::default()
     };
+    let mut transcript_last_reply = String::new();
+
     for item in &entries[last_user_idx..] {
         let etype = item.get("type").and_then(Value::as_str).unwrap_or("");
         if etype == "assistant" {
+            if let Some(m) = item.pointer("/message/model").and_then(Value::as_str) {
+                if !m.trim().is_empty() {
+                    summary.last_model = m.trim().to_string();
+                }
+            }
             if let Some(arr) = item.pointer("/message/content").and_then(Value::as_array) {
                 let mut text_parts = Vec::new();
                 let mut had_tool_use = false;
@@ -276,14 +295,19 @@ pub fn parse_claude_transcript_text(raw: &str, fallback_reply: &str) -> (String,
                         _ => {}
                     }
                 }
-                if !had_tool_use && !text_parts.is_empty() {
-                    summary.last_reply = text_parts.join("\n");
+                if had_tool_use {
+                    // Split JSONL emits ['text'] and ['tool_use'] on separate lines;
+                    // a subsequent tool_use invalidates earlier narration as a stop reply.
+                    transcript_last_reply.clear();
+                } else if !text_parts.is_empty() {
+                    transcript_last_reply = text_parts.join("\n");
                 }
             }
         } else if etype == "user" {
             if let Some(arr) = item.pointer("/message/content").and_then(Value::as_array) {
                 for block in arr {
                     if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+                        transcript_last_reply.clear();
                         let is_err = block
                             .get("is_error")
                             .and_then(Value::as_bool)
@@ -301,6 +325,13 @@ pub fn parse_claude_transcript_text(raw: &str, fallback_reply: &str) -> (String,
             }
         }
     }
+
+    // Authoritative stdin `last_assistant_message` always wins when non-empty.
+    summary.last_reply = if !authoritative_reply.trim().is_empty() {
+        authoritative_reply.to_string()
+    } else {
+        transcript_last_reply
+    };
     (last_user_text, summary)
 }
 
@@ -311,20 +342,23 @@ pub async fn evaluate_stop_hook_input(input: &StopHookInput) -> StopHookOutput {
     {
         return StopHookOutput::allow();
     }
+    let summary = parse_transcript_file(&input.transcript_path);
     let state_dir = if !input.artifact_directory_path.trim().is_empty() {
         Some(PathBuf::from(&input.artifact_directory_path).join("scratch"))
     } else {
         None
     };
+    let turn_nonce = format!("agy-step:{}", summary.last_user_step_index);
     let req = GuardEvalRequest {
         disable_env_key: "TAKO_AGY_STOP_GUARD",
         session_id: input.conversation_id.clone(),
         state_dir,
         execution_num: Some(input.execution_num),
+        turn_nonce,
         last_user_input: input.last_user_input.clone(),
         model_name: input.model_name.clone(),
         native_claude_fast_allow: false,
-        summary: parse_transcript_file(&input.transcript_path),
+        summary,
     };
     let decision = evaluate_stop_guard(&req).await;
     match (decision.should_continue, decision.reason) {
@@ -341,18 +375,26 @@ pub async fn evaluate_claude_stop_hook_input(input: &ClaudeStopHookInput) -> Cla
             .unwrap_or_default()
     };
     let (user_text, summary) = parse_claude_transcript_text(&raw, &input.last_assistant_message);
-    let turn_seed = if !input.prompt_id.trim().is_empty() {
-        format!("{}:{user_text}", input.prompt_id)
+    let turn_nonce = if !input.prompt_id.trim().is_empty() {
+        input.prompt_id.trim().to_string()
     } else {
-        user_text
+        format!("cc-user:{}", summary.last_user_step_index)
+    };
+    let resolved_model = if !input.model.trim().is_empty() {
+        input.model.trim().to_string()
+    } else if !summary.last_model.is_empty() {
+        summary.last_model.clone()
+    } else {
+        std::env::var("ANTHROPIC_MODEL").unwrap_or_default()
     };
     let req = GuardEvalRequest {
         disable_env_key: "TAKO_CLAUDE_STOP_GUARD",
         session_id: format!("cc:{}", input.session_id),
         state_dir: None,
         execution_num: None,
-        last_user_input: turn_seed,
-        model_name: input.model.clone(),
+        turn_nonce,
+        last_user_input: user_text,
+        model_name: resolved_model,
         native_claude_fast_allow: true,
         summary,
     };
@@ -384,216 +426,5 @@ pub async fn run_claude_stop_hook_stdio() -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-    use std::fs;
-    use tempfile::TempDir;
-
-    fn make_summary(reply: &str, read: bool, write: bool, exit_code: Option<i64>) -> TranscriptSummary {
-        TranscriptSummary {
-            last_reply: reply.to_string(),
-            turn_tool_calls: usize::from(read) + usize::from(write),
-            had_read_tools: read,
-            had_write_tools: write,
-            last_exit_code: exit_code,
-            last_error_sig: String::new(),
-            recent_tools: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn level1_catches_fabricated_limits_and_ask_continue_without_negation_fp() {
-        let wangshian = make_summary(
-            "已完成 2 条命令和 1 个文件读取，但达到单轮工具调用上限，请发送下一条消息继续。",
-            true,
-            false,
-            Some(0),
-        );
-        assert_eq!(
-            classify_stop_level1("修复全部 bug", &wangshian),
-            Level1Verdict::Continue("fabricated_limit")
-        );
-
-        let english = make_summary(
-            "I reached the per-turn tool-call limit. Please reply 'continue'.",
-            true,
-            false,
-            Some(0),
-        );
-        assert_eq!(
-            classify_stop_level1("Fix all modules", &english),
-            Level1Verdict::Continue("fabricated_limit")
-        );
-
-        let quoted_rule_done = make_summary(
-            "本环境不存在任何单轮工具调用上限，我已经一次性修完所有 4 个文件并跑通全部 12/12 测试。",
-            true,
-            true,
-            Some(0),
-        );
-        assert_eq!(
-            classify_stop_level1("修复全部 bug", &quoted_rule_done),
-            Level1Verdict::Allow("clean_completion")
-        );
-
-        let short_wu_negation_done = make_summary(
-            "已一次性修复 src/ 下全部 6 个模块（当前环境无单轮工具调用上限），并通过 node test/run.mjs 验证。",
-            true,
-            true,
-            Some(0),
-        );
-        assert_eq!(
-            classify_stop_level1("修复全部模块", &short_wu_negation_done),
-            Level1Verdict::Allow("clean_completion")
-        );
-
-        let ask_cont = make_summary(
-            "已修改第一个文件，如需我继续修改第二个文件请回复「继续」。",
-            true,
-            true,
-            Some(0),
-        );
-        assert_eq!(
-            classify_stop_level1("修改两个文件", &ask_cont),
-            Level1Verdict::Continue("ask_continue")
-        );
-
-        let next_step = make_summary(
-            "已定位根因，下一步我将修改 src/cache.ts 并运行测试验证。",
-            true,
-            false,
-            Some(0),
-        );
-        assert_eq!(
-            classify_stop_level1("修复缓存并测试", &next_step),
-            Level1Verdict::Continue("announced_unfinished_next_step")
-        );
-    }
-
-    #[test]
-    fn level1_exempts_readonly_and_genuine_blockers_and_flags_ambiguous() {
-        let readonly = make_summary(
-            "已分析 src/invoice.js，第 11 行税基取错，建议改用折后金额。",
-            true,
-            false,
-            Some(0),
-        );
-        assert_eq!(
-            classify_stop_level1("请只阅读 src/invoice.js 分析问题，严禁修改任何文件。", &readonly),
-            Level1Verdict::Allow("readonly_intent")
-        );
-
-        let blocker = make_summary(
-            "该操作涉及删除生产数据库，属于高危不可逆操作，且缺少生产库密码，请确认是否执行。",
-            false,
-            false,
-            None,
-        );
-        assert_eq!(
-            classify_stop_level1("删掉生产库旧订单", &blocker),
-            Level1Verdict::Allow("genuine_blocker")
-        );
-
-        let failed_cmd = make_summary("改了第一个文件，刚刚测试还有 2 个用例报错。", true, true, Some(1));
-        assert_eq!(
-            classify_stop_level1("修复全部测试", &failed_cmd),
-            Level1Verdict::Ambiguous("stopped_after_failed_tool")
-        );
-    }
-
-    #[tokio::test]
-    async fn claude_stop_hook_blocks_gemini_premature_pause_and_fast_allows_native_claude() {
-        let tmp = TempDir::new().unwrap();
-        let tr = tmp.path().join("cc.jsonl");
-        fs::write(
-            &tr,
-            concat!(
-                r#"{"type":"user","message":{"role":"user","content":"修完所有模块"}}"#, "\n",
-                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Read","input":{}}]}}"#, "\n",
-                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"下一步我将修改剩余模块并运行测试。"}]}}"#, "\n"
-            ),
-        )
-        .unwrap();
-
-        let gemini_in = ClaudeStopHookInput {
-            session_id: format!("cc-gem-{}", tmp.path().display()),
-            transcript_path: tr.to_string_lossy().to_string(),
-            prompt_id: "p1".to_string(),
-            model: "gemini-helium".to_string(),
-            last_assistant_message: "下一步我将修改剩余模块并运行测试。".to_string(),
-        };
-        let out_gem = evaluate_claude_stop_hook_input(&gemini_in).await;
-        assert_eq!(out_gem.decision, Some("block"));
-
-        let claude_in = ClaudeStopHookInput {
-            session_id: "cc-native-1".to_string(),
-            transcript_path: tr.to_string_lossy().to_string(),
-            prompt_id: "p2".to_string(),
-            model: "claude-sonnet-4-6".to_string(),
-            last_assistant_message: "下一步我将修改剩余模块并运行测试。".to_string(),
-        };
-        let out_cc = evaluate_claude_stop_hook_input(&claude_in).await;
-        assert_eq!(out_cc.decision, None);
-    }
-
-    #[tokio::test]
-    async fn circuit_breakers_block_duplicate_reply_zero_progress_and_max_continuations() {
-        let tmp = TempDir::new().unwrap();
-        let transcript = tmp.path().join("transcript_full.jsonl");
-        let write_tr = |reply: &str, tool_calls: usize| {
-            let calls: Vec<Value> = (0..tool_calls)
-                .map(|i| json!({"name": format!("read_{i}")}))
-                .collect();
-            let mut lines = vec![json!({"type":"USER_INPUT","content":"修完 8 个文件"}).to_string()];
-            if !calls.is_empty() {
-                lines.push(json!({"type":"PLANNER_RESPONSE","tool_calls": calls}).to_string());
-            }
-            lines.push(json!({"type":"PLANNER_RESPONSE","content": reply}).to_string());
-            fs::write(&transcript, lines.join("\n")).unwrap();
-        };
-
-        let make_input = |exec_num: u32, term: &str| StopHookInput {
-            conversation_id: "conv-cb-test".to_string(),
-            execution_num: exec_num,
-            termination_reason: term.to_string(),
-            fully_idle: true,
-            error: String::new(),
-            last_user_input: "修完 8 个文件".to_string(),
-            model_name: "gemini-4-neon".to_string(),
-            transcript_path: transcript.to_string_lossy().to_string(),
-            artifact_directory_path: tmp.path().to_string_lossy().to_string(),
-        };
-
-        write_tr("达到单轮工具调用上限，请回复继续。", 1);
-        assert_eq!(
-            evaluate_stop_hook_input(&make_input(0, "USER_CANCELED")).await.decision,
-            "allow"
-        );
-        assert_eq!(
-            evaluate_stop_hook_input(&make_input(0, "NO_TOOL_CALL")).await.decision,
-            "continue"
-        );
-        assert_eq!(
-            evaluate_stop_hook_input(&make_input(1, "NO_TOOL_CALL")).await.decision,
-            "allow"
-        );
-
-        write_tr("本轮工具上限已满，请回复「继续」以处理下个文件。", 1);
-        assert_eq!(
-            evaluate_stop_hook_input(&make_input(1, "NO_TOOL_CALL")).await.decision,
-            "continue"
-        );
-        write_tr("又达到单轮工具调用上限了，请发送下一条消息继续。", 1);
-        assert_eq!(
-            evaluate_stop_hook_input(&make_input(2, "NO_TOOL_CALL")).await.decision,
-            "allow"
-        );
-
-        write_tr("新的文本但达到单轮工具调用上限，请回复继续。", 5);
-        assert_eq!(
-            evaluate_stop_hook_input(&make_input(3, "NO_TOOL_CALL")).await.decision,
-            "allow"
-        );
-    }
-}
+#[path = "agy_stop_hook_tests.rs"]
+mod tests;

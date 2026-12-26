@@ -2,6 +2,7 @@ pub mod adapters;
 pub mod agy_proxy;
 pub mod agy_stop_hook;
 pub mod stop_guard;
+pub mod stop_guard_judge;
 pub mod announcements;
 pub mod auth;
 mod catalog_sync;
