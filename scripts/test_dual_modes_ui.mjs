@@ -18,6 +18,14 @@ async function loadChromium() {
 
 async function launchBrowser(chromium) {
   const candidates = [
+    ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
+      ? [
+          {
+            headless: true,
+            executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
+          },
+        ]
+      : []),
     { headless: true },
     { headless: true, channel: "chrome" },
     {
@@ -155,7 +163,7 @@ function installDualModesMock(config) {
       mode: config.initialClaudeMode ?? "tako",
       mcpEnabled: true,
       hasBackup: true,
-      running: false,
+      running: config.claudeRunning ?? false,
       chineseConfigured: true,
       install: {
         installed: true,
@@ -179,7 +187,7 @@ function installDualModesMock(config) {
       mode: config.initialCodexMode ?? "fusion",
       mcpEnabled: true,
       hasBackup: true,
-      running: false,
+      running: config.codexRunning ?? false,
       chineseConfigured: true,
       install: {
         installed: true,
@@ -1325,6 +1333,72 @@ async function runBrowserCases() {
     await context.close();
   }
   console.log("PASS: Simple Mode Antigravity focus, cancellation and confirmed recovery");
+
+  // Running Codex (ChatGPT) must be directly activatable in both Simple and Developer
+  // modes without closing it first, while Claude Desktop keeps its existing close-only behavior.
+  {
+    const { context, page, pageErrors } = await openPage({
+      uiMode: "simple",
+      uiModeSelected: true,
+      theme: "light",
+      initialCodexMode: "tako",
+      codexRunning: true,
+      claudeRunning: true,
+    });
+    const activateCodex = page.getByTestId("simple-launch-gpt");
+    await activateCodex.waitFor({ state: "visible" });
+    await page.getByTestId("simple-close-codex").waitFor({ state: "visible" });
+    // Claude Desktop running card must keep its existing close-only behavior.
+    await page.getByTestId("simple-close-claude").waitFor({ state: "visible" });
+    assert.equal(await page.getByTestId("simple-launch-claude").count(), 0);
+    await activateCodex.click();
+    await page.waitForFunction(() =>
+      window.__TAKO_TEST__.calls.some(
+        ({ command, args }) => command === "launch_app" && args?.appId === "codex",
+      ),
+    );
+    const actions = await page.evaluate(() =>
+      window.__TAKO_TEST__.calls.filter(({ command }) =>
+        ["launch_app", "restart_app", "close_app", "set_app_mode"].includes(command),
+      ),
+    );
+    assert.equal(actions.length, 1);
+    assert.equal(actions[0].command, "launch_app");
+    assert.equal(actions[0].args.appId, "codex");
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+  }
+  {
+    const { context, page, pageErrors } = await openPage({
+      uiMode: "developer",
+      uiModeSelected: true,
+      theme: "light",
+      initialCodexMode: "fusion",
+      codexRunning: true,
+      claudeRunning: true,
+    });
+    const activateCodex = page.getByTestId("overview-activate-codex");
+    await activateCodex.waitFor({ state: "visible" });
+    await page.getByTestId("overview-action-codex").waitFor({ state: "visible" });
+    assert.equal(await page.getByTestId("overview-activate-claude").count(), 0);
+    await activateCodex.click();
+    await page.waitForFunction(() =>
+      window.__TAKO_TEST__.calls.some(
+        ({ command, args }) => command === "launch_app" && args?.appId === "codex",
+      ),
+    );
+    const actions = await page.evaluate(() =>
+      window.__TAKO_TEST__.calls.filter(({ command }) =>
+        ["launch_app", "restart_app", "close_app", "set_app_mode"].includes(command),
+      ),
+    );
+    assert.equal(actions.length, 1);
+    assert.equal(actions[0].command, "launch_app");
+    assert.equal(actions[0].args.appId, "codex");
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+  }
+  console.log("PASS: Running Codex direct window activation in Simple and Developer modes");
   if (process.argv.includes("--agy-recovery-only")) return;
 
   // 1. First-run Mode Onboarding Modal (Light & Dark)
