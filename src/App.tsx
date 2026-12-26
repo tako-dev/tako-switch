@@ -79,7 +79,12 @@ import { ModeOnboardingModal } from "./components/ModeOnboardingModal";
 import { NetworkDiagnosticsModal } from "./components/NetworkDiagnosticsModal";
 import { CloudSeatsPanel } from "./components/CloudSeatsPanel";
 import { RemoteSyncPanel } from "./components/RemoteSyncPanel";
-import { getRemoteState, refreshRemoteAccess } from "./lib/remoteApi";
+import {
+  clearCachedRemoteState,
+  getCachedRemoteState,
+  refreshRemoteState,
+  subscribeRemoteState,
+} from "./lib/remoteApi";
 import { OverviewPanel } from "./components/OverviewPanel";
 import {
   SimpleOverviewPanel,
@@ -606,7 +611,10 @@ export default function App() {
   const [growthRefreshNonce, setGrowthRefreshNonce] = useState(0);
   const [growthAutoOpenPoster, setGrowthAutoOpenPoster] = useState(false);
   const growthSummarySeqRef = useRef(0);
-  const [remoteHubAllowed, setRemoteHubAllowed] = useState(false);
+  const [remoteHubAllowed, setRemoteHubAllowed] = useState(
+    () => getCachedRemoteState()?.hubAllowed === true,
+  );
+  const prevRemoteAccountIdentityRef = useRef<string | null>(null);
   const remoteHubSeqRef = useRef(0);
   const [cloudSeats, setCloudSeats] = useState<CloudSeatsSnapshot | null>(null);
   const [cloudSeatsLoading, setCloudSeatsLoading] = useState(false);
@@ -1617,23 +1625,36 @@ export default function App() {
     ? `${dashboard.account.activeKeyId ?? ""}|${dashboard.account.maskedKey ?? ""}|${dashboard.state.baseUrl ?? ""}`
     : "logged_out";
 
+  useEffect(() => {
+    return subscribeRemoteState((next) => {
+      if (!next) {
+        setRemoteHubAllowed(false);
+        return;
+      }
+      setRemoteHubAllowed(next.hubAllowed === true);
+    });
+  }, []);
+
   const refreshRemoteHubAccess = useCallback(
     async (forceRefresh = false, loggedInOverride?: boolean) => {
       const seq = ++remoteHubSeqRef.current;
       const isLoggedIn = loggedInOverride ?? Boolean(dashboard?.account.loggedIn);
       if (!isLoggedIn) {
+        clearCachedRemoteState();
         setRemoteHubAllowed(false);
         return;
       }
       try {
-        const state = forceRefresh
-          ? await refreshRemoteAccess()
-          : await getRemoteState();
+        const state = await refreshRemoteState({
+          force: forceRefresh,
+          silent: !forceRefresh,
+        });
         if (remoteHubSeqRef.current !== seq) return;
         setRemoteHubAllowed(state.hubAllowed === true);
       } catch {
         if (remoteHubSeqRef.current !== seq) return;
-        setRemoteHubAllowed(false);
+        // 偶发异常时若此前已确认允许，保持入口可见不闪没
+        setRemoteHubAllowed((prev) => prev || getCachedRemoteState()?.hubAllowed === true);
       }
     },
     [dashboard?.account.loggedIn],
@@ -1645,8 +1666,13 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    remoteHubSeqRef.current += 1;
-    setRemoteHubAllowed(false);
+    const prevIdentity = prevRemoteAccountIdentityRef.current;
+    prevRemoteAccountIdentityRef.current = remoteAccountIdentity;
+    if (prevIdentity !== null && prevIdentity !== remoteAccountIdentity) {
+      remoteHubSeqRef.current += 1;
+      clearCachedRemoteState();
+      setRemoteHubAllowed(false);
+    }
     if (!dashboard?.account.loggedIn) return;
     void refreshRemoteHubAccess(false, true);
   }, [remoteAccountIdentity, dashboard?.account.loggedIn, refreshRemoteHubAccess]);
@@ -1733,6 +1759,7 @@ export default function App() {
       tasks.push(refreshRemoteHubAccess(true, true));
     } else {
       remoteHubSeqRef.current += 1;
+      clearCachedRemoteState();
       setRemoteHubAllowed(false);
     }
     await Promise.all(tasks);
@@ -1902,6 +1929,7 @@ export default function App() {
       cloudSeatsSeqRef.current += 1;
       setCloudSeats(null);
       remoteHubSeqRef.current += 1;
+      clearCachedRemoteState();
       setRemoteHubAllowed(false);
       const updatedAccount = await api.logoutAccount();
       setDashboard((prev) => (prev ? { ...prev, account: updatedAccount } : prev));
