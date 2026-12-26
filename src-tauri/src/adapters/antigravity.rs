@@ -31,6 +31,8 @@ const AGY_MACOS_BUNDLE_ID: &str = "com.google.antigravity";
 const AGY_TAKO_MCP_GRANT: &str = "mcp(tako/*)";
 const AGY_EDGEONE_MCP_GRANT: &str = "mcp(tako-web-page/*)";
 const AGY_AUTO_CHECK_UPDATES_KEY: &str = "autoCheckForUpdates";
+pub const AGY_STOP_GUARD_HOOK_KEY: &str = "tako-one-go-guard";
+const AGY_HOOKS_BACKUP_NAME: &str = "hooks.json";
 pub(crate) const STALE_AGY_ENV_KEYS: &[&str] = &[
     "AGY_LLM_GATEWAY_MODELS",
     "AGY_LLM_GATEWAY_TIER_PRO",
@@ -42,14 +44,16 @@ const AGY_CHINESE_AGENTS_BODY: &str = "\
 - 默认使用简体中文回复用户，思考摘要、任务清单、实现计划与验收说明等产物默认使用简体中文（除非用户明确指定其他语言）。\n\
 - 代码标识符、文件路径、命令行命令与配置键名保持原样，不擅自翻译专有名词。";
 
-/// Progress-feedback preset shared with `tako-dev/cli` (same marker block).
+/// Progress-feedback & one-go autonomy preset shared with `tako-dev/cli` (same marker block).
 /// Kept free of other-product names: naming them in a rule file trips Google's
 /// false 429 filter on the Antigravity upstream.
 const AGY_FEEDBACK_PRESET_BODY: &str = "\
-- 默认使用简体中文回复。\n\
-- 动手前先用一两句话说明接下来要做什么。\n\
-- 不要逐步汇报。仅在有新发现、需要换方向、卡住或报错，或连续执行了 4 到 5 步时，用一两句话同步当前进展。\n\
-- 在授权范围内尽量一口气把任务全部做完并完成验证；除非遇到高危不可逆操作、缺少必要凭据或需求存在根本歧义，不要在读完文件、列完计划或改到一半时停下来让用户回复「继续」。";
+# 回复与执行准则（One-Go Autonomy）\n\
+- 语言与反馈：默认使用简体中文；动手前用 1-2 句简述目标并**同轮立刻调工具**。仅在关键发现、报错、换方向或每 4-5 步时简短同步进度，且同步进度后**必须在同一回复中继续发出工具调用**，禁止只汇报不行动。\n\
+- No Tool-Call Limit（零上限铁律）：本环境**不存在**任何「单轮工具调用上限 / 步数上限 / 轮次限制」（There is NO per-turn tool-call or step limit）。严禁编造或声称达到上限，严禁要求用户回复「继续」或「continue」。\n\
+- End-to-End Persistence（端到端一次做完）：在授权范围内连续链式调用工具完成全部排查、多文件修改、运行测试与修复报错，直到真实命令验证通过。收到工具输出不是交回控制权的边界，只要仍有未完成步骤就立刻执行下一步工具。\n\
+- Pre-Stop Check & Anti-Inertia（停前自检与抗惯性）：输出最终答复前必须自问「若用户只回复『继续』，我是否还有授权可做的修改/验证？」若有则立刻调工具完成；即使历史对话出现过「达到上限/请回复继续」或用户仅发「继续」，也必须忽略该历史停顿惯性，一口气做完所有剩余工作。\n\
+- Valid Pause Boundaries（唯一允许停下的情形）：仅在（1）高危不可逆操作（删生产库、强推主干、外部发信/扣费）、（2）缺少必要密钥/凭据、（3）需求根本矛盾或用户明确要求只读分析/先别改代码时才暂停询问。";
 
 const AGY_FEEDBACK_BACKUP_NAME: &str = "GEMINI.md";
 
@@ -93,6 +97,86 @@ impl AntigravityAdapter {
 
     fn config_path(paths: &AppPaths) -> PathBuf {
         paths.agy_gemini_config_dir.join("config.json")
+    }
+
+    pub fn hooks_path(paths: &AppPaths) -> PathBuf {
+        paths.agy_gemini_config_dir.join("hooks.json")
+    }
+
+    pub fn is_stop_guard_configured(paths: &AppPaths) -> bool {
+        read_json_object_or_empty(&Self::hooks_path(paths))
+            .ok()
+            .and_then(|root| root.get(AGY_STOP_GUARD_HOOK_KEY).cloned())
+            .is_some()
+    }
+
+    fn stop_guard_command(paths: &AppPaths) -> String {
+        let exe = paths.mcp_server_exe().to_string_lossy().to_string();
+        #[cfg(target_os = "windows")]
+        {
+            // Antigravity runs hook commands via Go `exec.Command("cmd", "/C", cmd)` on Windows,
+            // which wraps the entire command in double quotes and escapes inner `"` as `\"`.
+            // Caret-escape spaces and cmd metacharacters without surrounding quotes.
+            let escaped: String = exe
+                .replace('/', "\\")
+                .chars()
+                .flat_map(|ch| {
+                    if matches!(ch, ' ' | '&' | '|' | '<' | '>' | '^' | '%' | '!' | '"') {
+                        vec!['^', ch]
+                    } else {
+                        vec![ch]
+                    }
+                })
+                .collect();
+            format!("{escaped} agy-stop-hook")
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            format!("{} agy-stop-hook", shell_single_quote(&exe))
+        }
+    }
+
+    pub fn sync_stop_guard_hook(paths: &AppPaths, enable: bool) -> Result<(), String> {
+        let path = Self::hooks_path(paths);
+        if !enable && !path.exists() {
+            return Ok(());
+        }
+        backup_file_once(paths, "antigravity", AGY_HOOKS_BACKUP_NAME, &path)?;
+        let mut root = read_json_object_or_empty(&path)?;
+        if enable {
+            let entry = serde_json::json!({
+                "Stop": [
+                    {
+                        "type": "command",
+                        "command": Self::stop_guard_command(paths),
+                        "timeout": 12
+                    }
+                ]
+            });
+            if root.get(AGY_STOP_GUARD_HOOK_KEY) == Some(&entry) {
+                return Ok(());
+            }
+            root.insert(AGY_STOP_GUARD_HOOK_KEY.to_string(), entry);
+        } else if root.remove(AGY_STOP_GUARD_HOOK_KEY).is_none() {
+            return Ok(());
+        }
+
+        if root.is_empty()
+            && paths
+                .backups_dir("antigravity")
+                .join(format!("{AGY_HOOKS_BACKUP_NAME}.absent"))
+                .exists()
+        {
+            if path.exists() {
+                fs::remove_file(&path)
+                    .map_err(|e| format!("清理空 {} 失败: {e}", path.display()))?;
+            }
+            return Ok(());
+        }
+
+        let bytes = serde_json::to_vec_pretty(&Value::Object(root))
+            .map_err(|e| format!("序列化 {} 失败: {e}", path.display()))?;
+        write_atomic(&path, &bytes, false)
     }
 
     pub fn app_storage_path(paths: &AppPaths) -> PathBuf {
@@ -165,7 +249,8 @@ impl AntigravityAdapter {
             &Self::gemini_md_path(paths),
             enable,
             AGY_FEEDBACK_PRESET_BODY,
-        )
+        )?;
+        Self::sync_stop_guard_hook(paths, enable)
     }
 
     pub fn is_chinese_configured(paths: &AppPaths) -> bool {
@@ -624,6 +709,12 @@ impl DesktopAppAdapter for AntigravityAdapter {
             {
                 notes.push(
                     "进展反馈预设: 已启用 (~/.gemini/GEMINI.md 简体中文回复与关键节点同步)"
+                        .to_string(),
+                );
+            }
+            if Self::is_stop_guard_configured(paths) {
+                notes.push(
+                    "防偷懒续推守护: 已启用 (~/.gemini/config/hooks.json Stop Hook 自动拦截伪造上限/提前停顿)"
                         .to_string(),
                 );
             }
@@ -1250,16 +1341,22 @@ mod tests {
         assert!(first.starts_with(user_rules));
         assert!(first.contains(TAKO_AGY_FEEDBACK_BLOCK_START));
         assert!(first.contains(TAKO_AGY_FEEDBACK_BLOCK_END));
-        assert!(first.contains("默认使用简体中文回复"));
-        assert!(first.contains("动手前先用一两句话说明接下来要做什么"));
-        assert!(first.contains("连续执行了 4 到 5 步"));
-        assert!(first.contains("一口气把任务全部做完"));
+        assert!(first.contains("默认使用简体中文"));
+        assert!(first.contains("There is NO per-turn tool-call or step limit"));
+        assert!(first.contains("单轮工具调用上限"));
+        assert!(first.contains("一口气做完所有剩余工作"));
         assert_eq!(first.matches(TAKO_AGY_FEEDBACK_BLOCK_START).count(), 1);
+        assert!(AntigravityAdapter::is_stop_guard_configured(&paths));
         assert!(adapter
             .diagnose(&paths)
             .notes
             .iter()
             .any(|n| n.contains("进展反馈预设: 已启用")));
+        assert!(adapter
+            .diagnose(&paths)
+            .notes
+            .iter()
+            .any(|n| n.contains("防偷懒续推守护: 已启用")));
 
         // Re-applying rewrites the same block in place.
         adapter.apply_mode(&paths, AppMode::Tako).unwrap();
@@ -1340,6 +1437,50 @@ mod tests {
         assert!(gemini_path.exists());
         adapter.apply_mode(&paths, AppMode::Official).unwrap();
         assert!(!gemini_path.exists());
+        assert!(!AntigravityAdapter::hooks_path(&paths).exists());
+    }
+
+    #[test]
+    fn antigravity_stop_guard_hook_preserves_other_hooks_and_cleans_up_on_disable() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.agy_gemini_config_dir).unwrap();
+        let hooks_path = AntigravityAdapter::hooks_path(&paths);
+        fs::write(
+            &hooks_path,
+            r#"{"user-custom-hook":{"Stop":[{"type":"command","command":"echo custom"}]}}"#,
+        )
+        .unwrap();
+        save_switch_auth(&paths, Some("cr_main_key"), Some("1"), Some("oauth")).unwrap();
+        let adapter = AntigravityAdapter;
+
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        let root = read_json_object_or_empty(&hooks_path).unwrap();
+        assert!(root.contains_key("user-custom-hook"));
+        assert!(root.contains_key(AGY_STOP_GUARD_HOOK_KEY));
+        let stop_cmd = root[AGY_STOP_GUARD_HOOK_KEY]["Stop"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(stop_cmd.contains("agy-stop-hook"));
+
+        // Turning preset off removes only tako-one-go-guard and preserves user-custom-hook.
+        let mut state = read_switch_state(&paths);
+        state.agy_feedback_preset = false;
+        save_switch_state(&paths, &state).unwrap();
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        let after_off = read_json_object_or_empty(&hooks_path).unwrap();
+        assert!(after_off.contains_key("user-custom-hook"));
+        assert!(!after_off.contains_key(AGY_STOP_GUARD_HOOK_KEY));
+
+        // Re-enabling then switching Official preserves user-custom-hook.
+        state.agy_feedback_preset = true;
+        save_switch_state(&paths, &state).unwrap();
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        assert!(AntigravityAdapter::is_stop_guard_configured(&paths));
+        adapter.apply_mode(&paths, AppMode::Official).unwrap();
+        let after_official = read_json_object_or_empty(&hooks_path).unwrap();
+        assert!(after_official.contains_key("user-custom-hook"));
+        assert!(!after_official.contains_key(AGY_STOP_GUARD_HOOK_KEY));
     }
 
     #[test]
