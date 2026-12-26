@@ -31,11 +31,13 @@ import {
   cancelRemoteTask,
   extractProjectFolderName,
   formatRelativeTime,
-  getRemoteState,
+  getCachedRemoteState,
   isTaskActive,
   pickAndAddSyncDir,
+  refreshRemoteState,
   removeSyncDir,
   setRemotePrefs,
+  subscribeRemoteState,
   triggerLocalSync,
   type DeviceTaskStatus,
   type MeshSessionBrief,
@@ -189,8 +191,12 @@ export function RemoteSyncPanel({
   refreshNonce,
   onAccessRevoked,
 }: RemoteSyncPanelProps) {
-  const [state, setState] = useState<RemoteDeviceState | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [state, setState] = useState<RemoteDeviceState | null>(() =>
+    getCachedRemoteState(),
+  );
+  const [loading, setLoading] = useState<boolean>(
+    () => getCachedRemoteState() === null,
+  );
   const [refreshing, setRefreshing] = useState(false);
   const [savingPrefs, setSavingPrefs] = useState(false);
   const [syncing, setSyncing] = useState(false);
@@ -205,6 +211,7 @@ export function RemoteSyncPanel({
   const seqRef = useRef(0);
   const pendingWritesRef = useRef(0);
   const copyTimerRef = useRef<number | null>(null);
+  const prevRefreshNonceRef = useRef(refreshNonce);
 
   const isDev = uiMode === "developer";
 
@@ -219,15 +226,36 @@ export function RemoteSyncPanel({
     };
   }, []);
 
+  useEffect(() => {
+    return subscribeRemoteState((next) => {
+      if (!mountedRef.current || pendingWritesRef.current > 0) return;
+      if (!next) {
+        setState(null);
+        return;
+      }
+      if (!next.hubAllowed) {
+        onAccessRevoked?.();
+        return;
+      }
+      setState(next);
+      setLoading(false);
+      setError(null);
+    });
+  }, [onAccessRevoked]);
+
   const loadState = useCallback(
     async (mode: "initial" | "manual" | "poll" = "poll") => {
       // 写操作进行中跳过自动轮询，防止旧快照覆盖刚提交的状态
       if (mode === "poll" && pendingWritesRef.current > 0) return;
       const seq = ++seqRef.current;
-      if (mode === "initial" && mountedRef.current) setLoading(true);
+      const hasCached = getCachedRemoteState() !== null;
+      if (mode === "initial" && !hasCached && mountedRef.current) setLoading(true);
       if (mode === "manual" && mountedRef.current) setRefreshing(true);
       try {
-        const next = await getRemoteState();
+        const next = await refreshRemoteState({
+          force: mode === "manual",
+          silent: mode === "poll" || (mode === "initial" && hasCached),
+        });
         if (!mountedRef.current || seq !== seqRef.current) return;
         if (!next.hubAllowed) {
           onAccessRevoked?.();
@@ -256,7 +284,11 @@ export function RemoteSyncPanel({
   }, [loadState]);
 
   useEffect(() => {
-    if (refreshNonce === undefined) return;
+    if (refreshNonce === undefined || refreshNonce === prevRefreshNonceRef.current) {
+      prevRefreshNonceRef.current = refreshNonce;
+      return;
+    }
+    prevRefreshNonceRef.current = refreshNonce;
     void loadState("manual");
   }, [refreshNonce, loadState]);
 

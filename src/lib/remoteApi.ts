@@ -819,14 +819,54 @@ function clonePreviewState(state: RemoteDeviceState): RemoteDeviceState {
   };
 }
 
-async function resolveFullState(raw: unknown): Promise<RemoteDeviceState> {
-  if (isFullRemoteState(raw)) {
-    return normalizeRemoteState(raw);
+const REMOTE_STATE_FRESH_MS = 5_000;
+
+let cachedRemoteState: RemoteDeviceState | null = null;
+let cachedAtMs = 0;
+let cacheEpoch = 0;
+let inFlightRefresh: {
+  promise: Promise<RemoteDeviceState>;
+  force: boolean;
+  epoch: number;
+} | null = null;
+const remoteStateListeners = new Set<(state: RemoteDeviceState | null) => void>();
+
+function notifyRemoteStateListeners(): void {
+  const snapshot = cachedRemoteState;
+  for (const listener of remoteStateListeners) {
+    listener(snapshot);
   }
-  return getRemoteState();
 }
 
-export async function getRemoteState(): Promise<RemoteDeviceState> {
+export function getCachedRemoteState(): RemoteDeviceState | null {
+  return cachedRemoteState;
+}
+
+export function setCachedRemoteState(next: RemoteDeviceState): RemoteDeviceState {
+  cachedRemoteState = next;
+  cachedAtMs = Date.now();
+  notifyRemoteStateListeners();
+  return next;
+}
+
+export function subscribeRemoteState(
+  listener: (state: RemoteDeviceState | null) => void,
+): () => void {
+  remoteStateListeners.add(listener);
+  return () => {
+    remoteStateListeners.delete(listener);
+  };
+}
+
+export function clearCachedRemoteState(): void {
+  cacheEpoch += 1;
+  cachedRemoteState = null;
+  cachedAtMs = 0;
+  inFlightRefresh = null;
+  notifyRemoteStateListeners();
+}
+
+async function fetchRemoteStateRaw(): Promise<RemoteDeviceState> {
   if (!isTauri()) {
     return {
       ...clonePreviewState(getPreviewState()),
@@ -837,7 +877,7 @@ export async function getRemoteState(): Promise<RemoteDeviceState> {
   return normalizeRemoteState(raw);
 }
 
-export async function refreshRemoteAccess(): Promise<RemoteDeviceState> {
+async function fetchRefreshRemoteAccessRaw(): Promise<RemoteDeviceState> {
   if (!isTauri()) {
     return {
       ...clonePreviewState(getPreviewState()),
@@ -848,49 +888,128 @@ export async function refreshRemoteAccess(): Promise<RemoteDeviceState> {
   return normalizeRemoteState(raw);
 }
 
+async function resolveFullState(raw: unknown): Promise<RemoteDeviceState> {
+  if (isFullRemoteState(raw)) {
+    return normalizeRemoteState(raw);
+  }
+  return fetchRemoteStateRaw();
+}
+
+export interface RefreshRemoteStateOptions {
+  force?: boolean;
+  silent?: boolean;
+}
+
+export function refreshRemoteState(
+  options?: RefreshRemoteStateOptions,
+): Promise<RemoteDeviceState> {
+  const force = options?.force === true;
+  if (
+    !force &&
+    cachedRemoteState !== null &&
+    Date.now() - cachedAtMs < REMOTE_STATE_FRESH_MS
+  ) {
+    return Promise.resolve(cachedRemoteState);
+  }
+  if (
+    inFlightRefresh !== null &&
+    inFlightRefresh.epoch === cacheEpoch &&
+    (!force || inFlightRefresh.force)
+  ) {
+    return inFlightRefresh.promise;
+  }
+
+  const myEpoch = cacheEpoch;
+  const promise = (force ? fetchRefreshRemoteAccessRaw() : fetchRemoteStateRaw()).then(
+    (next) => {
+      if (myEpoch === cacheEpoch) {
+        return setCachedRemoteState(next);
+      }
+      return next;
+    },
+  );
+
+  const entry = { promise, force, epoch: myEpoch };
+  inFlightRefresh = entry;
+  promise.finally(() => {
+    if (inFlightRefresh === entry) {
+      inFlightRefresh = null;
+    }
+  });
+  return promise;
+}
+
+export async function getRemoteState(): Promise<RemoteDeviceState> {
+  const myEpoch = cacheEpoch;
+  const next = await fetchRemoteStateRaw();
+  if (myEpoch === cacheEpoch) {
+    return setCachedRemoteState(next);
+  }
+  return next;
+}
+
+export async function refreshRemoteAccess(): Promise<RemoteDeviceState> {
+  const myEpoch = cacheEpoch;
+  const next = await fetchRefreshRemoteAccessRaw();
+  if (myEpoch === cacheEpoch) {
+    return setCachedRemoteState(next);
+  }
+  return next;
+}
+
 export async function setRemotePrefs(
   remoteEnabled: boolean,
   requireConfirm: boolean,
 ): Promise<RemoteDeviceState> {
+  const myEpoch = cacheEpoch;
   if (!isTauri()) {
     const next = getPreviewState();
     next.remoteEnabled = remoteEnabled;
     next.requireConfirm = requireConfirm;
     next.online = remoteEnabled;
     next.lastSeenAt = Date.now();
-    return clonePreviewState(next);
+    const cloned = clonePreviewState(next);
+    return myEpoch === cacheEpoch ? setCachedRemoteState(cloned) : cloned;
   }
   const raw = await invoke<unknown>("set_remote_prefs", {
     remoteEnabled,
     requireConfirm,
   });
-  return resolveFullState(raw);
+  const next = await resolveFullState(raw);
+  return myEpoch === cacheEpoch ? setCachedRemoteState(next) : next;
 }
 
 export async function pickAndAddSyncDir(): Promise<RemoteDeviceState> {
+  const myEpoch = cacheEpoch;
   if (!isTauri()) {
     const next = getPreviewState();
     const candidate = `~/Documents/Shared-${next.syncDirs.length + 1}`;
     if (!next.syncDirs.includes(candidate)) {
       next.syncDirs = [...next.syncDirs, candidate];
     }
-    return clonePreviewState(next);
+    const cloned = clonePreviewState(next);
+    return myEpoch === cacheEpoch ? setCachedRemoteState(cloned) : cloned;
   }
   const raw = await invoke<unknown>("pick_and_add_sync_dir");
-  return resolveFullState(raw);
+  const next = await resolveFullState(raw);
+  return myEpoch === cacheEpoch ? setCachedRemoteState(next) : next;
 }
 
 export async function removeSyncDir(path: string): Promise<RemoteDeviceState> {
+  const myEpoch = cacheEpoch;
   if (!isTauri()) {
     const next = getPreviewState();
     next.syncDirs = next.syncDirs.filter((item) => item !== path);
-    return clonePreviewState(next);
+    const cloned = clonePreviewState(next);
+    return myEpoch === cacheEpoch ? setCachedRemoteState(cloned) : cloned;
   }
   const raw = await invoke<unknown>("remove_sync_dir", { path });
-  return resolveFullState(raw);
+  const next = await resolveFullState(raw);
+  return myEpoch === cacheEpoch ? setCachedRemoteState(next) : next;
 }
 
 export async function triggerLocalSync(): Promise<RemoteDeviceState> {
+  const myEpoch = cacheEpoch;
   if (!isTauri()) {
     const next = getPreviewState();
     const now = Date.now();
@@ -900,16 +1019,19 @@ export async function triggerLocalSync(): Promise<RemoteDeviceState> {
       ...source,
       last_sync_at: now,
     }));
-    return clonePreviewState(next);
+    const cloned = clonePreviewState(next);
+    return myEpoch === cacheEpoch ? setCachedRemoteState(cloned) : cloned;
   }
   // W5 返回局部回执 { ok, upserted, unchanged, deleted, totalFiles, lastSyncAt, syncSources }
   const raw = await invoke<unknown>("trigger_local_sync");
-  return resolveFullState(raw);
+  const next = await resolveFullState(raw);
+  return myEpoch === cacheEpoch ? setCachedRemoteState(next) : next;
 }
 
 export async function cancelRemoteTask(
   taskId: string,
 ): Promise<RemoteDeviceState> {
+  const myEpoch = cacheEpoch;
   if (!isTauri()) {
     const next = getPreviewState();
     const now = Date.now();
@@ -918,14 +1040,21 @@ export async function cancelRemoteTask(
         ? { ...task, status: "cancelled", updated_at: now }
         : task,
     );
-    return clonePreviewState(next);
+    const cloned = clonePreviewState(next);
+    return myEpoch === cacheEpoch ? setCachedRemoteState(cloned) : cloned;
   }
   // W5 返回局部回执 { ok, taskId, cancelled }
   const raw = await invoke<unknown>("cancel_remote_task", { taskId });
-  return resolveFullState(raw);
+  const next = await resolveFullState(raw);
+  return myEpoch === cacheEpoch ? setCachedRemoteState(next) : next;
 }
 
 export const remoteApi = {
+  getCachedRemoteState,
+  setCachedRemoteState,
+  subscribeRemoteState,
+  clearCachedRemoteState,
+  refreshRemoteState,
   getRemoteState,
   refreshRemoteAccess,
   setRemotePrefs,

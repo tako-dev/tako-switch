@@ -4,8 +4,10 @@ import { api } from "../lib/api";
 import {
   buildRemoteAuthorizeUrl,
   formatRelativeTime,
-  getRemoteState,
+  getCachedRemoteState,
+  refreshRemoteState,
   setRemotePrefs,
+  subscribeRemoteState,
   type RemoteDeviceState,
 } from "../lib/remoteApi";
 import { ToggleSwitch } from "./UiPrimitives";
@@ -27,7 +29,9 @@ export function RemoteSyncStrip({
   onNotify,
   onAccessRevoked,
 }: RemoteSyncStripProps) {
-  const [state, setState] = useState<RemoteDeviceState | null>(null);
+  const [state, setState] = useState<RemoteDeviceState | null>(() =>
+    getCachedRemoteState(),
+  );
   const [loadError, setLoadError] = useState<string | null>(null);
   const [toggleError, setToggleError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -42,11 +46,30 @@ export function RemoteSyncStrip({
     };
   }, []);
 
+  useEffect(() => {
+    return subscribeRemoteState((next) => {
+      if (!mountedRef.current) return;
+      if (!next) {
+        setState(null);
+        return;
+      }
+      if (!next.hubAllowed) {
+        onAccessRevoked?.();
+        return;
+      }
+      setState(next);
+      setLoadError(null);
+    });
+  }, [onAccessRevoked]);
+
   const refresh = useCallback(async (manual = false) => {
     const seq = ++seqRef.current;
     if (manual && mountedRef.current) setRetrying(true);
     try {
-      const next = await getRemoteState();
+      const next = await refreshRemoteState({
+        force: manual,
+        silent: !manual,
+      });
       if (!mountedRef.current || seq !== seqRef.current) return;
       if (!next.hubAllowed) {
         onAccessRevoked?.();
