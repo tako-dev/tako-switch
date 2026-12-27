@@ -824,10 +824,12 @@ const REMOTE_STATE_FRESH_MS = 5_000;
 let cachedRemoteState: RemoteDeviceState | null = null;
 let cachedAtMs = 0;
 let cacheEpoch = 0;
+let stateVersion = 0;
 let inFlightRefresh: {
   promise: Promise<RemoteDeviceState>;
   force: boolean;
   epoch: number;
+  version: number;
 } | null = null;
 const remoteStateListeners = new Set<(state: RemoteDeviceState | null) => void>();
 
@@ -843,6 +845,7 @@ export function getCachedRemoteState(): RemoteDeviceState | null {
 }
 
 export function setCachedRemoteState(next: RemoteDeviceState): RemoteDeviceState {
+  stateVersion += 1;
   cachedRemoteState = next;
   cachedAtMs = Date.now();
   notifyRemoteStateListeners();
@@ -860,10 +863,20 @@ export function subscribeRemoteState(
 
 export function clearCachedRemoteState(): void {
   cacheEpoch += 1;
+  stateVersion += 1;
   cachedRemoteState = null;
   cachedAtMs = 0;
   inFlightRefresh = null;
   notifyRemoteStateListeners();
+}
+
+// 较新的写入或强制刷新会推进 stateVersion 并作废在途的非强制轮询，
+// 防止晚到的旧 get_remote_state 结果覆盖更新的本地状态。
+function invalidateOlderRefreshes(): void {
+  stateVersion += 1;
+  if (inFlightRefresh !== null && !inFlightRefresh.force) {
+    inFlightRefresh = null;
+  }
 }
 
 async function fetchRemoteStateRaw(): Promise<RemoteDeviceState> {
@@ -909,27 +922,42 @@ export function refreshRemoteState(
     cachedRemoteState !== null &&
     Date.now() - cachedAtMs < REMOTE_STATE_FRESH_MS
   ) {
-    return Promise.resolve(cachedRemoteState);
+    const snapshot = cachedRemoteState;
+    const myEpoch = cacheEpoch;
+    const myVersion = stateVersion;
+    return Promise.resolve().then(() => {
+      if (myEpoch !== cacheEpoch || myVersion !== stateVersion) {
+        // 进入快路径后缓存被清空（登出/换账号）或被更新写入覆盖：
+        // 重新解析最新状态，绝不把上一账号的快照返回给调用方。
+        return refreshRemoteState(options);
+      }
+      return snapshot;
+    });
   }
   if (
     inFlightRefresh !== null &&
     inFlightRefresh.epoch === cacheEpoch &&
+    inFlightRefresh.version === stateVersion &&
     (!force || inFlightRefresh.force)
   ) {
     return inFlightRefresh.promise;
   }
 
+  if (force) {
+    invalidateOlderRefreshes();
+  }
   const myEpoch = cacheEpoch;
+  const myVersion = stateVersion;
   const promise = (force ? fetchRefreshRemoteAccessRaw() : fetchRemoteStateRaw()).then(
     (next) => {
-      if (myEpoch === cacheEpoch) {
+      if (myEpoch === cacheEpoch && myVersion === stateVersion) {
         return setCachedRemoteState(next);
       }
       return next;
     },
   );
 
-  const entry = { promise, force, epoch: myEpoch };
+  const entry = { promise, force, epoch: myEpoch, version: myVersion };
   inFlightRefresh = entry;
   promise.finally(() => {
     if (inFlightRefresh === entry) {
@@ -940,6 +968,7 @@ export function refreshRemoteState(
 }
 
 export async function getRemoteState(): Promise<RemoteDeviceState> {
+  invalidateOlderRefreshes();
   const myEpoch = cacheEpoch;
   const next = await fetchRemoteStateRaw();
   if (myEpoch === cacheEpoch) {
@@ -949,6 +978,7 @@ export async function getRemoteState(): Promise<RemoteDeviceState> {
 }
 
 export async function refreshRemoteAccess(): Promise<RemoteDeviceState> {
+  invalidateOlderRefreshes();
   const myEpoch = cacheEpoch;
   const next = await fetchRefreshRemoteAccessRaw();
   if (myEpoch === cacheEpoch) {
@@ -961,6 +991,7 @@ export async function setRemotePrefs(
   remoteEnabled: boolean,
   requireConfirm: boolean,
 ): Promise<RemoteDeviceState> {
+  invalidateOlderRefreshes();
   const myEpoch = cacheEpoch;
   if (!isTauri()) {
     const next = getPreviewState();
@@ -980,6 +1011,7 @@ export async function setRemotePrefs(
 }
 
 export async function pickAndAddSyncDir(): Promise<RemoteDeviceState> {
+  invalidateOlderRefreshes();
   const myEpoch = cacheEpoch;
   if (!isTauri()) {
     const next = getPreviewState();
@@ -996,6 +1028,7 @@ export async function pickAndAddSyncDir(): Promise<RemoteDeviceState> {
 }
 
 export async function removeSyncDir(path: string): Promise<RemoteDeviceState> {
+  invalidateOlderRefreshes();
   const myEpoch = cacheEpoch;
   if (!isTauri()) {
     const next = getPreviewState();
@@ -1009,6 +1042,7 @@ export async function removeSyncDir(path: string): Promise<RemoteDeviceState> {
 }
 
 export async function triggerLocalSync(): Promise<RemoteDeviceState> {
+  invalidateOlderRefreshes();
   const myEpoch = cacheEpoch;
   if (!isTauri()) {
     const next = getPreviewState();
@@ -1031,6 +1065,7 @@ export async function triggerLocalSync(): Promise<RemoteDeviceState> {
 export async function cancelRemoteTask(
   taskId: string,
 ): Promise<RemoteDeviceState> {
+  invalidateOlderRefreshes();
   const myEpoch = cacheEpoch;
   if (!isTauri()) {
     const next = getPreviewState();

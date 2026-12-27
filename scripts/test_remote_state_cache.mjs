@@ -183,7 +183,156 @@ function makeDeferred() {
   assert.equal(remoteApi.getCachedRemoteState(), null, "stale in-flight result must not repopulate cache after clear");
 }
 
+// A. In-flight non-force poll must not overwrite newer setRemotePrefs result
+{
+  remoteApi.clearCachedRemoteState();
+  invokeCalls.length = 0;
+
+  const poll = makeDeferred();
+  nextInvokeImpl = (cmd) => {
+    if (cmd === "get_remote_state") {
+      return poll.promise;
+    }
+    assert.equal(cmd, "set_remote_prefs");
+    return Promise.resolve({
+      deviceId: "dev-ipc-1",
+      deviceName: "Mac1-Prefs",
+      platform: "macos",
+      hubAllowed: true,
+      bindStatus: "active",
+      online: false,
+      remoteEnabled: false,
+      requireConfirm: true,
+    });
+  };
+
+  const pPoll = remoteApi.refreshRemoteState({ force: false });
+  const updated = await remoteApi.setRemotePrefs(false, true);
+  assert.equal(updated.remoteEnabled, false);
+  assert.equal(remoteApi.getCachedRemoteState()?.remoteEnabled, false);
+  assert.equal(remoteApi.getCachedRemoteState()?.deviceName, "Mac1-Prefs");
+
+  poll.resolve({
+    deviceId: "dev-ipc-1",
+    deviceName: "Mac1-StalePoll",
+    platform: "macos",
+    hubAllowed: true,
+    bindStatus: "active",
+    online: true,
+    remoteEnabled: true,
+    requireConfirm: true,
+  });
+  await pPoll;
+  assert.equal(
+    remoteApi.getCachedRemoteState()?.remoteEnabled,
+    false,
+    "late poll must not overwrite setRemotePrefs result",
+  );
+  assert.equal(remoteApi.getCachedRemoteState()?.deviceName, "Mac1-Prefs");
+}
+
+// B. In-flight non-force poll must not overwrite newer force refresh result
+{
+  remoteApi.clearCachedRemoteState();
+  invokeCalls.length = 0;
+
+  const poll = makeDeferred();
+  const forced = makeDeferred();
+  nextInvokeImpl = (cmd) => {
+    if (cmd === "get_remote_state") {
+      return poll.promise;
+    }
+    assert.equal(cmd, "refresh_remote_access");
+    return forced.promise;
+  };
+
+  const pPoll = remoteApi.refreshRemoteState({ force: false });
+  const pForce = remoteApi.refreshRemoteState({ force: true });
+  assert.equal(invokeCalls.length, 2);
+
+  forced.resolve({
+    deviceId: "dev-ipc-1",
+    deviceName: "Mac1-Forced",
+    platform: "macos",
+    hubAllowed: true,
+    bindStatus: "active",
+    online: true,
+    remoteEnabled: true,
+    requireConfirm: true,
+  });
+  const forcedState = await pForce;
+  assert.equal(forcedState.deviceName, "Mac1-Forced");
+  assert.equal(remoteApi.getCachedRemoteState()?.deviceName, "Mac1-Forced");
+
+  poll.resolve({
+    deviceId: "dev-ipc-1",
+    deviceName: "Mac1-StalePoll",
+    platform: "macos",
+    hubAllowed: true,
+    bindStatus: "active",
+    online: false,
+    remoteEnabled: false,
+    requireConfirm: true,
+  });
+  await pPoll;
+  assert.equal(
+    remoteApi.getCachedRemoteState()?.deviceName,
+    "Mac1-Forced",
+    "late poll must not overwrite force refresh result",
+  );
+  assert.equal(remoteApi.getCachedRemoteState()?.remoteEnabled, true);
+}
+
+// C. Freshness fast-path must not return previous account state after clearCachedRemoteState
+{
+  remoteApi.clearCachedRemoteState();
+  invokeCalls.length = 0;
+
+  nextInvokeImpl = (cmd) => {
+    assert.equal(cmd, "get_remote_state");
+    return Promise.resolve({
+      deviceId: "dev-old-account",
+      deviceName: "OldAccountMac",
+      platform: "macos",
+      hubAllowed: true,
+      bindStatus: "active",
+      online: true,
+      remoteEnabled: true,
+      requireConfirm: true,
+    });
+  };
+  const oldState = await remoteApi.refreshRemoteState({ force: false });
+  assert.equal(oldState.deviceId, "dev-old-account");
+  assert.equal(remoteApi.getCachedRemoteState()?.deviceId, "dev-old-account");
+  assert.equal(invokeCalls.length, 1);
+
+  // Account switch/logout happens while the next call has already entered the 5s fast-path.
+  nextInvokeImpl = (cmd) => {
+    assert.equal(cmd, "get_remote_state");
+    return Promise.resolve({
+      deviceId: "dev-new-account",
+      deviceName: "NewAccountMac",
+      platform: "macos",
+      hubAllowed: true,
+      bindStatus: "active",
+      online: true,
+      remoteEnabled: true,
+      requireConfirm: true,
+    });
+  };
+  const pFast = remoteApi.refreshRemoteState({ force: false });
+  remoteApi.clearCachedRemoteState();
+  const resolved = await pFast;
+  assert.notEqual(
+    resolved.deviceId,
+    "dev-old-account",
+    "fast-path promise must not return previous account state after clear",
+  );
+  assert.equal(resolved.deviceId, "dev-new-account");
+  assert.equal(remoteApi.getCachedRemoteState()?.deviceId, "dev-new-account");
+}
+
 globalThis.window = origWindow;
 globalThis.isTauri = origIsTauri;
 globalThis.__TAURI_INTERNALS__ = origInternals;
-console.log("PASS test_remote_state_cache: all 4 scenarios verified");
+console.log("PASS test_remote_state_cache: all 7 scenarios verified");
