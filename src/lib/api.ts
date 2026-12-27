@@ -1649,6 +1649,74 @@ export interface CloudSeatSubscription {
   expiresAt: string;
 }
 
+export interface CloudSeatAssignedAccount {
+  index: number;
+  accountTag: string;
+  provider: string;
+  tierLabel: string;
+  assignedSeats: number;
+  totalSeats: number;
+  reservedPct: number;
+  exclusive: boolean;
+  status: string;
+  quotaKnown: boolean;
+  myUsable5hPct: number;
+  myUsable7dPct: number;
+  window5hResetAt?: string;
+  window7dResetAt?: string;
+}
+
+export interface CloudSeatCombinedQuota {
+  accountCount: number;
+  quotaKnown: boolean;
+  myUsable5hPct: number;
+  myUsable7dPct: number;
+  next5hResetAt?: string;
+  next7dResetAt?: string;
+}
+
+export interface CloudSeatBoundDevice {
+  deviceTag: string;
+  deviceName: string;
+  deviceOs: string;
+  deviceOsVersion?: string;
+  clientKinds?: string[];
+  firstSeenAt?: string;
+  lastActiveAt?: string;
+  lockedUntil?: string;
+  isOnline: boolean;
+  locked: boolean;
+}
+
+export interface CloudSeatMySummary {
+  totalSeats: number;
+  equivalentProCount: number;
+  monthlyDevicesUsed: number;
+  monthlyDevicesLimit: number;
+  activeDevicesUsed?: number;
+  activeDevicesLimit?: number;
+  unbindsRemaining?: number;
+  deviceCycleUnlockAt?: string;
+  usable5hPct: number;
+  usable7dPct: number;
+  hasActiveLease: boolean;
+  autoSwitchEnabled: boolean;
+  cycleExpiresAt?: string;
+  cycleDaysLeft: number;
+  cycleUsedCny: number;
+  combinedQuota?: CloudSeatCombinedQuota | null;
+  assignedAccounts: CloudSeatAssignedAccount[];
+  boundDevices: CloudSeatBoundDevice[];
+}
+
+export interface CloudSeatUsageTelemetry {
+  cycleCostCny: number;
+  window5hCny: number;
+  todayCostCny: number;
+  last7dCostCny: number;
+  todayRequests: number;
+}
+
 export interface CloudSeatsSnapshot {
   allowed: boolean;
   gatewayUrl: string;
@@ -1659,6 +1727,8 @@ export interface CloudSeatsSnapshot {
   activeLeases: CloudSeatLease[];
   vehicles: CloudSeatVehicle[];
   activeSubscriptions: CloudSeatSubscription[];
+  mySummary?: CloudSeatMySummary | null;
+  usageTelemetry?: CloudSeatUsageTelemetry | null;
 }
 
 export type CloudSeatLaunchTarget = "hub" | "cli" | "tui";

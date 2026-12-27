@@ -5,6 +5,7 @@ use crate::cli_tools::{
 use crate::config::{apply_proxy_policy, read_main_api_key, read_switch_state, AppPaths};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -103,6 +104,137 @@ pub struct CloudSeatSubscription {
     pub expires_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudSeatAssignedAccount {
+    #[serde(default)]
+    pub index: i64,
+    #[serde(default)]
+    pub account_tag: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub tier_label: String,
+    #[serde(default)]
+    pub assigned_seats: i64,
+    #[serde(default)]
+    pub total_seats: i64,
+    #[serde(default)]
+    pub reserved_pct: f64,
+    #[serde(default)]
+    pub exclusive: bool,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub quota_known: bool,
+    #[serde(default)]
+    pub my_usable_5h_pct: f64,
+    #[serde(default)]
+    pub my_usable_7d_pct: f64,
+    #[serde(default)]
+    pub window_5h_reset_at: String,
+    #[serde(default)]
+    pub window_7d_reset_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudSeatCombinedQuota {
+    #[serde(default)]
+    pub account_count: i64,
+    #[serde(default)]
+    pub quota_known: bool,
+    #[serde(default)]
+    pub my_usable_5h_pct: f64,
+    #[serde(default)]
+    pub my_usable_7d_pct: f64,
+    #[serde(default)]
+    pub next_5h_reset_at: String,
+    #[serde(default)]
+    pub next_7d_reset_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudSeatBoundDevice {
+    #[serde(default)]
+    pub device_tag: String,
+    #[serde(default)]
+    pub device_name: String,
+    #[serde(default)]
+    pub device_os: String,
+    #[serde(default)]
+    pub device_os_version: String,
+    #[serde(default)]
+    pub client_kinds: Vec<String>,
+    #[serde(default)]
+    pub first_seen_at: String,
+    #[serde(default)]
+    pub last_active_at: String,
+    #[serde(default)]
+    pub locked_until: String,
+    #[serde(default)]
+    pub is_online: bool,
+    #[serde(default)]
+    pub locked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudSeatMySummary {
+    #[serde(default)]
+    pub total_seats: i64,
+    #[serde(default)]
+    pub equivalent_pro_count: i64,
+    #[serde(default)]
+    pub monthly_devices_used: i64,
+    #[serde(default)]
+    pub monthly_devices_limit: i64,
+    #[serde(default)]
+    pub active_devices_used: i64,
+    #[serde(default)]
+    pub active_devices_limit: i64,
+    #[serde(default)]
+    pub unbinds_remaining: i64,
+    #[serde(default)]
+    pub device_cycle_unlock_at: String,
+    #[serde(default)]
+    pub usable_5h_pct: f64,
+    #[serde(default)]
+    pub usable_7d_pct: f64,
+    #[serde(default)]
+    pub has_active_lease: bool,
+    #[serde(default)]
+    pub auto_switch_enabled: bool,
+    #[serde(default)]
+    pub cycle_expires_at: String,
+    #[serde(default)]
+    pub cycle_days_left: i64,
+    #[serde(default)]
+    pub cycle_used_cny: f64,
+    #[serde(default)]
+    pub combined_quota: Option<CloudSeatCombinedQuota>,
+    #[serde(default)]
+    pub assigned_accounts: Vec<CloudSeatAssignedAccount>,
+    #[serde(default)]
+    pub bound_devices: Vec<CloudSeatBoundDevice>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudSeatUsageTelemetry {
+    #[serde(default)]
+    pub cycle_cost_cny: f64,
+    #[serde(default)]
+    pub window_5h_cny: f64,
+    #[serde(default)]
+    pub today_cost_cny: f64,
+    #[serde(default)]
+    pub last_7d_cost_cny: f64,
+    #[serde(default)]
+    pub today_requests: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudSeatsSnapshot {
@@ -115,6 +247,10 @@ pub struct CloudSeatsSnapshot {
     pub active_leases: Vec<CloudSeatLease>,
     pub vehicles: Vec<CloudSeatVehicle>,
     pub active_subscriptions: Vec<CloudSeatSubscription>,
+    #[serde(default)]
+    pub my_summary: Option<CloudSeatMySummary>,
+    #[serde(default)]
+    pub usage_telemetry: Option<CloudSeatUsageTelemetry>,
 }
 
 impl CloudSeatsSnapshot {
@@ -129,8 +265,50 @@ impl CloudSeatsSnapshot {
             active_leases: Vec::new(),
             vehicles: Vec::new(),
             active_subscriptions: Vec::new(),
+            my_summary: None,
+            usage_telemetry: None,
         }
     }
+}
+
+
+fn normalize_hardware_host(host: &str) -> String {
+    let h = host.trim().to_ascii_lowercase();
+    h.strip_suffix(".local").unwrap_or(&h).to_string()
+}
+
+fn normalize_hardware_arch(arch: &str) -> String {
+    match arch.trim().to_ascii_lowercase().as_str() {
+        "x64" | "x86_64" | "amd64" => "amd64".to_string(),
+        "aarch64" | "arm64" => "arm64".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Canonical cross-client hardware fingerprint ("hw-<32hex>") identical to tako-agy (Go)
+/// and tako-dev/cli (TypeScript) so CLI / Tako Switch / multi-window on one machine share 1 bound device.
+pub fn format_canonical_hardware_id(
+    os_name: &str,
+    raw_hardware_uuid: &str,
+    host: &str,
+    arch: &str,
+) -> String {
+    let norm_os = match os_name.trim().to_ascii_lowercase().as_str() {
+        "win32" | "windows" => "windows".to_string(),
+        other => other.to_string(),
+    };
+    let raw_hw = raw_hardware_uuid.trim().to_ascii_lowercase();
+    let input = if !raw_hw.is_empty() {
+        format!("tako-hw-v1|{norm_os}|{raw_hw}")
+    } else {
+        format!(
+            "tako-hw-v1|{norm_os}|fallback|{}|{}",
+            normalize_hardware_host(host),
+            normalize_hardware_arch(arch)
+        )
+    };
+    let digest = Sha256::digest(input.as_bytes());
+    format!("hw-{}", hex::encode(&digest[..16]))
 }
 
 fn resolve_gateway_url(override_url: Option<&str>) -> String {
@@ -471,6 +649,8 @@ pub async fn get_cloud_seats_snapshot_for_paths(
     let mut active_leases = Vec::new();
     let mut vehicles = Vec::new();
     let mut active_subscriptions = Vec::new();
+    let mut my_summary = None;
+    let mut usage_telemetry = None;
 
     if let Some(hall) = hall_val {
         if let Some(u) = hall.get("user") {
@@ -497,12 +677,48 @@ pub async fn get_cloud_seats_snapshot_for_paths(
         if let Some(arr) = hall.get("vehicles").and_then(Value::as_array) {
             vehicles = arr.iter().filter_map(parse_vehicle).collect();
         }
-        if let Some(arr) = hall
-            .get("telemetry")
-            .and_then(|t| t.get("active_subscriptions"))
-            .and_then(Value::as_array)
-        {
-            active_subscriptions = arr.iter().filter_map(parse_subscription).collect();
+        if let Some(tel) = hall.get("telemetry") {
+            let subs_arr = tel
+                .get("active_subscriptions")
+                .and_then(Value::as_array)
+                .or_else(|| tel.get("subscriptions").and_then(Value::as_array));
+            if let Some(arr) = subs_arr {
+                active_subscriptions = arr.iter().filter_map(parse_subscription).collect();
+            }
+            let cycle_cost = tel
+                .get("cycle")
+                .and_then(|c| c.get("cost_cny"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let today_cost = tel
+                .get("today")
+                .and_then(|c| c.get("cost_cny"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let today_reqs = tel
+                .get("today")
+                .and_then(|c| c.get("requests"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let last_7d_cost = tel
+                .get("last_7d")
+                .and_then(|c| c.get("cost_cny"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let w5h_cost = tel
+                .get("window_5h_cny")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            usage_telemetry = Some(CloudSeatUsageTelemetry {
+                cycle_cost_cny: cycle_cost,
+                window_5h_cny: w5h_cost,
+                today_cost_cny: today_cost,
+                last_7d_cost_cny: last_7d_cost,
+                today_requests: today_reqs,
+            });
+        }
+        if let Some(ms) = hall.get("my_summary") {
+            my_summary = parse_my_summary(ms);
         }
     }
 
@@ -516,7 +732,113 @@ pub async fn get_cloud_seats_snapshot_for_paths(
         active_leases,
         vehicles,
         active_subscriptions,
+        my_summary,
+        usage_telemetry,
     }
+}
+
+fn parse_my_summary(v: &Value) -> Option<CloudSeatMySummary> {
+    if !v.is_object() {
+        return None;
+    }
+    let combined_quota = v.get("combined_quota").and_then(|c| {
+        if !c.is_object() {
+            return None;
+        }
+        Some(CloudSeatCombinedQuota {
+            account_count: c.get("account_count").and_then(Value::as_i64).unwrap_or(0),
+            quota_known: c.get("quota_known").and_then(Value::as_bool).unwrap_or(false),
+            my_usable_5h_pct: c.get("my_usable_5h_pct").and_then(Value::as_f64).unwrap_or(-1.0),
+            my_usable_7d_pct: c.get("my_usable_7d_pct").and_then(Value::as_f64).unwrap_or(-1.0),
+            next_5h_reset_at: c.get("next_5h_reset_at").and_then(Value::as_str).unwrap_or("").to_string(),
+            next_7d_reset_at: c.get("next_7d_reset_at").and_then(Value::as_str).unwrap_or("").to_string(),
+        })
+    });
+    let assigned_accounts = v
+        .get("assigned_accounts")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| {
+                    if !a.is_object() {
+                        return None;
+                    }
+                    Some(CloudSeatAssignedAccount {
+                        index: a.get("index").and_then(Value::as_i64).unwrap_or(0),
+                        account_tag: a.get("account_tag").and_then(Value::as_str).unwrap_or("").to_string(),
+                        provider: a.get("provider").and_then(Value::as_str).unwrap_or("gemini").to_string(),
+                        tier_label: a.get("tier_label").and_then(Value::as_str).unwrap_or("").to_string(),
+                        assigned_seats: a.get("assigned_seats").and_then(Value::as_i64).unwrap_or(0),
+                        total_seats: a.get("total_seats").and_then(Value::as_i64).unwrap_or(20),
+                        reserved_pct: a.get("reserved_pct").and_then(Value::as_f64).unwrap_or(0.0),
+                        exclusive: a.get("exclusive").and_then(Value::as_bool).unwrap_or(false),
+                        status: a.get("status").and_then(Value::as_str).unwrap_or("active").to_string(),
+                        quota_known: a.get("quota_known").and_then(Value::as_bool).unwrap_or(false),
+                        my_usable_5h_pct: a.get("my_usable_5h_pct").and_then(Value::as_f64).unwrap_or(-1.0),
+                        my_usable_7d_pct: a.get("my_usable_7d_pct").and_then(Value::as_f64).unwrap_or(-1.0),
+                        window_5h_reset_at: a.get("window_5h_reset_at").and_then(Value::as_str).unwrap_or("").to_string(),
+                        window_7d_reset_at: a.get("window_7d_reset_at").and_then(Value::as_str).unwrap_or("").to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let bound_devices = v
+        .get("bound_devices")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|d| {
+                    if !d.is_object() {
+                        return None;
+                    }
+                    let client_kinds = d
+                        .get("client_kinds")
+                        .and_then(Value::as_array)
+                        .map(|ks| {
+                            ks.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some(CloudSeatBoundDevice {
+                        device_tag: d.get("device_tag").and_then(Value::as_str).unwrap_or("").to_string(),
+                        device_name: d.get("device_name").and_then(Value::as_str).unwrap_or("").to_string(),
+                        device_os: d.get("device_os").and_then(Value::as_str).unwrap_or("").to_string(),
+                        device_os_version: d.get("device_os_version").and_then(Value::as_str).unwrap_or("").to_string(),
+                        client_kinds,
+                        first_seen_at: d.get("first_seen_at").and_then(Value::as_str).unwrap_or("").to_string(),
+                        last_active_at: d.get("last_active_at").and_then(Value::as_str).unwrap_or("").to_string(),
+                        locked_until: d.get("locked_until").and_then(Value::as_str).unwrap_or("").to_string(),
+                        is_online: d.get("is_online").and_then(Value::as_bool).unwrap_or(false),
+                        locked: d.get("locked").and_then(Value::as_bool).unwrap_or(false),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Some(CloudSeatMySummary {
+        total_seats: v.get("total_seats").and_then(Value::as_i64).unwrap_or(0),
+        equivalent_pro_count: v.get("equivalent_pro_count").and_then(Value::as_i64).unwrap_or(0),
+        monthly_devices_used: v.get("monthly_devices_used").and_then(Value::as_i64).unwrap_or(0),
+        monthly_devices_limit: v.get("monthly_devices_limit").and_then(Value::as_i64).unwrap_or(3),
+        active_devices_used: v.get("active_devices_used").and_then(Value::as_i64).unwrap_or(0),
+        active_devices_limit: v.get("active_devices_limit").and_then(Value::as_i64).unwrap_or(2),
+        unbinds_remaining: v.get("unbinds_remaining").and_then(Value::as_i64).unwrap_or(0),
+        device_cycle_unlock_at: v.get("device_cycle_unlock_at").and_then(Value::as_str).unwrap_or("").to_string(),
+        usable_5h_pct: v.get("usable_5h_pct").and_then(Value::as_f64).unwrap_or(-1.0),
+        usable_7d_pct: v.get("usable_7d_pct").and_then(Value::as_f64).unwrap_or(-1.0),
+        has_active_lease: v.get("has_active_lease").and_then(Value::as_bool).unwrap_or(false),
+        auto_switch_enabled: v.get("auto_switch_enabled").and_then(Value::as_bool).unwrap_or(true),
+        cycle_expires_at: v.get("cycle_expires_at").and_then(Value::as_str).unwrap_or("").to_string(),
+        cycle_days_left: v.get("cycle_days_left").and_then(Value::as_i64).unwrap_or(0),
+        cycle_used_cny: v.get("cycle_used_cny").and_then(Value::as_f64).unwrap_or(0.0),
+        combined_quota,
+        assigned_accounts,
+        bound_devices,
+    })
 }
 
 fn sanitize_account_code(raw: Option<String>) -> Option<String> {
@@ -769,5 +1091,73 @@ mod tests {
         assert_eq!(ok.vehicles[0].max_devices, 8);
         assert_eq!(ok.vehicles[0].unit_seat_price_cny, 75.0);
         h2.abort();
+    }
+
+    #[test]
+    fn canonical_hardware_id_matches_go_and_ts_vector() {
+        assert_eq!(
+            format_canonical_hardware_id("darwin", "AABBCCDD-1122-3344-5566-77889900AABB", "MacA", "arm64"),
+            "hw-c296ccaaa8cea6ef0ec2e4511d0e0eb7"
+        );
+        assert_eq!(
+            format_canonical_hardware_id("darwin", "", "MacA.local", "x64"),
+            "hw-363ae8cd3478e2b7b4cca5e642b31345"
+        );
+        assert_eq!(
+            format_canonical_hardware_id("darwin", "", "maca", "x86_64"),
+            format_canonical_hardware_id("darwin", "", "MacA.local", "amd64")
+        );
+        assert_eq!(
+            format_canonical_hardware_id("win32", "11111111-2222-3333-4444-555555555555", "PC", "x64"),
+            format_canonical_hardware_id("windows", "11111111-2222-3333-4444-555555555555", "PC", "amd64")
+        );
+    }
+
+    #[test]
+    fn parse_my_summary_extracts_v3_accounts_devices_and_cycle_cny() {
+        let raw: Value = serde_json::from_str(r#"{
+            "total_seats": 4,
+            "equivalent_pro_count": 4,
+            "monthly_devices_used": 2,
+            "monthly_devices_limit": 3,
+            "cycle_days_left": 30,
+            "cycle_used_cny": 18.6,
+            "combined_quota": {
+                "account_count": 1,
+                "quota_known": true,
+                "my_usable_5h_pct": 100.0,
+                "my_usable_7d_pct": 94.0
+            },
+            "assigned_accounts": [{
+                "index": 1,
+                "account_tag": "U20-••A91C",
+                "assigned_seats": 4,
+                "total_seats": 20,
+                "reserved_pct": 20.0,
+                "exclusive": false,
+                "status": "active",
+                "quota_known": true,
+                "my_usable_5h_pct": 100.0,
+                "my_usable_7d_pct": 94.0
+            }],
+            "bound_devices": [{
+                "device_tag": "DEV-••3A9F",
+                "device_name": "MacBook-Pro",
+                "device_os": "darwin",
+                "client_kinds": ["agy-cli", "tako-switch"],
+                "is_online": true,
+                "locked": true
+            }]
+        }"#).unwrap();
+        let ms = parse_my_summary(&raw).unwrap();
+        assert_eq!(ms.total_seats, 4);
+        assert_eq!(ms.monthly_devices_used, 2);
+        assert_eq!(ms.monthly_devices_limit, 3);
+        assert!((ms.cycle_used_cny - 18.6).abs() < 0.001);
+        assert_eq!(ms.assigned_accounts.len(), 1);
+        assert_eq!(ms.assigned_accounts[0].account_tag, "U20-••A91C");
+        assert_eq!(ms.bound_devices.len(), 1);
+        assert_eq!(ms.bound_devices[0].device_name, "MacBook-Pro");
+        assert_eq!(ms.bound_devices[0].client_kinds.len(), 2);
     }
 }
