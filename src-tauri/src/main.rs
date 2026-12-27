@@ -17,6 +17,26 @@ fn main() {
         return;
     }
 
+    if subcmd.as_deref() == Some("agy-stop-hook") {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("failed to build Tokio runtime for agy-stop-hook");
+        let json_out = rt.block_on(tako_switch_lib::agy_stop_hook::run_stop_hook_stdio());
+        println!("{json_out}");
+        return;
+    }
+
+    if subcmd.as_deref() == Some("claude-stop-hook") {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("failed to build Tokio runtime for claude-stop-hook");
+        let json_out = rt.block_on(tako_switch_lib::agy_stop_hook::run_claude_stop_hook_stdio());
+        println!("{json_out}");
+        return;
+    }
+
     if subcmd.as_deref() == Some("status-line") {
         let Ok(paths) = tako_switch_lib::config::AppPaths::detect() else {
             println!("Tako · 无法定位配置目录");
