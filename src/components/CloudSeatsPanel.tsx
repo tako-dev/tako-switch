@@ -4,7 +4,6 @@ import {
   Clock,
   ExternalLink,
   Laptop,
-  Lock,
   LogOut,
   RefreshCw,
   Server,
@@ -131,6 +130,8 @@ export function CloudSeatsPanel({
   const cycleUsedCny = mySummary?.cycleUsedCny ?? usageTelemetry?.cycleCostCny ?? usageTelemetry?.last7dCostCny ?? 0;
   const devicesLimit = mySummary?.activeDevicesLimit && mySummary.activeDevicesLimit > 0 ? mySummary.activeDevicesLimit : 2;
   const devicesUsedActive = mySummary?.activeDevicesUsed ?? mySummary?.boundDevices?.length ?? 0;
+  const unbindsRemaining = totalPurchasedSeats > 0 ? Math.max(0, mySummary?.unbindsRemaining ?? 1) : 0;
+  const canUnbind = totalPurchasedSeats > 0 && unbindsRemaining > 0;
   const assignedAccounts = mySummary?.assignedAccounts ?? [];
   const boundDevices = mySummary?.boundDevices ?? [];
   const combinedQuota = mySummary?.combinedQuota ?? null;
@@ -252,44 +253,35 @@ export function CloudSeatsPanel({
                 <span className="text-[12px] font-normal text-[var(--text-muted)] ml-1">/ {devicesLimit} 台</span>
               </div>
               <div className="text-[10.5px] text-[var(--text-muted)] mt-0.5">
-                同时最多 2 台 · 每月可换绑 1 次 · 同机多开算 1 台
+                同时最多 {devicesLimit} 台 · {totalPurchasedSeats > 0 ? `本月剩余 ${unbindsRemaining}/1 次换绑` : "每月可换绑 1 次"} · 同机多开算 1 台
               </div>
             </div>
           </div>
         </div>
 
-        {/* Right: Whole-Account Quota with Green Reserved Segment */}
+        {/* Right: Personal Usable Quota normalized to 100% */}
         <div className="px-[var(--density-card-px)] py-4 border-t lg:border-t-0 lg:border-l border-[var(--border)] bg-[var(--bg-subtle)]/40 flex flex-col justify-between gap-3">
           <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--border)]">
             <span className="text-[12.5px] font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5">
               <Clock className="h-3.5 w-3.5 text-[var(--success)]" />
               <span>我的可用额度</span>
             </span>
-            <div className="flex items-center gap-2.5 text-[10.5px] text-[var(--text-muted)]">
-              <span className="inline-flex items-center gap-1">
-                <i className="inline-block h-2 w-2 rounded-sm bg-[var(--success)]" />专属于你
-              </span>
-              <span className="inline-flex items-center gap-1">
-                <i className="inline-block h-2 w-2 rounded-sm bg-[var(--success)]" />我的可用
-              </span>
-            </div>
+            <span className="text-[11px] text-[var(--text-muted)]">
+              按所购席位折算 100%
+            </span>
           </div>
 
           {combinedQuota && combinedQuota.quotaKnown ? (
             <div className="flex flex-col gap-3.5">
               {[
                 {
-                  label: "5 小时余量",
-                  acct: combinedQuota.myUsable5hPct,
-                  mine: combinedQuota.myUsable5hPct,
-                  shared: 0,
+                  label: "5 小时可用",
+                  usable: combinedQuota.myUsable5hPct,
                   reset: reset5h,
                 },
                 {
-                  label: "本周余量",
-                  acct: combinedQuota.myUsable7dPct,
-                  mine: combinedQuota.myUsable7dPct,
-                  shared: 0,
+                  label: "本周可用",
+                  usable: combinedQuota.myUsable7dPct,
                   reset: reset7d,
                 },
               ].map((row) => (
@@ -300,17 +292,12 @@ export function CloudSeatsPanel({
                   </div>
                   <div className="flex items-baseline gap-2 tabular-nums">
                     <span className="text-[26px] font-bold leading-none text-[var(--text-primary)]">
-                      {Math.round(row.acct)}%
+                      {Math.round(row.usable)}%
                     </span>
                     <span className="text-[11px] text-[var(--text-muted)]">我的可用</span>
-                    <span className="ml-auto inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[var(--success-soft)] text-[var(--success)] border border-[var(--success-border)]">
-                      <Lock className="h-2.5 w-2.5" />
-                      含你专属 {Number(row.mine.toFixed(1))}%
-                    </span>
                   </div>
-                  <div className="h-2.5 w-full rounded-md bg-[var(--bg-pill)] overflow-hidden flex gap-0.5">
-                    <span className="block h-full bg-[var(--success)]" style={{ width: `${clampPct(row.mine)}%` }} />
-                    <span className="block h-full bg-[var(--border-strong)]" style={{ width: `${clampPct(row.shared)}%` }} />
+                  <div className="h-2.5 w-full rounded-md bg-[var(--bg-pill)] overflow-hidden">
+                    <span className="block h-full bg-[var(--success)]" style={{ width: `${clampPct(row.usable)}%` }} />
                   </div>
                 </div>
               ))}
@@ -437,14 +424,14 @@ export function CloudSeatsPanel({
         </section>
       )}
 
-      {/* Compact Bound Devices List (X/3) */}
+      {/* Compact Bound Devices List (active X/2 + 1 monthly swap) */}
       <section className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] overflow-hidden">
         <div className="px-[var(--density-card-px)] py-2.5 flex flex-wrap items-baseline justify-between gap-2 border-b border-[var(--border)]">
           <h2 className="text-[13px] font-semibold text-[var(--text-primary)]">
             已绑定设备 ({devicesUsedActive}/{devicesLimit} 台)
           </h2>
-          <span className="text-[11px] text-[var(--text-muted)]">
-            同时最多 2 台 · 每月可换绑 1 次 · 同机多开算 1 台
+          <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
+            同时最多 {devicesLimit} 台 · {totalPurchasedSeats > 0 ? `本月剩余 ${unbindsRemaining}/1 次换绑` : "每月可换绑 1 次"} · 同机多开算 1 台
           </span>
         </div>
         {boundDevices.length === 0 ? (
@@ -467,8 +454,12 @@ export function CloudSeatsPanel({
                 <div className="flex items-center gap-2 text-[11px] tabular-nums">
                   {dev.isOnline ? (
                     <span className="text-[var(--success)] font-semibold">● 在线</span>
+                  ) : canUnbind ? (
+                    <span className="text-[var(--text-muted)]">已绑定 · 支持主站换绑</span>
                   ) : (
-                    <span className="text-[var(--text-muted)]">已绑定 · {formatExpiryDate(dev.lockedUntil)} 前可换</span>
+                    <span className="text-[var(--text-muted)]">
+                      已绑定 · {formatExpiryDate(dev.lockedUntil || mySummary?.deviceCycleUnlockAt)} 后开放换绑
+                    </span>
                   )}
                 </div>
               </div>
