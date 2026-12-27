@@ -1660,12 +1660,8 @@ export interface CloudSeatAssignedAccount {
   exclusive: boolean;
   status: string;
   quotaKnown: boolean;
-  account5hPct: number;
-  account7dPct: number;
-  myReservedRem5hPct: number;
-  myReservedRem7dPct: number;
-  sharedRem5hPct: number;
-  sharedRem7dPct: number;
+  myUsable5hPct: number;
+  myUsable7dPct: number;
   window5hResetAt?: string;
   window7dResetAt?: string;
 }
@@ -1673,12 +1669,8 @@ export interface CloudSeatAssignedAccount {
 export interface CloudSeatCombinedQuota {
   accountCount: number;
   quotaKnown: boolean;
-  account5hPct: number;
-  account7dPct: number;
-  myReservedRem5hPct: number;
-  myReservedRem7dPct: number;
-  sharedRem5hPct: number;
-  sharedRem7dPct: number;
+  myUsable5hPct: number;
+  myUsable7dPct: number;
   next5hResetAt?: string;
   next7dResetAt?: string;
 }
@@ -1701,6 +1693,9 @@ export interface CloudSeatMySummary {
   equivalentProCount: number;
   monthlyDevicesUsed: number;
   monthlyDevicesLimit: number;
+  activeDevicesUsed?: number;
+  activeDevicesLimit?: number;
+  unbindsRemaining?: number;
   deviceCycleUnlockAt?: string;
   usable5hPct: number;
   usable7dPct: number;

@@ -128,17 +128,9 @@ pub struct CloudSeatAssignedAccount {
     #[serde(default)]
     pub quota_known: bool,
     #[serde(default)]
-    pub account_5h_pct: f64,
+    pub my_usable_5h_pct: f64,
     #[serde(default)]
-    pub account_7d_pct: f64,
-    #[serde(default)]
-    pub my_reserved_rem_5h_pct: f64,
-    #[serde(default)]
-    pub my_reserved_rem_7d_pct: f64,
-    #[serde(default)]
-    pub shared_rem_5h_pct: f64,
-    #[serde(default)]
-    pub shared_rem_7d_pct: f64,
+    pub my_usable_7d_pct: f64,
     #[serde(default)]
     pub window_5h_reset_at: String,
     #[serde(default)]
@@ -153,17 +145,9 @@ pub struct CloudSeatCombinedQuota {
     #[serde(default)]
     pub quota_known: bool,
     #[serde(default)]
-    pub account_5h_pct: f64,
+    pub my_usable_5h_pct: f64,
     #[serde(default)]
-    pub account_7d_pct: f64,
-    #[serde(default)]
-    pub my_reserved_rem_5h_pct: f64,
-    #[serde(default)]
-    pub my_reserved_rem_7d_pct: f64,
-    #[serde(default)]
-    pub shared_rem_5h_pct: f64,
-    #[serde(default)]
-    pub shared_rem_7d_pct: f64,
+    pub my_usable_7d_pct: f64,
     #[serde(default)]
     pub next_5h_reset_at: String,
     #[serde(default)]
@@ -206,6 +190,12 @@ pub struct CloudSeatMySummary {
     pub monthly_devices_used: i64,
     #[serde(default)]
     pub monthly_devices_limit: i64,
+    #[serde(default)]
+    pub active_devices_used: i64,
+    #[serde(default)]
+    pub active_devices_limit: i64,
+    #[serde(default)]
+    pub unbinds_remaining: i64,
     #[serde(default)]
     pub device_cycle_unlock_at: String,
     #[serde(default)]
@@ -281,6 +271,20 @@ impl CloudSeatsSnapshot {
     }
 }
 
+
+fn normalize_hardware_host(host: &str) -> String {
+    let h = host.trim().to_ascii_lowercase();
+    h.strip_suffix(".local").unwrap_or(&h).to_string()
+}
+
+fn normalize_hardware_arch(arch: &str) -> String {
+    match arch.trim().to_ascii_lowercase().as_str() {
+        "x64" | "x86_64" | "amd64" => "amd64".to_string(),
+        "aarch64" | "arm64" => "arm64".to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// Canonical cross-client hardware fingerprint ("hw-<32hex>") identical to tako-agy (Go)
 /// and tako-dev/cli (TypeScript) so CLI / Tako Switch / multi-window on one machine share 1 bound device.
 pub fn format_canonical_hardware_id(
@@ -299,8 +303,8 @@ pub fn format_canonical_hardware_id(
     } else {
         format!(
             "tako-hw-v1|{norm_os}|fallback|{}|{}",
-            host.trim().to_ascii_lowercase(),
-            arch.trim().to_ascii_lowercase()
+            normalize_hardware_host(host),
+            normalize_hardware_arch(arch)
         )
     };
     let digest = Sha256::digest(input.as_bytes());
@@ -744,12 +748,8 @@ fn parse_my_summary(v: &Value) -> Option<CloudSeatMySummary> {
         Some(CloudSeatCombinedQuota {
             account_count: c.get("account_count").and_then(Value::as_i64).unwrap_or(0),
             quota_known: c.get("quota_known").and_then(Value::as_bool).unwrap_or(false),
-            account_5h_pct: c.get("account_5h_pct").and_then(Value::as_f64).unwrap_or(-1.0),
-            account_7d_pct: c.get("account_7d_pct").and_then(Value::as_f64).unwrap_or(-1.0),
-            my_reserved_rem_5h_pct: c.get("my_reserved_rem_5h_pct").and_then(Value::as_f64).unwrap_or(0.0),
-            my_reserved_rem_7d_pct: c.get("my_reserved_rem_7d_pct").and_then(Value::as_f64).unwrap_or(0.0),
-            shared_rem_5h_pct: c.get("shared_rem_5h_pct").and_then(Value::as_f64).unwrap_or(0.0),
-            shared_rem_7d_pct: c.get("shared_rem_7d_pct").and_then(Value::as_f64).unwrap_or(0.0),
+            my_usable_5h_pct: c.get("my_usable_5h_pct").and_then(Value::as_f64).unwrap_or(-1.0),
+            my_usable_7d_pct: c.get("my_usable_7d_pct").and_then(Value::as_f64).unwrap_or(-1.0),
             next_5h_reset_at: c.get("next_5h_reset_at").and_then(Value::as_str).unwrap_or("").to_string(),
             next_7d_reset_at: c.get("next_7d_reset_at").and_then(Value::as_str).unwrap_or("").to_string(),
         })
@@ -774,12 +774,8 @@ fn parse_my_summary(v: &Value) -> Option<CloudSeatMySummary> {
                         exclusive: a.get("exclusive").and_then(Value::as_bool).unwrap_or(false),
                         status: a.get("status").and_then(Value::as_str).unwrap_or("active").to_string(),
                         quota_known: a.get("quota_known").and_then(Value::as_bool).unwrap_or(false),
-                        account_5h_pct: a.get("account_5h_pct").and_then(Value::as_f64).unwrap_or(-1.0),
-                        account_7d_pct: a.get("account_7d_pct").and_then(Value::as_f64).unwrap_or(-1.0),
-                        my_reserved_rem_5h_pct: a.get("my_reserved_rem_5h_pct").and_then(Value::as_f64).unwrap_or(0.0),
-                        my_reserved_rem_7d_pct: a.get("my_reserved_rem_7d_pct").and_then(Value::as_f64).unwrap_or(0.0),
-                        shared_rem_5h_pct: a.get("shared_rem_5h_pct").and_then(Value::as_f64).unwrap_or(0.0),
-                        shared_rem_7d_pct: a.get("shared_rem_7d_pct").and_then(Value::as_f64).unwrap_or(0.0),
+                        my_usable_5h_pct: a.get("my_usable_5h_pct").and_then(Value::as_f64).unwrap_or(-1.0),
+                        my_usable_7d_pct: a.get("my_usable_7d_pct").and_then(Value::as_f64).unwrap_or(-1.0),
                         window_5h_reset_at: a.get("window_5h_reset_at").and_then(Value::as_str).unwrap_or("").to_string(),
                         window_7d_reset_at: a.get("window_7d_reset_at").and_then(Value::as_str).unwrap_or("").to_string(),
                     })
@@ -828,6 +824,9 @@ fn parse_my_summary(v: &Value) -> Option<CloudSeatMySummary> {
         equivalent_pro_count: v.get("equivalent_pro_count").and_then(Value::as_i64).unwrap_or(0),
         monthly_devices_used: v.get("monthly_devices_used").and_then(Value::as_i64).unwrap_or(0),
         monthly_devices_limit: v.get("monthly_devices_limit").and_then(Value::as_i64).unwrap_or(3),
+        active_devices_used: v.get("active_devices_used").and_then(Value::as_i64).unwrap_or(0),
+        active_devices_limit: v.get("active_devices_limit").and_then(Value::as_i64).unwrap_or(2),
+        unbinds_remaining: v.get("unbinds_remaining").and_then(Value::as_i64).unwrap_or(0),
         device_cycle_unlock_at: v.get("device_cycle_unlock_at").and_then(Value::as_str).unwrap_or("").to_string(),
         usable_5h_pct: v.get("usable_5h_pct").and_then(Value::as_f64).unwrap_or(-1.0),
         usable_7d_pct: v.get("usable_7d_pct").and_then(Value::as_f64).unwrap_or(-1.0),
@@ -1101,6 +1100,14 @@ mod tests {
             "hw-c296ccaaa8cea6ef0ec2e4511d0e0eb7"
         );
         assert_eq!(
+            format_canonical_hardware_id("darwin", "", "MacA.local", "x64"),
+            "hw-363ae8cd3478e2b7b4cca5e642b31345"
+        );
+        assert_eq!(
+            format_canonical_hardware_id("darwin", "", "maca", "x86_64"),
+            format_canonical_hardware_id("darwin", "", "MacA.local", "amd64")
+        );
+        assert_eq!(
             format_canonical_hardware_id("win32", "11111111-2222-3333-4444-555555555555", "PC", "x64"),
             format_canonical_hardware_id("windows", "11111111-2222-3333-4444-555555555555", "PC", "amd64")
         );
@@ -1118,12 +1125,8 @@ mod tests {
             "combined_quota": {
                 "account_count": 1,
                 "quota_known": true,
-                "account_5h_pct": 62.0,
-                "account_7d_pct": 35.0,
-                "my_reserved_rem_5h_pct": 20.0,
-                "my_reserved_rem_7d_pct": 18.8,
-                "shared_rem_5h_pct": 42.0,
-                "shared_rem_7d_pct": 16.2
+                "my_usable_5h_pct": 100.0,
+                "my_usable_7d_pct": 94.0
             },
             "assigned_accounts": [{
                 "index": 1,
@@ -1134,12 +1137,8 @@ mod tests {
                 "exclusive": false,
                 "status": "active",
                 "quota_known": true,
-                "account_5h_pct": 62.0,
-                "account_7d_pct": 35.0,
-                "my_reserved_rem_5h_pct": 20.0,
-                "my_reserved_rem_7d_pct": 18.8,
-                "shared_rem_5h_pct": 42.0,
-                "shared_rem_7d_pct": 16.2
+                "my_usable_5h_pct": 100.0,
+                "my_usable_7d_pct": 94.0
             }],
             "bound_devices": [{
                 "device_tag": "DEV-••3A9F",
