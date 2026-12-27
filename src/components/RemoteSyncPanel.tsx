@@ -32,6 +32,7 @@ import {
   extractProjectFolderName,
   formatRelativeTime,
   getCachedRemoteState,
+  isRemoteStateStaleError,
   isTaskActive,
   pickAndAddSyncDir,
   refreshRemoteState,
@@ -264,6 +265,7 @@ export function RemoteSyncPanel({
         setState(next);
         setError(null);
       } catch (err) {
+        if (isRemoteStateStaleError(err)) return;
         if (!mountedRef.current || seq !== seqRef.current) return;
         setError(errorMessage(err));
       } finally {

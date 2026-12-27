@@ -82,6 +82,7 @@ import { RemoteSyncPanel } from "./components/RemoteSyncPanel";
 import {
   clearCachedRemoteState,
   getCachedRemoteState,
+  isRemoteStateStaleError,
   refreshRemoteState,
   subscribeRemoteState,
 } from "./lib/remoteApi";
@@ -1651,7 +1652,8 @@ export default function App() {
         });
         if (remoteHubSeqRef.current !== seq) return;
         setRemoteHubAllowed(state.hubAllowed === true);
-      } catch {
+      } catch (err) {
+        if (isRemoteStateStaleError(err)) return;
         if (remoteHubSeqRef.current !== seq) return;
         // 偶发异常时若此前已确认允许，保持入口可见不闪没
         setRemoteHubAllowed((prev) => prev || getCachedRemoteState()?.hubAllowed === true);
