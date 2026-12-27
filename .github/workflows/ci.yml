@@ -32,6 +32,9 @@ jobs:
       - name: Typecheck and build frontend
         run: npm run build
 
+      - name: Remote state cache race regression
+        run: npm run test:remote-state-cache
+
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
 

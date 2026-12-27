@@ -821,15 +821,36 @@ function clonePreviewState(state: RemoteDeviceState): RemoteDeviceState {
 
 const REMOTE_STATE_FRESH_MS = 5_000;
 
+export class RemoteStateStaleError extends Error {
+  constructor(
+    message = "Remote state was cleared while the cached snapshot was pending",
+  ) {
+    super(message);
+    this.name = "RemoteStateStaleError";
+  }
+}
+
+export function isRemoteStateStaleError(
+  err: unknown,
+): err is RemoteStateStaleError {
+  return (
+    err instanceof RemoteStateStaleError ||
+    (typeof err === "object" &&
+      err !== null &&
+      (err as { name?: unknown }).name === "RemoteStateStaleError")
+  );
+}
+
 let cachedRemoteState: RemoteDeviceState | null = null;
 let cachedAtMs = 0;
 let cacheEpoch = 0;
-let stateVersion = 0;
+let opSeq = 0;
+let minCommitSeq = 0;
 let inFlightRefresh: {
   promise: Promise<RemoteDeviceState>;
   force: boolean;
   epoch: number;
-  version: number;
+  seq: number;
 } | null = null;
 const remoteStateListeners = new Set<(state: RemoteDeviceState | null) => void>();
 
@@ -844,12 +865,18 @@ export function getCachedRemoteState(): RemoteDeviceState | null {
   return cachedRemoteState;
 }
 
-export function setCachedRemoteState(next: RemoteDeviceState): RemoteDeviceState {
-  stateVersion += 1;
+function commitCachedState(next: RemoteDeviceState): RemoteDeviceState {
   cachedRemoteState = next;
   cachedAtMs = Date.now();
   notifyRemoteStateListeners();
   return next;
+}
+
+export function setCachedRemoteState(next: RemoteDeviceState): RemoteDeviceState {
+  // 外部显式写入视为较新快照，作废此前所有在途操作的提交资格。
+  opSeq += 1;
+  minCommitSeq = opSeq;
+  return commitCachedState(next);
 }
 
 export function subscribeRemoteState(
@@ -863,20 +890,50 @@ export function subscribeRemoteState(
 
 export function clearCachedRemoteState(): void {
   cacheEpoch += 1;
-  stateVersion += 1;
+  minCommitSeq = ++opSeq;
   cachedRemoteState = null;
   cachedAtMs = 0;
   inFlightRefresh = null;
   notifyRemoteStateListeners();
 }
 
-// 较新的写入或强制刷新会推进 stateVersion 并作废在途的非强制轮询，
-// 防止晚到的旧 get_remote_state 结果覆盖更新的本地状态。
-function invalidateOlderRefreshes(): void {
-  stateVersion += 1;
+interface RemoteStateOp {
+  epoch: number;
+  seq: number;
+}
+
+// 权威写操作（本地偏好切换、强制刷新等）在开始时推进 minCommitSeq，
+// 使更早启动的在途请求（含非强制轮询）无法在完成时覆盖更新的状态。
+function beginAuthoritativeOp(): RemoteStateOp {
+  const op = { epoch: cacheEpoch, seq: ++opSeq };
+  minCommitSeq = op.seq;
   if (inFlightRefresh !== null && !inFlightRefresh.force) {
     inFlightRefresh = null;
   }
+  return op;
+}
+
+// 非权威读操作（非强制轮询、getRemoteState）只占位序号，不推进 minCommitSeq，
+// 避免并发轮询先完成时反过来阻止仍在途的写操作提交。
+function beginNonAuthoritativeOp(): RemoteStateOp {
+  return { epoch: cacheEpoch, seq: ++opSeq };
+}
+
+function finishOp(
+  op: RemoteStateOp,
+  next: RemoteDeviceState,
+  authoritative: boolean,
+): RemoteDeviceState {
+  if (op.epoch === cacheEpoch && op.seq >= minCommitSeq) {
+    if (authoritative) {
+      minCommitSeq = ++opSeq;
+    }
+    return commitCachedState(next);
+  }
+  if (op.epoch === cacheEpoch && cachedRemoteState !== null) {
+    return cachedRemoteState;
+  }
+  return next;
 }
 
 async function fetchRemoteStateRaw(): Promise<RemoteDeviceState> {
@@ -922,42 +979,48 @@ export function refreshRemoteState(
     cachedRemoteState !== null &&
     Date.now() - cachedAtMs < REMOTE_STATE_FRESH_MS
   ) {
-    const snapshot = cachedRemoteState;
     const myEpoch = cacheEpoch;
-    const myVersion = stateVersion;
     return Promise.resolve().then(() => {
-      if (myEpoch !== cacheEpoch || myVersion !== stateVersion) {
-        // 进入快路径后缓存被清空（登出/换账号）或被更新写入覆盖：
-        // 重新解析最新状态，绝不把上一账号的快照返回给调用方。
-        return refreshRemoteState(options);
+      if (myEpoch !== cacheEpoch) {
+        // 登出/换账号清空缓存后，快路径绝不重发 IPC、不回写也不返回上一账号快照。
+        throw new RemoteStateStaleError();
       }
-      return snapshot;
+      if (cachedRemoteState !== null) {
+        // 同账号代际下若已有更新写入提交，直接返回最新缓存。
+        return cachedRemoteState;
+      }
+      return refreshRemoteState(options);
     });
   }
   if (
     inFlightRefresh !== null &&
     inFlightRefresh.epoch === cacheEpoch &&
-    inFlightRefresh.version === stateVersion &&
+    inFlightRefresh.seq >= minCommitSeq &&
     (!force || inFlightRefresh.force)
   ) {
     return inFlightRefresh.promise;
   }
 
   if (force) {
-    invalidateOlderRefreshes();
-  }
-  const myEpoch = cacheEpoch;
-  const myVersion = stateVersion;
-  const promise = (force ? fetchRefreshRemoteAccessRaw() : fetchRemoteStateRaw()).then(
-    (next) => {
-      if (myEpoch === cacheEpoch && myVersion === stateVersion) {
-        return setCachedRemoteState(next);
+    const op = beginAuthoritativeOp();
+    const promise = fetchRefreshRemoteAccessRaw().then((next) =>
+      finishOp(op, next, true),
+    );
+    const entry = { promise, force: true, epoch: op.epoch, seq: op.seq };
+    inFlightRefresh = entry;
+    promise.finally(() => {
+      if (inFlightRefresh === entry) {
+        inFlightRefresh = null;
       }
-      return next;
-    },
-  );
+    });
+    return promise;
+  }
 
-  const entry = { promise, force, epoch: myEpoch, version: myVersion };
+  const op = beginNonAuthoritativeOp();
+  const promise = fetchRemoteStateRaw().then((next) =>
+    finishOp(op, next, false),
+  );
+  const entry = { promise, force: false, epoch: op.epoch, seq: op.seq };
   inFlightRefresh = entry;
   promise.finally(() => {
     if (inFlightRefresh === entry) {
@@ -968,31 +1031,22 @@ export function refreshRemoteState(
 }
 
 export async function getRemoteState(): Promise<RemoteDeviceState> {
-  invalidateOlderRefreshes();
-  const myEpoch = cacheEpoch;
+  const op = beginNonAuthoritativeOp();
   const next = await fetchRemoteStateRaw();
-  if (myEpoch === cacheEpoch) {
-    return setCachedRemoteState(next);
-  }
-  return next;
+  return finishOp(op, next, false);
 }
 
 export async function refreshRemoteAccess(): Promise<RemoteDeviceState> {
-  invalidateOlderRefreshes();
-  const myEpoch = cacheEpoch;
+  const op = beginAuthoritativeOp();
   const next = await fetchRefreshRemoteAccessRaw();
-  if (myEpoch === cacheEpoch) {
-    return setCachedRemoteState(next);
-  }
-  return next;
+  return finishOp(op, next, true);
 }
 
 export async function setRemotePrefs(
   remoteEnabled: boolean,
   requireConfirm: boolean,
 ): Promise<RemoteDeviceState> {
-  invalidateOlderRefreshes();
-  const myEpoch = cacheEpoch;
+  const op = beginAuthoritativeOp();
   if (!isTauri()) {
     const next = getPreviewState();
     next.remoteEnabled = remoteEnabled;
@@ -1000,19 +1054,18 @@ export async function setRemotePrefs(
     next.online = remoteEnabled;
     next.lastSeenAt = Date.now();
     const cloned = clonePreviewState(next);
-    return myEpoch === cacheEpoch ? setCachedRemoteState(cloned) : cloned;
+    return finishOp(op, cloned, true);
   }
   const raw = await invoke<unknown>("set_remote_prefs", {
     remoteEnabled,
     requireConfirm,
   });
   const next = await resolveFullState(raw);
-  return myEpoch === cacheEpoch ? setCachedRemoteState(next) : next;
+  return finishOp(op, next, true);
 }
 
 export async function pickAndAddSyncDir(): Promise<RemoteDeviceState> {
-  invalidateOlderRefreshes();
-  const myEpoch = cacheEpoch;
+  const op = beginAuthoritativeOp();
   if (!isTauri()) {
     const next = getPreviewState();
     const candidate = `~/Documents/Shared-${next.syncDirs.length + 1}`;
@@ -1020,30 +1073,28 @@ export async function pickAndAddSyncDir(): Promise<RemoteDeviceState> {
       next.syncDirs = [...next.syncDirs, candidate];
     }
     const cloned = clonePreviewState(next);
-    return myEpoch === cacheEpoch ? setCachedRemoteState(cloned) : cloned;
+    return finishOp(op, cloned, true);
   }
   const raw = await invoke<unknown>("pick_and_add_sync_dir");
   const next = await resolveFullState(raw);
-  return myEpoch === cacheEpoch ? setCachedRemoteState(next) : next;
+  return finishOp(op, next, true);
 }
 
 export async function removeSyncDir(path: string): Promise<RemoteDeviceState> {
-  invalidateOlderRefreshes();
-  const myEpoch = cacheEpoch;
+  const op = beginAuthoritativeOp();
   if (!isTauri()) {
     const next = getPreviewState();
     next.syncDirs = next.syncDirs.filter((item) => item !== path);
     const cloned = clonePreviewState(next);
-    return myEpoch === cacheEpoch ? setCachedRemoteState(cloned) : cloned;
+    return finishOp(op, cloned, true);
   }
   const raw = await invoke<unknown>("remove_sync_dir", { path });
   const next = await resolveFullState(raw);
-  return myEpoch === cacheEpoch ? setCachedRemoteState(next) : next;
+  return finishOp(op, next, true);
 }
 
 export async function triggerLocalSync(): Promise<RemoteDeviceState> {
-  invalidateOlderRefreshes();
-  const myEpoch = cacheEpoch;
+  const op = beginAuthoritativeOp();
   if (!isTauri()) {
     const next = getPreviewState();
     const now = Date.now();
@@ -1054,19 +1105,18 @@ export async function triggerLocalSync(): Promise<RemoteDeviceState> {
       last_sync_at: now,
     }));
     const cloned = clonePreviewState(next);
-    return myEpoch === cacheEpoch ? setCachedRemoteState(cloned) : cloned;
+    return finishOp(op, cloned, true);
   }
   // W5 返回局部回执 { ok, upserted, unchanged, deleted, totalFiles, lastSyncAt, syncSources }
   const raw = await invoke<unknown>("trigger_local_sync");
   const next = await resolveFullState(raw);
-  return myEpoch === cacheEpoch ? setCachedRemoteState(next) : next;
+  return finishOp(op, next, true);
 }
 
 export async function cancelRemoteTask(
   taskId: string,
 ): Promise<RemoteDeviceState> {
-  invalidateOlderRefreshes();
-  const myEpoch = cacheEpoch;
+  const op = beginAuthoritativeOp();
   if (!isTauri()) {
     const next = getPreviewState();
     const now = Date.now();
@@ -1076,15 +1126,17 @@ export async function cancelRemoteTask(
         : task,
     );
     const cloned = clonePreviewState(next);
-    return myEpoch === cacheEpoch ? setCachedRemoteState(cloned) : cloned;
+    return finishOp(op, cloned, true);
   }
   // W5 返回局部回执 { ok, taskId, cancelled }
   const raw = await invoke<unknown>("cancel_remote_task", { taskId });
   const next = await resolveFullState(raw);
-  return myEpoch === cacheEpoch ? setCachedRemoteState(next) : next;
+  return finishOp(op, next, true);
 }
 
 export const remoteApi = {
+  RemoteStateStaleError,
+  isRemoteStateStaleError,
   getCachedRemoteState,
   setCachedRemoteState,
   subscribeRemoteState,

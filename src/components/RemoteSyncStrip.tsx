@@ -5,6 +5,7 @@ import {
   buildRemoteAuthorizeUrl,
   formatRelativeTime,
   getCachedRemoteState,
+  isRemoteStateStaleError,
   refreshRemoteState,
   setRemotePrefs,
   subscribeRemoteState,
@@ -78,6 +79,7 @@ export function RemoteSyncStrip({
       setState(next);
       setLoadError(null);
     } catch (err) {
+      if (isRemoteStateStaleError(err)) return;
       if (!mountedRef.current || seq !== seqRef.current) return;
       setLoadError(errorMessage(err));
     } finally {
