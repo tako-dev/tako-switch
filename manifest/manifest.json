@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-25T15:07:42Z",
+  "generatedAt": "2026-12-28T06:47:13Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -81,36 +81,34 @@
     },
     "claude": {
       "displayName": "Claude Desktop",
-      "version": "19.39161.7",
-      "releaseNotes": "Claude Desktop 19.39161.7：同步官方最新稳定版本并升级内置 Claude Code 至 2.1.354，完整兼容 Tako 服务与简体中文界面。",
+      "version": "19.39161.8",
+      "releaseNotes": "Claude Desktop 19.39161.8：同步官方最新稳定版本并优化界面稳定性，完整兼容 Tako 服务与简体中文界面。",
       "highlights": [
-        "同步 Claude Desktop 官方最新稳定版，内置 Claude Code 升级至 2.1.354",
+        "同步 Claude Desktop 官方最新稳定版 19.39161.8，包含稳定性与交互优化",
         "完整支持简体中文界面，安装后可直接连接 Tako 模型与内置工具",
         "采用国内高速下载，平滑升级并保留原有配置"
       ],
-      "publishedAt": "2026-12-21T05:34:22.490Z",
+      "publishedAt": "2026-12-28T02:34:51.042Z",
       "changelogUrl": "https://github.com/anthropics/claude-code/releases",
       "compatibilityNote": "已通过 macOS 与 Windows 双端兼容性、官方签名与简体中文界面验证，采用国内高速下载，安装后可直接使用 Tako 模型。",
       "platforms": {
         "macos-universal": {
-          "url": "https://dl.lven.asia/apps/claude/macos-universal/19.39161.7/Claude-8886f361d995f1da5d3c7526d77094a0002371a4.zip",
-          "version": "19.39161.7",
+          "url": "https://downloads.claude.ai/releases/darwin/universal/19.39161.8/Claude-12f85a5da9cdb4a74c9007de217bc50cf2858d31.zip",
+          "version": "19.39161.8",
           "installType": "zip",
           "appBundleName": "Claude.app",
-          "size": 441629485,
-          "sha256": "5265b8b87b72ee58b4412ead3fb6dcd438b27dece71f0cb2b9d71ce5fe4a866f",
-          "fallbackUrl": "https://downloads.claude.ai/releases/darwin/universal/19.39161.7/Claude-8886f361d995f1da5d3c7526d77094a0002371a4.zip"
+          "size": 441062572,
+          "sha256": "5dce62c04e14fc34322ad78f3095575c3be5b5f7d1e5cd261fead940c27dff7d"
         },
         "windows-x64": {
-          "url": "https://dl.lven.asia/apps/claude/windows-x64/19.39161.7/Claude-8886f361d995f1da5d3c7526d77094a0002371a4.exe",
-          "version": "19.39161.7",
+          "url": "https://downloads.claude.ai/releases/win32/x64/19.39161.8/Claude-12f85a5da9cdb4a74c9007de217bc50cf2858d31.exe",
+          "version": "19.39161.8",
           "installType": "exe",
           "silentArgs": [
             "--silent"
           ],
-          "size": 297687200,
-          "sha256": "02b453a87187ef5a3ef0d542022804f584d848ef576f74c03c21f6dcf70a546e",
-          "fallbackUrl": "https://downloads.claude.ai/releases/win32/x64/19.39161.7/Claude-8886f361d995f1da5d3c7526d77094a0002371a4.exe"
+          "size": 297144480,
+          "sha256": "2f3b9c0aaf398fa3796e6c501cc7de3f427f0e82a3a63c8f8037545900c02906"
         }
       }
     },
