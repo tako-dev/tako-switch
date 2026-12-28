@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-28T06:47:13Z",
+  "generatedAt": "2026-12-28T07:07:55Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -93,22 +93,24 @@
       "compatibilityNote": "已通过 macOS 与 Windows 双端兼容性、官方签名与简体中文界面验证，采用国内高速下载，安装后可直接使用 Tako 模型。",
       "platforms": {
         "macos-universal": {
-          "url": "https://downloads.claude.ai/releases/darwin/universal/19.39161.8/Claude-12f85a5da9cdb4a74c9007de217bc50cf2858d31.zip",
+          "url": "https://dl.lven.asia/apps/claude/macos-universal/19.39161.8/Claude-12f85a5da9cdb4a74c9007de217bc50cf2858d31.zip",
           "version": "19.39161.8",
           "installType": "zip",
           "appBundleName": "Claude.app",
           "size": 441062572,
-          "sha256": "5dce62c04e14fc34322ad78f3095575c3be5b5f7d1e5cd261fead940c27dff7d"
+          "sha256": "5dce62c04e14fc34322ad78f3095575c3be5b5f7d1e5cd261fead940c27dff7d",
+          "fallbackUrl": "https://downloads.claude.ai/releases/darwin/universal/19.39161.8/Claude-12f85a5da9cdb4a74c9007de217bc50cf2858d31.zip"
         },
         "windows-x64": {
-          "url": "https://downloads.claude.ai/releases/win32/x64/19.39161.8/Claude-12f85a5da9cdb4a74c9007de217bc50cf2858d31.exe",
+          "url": "https://dl.lven.asia/apps/claude/windows-x64/19.39161.8/Claude-12f85a5da9cdb4a74c9007de217bc50cf2858d31.exe",
           "version": "19.39161.8",
           "installType": "exe",
           "silentArgs": [
             "--silent"
           ],
           "size": 297144480,
-          "sha256": "2f3b9c0aaf398fa3796e6c501cc7de3f427f0e82a3a63c8f8037545900c02906"
+          "sha256": "2f3b9c0aaf398fa3796e6c501cc7de3f427f0e82a3a63c8f8037545900c02906",
+          "fallbackUrl": "https://downloads.claude.ai/releases/win32/x64/19.39161.8/Claude-12f85a5da9cdb4a74c9007de217bc50cf2858d31.exe"
         }
       }
     },
