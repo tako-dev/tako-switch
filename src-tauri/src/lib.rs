@@ -17,12 +17,14 @@ pub mod extensions;
 pub mod growth;
 pub mod ide_plugins;
 pub mod installer;
+pub mod keep_awake;
 pub mod manifest;
 pub mod local_sync;
 pub mod mcp_bridge;
 pub mod mcp_server;
 pub mod network;
 pub mod remote_bridge;
+pub mod remote_control;
 pub mod session_mesh;
 pub mod telemetry;
 pub mod worktree_approval;
@@ -1452,12 +1454,15 @@ pub fn build_single_instance_plugin<R: tauri::Runtime>() -> tauri::plugin::Tauri
 
 /// Handle top-level Tauri runtime lifecycle events.
 pub fn handle_run_event<R: tauri::Runtime>(app_handle: &AppHandle<R>, event: &tauri::RunEvent) {
+    if let tauri::RunEvent::Exit = event {
+        keep_awake::release_keep_awake();
+    }
     #[cfg(target_os = "macos")]
     if let tauri::RunEvent::Reopen { .. } = event {
         focus_existing_main_window(app_handle);
     }
     #[cfg(not(target_os = "macos"))]
-    let _ = (app_handle, event);
+    let _ = app_handle;
 }
 
 fn parse_tray_mode_id(id: &str) -> Option<(AppId, AppMode)> {
@@ -5693,6 +5698,7 @@ pub fn run() {
                         show_main_window(app);
                         let _ = app.emit("request-check-updates", ());
                     } else if id == "tray:quit" {
+                        keep_awake::release_keep_awake();
                         app.exit(0);
                     } else if let Some(key_id) = id.strip_prefix("key:") {
                         let key_id_owned = key_id.to_string();
@@ -6082,6 +6088,9 @@ pub fn run() {
             remote_bridge::pick_and_add_sync_dir,
             remote_bridge::remove_sync_dir,
             remote_bridge::trigger_local_sync,
+            remote_control::remote_get_control_status,
+            remote_control::remote_set_control_prefs,
+            remote_control::remote_emergency_disconnect,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Tako Switch");
