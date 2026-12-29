@@ -16,8 +16,10 @@ use crate::adapters::asar_patch::{
     cleanup_stale_ui_patch_temp_files, cleanup_stale_ui_patch_temp_siblings,
     format_ui_patch_block_error, inspect_electron_asar_integrity_fuse, make_msix_readonly_prompt,
     patch_windows_pe_asar_integrity, probe_bundle_write_access, read_bundle_file_checked,
-    run_command_with_timeout, update_info_plist_asar_key_hash, write_bundle_file_checked,
+    update_info_plist_asar_key_hash, write_bundle_file_checked,
 };
+#[cfg(target_os = "macos")]
+use crate::adapters::asar_patch::run_command_with_timeout;
 use crate::adapters::claude_i18n_catalog::{
     has_supported_ion_i18n_catalog, patch_archive_frame_shell_i18n,
     patch_ion_index_html_catalogs_meta, prepare_ion_catalog, translate_en_to_zh,

@@ -1,8 +1,10 @@
 use crate::adapters::asar_patch::{
     cleanup_stale_ui_patch_temp_files, cleanup_stale_ui_patch_temp_siblings,
-    make_msix_readonly_prompt, probe_bundle_write_access, run_command_with_timeout,
-    update_info_plist_asar_key_hash, write_bundle_file_checked,
+    make_msix_readonly_prompt, probe_bundle_write_access, update_info_plist_asar_key_hash,
+    write_bundle_file_checked,
 };
+#[cfg(target_os = "macos")]
+use crate::adapters::asar_patch::run_command_with_timeout;
 pub use crate::adapters::asar_patch::{
     classify_io_error_for_os, format_ui_patch_block_error, inspect_electron_asar_integrity_fuse,
     parse_ui_patch_block_error, patch_windows_pe_asar_integrity, UiPatchBlockKind,
@@ -29,6 +31,7 @@ pub const PATCH_GUARD_COMMENT: &str = "/* __TAKO_AGY_ZH_PATCH_V1__ */";
 pub const ANTIGRAVITY_UI_PATCH_ENGINE_REV: u32 = 2;
 pub const ANTIGRAVITY_ZH_DICT_JSON: &str = include_str!("antigravity_zh_dict.json");
 const ASAR_INTEGRITY_BLOCK_SIZE: usize = 4 * 1024 * 1024;
+#[cfg(target_os = "macos")]
 const PLUTIL_TIMEOUT_SECS: u64 = 30;
 #[cfg(target_os = "macos")]
 const MACOS_CODESIGN_TIMEOUT_SECS: u64 = 180;

@@ -374,6 +374,7 @@ pub(crate) fn write_bundle_file_checked(
 /// chatty child can never deadlock on full pipes. On timeout the child is killed and reaped
 /// and a readable error is returned, so a hung `codesign` / `plutil` / `osascript` can never
 /// leave UI localization stuck forever.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn run_command_with_timeout(
     cmd: &mut std::process::Command,
     timeout: std::time::Duration,
