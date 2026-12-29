@@ -1044,6 +1044,7 @@ class SyncManifestWorkflowTests(unittest.TestCase):
         lines = workflow_path.read_text(encoding="utf-8").splitlines()
         job_runs_on: dict[str, str] = {}
         job_timeouts: dict[str, int] = {}
+        job_blocks: dict[str, list[str]] = {}
         current_job: str | None = None
         in_jobs = False
         for line in lines:
@@ -1056,31 +1057,88 @@ class SyncManifestWorkflowTests(unittest.TestCase):
                 break
             if line.startswith("  ") and not line.startswith("    ") and line.rstrip().endswith(":"):
                 current_job = line.strip()[:-1]
+                job_blocks[current_job] = []
                 continue
+            if current_job:
+                job_blocks[current_job].append(line)
             if current_job and line.startswith("    runs-on:"):
                 job_runs_on[current_job] = line.split(":", 1)[1].strip()
             elif current_job and line.startswith("    timeout-minutes:"):
                 job_timeouts[current_job] = int(line.split(":", 1)[1].strip())
 
         expected_runner = "${{ vars.CDN_SYNC_RUNNER || 'tako-cdn-sync' }}"
-        for job_name in (
-            "mirror-pinned",
-            "mirror-canary",
-            "mirror-agy-cli",
-            "approve-agy-cli",
-            "approve-antigravity-desktop",
-            "approve-all",
-        ):
+        expected_timeouts = {
+            # Full desktop installers are ~700-800 MiB each and can take ~36 min per macOS
+            # package alone; 240m leaves room for all platforms plus manifest commit/sync.
+            "mirror-pinned": 240,
+            "mirror-canary": 240,
+            "mirror-agy-cli": 90,
+            "approve-agy-cli": 90,
+            "approve-antigravity-desktop": 240,
+            "approve-all": 240,
+        }
+        for job_name, min_timeout in expected_timeouts.items():
             self.assertEqual(
                 job_runs_on.get(job_name),
                 expected_runner,
                 f"job {job_name!r} uploads to China OSS and must run on {expected_runner}",
             )
-            self.assertGreaterEqual(
-                job_timeouts.get(job_name, 0),
-                90,
-                f"job {job_name!r} needs >=90m for full multi-platform R2+COS mirroring on hk4-cdn-sync",
+            timeout = job_timeouts.get(job_name, 0)
+            if min_timeout == 240:
+                self.assertGreaterEqual(
+                    timeout,
+                    240,
+                    f"job {job_name!r} needs >=240m for full multi-platform R2+COS desktop mirroring",
+                )
+            else:
+                self.assertEqual(
+                    timeout,
+                    min_timeout,
+                    f"job {job_name!r} (agy-cli only) should keep the 90m timeout",
+                )
+            block = "\n".join(job_blocks.get(job_name, []))
+            self.assertIn(
+                "python3 scripts/mirror-to-r2.py",
+                block,
+                f"job {job_name!r} should run the mirror script",
             )
+            self.assertIn(
+                'PYTHONUNBUFFERED: "1"',
+                block,
+                f"job {job_name!r} must run the mirror script unbuffered so download/skip/upload logs stream live",
+            )
+
+
+class LineBufferedOutputTests(unittest.TestCase):
+    def test_configure_line_buffered_output_reconfigures_streams_and_skips_plain_streams(self) -> None:
+        import io
+        from unittest import mock
+
+        class FakeStream:
+            def __init__(self) -> None:
+                self.calls: list[dict] = []
+
+            def reconfigure(self, **kwargs) -> None:
+                self.calls.append(kwargs)
+
+        out = FakeStream()
+        err = FakeStream()
+        with mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err):
+            mod.configure_line_buffered_output()
+        self.assertEqual(out.calls, [{"line_buffering": True}])
+        self.assertEqual(err.calls, [{"line_buffering": True}])
+
+        with mock.patch.object(sys, "stdout", io.StringIO()), mock.patch.object(sys, "stderr", io.StringIO()):
+            mod.configure_line_buffered_output()
+
+    def test_main_enables_line_buffered_output(self) -> None:
+        from unittest import mock
+
+        with mock.patch.object(mod, "configure_line_buffered_output") as configure_mock:
+            with self.assertRaises(SystemExit) as ctx:
+                mod.main(["--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        configure_mock.assert_called_once_with()
 
 
 if __name__ == "__main__":

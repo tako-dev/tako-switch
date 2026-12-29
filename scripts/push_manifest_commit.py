@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Commit and push manifest changes with fetch/rebase retry on non-fast-forward race.
 
-Long-running mirror jobs in `.github/workflows/sync-manifest.yml` can take 20-90
+Long-running mirror jobs in `.github/workflows/sync-manifest.yml` can take 20-240
 minutes to upload desktop installers to R2 / DogeCloud OSS. During that window,
 unrelated PRs (e.g. release version bumps) frequently merge into `main`, causing
 a bare `git push` to fail with `! [rejected] main -> main (fetch first)`.
