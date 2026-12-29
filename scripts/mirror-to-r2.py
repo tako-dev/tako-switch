@@ -282,6 +282,8 @@ def _extract_dogecloud_expired_time(data: dict, creds: dict) -> float | None:
         if not isinstance(container, dict):
             continue
         for key in (
+            "ExpiredAt",
+            "expiredAt",
             "ExpiredTime",
             "expiredTime",
             "ExpireTime",
@@ -340,12 +342,16 @@ def _error_output_text(value: object) -> str:
         return value.decode("utf-8", errors="replace")
     if isinstance(value, str):
         return value
-    if isinstance(value, subprocess.CalledProcessError):
+    if isinstance(value, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
         parts: list[str] = []
-        for part in (value.stderr, value.output):
+        for part in (
+            getattr(value, "stderr", None),
+            getattr(value, "stdout", None),
+            getattr(value, "output", None),
+        ):
             if isinstance(part, bytes):
                 part = part.decode("utf-8", errors="replace")
-            if isinstance(part, str) and part.strip():
+            if isinstance(part, str) and part.strip() and part not in parts:
                 parts.append(part)
         return "\n".join(parts)
     return ""
@@ -658,16 +664,21 @@ class S3Client:
         while attempt <= AWS_MAX_ATTEMPTS:
             self._maybe_refresh_credentials()
             try:
+                # Capture stderr only so aws s3 cp progress on stdout keeps streaming live
+                # in CI logs; errors such as InvalidAccessKeyId are written to stderr.
                 res = subprocess.run(
-                    cmd, capture_output=True, text=True, env=self.env, timeout=timeout
+                    cmd, stderr=subprocess.PIPE, text=True, env=self.env, timeout=timeout
                 )
                 if res.returncode != 0:
                     raise subprocess.CalledProcessError(
-                        res.returncode, cmd, output=res.stdout, stderr=res.stderr
+                        res.returncode, cmd, output=None, stderr=res.stderr
                     )
                 return
             except subprocess.TimeoutExpired as exc:
                 last_err = exc
+                detail = _error_output_text(exc).strip()
+                if detail:
+                    print(detail, file=sys.stderr)
                 if attempt < AWS_MAX_ATTEMPTS:
                     print(
                         f"[retry] upload attempt {attempt}/{AWS_MAX_ATTEMPTS} failed for {key}; retrying...",
@@ -676,6 +687,9 @@ class S3Client:
                 attempt += 1
             except subprocess.CalledProcessError as exc:
                 last_err = exc
+                detail = _error_output_text(exc).strip()
+                if detail:
+                    print(detail, file=sys.stderr)
                 if (
                     not auth_refreshed
                     and self.credentials_refresher is not None

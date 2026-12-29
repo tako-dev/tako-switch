@@ -1451,6 +1451,27 @@ class DogeCloudStsRefreshTests(unittest.TestCase):
         self.assertEqual(meta2["fetched_at"], 1_790_000_100.0)
         self.assertIsNone(meta2["expires_at"])
 
+        # DogeCloud production shape: top-level data.ExpiredAt (unix seconds).
+        payload_expired_at = {
+            "code": 200,
+            "msg": "OK",
+            "data": {
+                "Credentials": {
+                    "accessKeyId": "sts-ak",
+                    "secretAccessKey": "sts-sk",
+                    "sessionToken": "sts-token",
+                },
+                "ExpiredAt": 1_798_534_800,
+                "Buckets": payload["data"]["Buckets"],
+            },
+        }
+        meta3: dict[str, object] = {}
+        with mock.patch.object(mod, "dogecloud_api_request", return_value=payload_expired_at), \
+            mock.patch.object(mod.time, "time", return_value=1_790_000_200.0):
+            mod.fetch_dogecloud_s3_credentials("doge_ak", "doge_sk", "tako-oss", metadata=meta3)
+        self.assertEqual(meta3["fetched_at"], 1_790_000_200.0)
+        self.assertEqual(meta3["expires_at"], 1_798_534_800.0)
+
         # Accepts epoch seconds / milliseconds / invalid values defensively.
         self.assertEqual(mod._parse_dogecloud_expired_time(1_798_534_800), 1_798_534_800.0)
         self.assertEqual(mod._parse_dogecloud_expired_time(1_798_534_800_000), 1_798_534_800.0)
@@ -1607,6 +1628,8 @@ class DogeCloudStsRefreshTests(unittest.TestCase):
             calls.append(snapshot)
             return expired if len(calls) == 1 else self._ok_run("")
 
+        import io
+
         with tempfile.TemporaryDirectory() as td:
             f = Path(td) / "x.msix"
             f.write_bytes(b"payload")
@@ -1617,11 +1640,25 @@ class DogeCloudStsRefreshTests(unittest.TestCase):
                 env_overrides={"AWS_ACCESS_KEY_ID": "stale-ak"},
                 credentials_refresher=refresher,
             )
-            with mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
+            err_buf = io.StringIO()
+            with mock.patch.object(mod.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(mod.sys, "stderr", err_buf):
                 client.upload_file(f, "apps/x.msix", cache_control="x")
         self.assertEqual(len(calls), 2)
         self.assertEqual(refreshes, [1])
         self.assertEqual(calls[1]["env"]["AWS_ACCESS_KEY_ID"], "fresh-ak")
+        # stdout stays inherited so aws s3 cp progress streams live; only stderr is captured.
+        self.assertEqual(calls[0].get("stderr"), sp.PIPE)
+        self.assertNotIn("capture_output", calls[0])
+        self.assertNotIn("stdout", calls[0])
+        self.assertIn("ExpiredToken", err_buf.getvalue())
+
+    def test_error_output_text_extracts_timeout_expired_stderr(self) -> None:
+        import subprocess as sp
+
+        exc = sp.TimeoutExpired(cmd="aws", timeout=1, stderr=b"ExpiredToken: token expired")
+        self.assertIn("ExpiredToken", mod._error_output_text(exc))
+        self.assertTrue(mod._is_expired_credentials_error(exc))
 
     def test_s3client_list_and_delete_refresh_and_retry_on_token_refresh_required(self) -> None:
         import subprocess as sp
@@ -1760,56 +1797,89 @@ class DogeCloudStsRefreshTests(unittest.TestCase):
 
 
 class PinnedManifestConsistencyTests(unittest.TestCase):
-    def test_codex_windows_x64_pinned_metadata_matches_mirrored_object_and_skips(self) -> None:
+    def _load_manifests(self):
         import json
-        from unittest import mock
 
         root = Path(__file__).resolve().parent.parent
         pinned = json.loads((root / "manifest" / "pinned-versions.json").read_text(encoding="utf-8"))
         manifest = json.loads((root / "manifest" / "manifest.json").read_text(encoding="utf-8"))
-        pin_win = pinned["apps"]["codex"]["platforms"]["windows-x64"]
-        mf_win = manifest["apps"]["codex"]["platforms"]["windows-x64"]
-        expected_sha = "616b57398349bc3585363302bf6033517cb80a796fa4b2ee545b9415c12f2fd4"
-        self.assertEqual(pin_win["version"], "26.1218.14179.0")
-        self.assertEqual(pin_win["size"], 855219759)
-        self.assertEqual(pin_win["sha256"], expected_sha)
-        self.assertEqual(mf_win["version"], pin_win["version"])
-        self.assertEqual(mf_win["size"], pin_win["size"])
-        self.assertEqual(mf_win["sha256"], expected_sha)
-        self.assertEqual(
-            mf_win["url"],
-            "https://dl.lven.asia/apps/codex/windows-x64/26.1218.14179.0/ChatGPT-x64.msix",
-        )
-        self.assertEqual(
-            mf_win["fallbackUrl"],
-            "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix",
-        )
+        return pinned, manifest
 
-        existing = {
-            "apps/codex/windows-x64/26.1218.14179.0/ChatGPT-x64.msix": {"ContentLength": 855219759},
-            "apps/codex/macos-arm64/26.1218.102019/ChatGPT-darwin-arm64-26.1218.102019.zip": {
-                "ContentLength": 746945049
-            },
-            "apps/codex/macos-x64/26.1218.102019/ChatGPT-darwin-x64-26.1218.102019.zip": {
-                "ContentLength": 763595143
-            },
+    def test_pinned_and_manifest_platform_metadata_stay_aligned(self) -> None:
+        pinned, manifest = self._load_manifests()
+        pinned_apps = pinned.get("apps") or {}
+        manifest_apps = manifest.get("apps") or {}
+        checked = 0
+        for app_id, m_entry in manifest_apps.items():
+            p_entry = pinned_apps.get(app_id)
+            self.assertIsNotNone(p_entry, f"{app_id} missing from pinned-versions.json")
+            p_plats = p_entry.get("platforms") or {}
+            m_plats = m_entry.get("platforms") or {}
+            self.assertEqual(
+                set(p_plats.keys()),
+                set(m_plats.keys()),
+                f"{app_id} platform set drifted between pinned-versions.json and manifest.json",
+            )
+            for plat, m_art in m_plats.items():
+                p_art = p_plats[plat]
+                self.assertEqual(
+                    m_art.get("version"),
+                    p_art.get("version"),
+                    f"{app_id}/{plat} version drifted between pinned and rendered manifest",
+                )
+                self.assertEqual(
+                    m_art.get("size"),
+                    p_art.get("size"),
+                    f"{app_id}/{plat} size drifted between pinned and rendered manifest",
+                )
+                if p_art.get("sha256"):
+                    self.assertEqual(
+                        str(m_art.get("sha256") or "").lower(),
+                        str(p_art["sha256"]).lower(),
+                        f"{app_id}/{plat} sha256 drifted between pinned and rendered manifest",
+                    )
+                checked += 1
+        self.assertGreater(checked, 0)
+        self.assertIn("codex", manifest_apps)
+
+    def test_mirror_manifest_skips_all_artifacts_when_remote_sizes_match(self) -> None:
+        import json
+        from unittest import mock
+
+        _, manifest = self._load_manifests()
+        apps_to_mirror = {
+            app_id for app_id in mod.DEFAULT_MIRROR_APPS if app_id in (manifest.get("apps") or {})
         }
+        existing: dict[str, dict] = {}
+        for app_id in apps_to_mirror:
+            m_entry = manifest["apps"][app_id]
+            for plat, art in (m_entry.get("platforms") or {}).items():
+                official_url = str(art.get("fallbackUrl") or art.get("url") or "").strip()
+                version = str(art.get("version") or m_entry.get("version") or "").strip()
+                if not official_url or not version:
+                    continue
+                key = mod.build_object_key(
+                    mod.DEFAULT_KEY_PREFIX, app_id, plat, version, official_url
+                )
+                size = art.get("size")
+                existing[key] = {
+                    "ContentLength": size if isinstance(size, int) and not isinstance(size, bool) else 1
+                }
+        self.assertTrue(existing)
         fake_r2 = FakeS3(existing=dict(existing))
         fake_doge = FakeS3(existing=dict(existing))
         with mock.patch.object(mod, "download_file") as dl_mock:
-            out = mod.mirror_manifest_to_r2(
+            mod.mirror_manifest_to_r2(
                 manifest=json.loads(json.dumps(manifest)),
                 s3=fake_r2,
                 mirror_base="https://dl.lven.asia/apps",
-                apps_to_mirror={"codex"},
-                keep_versions=2,
+                apps_to_mirror=apps_to_mirror,
+                keep_versions=mod.DEFAULT_KEEP_VERSIONS,
                 doge_s3=fake_doge,
             )
         dl_mock.assert_not_called()
         self.assertEqual(fake_r2.uploaded, [])
         self.assertEqual(fake_doge.uploaded, [])
-        self.assertEqual(out["apps"]["codex"]["platforms"]["windows-x64"]["url"], mf_win["url"])
-
 
 if __name__ == "__main__":
     unittest.main()
