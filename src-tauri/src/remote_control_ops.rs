@@ -4,8 +4,10 @@
 use super::policy::{
     check_command_blacklist, classify_command_risk, redact_remote_output, scrub_sensitive_env,
 };
+#[cfg(target_os = "macos")]
+use super::now_millis;
 use super::{
-    now_millis, truncate_utf8, ExecRiskLevel, MAX_EXEC_OUTPUT_BYTES, MAX_SCREENSHOT_BYTES,
+    truncate_utf8, ExecRiskLevel, MAX_EXEC_OUTPUT_BYTES, MAX_SCREENSHOT_BYTES,
 };
 use crate::adapters::{get_adapter, AppId, AppMode};
 use crate::config::AppPaths;
