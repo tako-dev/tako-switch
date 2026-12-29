@@ -4,9 +4,9 @@ use crate::adapters::{
     DiagnosticResult, InstallInfo, EDGEONE_MCP_SERVER_KEY,
 };
 use crate::agy_proxy::{
-    ensure_gateway_service, is_proxy_healthy, load_workbuddy_model_catalog,
-    stop_gateway_service_if_unused, LOCAL_GATEWAY_PORT, LOCAL_GATEWAY_URL,
-    WORKBUDDY_PROXY_BASE_URL,
+    active_gateway_port, ensure_gateway_service, is_local_tako_gateway_url, is_proxy_healthy,
+    is_tako_gateway_route_url, load_workbuddy_model_catalog, stop_gateway_service_if_unused,
+    workbuddy_chat_completions_url, workbuddy_proxy_base_url,
 };
 use crate::config::{
     backup_file_once, read_backup, read_main_api_key, read_switch_state, write_atomic, AppPaths,
@@ -184,8 +184,9 @@ impl WorkBuddyAdapter {
             .and_then(Value::as_str)
             .map(str::trim)
             .is_some_and(|u| {
-                u.starts_with(WORKBUDDY_PROXY_BASE_URL)
+                is_tako_gateway_route_url(u, "/workbuddy/v1")
                     || u.starts_with("http://localhost:18419/workbuddy")
+                    || (is_local_tako_gateway_url(u) && u.contains("/workbuddy/"))
             })
     }
 
@@ -258,7 +259,7 @@ impl WorkBuddyAdapter {
         obj.insert("vendor".to_string(), Value::String("Custom".to_string()));
         obj.insert(
             "url".to_string(),
-            Value::String(WORKBUDDY_CHAT_COMPLETIONS_URL.to_string()),
+            Value::String(workbuddy_chat_completions_url()),
         );
         obj.insert(
             "apiKey".to_string(),
@@ -1407,7 +1408,8 @@ impl DesktopAppAdapter for WorkBuddyAdapter {
         let tako_count = Self::count_tako_models(paths);
         if mode == AppMode::Tako {
             notes.push(format!(
-                "已通过 models.json 注入 {tako_count} 个 Tako 网关模型（{WORKBUDDY_PROXY_BASE_URL}），在 WorkBuddy 模型选择器「自定义模型」分组可见"
+                "已通过 models.json 注入 {tako_count} 个 Tako 网关模型（{}），在 WorkBuddy 模型选择器「自定义模型」分组可见",
+                workbuddy_proxy_base_url()
             ));
             let target_specs = Self::resolve_target_models(paths);
             if let Some(default_spec) = Self::resolve_default_model_spec(paths, &target_specs) {
@@ -1429,9 +1431,10 @@ impl DesktopAppAdapter for WorkBuddyAdapter {
                     ));
                 }
             }
-            if !paths.is_test && !is_proxy_healthy(LOCAL_GATEWAY_PORT) {
+            if !paths.is_test && !is_proxy_healthy(active_gateway_port()) {
                 issues.push(format!(
-                    "本地网关 {LOCAL_GATEWAY_URL} 未运行，WorkBuddy 无法调用 Tako 自定义模型"
+                    "本地网关 {} 未运行，WorkBuddy 无法调用 Tako 自定义模型",
+                    crate::agy_proxy::local_gateway_url()
                 ));
             }
             if !has_tako_mcp_server(&mcp_path) {
@@ -2368,7 +2371,7 @@ mod tests {
         assert!(arr.iter().any(|m| m["id"] == "my-ollama-qwen"));
         assert!(arr.iter().any(|m| {
             m["id"] == "claude-opus-5-5"
-                && m["url"] == WORKBUDDY_CHAT_COMPLETIONS_URL
+                && m["url"] == Value::String(workbuddy_chat_completions_url())
                 && m["apiKey"] == WORKBUDDY_LOCAL_API_KEY_PLACEHOLDER
                 && m["takoManaged"] == true
         }));

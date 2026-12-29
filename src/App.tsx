@@ -1778,7 +1778,7 @@ export default function App() {
       if (ok) {
         showTransientNote("本地统一网关已就绪");
       } else {
-        setErrorMsg("本地统一网关未能启动，请检查 18419 端口是否被占用");
+        setErrorMsg("本地统一网关未能启动，请检查本地端口是否被其他程序占用");
       }
     } catch (err) {
       setErrorMsg(`拉起本地网关失败：${String(err)}`);
@@ -4025,7 +4025,7 @@ export default function App() {
           ) : dashboard?.localGatewayHealthy ? (
             <span className="inline-flex items-center gap-1.5 text-[var(--text-secondary)] tabular-nums min-w-0">
               <span className="tako-live-dot" />
-              <span className="truncate">本地网关 127.0.0.1:18419</span>
+              <span className="truncate">本地网关 {(dashboard?.localGatewayUrl ?? "http://127.0.0.1:18419").replace(/^https?:\/\//, "")}</span>
               <span className="text-[var(--success)] font-medium shrink-0">· 运行中</span>
             </span>
           ) : (

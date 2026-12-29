@@ -4,9 +4,10 @@ use crate::adapters::{
     InstallInfo, EDGEONE_MCP_SERVER_KEY,
 };
 use crate::agy_proxy::{
-    decode_claude_wire_model_id, encode_claude_wire_model_id, ensure_gateway_service,
+    active_gateway_port, claude_proxy_base_url, decode_claude_wire_model_id,
+    encode_claude_wire_model_id, ensure_gateway_service, is_local_tako_gateway_url,
     is_proxy_healthy, stop_gateway_service_if_unused, CLAUDE_MODEL_SETTINGS_KEY_CAP,
-    CLAUDE_PROXY_BASE_URL, CLAUDE_TAKO_MODEL_WIRE_PREFIX, LOCAL_GATEWAY_PORT, LOCAL_GATEWAY_URL,
+    CLAUDE_TAKO_MODEL_WIRE_PREFIX,
 };
 use crate::config::{
     backup_file_once, read_backup, read_main_api_key, read_switch_state, write_atomic, AppPaths,
@@ -1458,7 +1459,7 @@ impl DesktopAppAdapter for ClaudeAdapter {
                     .ok_or_else(|| "请先登录 Tako 账号或填入 Key，再切换到全 Tako 模式".to_string())?;
                 let state = read_switch_state(paths);
                 ensure_gateway_service(paths)?;
-                let base_url = CLAUDE_PROXY_BASE_URL.to_string();
+                let base_url = claude_proxy_base_url();
                 let display_name = state.normalized_gateway_name();
                 let subtitle = state.normalized_gateway_subtitle();
                 let balance_remain =
@@ -1669,12 +1670,13 @@ impl DesktopAppAdapter for ClaudeAdapter {
                         issues.push("inferenceGatewayBaseUrl 为空".to_string());
                     } else if url.trim_end_matches('/').ends_with("/v1") {
                         issues.push(format!("Claude Desktop 网关 URL 不能带 /v1 后缀，当前为: {url}"));
-                    } else if url.starts_with(LOCAL_GATEWAY_URL) && !paths.is_test {
-                        if is_proxy_healthy(LOCAL_GATEWAY_PORT) {
-                            notes.push(format!("本地统一网关: 运行中 (127.0.0.1:{LOCAL_GATEWAY_PORT})"));
+                    } else if is_local_tako_gateway_url(url) && !paths.is_test {
+                        let port = active_gateway_port();
+                        if is_proxy_healthy(port) {
+                            notes.push(format!("本地统一网关: 运行中 (127.0.0.1:{port})"));
                         } else {
                             issues.push(format!(
-                                "本地统一网关 (127.0.0.1:{LOCAL_GATEWAY_PORT}) 未运行，请重新点击 Tako 或重启 Tako Switch"
+                                "本地统一网关 (127.0.0.1:{port}) 未运行，请重新点击 Tako 或重启 Tako Switch"
                             ));
                         }
                     }
@@ -1919,7 +1921,7 @@ mod tests {
         let prof = read_json_object_or_empty(&ClaudeAdapter::profile_3p_path(&paths)).unwrap();
         assert_eq!(
             prof.get("inferenceGatewayBaseUrl").and_then(Value::as_str),
-            Some(CLAUDE_PROXY_BASE_URL)
+            Some(claude_proxy_base_url().as_str())
         );
         assert_eq!(
             prof.get("inferenceGatewayAuthScheme").and_then(Value::as_str),
@@ -3495,7 +3497,7 @@ mod tests {
         if let Some(obj) = env.as_object_mut() {
             obj.insert(
                 "ANTHROPIC_BASE_URL".to_string(),
-                Value::String(crate::agy_proxy::CLAUDE_CODE_PROXY_BASE_URL.to_string()),
+                Value::String(crate::agy_proxy::claude_code_proxy_base_url()),
             );
         }
         fs::write(&cc_settings, serde_json::to_vec_pretty(&Value::Object(cc)).unwrap()).unwrap();

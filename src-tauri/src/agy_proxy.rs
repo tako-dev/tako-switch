@@ -28,7 +28,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -37,15 +37,181 @@ use tokio::net::{TcpListener, TcpStream as TokioTcpStream};
 use tokio::sync::{Mutex, Notify, RwLock};
 
 pub const AGY_PROXY_PORT: u16 = 18419;
+pub const DEFAULT_GATEWAY_PORT: u16 = AGY_PROXY_PORT;
 pub const AGY_PROXY_URL: &str = "http://127.0.0.1:18419";
 pub const AGY_PROXY_HEALTH_PATH: &str = "/__tako_proxy_health";
 /// Bump whenever the local gateway adds wire-level behavior (e.g. model alias decoding,
 /// live model picker pricing descriptions) that older running daemon processes cannot serve safely.
 pub const GATEWAY_PROTOCOL_REV: u32 = 9;
 const GATEWAY_CAPABILITY_CLAUDE_WIRE_ALIAS: &str = "claude_wire_alias";
+const GATEWAY_ENDPOINT_FILE: &str = "gateway-endpoint.json";
+/// How many consecutive loopback ports above the preferred port to probe when the
+/// preferred port is occupied by a third-party process (e.g. a local magpie gateway).
+pub const GATEWAY_FALLBACK_PORT_SPAN: u16 = 32;
 
 pub const LOCAL_GATEWAY_PORT: u16 = AGY_PROXY_PORT;
 pub const LOCAL_GATEWAY_URL: &str = AGY_PROXY_URL;
+
+/// Runtime-selected loopback port for the local Tako gateway. Zero means "not resolved yet"
+/// and falls back to `DEFAULT_GATEWAY_PORT` (18419) so legacy/default behavior is unchanged
+/// when no coexistence fallback was needed.
+static ACTIVE_GATEWAY_PORT: AtomicU16 = AtomicU16::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+struct GatewayEndpoint {
+    port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preferred: Option<u16>,
+}
+
+pub fn is_valid_gateway_port(port: u16) -> bool {
+    port >= 1024
+}
+
+pub fn active_gateway_port() -> u16 {
+    let port = ACTIVE_GATEWAY_PORT.load(Ordering::SeqCst);
+    if is_valid_gateway_port(port) {
+        port
+    } else {
+        DEFAULT_GATEWAY_PORT
+    }
+}
+
+pub fn set_active_gateway_port(port: u16) {
+    let resolved = if is_valid_gateway_port(port) {
+        port
+    } else {
+        DEFAULT_GATEWAY_PORT
+    };
+    ACTIVE_GATEWAY_PORT.store(resolved, Ordering::SeqCst);
+}
+
+pub fn gateway_endpoint_path(paths: &AppPaths) -> std::path::PathBuf {
+    paths.switch_dir().join(GATEWAY_ENDPOINT_FILE)
+}
+
+fn read_gateway_endpoint(paths: &AppPaths) -> Option<GatewayEndpoint> {
+    let raw = fs::read_to_string(gateway_endpoint_path(paths)).ok()?;
+    let endpoint: GatewayEndpoint = serde_json::from_str(&raw).ok()?;
+    is_valid_gateway_port(endpoint.port).then_some(endpoint)
+}
+
+pub fn read_gateway_endpoint_port(paths: &AppPaths) -> Option<u16> {
+    read_gateway_endpoint(paths).map(|endpoint| endpoint.port)
+}
+
+fn write_gateway_endpoint(
+    paths: &AppPaths,
+    port: u16,
+    preferred: Option<u16>,
+) -> Result<(), String> {
+    let endpoint = GatewayEndpoint { port, preferred };
+    let bytes = serde_json::to_vec_pretty(&endpoint)
+        .map_err(|e| format!("序列化 gateway endpoint 失败: {e}"))?;
+    write_atomic(&gateway_endpoint_path(paths), &bytes, true)
+}
+
+/// Loads the persisted active gateway port into the process-wide atomic.
+/// Called from `AppPaths::detect()` and gateway startup paths.
+pub fn sync_active_gateway_port(paths: &AppPaths) -> u16 {
+    let port = read_gateway_endpoint_port(paths).unwrap_or(DEFAULT_GATEWAY_PORT);
+    set_active_gateway_port(port);
+    port
+}
+
+pub fn local_gateway_url_for_port(port: u16) -> String {
+    format!("http://127.0.0.1:{port}")
+}
+
+pub fn gateway_route_url_for_port(port: u16, route: &str) -> String {
+    format!("{}{}", local_gateway_url_for_port(port), route)
+}
+
+pub fn local_gateway_url() -> String {
+    local_gateway_url_for_port(active_gateway_port())
+}
+
+pub fn gateway_route_url(route: &str) -> String {
+    gateway_route_url_for_port(active_gateway_port(), route)
+}
+
+pub fn claude_proxy_base_url() -> String {
+    gateway_route_url("/claude")
+}
+
+pub fn claude_code_proxy_base_url() -> String {
+    gateway_route_url("/claude-code")
+}
+
+pub fn codex_proxy_base_url() -> String {
+    gateway_route_url("/codex/v1")
+}
+
+pub fn codex_proxy_catalog_url() -> String {
+    gateway_route_url("/codex/models")
+}
+
+pub fn codex_fusion_proxy_base_url() -> String {
+    gateway_route_url("/codex/v1")
+}
+
+pub fn codex_managed_proxy_base_url() -> String {
+    gateway_route_url("/codex-managed/v1")
+}
+
+pub fn workbuddy_proxy_base_url() -> String {
+    gateway_route_url("/workbuddy/v1")
+}
+
+pub fn workbuddy_chat_completions_url() -> String {
+    gateway_route_url("/workbuddy/v1/chat/completions")
+}
+
+/// True when `raw` points at the local Tako gateway origin on the active (or legacy
+/// default) loopback port. Used to recognise Tako-managed client configs without
+/// misclassifying arbitrary third-party loopback gateways.
+pub fn is_local_tako_gateway_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed
+        .strip_prefix("http://127.0.0.1:")
+        .or_else(|| trimmed.strip_prefix("http://localhost:"))
+    else {
+        return false;
+    };
+    let Some(port) = rest
+        .split(['/', '?', '#'])
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+    else {
+        return false;
+    };
+    port == active_gateway_port() || port == DEFAULT_GATEWAY_PORT
+}
+
+/// True when `raw` equals the active Tako gateway URL for `route` (or its legacy 18419 form).
+pub fn is_tako_gateway_route_url(raw: &str, route: &str) -> bool {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let Some(rest) = trimmed
+        .strip_prefix("http://127.0.0.1:")
+        .or_else(|| trimmed.strip_prefix("http://localhost:"))
+    else {
+        return false;
+    };
+    let Some((port_str, _)) = rest.split_once('/') else {
+        return false;
+    };
+    let Ok(port) = port_str.parse::<u16>() else {
+        return false;
+    };
+    if port != active_gateway_port() && port != DEFAULT_GATEWAY_PORT {
+        return false;
+    }
+    let path = &rest[port_str.len()..];
+    let Some(after_route) = path.strip_prefix(route) else {
+        return false;
+    };
+    after_route.is_empty() || after_route.starts_with('/')
+}
 pub const CODEX_PROXY_BASE_URL: &str = "http://127.0.0.1:18419/codex/v1";
 pub const CODEX_PROXY_CATALOG_URL: &str = "http://127.0.0.1:18419/codex/models";
 /// Value written to Codex `config.toml` `openai_base_url` in fusion mode. The
@@ -144,7 +310,7 @@ You are Codex, an expert AI software engineering agent sharing a workspace with 
 - Make your final response concise, clear, and self-contained: summarize what was changed, how it was verified, and any residual risks or assumptions.\n\
 - Reference workspace files with standard Markdown path links such as `[file.ts](/abs/path/to/file.ts)` or `[file.ts](/abs/path/to/file.ts#L42)` (never use image embed syntax `![...]` for source or text files).";
 
-static IN_PROCESS_PROXY_STARTED: AtomicBool = AtomicBool::new(false);
+static IN_PROCESS_PROXY_STARTED: AtomicU16 = AtomicU16::new(0);
 static LAST_IN_PROCESS_START_ERROR: OnceLock<std::sync::Mutex<Option<GatewayFailureDiagnosis>>> =
     OnceLock::new();
 static LAST_GATEWAY_FAILURE: OnceLock<std::sync::Mutex<Option<GatewayFailureDiagnosis>>> =
@@ -8538,7 +8704,7 @@ pub(crate) fn last_agy_discovery_ms(paths: &AppPaths) -> Option<u64> {
 pub(crate) async fn prepare_agy_discovery(paths: &AppPaths) -> Result<(), String> {
     ensure_gateway_service(paths)?;
     let response = shared_metadata_client(true)?
-        .get(format!("{LOCAL_GATEWAY_URL}{AGY_MODELS_PATH}"))
+        .get(format!("{}{}", local_gateway_url(), AGY_MODELS_PATH))
         .timeout(MODELS_FETCH_TIMEOUT + Duration::from_secs(1))
         .send().await
         .and_then(reqwest::Response::error_for_status)
@@ -11015,13 +11181,24 @@ fn probe_gateway_health(port: u16, expected_exe_mtime: Option<u64>) -> GatewayPr
     }
 }
 
-/// Probes `127.0.0.1:<port>/__tako_proxy_health` to verify our local gateway daemon is responsive.
+/// Probes `127.0.0.1:<port>/__tako_proxy_health` and verifies the responder is really
+/// the Tako gateway (strict JSON identity), never a third-party process such as magpie.
 pub fn is_proxy_healthy(port: u16) -> bool {
     let Some(text) = probe_health_text(port) else {
         return false;
     };
-    text.contains("200 OK")
-        && (text.contains("tako-switch-gateway") || text.contains("tako-switch-agy-proxy"))
+    let first_line = text.lines().next().unwrap_or("");
+    if !first_line.contains("200") {
+        return false;
+    }
+    let Some(json) = parse_health_json(&text) else {
+        return false;
+    };
+    json.get("ok").and_then(Value::as_bool) == Some(true)
+        && matches!(
+            json.get("service").and_then(Value::as_str),
+            Some("tako-switch-gateway") | Some("tako-switch-agy-proxy")
+        )
 }
 
 fn health_matches_current_binary(http_text: &str, expected_exe_mtime: Option<u64>) -> bool {
@@ -11081,26 +11258,27 @@ fn is_proxy_healthy_for_exe(port: u16, exe_path: Option<&std::path::Path>) -> bo
     health_matches_current_binary(&text, expected_mtime)
 }
 
-pub fn ensure_in_process_proxy_running() {
-    // Only skip startup when the CURRENT version/binary gateway is already serving;
-    // an older/stale version on the port must not prevent startup/rebind diagnosis.
-    if is_proxy_healthy_current_version(LOCAL_GATEWAY_PORT) {
+pub fn ensure_in_process_proxy_running(port: u16) {
+    // Only skip startup when the CURRENT version/binary gateway is already serving on `port`;
+    // an older/stale version or an external listener must not prevent startup/rebind diagnosis.
+    if is_proxy_healthy_current_version(port) {
         return;
     }
-    if IN_PROCESS_PROXY_STARTED.swap(true, Ordering::SeqCst) {
+    let prev = IN_PROCESS_PROXY_STARTED.swap(port, Ordering::SeqCst);
+    if prev == port {
         return;
     }
     set_last_in_process_start_error(None);
     let spawn_res = std::thread::Builder::new()
         .name("tako-local-gateway".to_string())
-        .spawn(|| {
+        .spawn(move || {
             match tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
                 .build()
             {
                 Ok(rt) => {
-                    if let Err(err) = rt.block_on(run_in_process_proxy_server(LOCAL_GATEWAY_PORT)) {
+                    if let Err(err) = rt.block_on(run_in_process_proxy_server(port)) {
                         eprintln!("tako-switch in-process gateway stopped: {err}");
                     }
                 }
@@ -11112,14 +11290,24 @@ pub fn ensure_in_process_proxy_running() {
                     eprintln!("tako-switch in-process gateway runtime error: {err}");
                 }
             }
-            IN_PROCESS_PROXY_STARTED.store(false, Ordering::SeqCst);
+            let _ = IN_PROCESS_PROXY_STARTED.compare_exchange(
+                port,
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
         });
     if let Err(err) = spawn_res {
         set_last_in_process_start_error(Some(GatewayFailureDiagnosis {
             reason: "bind_failed",
             detail: format!("failed to spawn gateway thread: {err}"),
         }));
-        IN_PROCESS_PROXY_STARTED.store(false, Ordering::SeqCst);
+        let _ = IN_PROCESS_PROXY_STARTED.compare_exchange(
+            port,
+            0,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
     }
 }
 
@@ -11133,7 +11321,7 @@ fn xml_escape(raw: &str) -> String {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn render_gateway_launch_agent_plist(exe_path: &str) -> String {
+fn render_gateway_launch_agent_plist(exe_path: &str, port: u16) -> String {
     let escaped_exe = xml_escape(exe_path);
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -11146,6 +11334,8 @@ fn render_gateway_launch_agent_plist(exe_path: &str) -> String {
   <array>
     <string>{escaped_exe}</string>
     <string>gateway-proxy</string>
+    <string>--port</string>
+    <string>{port}</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
@@ -11222,23 +11412,30 @@ fn reclaim_stale_macos_gateway_daemon(port: u16) {
 }
 
 #[cfg(target_os = "macos")]
-fn apply_macos_gateway_launch_agent(plist_path: &std::path::Path) {
+fn apply_macos_gateway_launch_agent(plist_path: &std::path::Path, port: u16) {
     if let Ok(uid_out) = std::process::Command::new("/usr/bin/id").arg("-u").output() {
         let uid = String::from_utf8_lossy(&uid_out.stdout).trim().to_string();
         if !uid.is_empty() {
             bootout_macos_label(&uid, LEGACY_AGY_PROXY_PLIST_LABEL);
             bootout_macos_label(&uid, GATEWAY_PLIST_LABEL);
-            // Give the previous daemon a reasonable window to release port 18419 before bootstrapping.
+            // Give the previous daemon a reasonable window to release the chosen port before bootstrapping.
             for _ in 0..15 {
-                if !is_proxy_healthy(LOCAL_GATEWAY_PORT) {
+                if !is_proxy_healthy(port) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
-            if is_proxy_healthy(LOCAL_GATEWAY_PORT) {
-                reclaim_stale_macos_gateway_daemon(LOCAL_GATEWAY_PORT);
+            // Only reclaim a verifiably Tako gateway process. Never kill a third-party
+            // listener (e.g. local magpie) that happens to occupy the port.
+            let tako_gateway_present = matches!(
+                probe_gateway_health(port, None),
+                GatewayProbeOutcome::CurrentVersion
+                    | GatewayProbeOutcome::StaleTakoGateway { .. }
+            );
+            if tako_gateway_present || is_proxy_healthy(port) {
+                reclaim_stale_macos_gateway_daemon(port);
                 for _ in 0..15 {
-                    if !is_proxy_healthy(LOCAL_GATEWAY_PORT) {
+                    if !is_proxy_healthy(port) {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(100));
@@ -11308,14 +11505,16 @@ fn diagnose_gateway_failure(
 fn format_gateway_not_ready_message(diag: &GatewayFailureDiagnosis) -> String {
     match diag.reason {
         "stale_gateway" => format!(
-            "Tako 本地网关未就绪：检测到旧版 Tako 网关仍在占用 {LOCAL_GATEWAY_PORT} 端口，请先退出旧版 Tako Switch 后重试（{}）",
+            "Tako 本地网关未就绪：检测到旧版 Tako 网关仍在占用本地网关端口，请先退出旧版 Tako Switch 后重试（{}）",
             diag.detail
         ),
         "port_occupied" => format!(
-            "Tako 本地网关未就绪：{LOCAL_GATEWAY_PORT} 端口被其他程序占用，请检查端口占用并稍后重试"
+            "Tako 本地网关未就绪：本地网关端口被其他程序占用，请检查端口占用并稍后重试（{}）",
+            diag.detail
         ),
         "bind_failed" => format!(
-            "Tako 本地网关未就绪：无法绑定 127.0.0.1:{LOCAL_GATEWAY_PORT}（可能受系统端口保留段或防火墙限制），请检查网络权限后重试"
+            "Tako 本地网关未就绪：无法绑定 127.0.0.1:{}（可能受系统端口保留段或防火墙限制），请检查网络权限后重试",
+            active_gateway_port()
         ),
         _ => "Tako 本地网关未就绪，请检查端口占用并稍后重试".to_string(),
     }
@@ -11374,68 +11573,293 @@ where
     Err(diagnose_gateway_failure(&last_probe, last_start_err.as_ref()))
 }
 
-/// Ensures the shared local gateway daemon (macOS LaunchAgent / Windows in-process server) is running.
-pub fn ensure_gateway_service(paths: &AppPaths) -> Result<(), String> {
-    clear_last_gateway_failure();
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GatewayPortStatus {
+    Free,
+    CurrentGateway,
+    StaleGateway,
+    OccupiedByOther { detail: String },
+    BindFailed { detail: String },
+}
 
-    #[cfg(not(target_os = "windows"))]
-    {
-        let exe = paths.mcp_server_exe();
-        let plist = render_gateway_launch_agent_plist(&exe.to_string_lossy());
-        let plist_path = gateway_plist_path(paths);
-        let legacy_path = paths.launch_agents_dir.join(LEGACY_AGY_PROXY_PLIST_NAME);
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GatewayPortChoice {
+    port: u16,
+    already_running: bool,
+    reclaim_stale: bool,
+}
 
-        if !paths.is_test
-            && is_proxy_healthy_for_exe(LOCAL_GATEWAY_PORT, Some(&exe))
-            && !legacy_path.exists()
-            && fs::read_to_string(&plist_path).ok().as_deref() == Some(plist.as_str())
-        {
-            return Ok(());
-        }
-
-        if legacy_path.exists() {
-            let _ = fs::remove_file(&legacy_path);
-        }
-        write_atomic(&plist_path, plist.as_bytes(), false)?;
-
-        #[cfg(target_os = "macos")]
-        if !paths.is_test {
-            apply_macos_gateway_launch_agent(&plist_path);
-            for _ in 0..24 {
-                if is_proxy_healthy_for_exe(LOCAL_GATEWAY_PORT, Some(&exe)) {
-                    return Ok(());
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+fn inspect_gateway_port(port: u16, expected_exe_mtime: Option<u64>) -> GatewayPortStatus {
+    match probe_gateway_health(port, expected_exe_mtime) {
+        GatewayProbeOutcome::CurrentVersion => GatewayPortStatus::CurrentGateway,
+        GatewayProbeOutcome::StaleTakoGateway { .. } => GatewayPortStatus::StaleGateway,
+        GatewayProbeOutcome::PortOccupied { detail } => GatewayPortStatus::OccupiedByOther { detail },
+        GatewayProbeOutcome::Unreachable { detail } => {
+            let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+            match std::net::TcpListener::bind(addr) {
+                Ok(listener) => {
+                    drop(listener);
+                    GatewayPortStatus::Free
                 }
-                std::thread::sleep(Duration::from_millis(150));
+                Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                    GatewayPortStatus::OccupiedByOther {
+                        detail: format!("non-http listener on port: {detail}"),
+                    }
+                }
+                Err(err) => GatewayPortStatus::BindFailed {
+                    detail: format!("bind {addr} failed: {err}"),
+                },
             }
         }
     }
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    if !paths.is_test {
-        let expected_mtime = std::env::current_exe()
-            .ok()
-            .and_then(|p| file_mtime_secs(&p));
-        if probe_gateway_health(LOCAL_GATEWAY_PORT, expected_mtime)
-            == GatewayProbeOutcome::CurrentVersion
-        {
-            return Ok(());
-        }
-        ensure_in_process_proxy_running();
-        if let Err(diag) = wait_for_gateway_ready_or_diagnose(
-            GATEWAY_WAIT_MAX_ATTEMPTS,
-            Duration::from_millis(150),
-            || probe_gateway_health(LOCAL_GATEWAY_PORT, expected_mtime),
-            peek_last_in_process_start_error,
-            || {
-                if !IN_PROCESS_PROXY_STARTED.load(Ordering::SeqCst) {
-                    ensure_in_process_proxy_running();
-                }
-            },
-        ) {
-            record_last_gateway_failure(diag.clone());
-            return Err(format_gateway_not_ready_message(&diag));
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+fn allocate_ephemeral_loopback_port() -> Option<u16> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+    let port = listener.local_addr().ok()?.port();
+    drop(listener);
+    is_valid_gateway_port(port).then_some(port)
+}
+
+/// Picks a loopback port for the Tako gateway. If `preferred` is held by a third-party
+/// process (e.g. magpie), probes `preferred+1..=preferred+GATEWAY_FALLBACK_PORT_SPAN`
+/// and finally falls back to an OS-assigned ephemeral port. A running current-version
+/// Tako gateway is reused; a stale Tako gateway is only reclaimed on the preferred port.
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+fn select_gateway_port_with<FInspect, FAlloc>(
+    preferred: u16,
+    excluded: &HashSet<u16>,
+    mut inspect: FInspect,
+    mut allocate_ephemeral: FAlloc,
+) -> Result<GatewayPortChoice, GatewayFailureDiagnosis>
+where
+    FInspect: FnMut(u16) -> GatewayPortStatus,
+    FAlloc: FnMut() -> Option<u16>,
+{
+    let mut candidates = Vec::with_capacity(1 + GATEWAY_FALLBACK_PORT_SPAN as usize);
+    if !excluded.contains(&preferred) {
+        candidates.push(preferred);
+    }
+    for offset in 1..=GATEWAY_FALLBACK_PORT_SPAN {
+        if let Some(port) = preferred.checked_add(offset) {
+            if port != preferred && !excluded.contains(&port) {
+                candidates.push(port);
+            }
         }
     }
-    Ok(())
+    let mut occupied_details = Vec::new();
+    for (idx, port) in candidates.into_iter().enumerate() {
+        match inspect(port) {
+            GatewayPortStatus::CurrentGateway => {
+                return Ok(GatewayPortChoice {
+                    port,
+                    already_running: true,
+                    reclaim_stale: false,
+                });
+            }
+            GatewayPortStatus::Free => {
+                return Ok(GatewayPortChoice {
+                    port,
+                    already_running: false,
+                    reclaim_stale: false,
+                });
+            }
+            GatewayPortStatus::StaleGateway if idx == 0 => {
+                return Ok(GatewayPortChoice {
+                    port,
+                    already_running: false,
+                    reclaim_stale: true,
+                });
+            }
+            GatewayPortStatus::StaleGateway => {
+                occupied_details.push(format!("{port}: stale tako gateway"));
+            }
+            GatewayPortStatus::OccupiedByOther { detail } => {
+                occupied_details.push(format!("{port}: {detail}"));
+            }
+            GatewayPortStatus::BindFailed { detail } => {
+                occupied_details.push(format!("{port}: {detail}"));
+            }
+        }
+    }
+    if let Some(port) = allocate_ephemeral() {
+        return Ok(GatewayPortChoice {
+            port,
+            already_running: false,
+            reclaim_stale: false,
+        });
+    }
+    Err(GatewayFailureDiagnosis {
+        reason: "port_occupied",
+        detail: format!(
+            "no free loopback port in {preferred}..={} ({})",
+            preferred.saturating_add(GATEWAY_FALLBACK_PORT_SPAN),
+            occupied_details.join("; ")
+        ),
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+fn write_gateway_launch_agent_for_port(
+    paths: &AppPaths,
+    port: u16,
+) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    let exe = paths.mcp_server_exe();
+    let plist = render_gateway_launch_agent_plist(&exe.to_string_lossy(), port);
+    let plist_path = gateway_plist_path(paths);
+    let legacy_path = paths.launch_agents_dir.join(LEGACY_AGY_PROXY_PLIST_NAME);
+    if legacy_path.exists() {
+        let _ = fs::remove_file(&legacy_path);
+    }
+    write_atomic(&plist_path, plist.as_bytes(), false)?;
+    Ok((plist_path, exe))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn launch_gateway_on_port(
+    paths: &AppPaths,
+    port: u16,
+    _expected_mtime: Option<u64>,
+) -> Option<GatewayFailureDiagnosis> {
+    match write_gateway_launch_agent_for_port(paths, port) {
+        Ok(_) => None,
+        Err(err) => Some(GatewayFailureDiagnosis {
+            reason: "bind_failed",
+            detail: err,
+        }),
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn launch_gateway_on_port(
+    paths: &AppPaths,
+    port: u16,
+    expected_mtime: Option<u64>,
+) -> Option<GatewayFailureDiagnosis> {
+    #[cfg(target_os = "macos")]
+    {
+        let (plist_path, exe) = match write_gateway_launch_agent_for_port(paths, port) {
+            Ok(value) => value,
+            Err(err) => {
+                return Some(GatewayFailureDiagnosis {
+                    reason: "bind_failed",
+                    detail: err,
+                });
+            }
+        };
+        apply_macos_gateway_launch_agent(&plist_path, port);
+        for _ in 0..24 {
+            if is_proxy_healthy_for_exe(port, Some(&exe)) {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    let _ = paths;
+    if probe_gateway_health(port, expected_mtime) == GatewayProbeOutcome::CurrentVersion {
+        return None;
+    }
+    ensure_in_process_proxy_running(port);
+    wait_for_gateway_ready_or_diagnose(
+        GATEWAY_WAIT_MAX_ATTEMPTS,
+        Duration::from_millis(150),
+        || probe_gateway_health(port, expected_mtime),
+        peek_last_in_process_start_error,
+        || {
+            if IN_PROCESS_PROXY_STARTED.load(Ordering::SeqCst) != port {
+                ensure_in_process_proxy_running(port);
+            }
+        },
+    )
+    .err()
+}
+
+/// Ensures the shared local gateway daemon (macOS LaunchAgent / Windows in-process server) is running.
+/// If the preferred port is occupied by a third-party process (e.g. local magpie), automatically
+/// selects a free fallback port, persists it, and keeps client configs in sync via the active port.
+fn initial_gateway_port(paths: &AppPaths, state_preferred: Option<u16>) -> u16 {
+    let persisted = read_gateway_endpoint(paths);
+    persisted
+        .as_ref()
+        .filter(|endpoint| endpoint.preferred == state_preferred)
+        .map(|endpoint| endpoint.port)
+        .or(state_preferred)
+        .unwrap_or(DEFAULT_GATEWAY_PORT)
+}
+
+pub fn ensure_gateway_service(paths: &AppPaths) -> Result<(), String> {
+    clear_last_gateway_failure();
+
+    let state_preferred = read_switch_state(paths)
+        .gateway_port
+        .filter(|port| is_valid_gateway_port(*port));
+    let initial_port = initial_gateway_port(paths, state_preferred);
+
+    if paths.is_test {
+        set_active_gateway_port(initial_port);
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = write_gateway_launch_agent_for_port(paths, initial_port);
+        }
+        return Ok(());
+    }
+
+    let expected_mtime = std::env::current_exe()
+        .ok()
+        .and_then(|p| file_mtime_secs(&p));
+    let mut excluded: HashSet<u16> = HashSet::new();
+    let mut last_diag: Option<GatewayFailureDiagnosis> = None;
+
+    for attempt in 0..3 {
+        let choice = match select_gateway_port_with(
+            initial_port,
+            &excluded,
+            |port| inspect_gateway_port(port, expected_mtime),
+            allocate_ephemeral_loopback_port,
+        ) {
+            Ok(choice) => choice,
+            Err(diag) => {
+                record_last_gateway_failure(diag.clone());
+                return Err(format_gateway_not_ready_message(&diag));
+            }
+        };
+        let port = choice.port;
+        set_active_gateway_port(port);
+        if let Err(err) = write_gateway_endpoint(paths, port, state_preferred) {
+            eprintln!("tako-switch gateway endpoint persist failed: {err}");
+        }
+        if choice.already_running {
+            // Keep the macOS LaunchAgent pinned to the selected port (best effort).
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = write_gateway_launch_agent_for_port(paths, port);
+            }
+            return Ok(());
+        }
+        match launch_gateway_on_port(paths, port, expected_mtime) {
+            None => return Ok(()),
+            Some(diag) => {
+                if matches!(diag.reason, "port_occupied" | "stale_gateway") && attempt + 1 < 3 {
+                    excluded.insert(port);
+                    last_diag = Some(diag);
+                    continue;
+                }
+                record_last_gateway_failure(diag.clone());
+                return Err(format_gateway_not_ready_message(&diag));
+            }
+        }
+    }
+    let diag = last_diag.unwrap_or(GatewayFailureDiagnosis {
+        reason: "port_occupied",
+        detail: "gateway port selection retries exhausted".to_string(),
+    });
+    record_last_gateway_failure(diag.clone());
+    Err(format_gateway_not_ready_message(&diag))
 }
 
 /// Stops the local gateway daemon only when all gateway-backed desktop apps and IDE plugins have returned to Official mode.
@@ -11871,6 +12295,277 @@ mod tests {
         assert!(!is_reclaimable_gateway_proxy_cmdline(
             "/usr/local/bin/other-server gateway-proxy"
         ));
+    }
+
+    #[test]
+    fn reclaimable_gateway_cmdline_never_matches_external_magpie_gateway() {
+        assert!(!is_reclaimable_gateway_proxy_cmdline(
+            "/usr/local/bin/magpie serve --web=127.0.0.1:18419"
+        ));
+        assert!(!is_reclaimable_gateway_proxy_cmdline(
+            "/opt/homebrew/bin/magpie gateway --port 18419"
+        ));
+    }
+
+    #[test]
+    fn select_gateway_port_avoids_external_occupant_and_never_reclaims_it() {
+        let mut inspected = Vec::new();
+        let choice = select_gateway_port_with(
+            18419,
+            &HashSet::new(),
+            |port| {
+                inspected.push(port);
+                match port {
+                    18419 => GatewayPortStatus::OccupiedByOther {
+                        detail: "non-tako response: HTTP/1.1 200 OK magpie".into(),
+                    },
+                    18420 => GatewayPortStatus::OccupiedByOther {
+                        detail: "non-http listener on port".into(),
+                    },
+                    _ => GatewayPortStatus::Free,
+                }
+            },
+            || panic!("ephemeral allocator must not be called when a fallback candidate is free"),
+        )
+        .unwrap();
+        assert_eq!(choice.port, 18421);
+        assert!(!choice.already_running);
+        assert!(!choice.reclaim_stale);
+        assert_eq!(inspected, vec![18419, 18420, 18421]);
+    }
+
+    #[test]
+    fn select_gateway_port_reuses_current_tako_gateway_and_reclaims_only_preferred_stale() {
+        let reused = select_gateway_port_with(
+            18519,
+            &HashSet::new(),
+            |port| {
+                if port == 18519 {
+                    GatewayPortStatus::CurrentGateway
+                } else {
+                    GatewayPortStatus::Free
+                }
+            },
+            || None,
+        )
+        .unwrap();
+        assert_eq!(
+            reused,
+            GatewayPortChoice {
+                port: 18519,
+                already_running: true,
+                reclaim_stale: false
+            }
+        );
+
+        let stale_preferred = select_gateway_port_with(
+            18419,
+            &HashSet::new(),
+            |port| {
+                if port == 18419 {
+                    GatewayPortStatus::StaleGateway
+                } else {
+                    GatewayPortStatus::Free
+                }
+            },
+            || None,
+        )
+        .unwrap();
+        assert_eq!(
+            stale_preferred,
+            GatewayPortChoice {
+                port: 18419,
+                already_running: false,
+                reclaim_stale: true
+            }
+        );
+
+        // A stale tako gateway on a fallback port is skipped (never killed off the preferred port).
+        let stale_fallback = select_gateway_port_with(
+            18419,
+            &HashSet::new(),
+            |port| match port {
+                18419 => GatewayPortStatus::OccupiedByOther {
+                    detail: "external".into(),
+                },
+                18420 => GatewayPortStatus::StaleGateway,
+                _ => GatewayPortStatus::Free,
+            },
+            || None,
+        )
+        .unwrap();
+        assert_eq!(stale_fallback.port, 18421);
+        assert!(!stale_fallback.reclaim_stale);
+    }
+
+    #[test]
+    fn select_gateway_port_uses_ephemeral_when_fallback_span_full_and_errors_when_none() {
+        let ephemeral = select_gateway_port_with(
+            18419,
+            &HashSet::new(),
+            |_| GatewayPortStatus::OccupiedByOther {
+                detail: "external".into(),
+            },
+            || Some(50000),
+        )
+        .unwrap();
+        assert_eq!(ephemeral.port, 50000);
+
+        let err = select_gateway_port_with(
+            18419,
+            &HashSet::new(),
+            |_| GatewayPortStatus::OccupiedByOther {
+                detail: "external".into(),
+            },
+            || None,
+        )
+        .expect_err("must fail when every candidate and ephemeral allocation fail");
+        assert_eq!(err.reason, "port_occupied");
+        assert!(err.detail.contains("18419"));
+    }
+
+    #[test]
+    fn gateway_endpoint_file_round_trip_and_initial_port_resolution() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        assert_eq!(initial_gateway_port(&paths, None), DEFAULT_GATEWAY_PORT);
+        write_gateway_endpoint(&paths, 18519, None).unwrap();
+        assert_eq!(read_gateway_endpoint_port(&paths), Some(18519));
+        assert_eq!(initial_gateway_port(&paths, None), 18519);
+        // Explicit state preference overrides a stale endpoint with a different preference.
+        assert_eq!(initial_gateway_port(&paths, Some(19000)), 19000);
+        // Matching preferred value reuses the persisted fallback port.
+        write_gateway_endpoint(&paths, 18525, Some(19000)).unwrap();
+        assert_eq!(initial_gateway_port(&paths, Some(19000)), 18525);
+        // Invalid (<1024) persisted ports are ignored.
+        fs::write(gateway_endpoint_path(&paths), r#"{"port":80}"#).unwrap();
+        assert_eq!(read_gateway_endpoint_port(&paths), None);
+        assert_eq!(initial_gateway_port(&paths, None), DEFAULT_GATEWAY_PORT);
+    }
+
+    #[test]
+    fn dynamic_gateway_urls_track_resolved_port_and_keep_legacy_detection() {
+        assert_eq!(local_gateway_url_for_port(18519), "http://127.0.0.1:18519");
+        assert_eq!(
+            gateway_route_url_for_port(18519, "/claude"),
+            "http://127.0.0.1:18519/claude"
+        );
+        assert_eq!(
+            gateway_route_url_for_port(18519, "/codex-managed/v1"),
+            "http://127.0.0.1:18519/codex-managed/v1"
+        );
+        assert_eq!(
+            gateway_route_url_for_port(18519, "/workbuddy/v1/chat/completions"),
+            "http://127.0.0.1:18519/workbuddy/v1/chat/completions"
+        );
+        assert!(is_local_tako_gateway_url("http://127.0.0.1:18419/claude"));
+        assert!(is_tako_gateway_route_url(
+            "http://127.0.0.1:18419/codex-managed/v1",
+            "/codex-managed/v1"
+        ));
+        assert!(!is_local_tako_gateway_url("http://127.0.0.1:18989/v1"));
+        assert!(!is_tako_gateway_route_url(
+            "http://127.0.0.1:18419/codex/v1",
+            "/codex-managed/v1"
+        ));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn launch_agent_plist_pins_resolved_port() {
+        let plist = render_gateway_launch_agent_plist(
+            "/Applications/Tako Switch.app/Contents/MacOS/tako-switch",
+            18519,
+        );
+        assert!(plist.contains("<string>gateway-proxy</string>"));
+        assert!(plist.contains("<string>--port</string>"));
+        assert!(plist.contains("<string>18519</string>"));
+        assert!(!plist.contains("<string>18419</string>"));
+    }
+
+    #[tokio::test]
+    async fn strict_health_identity_rejects_magpie_and_coexists_with_tako_gateway() {
+        // Fake magpie-like local gateway on its own loopback port.
+        let magpie_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let magpie_port = magpie_listener.local_addr().unwrap().port();
+        let magpie_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = magpie_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                let body = r#"{"ok":true,"service":"magpie","version":"0.1.4345"}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes()).await;
+            }
+        });
+
+        // Real Tako gateway on another loopback port.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let tako_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tako_port = tako_listener.local_addr().unwrap().port();
+        let tako_server = tokio::spawn(async move {
+            let _ = serve_proxy_on_listener(tako_listener, paths).await;
+        });
+
+        let expected_mtime = std::env::current_exe().ok().and_then(|p| file_mtime_secs(&p));
+        let (magpie_healthy, magpie_status, tako_healthy, tako_status, choice) =
+            tokio::task::spawn_blocking(move || {
+                let mut tako_status = inspect_gateway_port(tako_port, expected_mtime);
+                for _ in 0..40 {
+                    if tako_status == GatewayPortStatus::CurrentGateway {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                    tako_status = inspect_gateway_port(tako_port, expected_mtime);
+                }
+                let magpie_status = inspect_gateway_port(magpie_port, expected_mtime);
+                let choice = select_gateway_port_with(
+                    magpie_port,
+                    &HashSet::new(),
+                    |port| {
+                        if port == magpie_port {
+                            GatewayPortStatus::OccupiedByOther {
+                                detail: "magpie".into(),
+                            }
+                        } else {
+                            GatewayPortStatus::Free
+                        }
+                    },
+                    || None,
+                )
+                .unwrap();
+                (
+                    is_proxy_healthy(magpie_port),
+                    magpie_status,
+                    is_proxy_healthy(tako_port),
+                    tako_status,
+                    choice,
+                )
+            })
+            .await
+            .unwrap();
+
+        magpie_server.abort();
+        tako_server.abort();
+
+        assert!(
+            !magpie_healthy,
+            "magpie must never be mistaken for the Tako gateway"
+        );
+        assert!(matches!(
+            magpie_status,
+            GatewayPortStatus::OccupiedByOther { .. }
+        ));
+        assert!(tako_healthy);
+        assert_eq!(tako_status, GatewayPortStatus::CurrentGateway);
+        assert_eq!(choice.port, magpie_port + 1);
     }
 
     #[tokio::test]

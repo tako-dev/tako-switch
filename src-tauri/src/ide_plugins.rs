@@ -8,9 +8,9 @@ use crate::adapters::{
     DesktopAppAdapter,
 };
 use crate::agy_proxy::{
-    ensure_gateway_service, is_proxy_healthy, stop_gateway_service_if_unused,
-    CLAUDE_CODE_LOCAL_PLACEHOLDER_TOKEN, CLAUDE_CODE_PROXY_BASE_URL, LOCAL_GATEWAY_PORT,
-    LOCAL_GATEWAY_URL,
+    active_gateway_port, claude_code_proxy_base_url, ensure_gateway_service, is_local_tako_gateway_url,
+    is_proxy_healthy, is_tako_gateway_route_url, local_gateway_url, stop_gateway_service_if_unused,
+    CLAUDE_CODE_LOCAL_PLACEHOLDER_TOKEN,
 };
 use crate::config::{
     backup_file_once, read_backup, read_main_api_key, read_switch_state, write_atomic, AppPaths,
@@ -649,9 +649,7 @@ pub fn read_claude_code_editor_mode(paths: &AppPaths, editor: IdeEditorId) -> Ap
     let base_url = read_claude_code_env_var(&settings, "ANTHROPIC_BASE_URL")
         .map(str::trim)
         .unwrap_or("");
-    if base_url.starts_with(CLAUDE_CODE_PROXY_BASE_URL)
-        || base_url.starts_with(LOCAL_GATEWAY_URL)
-    {
+    if is_tako_gateway_route_url(base_url, "/claude-code") || is_local_tako_gateway_url(base_url) {
         AppMode::Tako
     } else {
         AppMode::Official
@@ -737,7 +735,7 @@ fn apply_claude_code_mode(
                 *env_entry = Value::Array(Vec::new());
             }
             if let Some(arr) = env_entry.as_array_mut() {
-                upsert_claude_code_env_var(arr, "ANTHROPIC_BASE_URL", CLAUDE_CODE_PROXY_BASE_URL);
+                upsert_claude_code_env_var(arr, "ANTHROPIC_BASE_URL", &claude_code_proxy_base_url());
                 upsert_claude_code_env_var(
                     arr,
                     "ANTHROPIC_AUTH_TOKEN",
@@ -774,7 +772,7 @@ fn apply_claude_code_mode(
                         };
                         let name = obj.get("name").and_then(Value::as_str).unwrap_or("");
                         let val = obj.get("value").and_then(Value::as_str).unwrap_or("").trim();
-                        if name == "ANTHROPIC_BASE_URL" && val.starts_with(LOCAL_GATEWAY_URL) {
+                        if name == "ANTHROPIC_BASE_URL" && is_local_tako_gateway_url(val) {
                             return false;
                         }
                         if name == "ANTHROPIC_AUTH_TOKEN"
@@ -936,10 +934,11 @@ fn build_plugin_snapshot(
                 }
                 if !paths.is_test && !gateway_healthy {
                     issues.push(format!(
-                        "本地统一网关 (127.0.0.1:{LOCAL_GATEWAY_PORT}) 未运行，请重新点击 Tako 或重启 Tako Switch"
+                        "本地统一网关 (127.0.0.1:{}) 未运行，请重新点击 Tako 或重启 Tako Switch",
+                        active_gateway_port()
                     ));
                 } else {
-                    notes.push(format!("本地网关路由: {CLAUDE_CODE_PROXY_BASE_URL}"));
+                    notes.push(format!("本地网关路由: {}", claude_code_proxy_base_url()));
                 }
                 if !mcp_enabled {
                     notes.push("提示：~/.claude.json 尚未写入 Tako 超级 MCP，重新点击 Tako 可补齐".to_string());
@@ -1033,7 +1032,7 @@ fn build_plugin_snapshot(
 
 pub fn get_ide_plugins_snapshot_for_paths(paths: &AppPaths) -> IdePluginsSnapshot {
     let state = read_switch_state(paths);
-    let gateway_healthy = !paths.is_test && is_proxy_healthy(LOCAL_GATEWAY_PORT);
+    let gateway_healthy = !paths.is_test && is_proxy_healthy(active_gateway_port());
     let mut editors = Vec::with_capacity(IdeEditorId::all().len());
 
     for &editor in IdeEditorId::all() {
@@ -1110,8 +1109,8 @@ pub fn get_ide_plugins_snapshot_for_paths(paths: &AppPaths) -> IdePluginsSnapsho
         installed_editor_count,
         active_tako_plugin_count,
         local_gateway_healthy: gateway_healthy,
-        local_gateway_url: LOCAL_GATEWAY_URL.to_string(),
-        claude_code_gateway_url: CLAUDE_CODE_PROXY_BASE_URL.to_string(),
+        local_gateway_url: local_gateway_url(),
+        claude_code_gateway_url: claude_code_proxy_base_url(),
     }
 }
 
@@ -1540,7 +1539,7 @@ mod tests {
         // Verify VS Code settings.json: no secret key leaked, custom env preserved, backup created
         let written_raw = fs::read_to_string(&vscode_settings).unwrap();
         assert!(!written_raw.contains("cr_super_secret_key_12345"));
-        assert!(written_raw.contains(CLAUDE_CODE_PROXY_BASE_URL));
+        assert!(written_raw.contains(&claude_code_proxy_base_url()));
         assert!(written_raw.contains(CLAUDE_CODE_LOCAL_PLACEHOLDER_TOKEN));
         let parsed: Value = serde_json::from_str(&written_raw).unwrap();
         assert_eq!(parsed["editor.tabSize"], 2);

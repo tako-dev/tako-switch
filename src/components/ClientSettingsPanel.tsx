@@ -1458,7 +1458,7 @@ function CodexModeCards({
         })}
       </div>
       <p className="text-[11.5px] text-[var(--text-muted)]">
-        切换前需退出 Codex。只改 config.toml 的供应商指向本地网关 127.0.0.1:18419，不改会话记录。
+        切换前需退出 Codex。只改 config.toml 的供应商指向本地网关，不改会话记录。
       </p>
     </div>
   );

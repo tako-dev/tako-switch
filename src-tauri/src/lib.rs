@@ -1499,7 +1499,7 @@ async fn get_dashboard(app: AppHandle, refresh_account: bool) -> Result<Dashboar
                 .map(|&id| snapshot_app(&paths_for_local, id))
                 .collect::<Vec<_>>(),
             load_cached_manifest(&paths_for_local),
-            agy_proxy::is_proxy_healthy(agy_proxy::LOCAL_GATEWAY_PORT),
+            agy_proxy::is_proxy_healthy(agy_proxy::active_gateway_port()),
         )
     });
 
@@ -1528,7 +1528,7 @@ async fn get_dashboard(app: AppHandle, refresh_account: bool) -> Result<Dashboar
         cached_manifest,
         cached_updates,
         local_gateway_healthy,
-        local_gateway_url: agy_proxy::LOCAL_GATEWAY_URL.to_string(),
+        local_gateway_url: agy_proxy::local_gateway_url(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
@@ -4560,10 +4560,10 @@ fn build_switch_failure_telemetry(
     if let Some(diag) = gateway_diag {
         props["gateway_failure_reason"] = serde_json::json!(diag.reason);
         props["gateway_failure_detail"] = serde_json::json!(diag.detail);
-        props["gateway_port"] = serde_json::json!(agy_proxy::LOCAL_GATEWAY_PORT);
+        props["gateway_port"] = serde_json::json!(agy_proxy::active_gateway_port());
         ctx["gateway_failure_reason"] = serde_json::json!(diag.reason);
         ctx["gateway_failure_detail"] = serde_json::json!(diag.detail);
-        ctx["gateway_port"] = serde_json::json!(agy_proxy::LOCAL_GATEWAY_PORT);
+        ctx["gateway_port"] = serde_json::json!(agy_proxy::active_gateway_port());
     }
     (props, ctx)
 }
@@ -4583,6 +4583,7 @@ async fn set_app_mode(
     };
     // Clear any stale gateway failure from prior background tasks before starting this switch.
     let _ = agy_proxy::take_last_gateway_failure();
+    let gateway_port_before = agy_proxy::active_gateway_port();
     let paths_for_select = paths.clone();
     let select_res = tauri::async_runtime::spawn_blocking(move || {
         let should_pre_quit =
@@ -4638,6 +4639,9 @@ async fn set_app_mode(
             return Err(err);
         }
     };
+    if agy_proxy::active_gateway_port() != gateway_port_before {
+        resync_gateway_client_configs_after_port_change(&paths);
+    }
     telemetry::track_event(
         &paths,
         "client_switch",
@@ -5002,11 +5006,56 @@ fn codex_recover_official_auth(app: AppHandle) -> Result<AppSnapshot, String> {
     Ok(snapshot_app(&paths, AppId::Codex))
 }
 
+/// Re-applies all gateway-backed client configurations after the local gateway moved to a
+/// different loopback port (e.g. 18419 was occupied by local magpie), so injected base URLs
+/// stay in sync with the active gateway endpoint.
+fn resync_gateway_client_configs_after_port_change(paths: &AppPaths) {
+    for &app_id in AppId::all() {
+        if !app_id.requires_local_gateway() {
+            continue;
+        }
+        let adapter = get_adapter(app_id);
+        let mode = adapter.read_mode(paths);
+        if matches!(mode, AppMode::Tako | AppMode::Fusion) {
+            if let Err(err) = adapter.apply_mode(paths, mode) {
+                eprintln!(
+                    "tako-switch gateway port change resync failed for {}: {err}",
+                    app_id.as_str()
+                );
+            }
+        }
+    }
+    for &editor in config::IdeEditorId::all() {
+        if ide_plugins::read_claude_code_editor_mode(paths, editor) == AppMode::Tako {
+            let _ = ide_plugins::set_ide_plugin_mode_for_paths(
+                paths,
+                editor,
+                config::IdePluginId::ClaudeCode,
+                AppMode::Tako,
+            );
+        }
+    }
+    for &tool in cli_tools::CliToolId::all() {
+        let mode = match tool {
+            cli_tools::CliToolId::Traex => cli_tools::read_traex_mode(paths),
+            cli_tools::CliToolId::ClaudeCli => cli_tools::read_claude_cli_mode(paths),
+            _ => AppMode::Official,
+        };
+        if matches!(mode, AppMode::Tako | AppMode::Fusion) {
+            let _ = cli_tools::set_cli_tool_mode_for_paths(paths, tool, mode);
+        }
+    }
+}
+
 #[tauri::command]
 fn ensure_local_gateway() -> Result<bool, String> {
     let paths = AppPaths::detect()?;
+    let port_before = agy_proxy::active_gateway_port();
     agy_proxy::ensure_gateway_service(&paths)?;
-    Ok(agy_proxy::is_proxy_healthy(agy_proxy::LOCAL_GATEWAY_PORT))
+    if agy_proxy::active_gateway_port() != port_before {
+        resync_gateway_client_configs_after_port_change(&paths);
+    }
+    Ok(agy_proxy::is_proxy_healthy(agy_proxy::active_gateway_port()))
 }
 
 #[tauri::command]
@@ -5800,7 +5849,11 @@ pub fn run() {
             if any_gateway {
                 let gw_paths = paths.clone();
                 tauri::async_runtime::spawn_blocking(move || {
+                    let port_before = agy_proxy::active_gateway_port();
                     let _ = agy_proxy::ensure_gateway_service(&gw_paths);
+                    if agy_proxy::active_gateway_port() != port_before {
+                        resync_gateway_client_configs_after_port_change(&gw_paths);
+                    }
                 });
             }
             adapters::claude_code_seed::spawn_background_claude_code_seed(

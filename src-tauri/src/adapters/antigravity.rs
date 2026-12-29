@@ -5,8 +5,8 @@ use crate::adapters::{
     AppMode, DesktopAppAdapter, DiagnosticResult, InstallInfo,
 };
 use crate::agy_proxy::{
-    ensure_gateway_service, is_proxy_healthy, stop_gateway_service_if_unused, LOCAL_GATEWAY_PORT,
-    LOCAL_GATEWAY_URL,
+    active_gateway_port, ensure_gateway_service, is_proxy_healthy, is_local_tako_gateway_url,
+    local_gateway_url, stop_gateway_service_if_unused,
 };
 use crate::config::{
     backup_file_once, effective_agy_api_key, read_switch_state, write_atomic, AppPaths,
@@ -615,7 +615,7 @@ impl DesktopAppAdapter for AntigravityAdapter {
                 })?;
                 let state = read_switch_state(paths);
                 ensure_gateway_service(paths)?;
-                Self::set_gateway_env(paths, LOCAL_GATEWAY_URL, &api_key)?;
+                Self::set_gateway_env(paths, &local_gateway_url(), &api_key)?;
                 merge_tako_mcp_server(&mcp_path, paths, true)?;
                 remove_legacy_edgeone_mcp_server(&mcp_path)?;
                 Self::set_tako_mcp_permission(paths, true)?;
@@ -652,14 +652,18 @@ impl DesktopAppAdapter for AntigravityAdapter {
             }
             if env.get("AGY_LLM_GATEWAY_URL").map(|s| s.is_empty()).unwrap_or(true) {
                 issues.push("AGY_LLM_GATEWAY_URL 为空".to_string());
-            } else if env.get("AGY_LLM_GATEWAY_URL").map(String::as_str) == Some(LOCAL_GATEWAY_URL)
+            } else if env
+                .get("AGY_LLM_GATEWAY_URL")
+                .map(String::as_str)
+                .is_some_and(is_local_tako_gateway_url)
                 && !paths.is_test
             {
-                if is_proxy_healthy(LOCAL_GATEWAY_PORT) {
-                    notes.push(format!("本地统一网关: 运行中 (127.0.0.1:{LOCAL_GATEWAY_PORT})"));
+                let port = active_gateway_port();
+                if is_proxy_healthy(port) {
+                    notes.push(format!("本地统一网关: 运行中 (127.0.0.1:{port})"));
                 } else {
                     issues.push(format!(
-                        "本地统一网关 (127.0.0.1:{LOCAL_GATEWAY_PORT}) 未运行，请重新点击 Tako 或重启 Tako Switch"
+                        "本地统一网关 (127.0.0.1:{port}) 未运行，请重新点击 Tako 或重启 Tako Switch"
                     ));
                 }
             }
@@ -1165,7 +1169,7 @@ mod tests {
         let env = AntigravityAdapter::read_gateway_env(&paths);
         assert_eq!(
             env.get("AGY_LLM_GATEWAY_URL").map(String::as_str),
-            Some(LOCAL_GATEWAY_URL)
+            Some(local_gateway_url().as_str())
         );
         #[cfg(not(target_os = "windows"))]
         assert!(crate::agy_proxy::gateway_plist_path(&paths).exists());

@@ -980,7 +980,7 @@ pub fn build_sanitized_diagnostics(paths: &AppPaths) -> serde_json::Value {
     let local_gateway_healthy = if paths.is_test {
         false
     } else {
-        crate::agy_proxy::is_proxy_healthy(crate::agy_proxy::LOCAL_GATEWAY_PORT)
+        crate::agy_proxy::is_proxy_healthy(crate::agy_proxy::active_gateway_port())
     };
 
     let apps: Vec<serde_json::Value> = AppId::all()

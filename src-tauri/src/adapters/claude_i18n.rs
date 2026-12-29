@@ -822,7 +822,7 @@ fn patch_app_asar_desktop_intl_js(raw: &str) -> (String, bool) {
 
 const CLAUDE_CODE_BASE_URL_JSON_PREFIX: &str =
     r#""baseUrl":"https://downloads.claude.ai/claude-code-releases"#;
-const CLAUDE_CODE_BASE_URL_JSON_PROP_TEMPLATE: &str = r#""baseUrl":"'+((()=>{try{return require("electron").app.getPath("userData").replaceAll("\\","/").replace(/\/+$/,"").toLowerCase().endsWith("/claude-3p")?"http://127.0.0.1:18419/claude-code-releases__SUFFIX__":"https://downloads.claude.ai/claude-code-releases__SUFFIX__"}catch{return"https://downloads.claude.ai/claude-code-releases__SUFFIX__"}})())+'""#;
+const CLAUDE_CODE_BASE_URL_JSON_PROP_TEMPLATE: &str = r#""baseUrl":"'+((()=>{try{return require("electron").app.getPath("userData").replaceAll("\\","/").replace(/\/+$/,"").toLowerCase().endsWith("/claude-3p")?"http://127.0.0.1:__PORT__/claude-code-releases__SUFFIX__":"https://downloads.claude.ai/claude-code-releases__SUFFIX__"}catch{return"https://downloads.claude.ai/claude-code-releases__SUFFIX__"}})())+'""#;
 
 fn is_valid_claude_code_base_url_suffix(suffix: &str) -> bool {
     if suffix.is_empty() {
@@ -922,7 +922,11 @@ fn patch_claude_code_mirror_base_url(raw: &str) -> (String, bool) {
         }
 
         out.push_str(&raw[cursor..match_pos]);
-        out.push_str(&CLAUDE_CODE_BASE_URL_JSON_PROP_TEMPLATE.replace("__SUFFIX__", suffix));
+        let port = crate::agy_proxy::active_gateway_port().to_string();
+        let template = CLAUDE_CODE_BASE_URL_JSON_PROP_TEMPLATE
+            .replace("__PORT__", &port)
+            .replace("__SUFFIX__", suffix);
+        out.push_str(&template);
         cursor = close_quote + 1;
         changed = true;
     }
@@ -3047,10 +3051,12 @@ mod tests {
         // Self-healing: if an older patch only rewrote the 1st occurrence, a pass heals the 2nd!
         let partial = sample.replacen(
             r#""baseUrl":"https://downloads.claude.ai/claude-code-releases/rc/953b9dcc1f3e9f855ae1ace54305cac95e733823""#,
-            &CLAUDE_CODE_BASE_URL_JSON_PROP_TEMPLATE.replace(
-                "__SUFFIX__",
-                "/rc/953b9dcc1f3e9f855ae1ace54305cac95e733823",
-            ),
+            &CLAUDE_CODE_BASE_URL_JSON_PROP_TEMPLATE
+                .replace("__PORT__", &crate::agy_proxy::active_gateway_port().to_string())
+                .replace(
+                    "__SUFFIX__",
+                    "/rc/953b9dcc1f3e9f855ae1ace54305cac95e733823",
+                ),
             1,
         );
         let (healed, healed_changed) = patch_claude_code_mirror_base_url(&partial);
