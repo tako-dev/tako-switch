@@ -46,6 +46,7 @@ import {
   type RemoteDeviceState,
 } from "../lib/remoteApi";
 import { QrSvg } from "./growth/QrSvg";
+import { RemoteControlCard } from "./RemoteControlCard";
 import { StatusPill, ToggleSwitch } from "./UiPrimitives";
 
 export interface RemoteSyncPanelProps {
@@ -770,6 +771,13 @@ export function RemoteSyncPanel({
           </div>
         </div>
       </section>
+
+      {!enterpriseBlocked && (
+        <RemoteControlCard
+          remoteEnabled={Boolean(state?.remoteEnabled)}
+          online={Boolean(state?.online)}
+        />
+      )}
 
       {/* 板块 2：当前可供手机接管的会话（含条件置顶的运行中远程任务刹车卡） */}
       <section className="flex flex-col gap-3" aria-label="可供手机接管的会话">

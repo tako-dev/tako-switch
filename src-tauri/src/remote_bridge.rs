@@ -107,6 +107,14 @@ pub struct DeviceConfigFile {
     pub require_confirm: bool,
     #[serde(default)]
     pub sync_dirs: Vec<String>,
+    #[serde(default = "default_true")]
+    pub keep_awake: bool,
+    #[serde(default)]
+    pub remote_control_enabled: bool,
+    #[serde(default = "default_true")]
+    pub remote_control_require_confirm: bool,
+    #[serde(default)]
+    pub remote_pin_key_hex: String,
 }
 
 impl DeviceConfigFile {
@@ -117,6 +125,10 @@ impl DeviceConfigFile {
             remote_enabled: false,
             require_confirm: true,
             sync_dirs: Vec::new(),
+            keep_awake: true,
+            remote_control_enabled: false,
+            remote_control_require_confirm: true,
+            remote_pin_key_hex: String::new(),
         }
     }
 
@@ -744,6 +756,12 @@ fn is_sensitive_kv_key(key_lower: &str) -> bool {
         "secret",
         "secret_key",
         "secret-key",
+        "device_secret",
+        "pin_key",
+        "pin_key_hex",
+        "remote_pin_key_hex",
+        "pin_proof",
+        "hmac",
         "token",
         "password",
         "passwd",
@@ -2143,6 +2161,17 @@ pub fn is_revoked_close_frame(
     code_u16 == REVOKED_CLOSE_CODE && f.reason.as_ref().eq_ignore_ascii_case("revoked")
 }
 
+pub fn is_remote_disconnect_close_frame(
+    frame: Option<&tokio_tungstenite::tungstenite::protocol::CloseFrame<'_>>,
+) -> bool {
+    let Some(f) = frame else {
+        return false;
+    };
+    let reason = f.reason.as_ref().trim();
+    reason.eq_ignore_ascii_case("remote_disconnect")
+        || reason.eq_ignore_ascii_case("remote_disconnected")
+}
+
 pub fn is_gray_not_allowed_close_frame(
     frame: Option<&tokio_tungstenite::tungstenite::protocol::CloseFrame<'_>>,
 ) -> bool {
@@ -2672,6 +2701,7 @@ fn build_hello_frame(
     if let Some(ws) = default_workspace.map(str::trim).filter(|s| !s.is_empty()) {
         frame["default_workspace"] = Value::String(ws.to_string());
     }
+    crate::remote_control::attach_capability_fields(&mut frame, Some(cfg));
     frame
 }
 
@@ -2689,6 +2719,7 @@ fn build_heartbeat_frame(
     if let Some(ws) = default_workspace.map(str::trim).filter(|s| !s.is_empty()) {
         frame["default_workspace"] = Value::String(ws.to_string());
     }
+    crate::remote_control::attach_capability_fields(&mut frame, None);
     frame
 }
 
@@ -5356,6 +5387,38 @@ where
     should_refresh_heartbeat
 }
 
+async fn handle_device_rpc_request(
+    frame: Value,
+    conn_id: u64,
+    tx: mpsc::Sender<Message>,
+    runtime: Arc<Mutex<RemoteRuntimeState>>,
+    device_secret: String,
+    paths: AppPaths,
+) {
+    let rpc_sem = {
+        let st = runtime.lock().await;
+        if st.conn_id != conn_id {
+            return;
+        }
+        st.rpc_semaphore.clone()
+    };
+    let req_id = frame.get("req_id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let Ok(_permit) = rpc_sem.try_acquire_owned() else {
+        if !req_id.is_empty() {
+            let _ = send_rpc_response_on_conn(
+                &runtime,
+                conn_id,
+                &tx,
+                build_rpc_err_response(&req_id, "too many concurrent rpc requests"),
+            )
+            .await;
+        }
+        return;
+    };
+    let resp = crate::remote_control::handle_device_rpc_frame(&frame, &device_secret, &paths).await;
+    let _ = send_rpc_response_on_conn(&runtime, conn_id, &tx, resp).await;
+}
+
 async fn handle_rpc_request(
     frame: Value,
     conn_id: u64,
@@ -5549,6 +5612,7 @@ pub async fn disconnect_active_ws() {
     };
 
     cleanup_drained_runtime_resources(tasks, pending_map, pgids).await;
+    crate::keep_awake::release_keep_awake();
 }
 
 /// 原子切号竞态守卫断连：仅当磁盘当前账号仍等于 `expected_key_id` 且运行态 `conn_id`/`active_key_id`
@@ -5649,6 +5713,7 @@ async fn mark_binding_revoked_and_stop(
         st.binding_status = Some("revoked".to_string());
         st.last_error = Some("该电脑已被手机端吊销，如需继续协同请重新开启开关".to_string());
     }
+    crate::keep_awake::release_keep_awake();
 }
 
 async fn mark_binding_gray_not_allowed_and_stop(
@@ -5667,6 +5732,7 @@ async fn mark_binding_gray_not_allowed_and_stop(
         st.last_error = None;
         stop_watcher_and_timer_locked(&mut st);
     }
+    crate::keep_awake::release_keep_awake();
 }
 
 /// 出站 WSS 常连循环：带 `conn_id` 世代校验、25s Ping / 60s Pong 超时、Close `1001 server_rollover` 快速抖动重连、`Close(1008, "revoked")` / `401/403` 停止重连。
@@ -5809,9 +5875,12 @@ pub async fn run_ws_loop(
         let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
         ping_interval.tick().await;
         let mut last_pong = tokio::time::Instant::now();
+        let mut sleep_detector = crate::keep_awake::SleepWakeDetector::new();
+        let mut woke_from_sleep = false;
         let mut rollover = false;
         let mut revoked = false;
         let mut gray_not_allowed = false;
+        let mut remote_disconnected = false;
 
         loop {
             tokio::select! {
@@ -5820,6 +5889,10 @@ pub async fn run_ws_loop(
                     break;
                 }
                 _ = ping_interval.tick() => {
+                    if sleep_detector.check_and_advance(WS_PING_INTERVAL.as_secs() as i64) {
+                        woke_from_sleep = true;
+                        break;
+                    }
                     if last_pong.elapsed() > WS_PONG_TIMEOUT {
                         break;
                     }
@@ -5881,12 +5954,27 @@ pub async fn run_ws_loop(
                                             }
                                         });
                                     }
+                                    "remote.disconnect" => {
+                                        let _ = crate::remote_control::remote_emergency_disconnect_for_paths(&paths).await;
+                                    }
                                     "rpc.request" => {
                                         let rt_c = runtime.clone();
                                         let tx_c = tx.clone();
-                                        tokio::spawn(async move {
-                                            handle_rpc_request(frame, my_conn_id, tx_c, rt_c).await;
-                                        });
+                                        let is_device_rpc = frame
+                                            .get("method")
+                                            .and_then(|v| v.as_str())
+                                            .is_some_and(|m| m.starts_with("device."));
+                                        if is_device_rpc {
+                                            let sec_c = device_secret.clone();
+                                            let paths_c = paths.clone();
+                                            tokio::spawn(async move {
+                                                handle_device_rpc_request(frame, my_conn_id, tx_c, rt_c, sec_c, paths_c).await;
+                                            });
+                                        } else {
+                                            tokio::spawn(async move {
+                                                handle_rpc_request(frame, my_conn_id, tx_c, rt_c).await;
+                                            });
+                                        }
                                     }
                                     _ => {}
                                 }
@@ -5897,6 +5985,8 @@ pub async fn run_ws_loop(
                                 gray_not_allowed = true;
                             } else if is_revoked_close_frame(frame.as_ref()) {
                                 revoked = true;
+                            } else if is_remote_disconnect_close_frame(frame.as_ref()) {
+                                remote_disconnected = true;
                             } else {
                                 rollover = is_rollover_close_frame(frame.as_ref());
                             }
@@ -5920,6 +6010,9 @@ pub async fn run_ws_loop(
             mark_binding_revoked_and_stop(my_conn_id, &key_id, &cfg_path, &runtime).await;
             break;
         }
+        if remote_disconnected {
+            let _ = crate::remote_control::remote_emergency_disconnect_for_paths(&paths).await;
+        }
 
         {
             let mut st = runtime.lock().await;
@@ -5936,10 +6029,16 @@ pub async fn run_ws_loop(
             break;
         }
 
-        let delay = compute_reconnect_delay(rollover, attempt);
-        if !rollover {
-            attempt = attempt.saturating_add(1);
-        }
+        let delay = if woke_from_sleep {
+            attempt = 0;
+            Duration::from_millis(250)
+        } else {
+            let d = compute_reconnect_delay(rollover, attempt);
+            if !rollover {
+                attempt = attempt.saturating_add(1);
+            }
+            d
+        };
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}
             _ = stop_rx.changed() => break,
@@ -6478,6 +6577,9 @@ async fn ensure_ws_started_if_enabled(paths: &AppPaths) -> Result<(), String> {
                 }
             };
             let _ = started;
+            if !paths.is_test {
+                let _ = crate::keep_awake::sync_keep_awake(cfg_after.remote_enabled, cfg_after.keep_awake);
+            }
             rebuild_sync_watcher_and_timer(paths).await;
         }
         Ok(BindOutcome::PendingApproval(msg)) => {
@@ -6875,7 +6977,7 @@ pub async fn notify_auth_changed(paths: AppPaths) {
     let _ = ensure_ws_started_if_enabled(&paths).await;
 }
 
-async fn send_hello_if_online(paths: &AppPaths) {
+pub(crate) async fn send_hello_if_online(paths: &AppPaths) {
     let tx_opt = runtime_state().lock().await.outbound_tx.clone();
     let Some(tx) = tx_opt else {
         return;
@@ -6919,6 +7021,10 @@ fn read_existing_device_config_readonly(path: &Path) -> DeviceConfigFile {
         remote_enabled: false,
         require_confirm: true,
         sync_dirs: Vec::new(),
+        keep_awake: true,
+        remote_control_enabled: false,
+        remote_control_require_confirm: true,
+        remote_pin_key_hex: String::new(),
     }
 }
 

@@ -123,6 +123,34 @@ export interface RemoteTaskItem {
   updated_at: number;
 }
 
+export interface RemoteAuditEntry {
+  id: string;
+  tsMs: number;
+  method: string;
+  summary: string;
+  ok: boolean;
+  riskLevel: string;
+}
+
+export interface RemoteControlStatus {
+  keepAwake: boolean;
+  keepAwakeActive: boolean;
+  keepAwakeBackend: string;
+  remoteControlEnabled: boolean;
+  remoteControlRequireConfirm: boolean;
+  remoteControlHasPin: boolean;
+  activeRemoteOps: number;
+  auditLog: RemoteAuditEntry[];
+}
+
+export interface RemoteControlPrefsPayload {
+  keepAwake?: boolean;
+  remoteControlEnabled?: boolean;
+  remoteControlRequireConfirm?: boolean;
+  newPin?: string | null;
+  clearPin?: boolean;
+}
+
 export interface RemoteDeviceState {
   deviceId: string;
   deviceName: string;
@@ -1134,6 +1162,147 @@ export async function cancelRemoteTask(
   return finishOp(op, next, true);
 }
 
+function normalizeRemoteAuditEntry(raw: unknown): RemoteAuditEntry | null {
+  if (!isRecord(raw)) return null;
+  const id = asString(raw.id);
+  const method = asString(raw.method);
+  if (!id && !method) return null;
+  const tsMs = asNumber(raw.tsMs ?? raw.ts_ms, 0);
+  return {
+    id: id || `${method}-${tsMs}`,
+    tsMs,
+    method: method || "unknown",
+    summary: asString(raw.summary),
+    ok: Boolean(raw.ok),
+    riskLevel: asString(raw.riskLevel ?? raw.risk_level, "readonly"),
+  };
+}
+
+export function normalizeRemoteControlStatus(raw: unknown): RemoteControlStatus {
+  const src = isRecord(raw) ? raw : {};
+  const auditRaw = src.auditLog ?? src.audit_log;
+  const auditLog = Array.isArray(auditRaw)
+    ? auditRaw
+        .map(normalizeRemoteAuditEntry)
+        .filter((item): item is RemoteAuditEntry => item !== null)
+    : [];
+  return {
+    keepAwake: (src.keepAwake ?? src.keep_awake) !== false,
+    keepAwakeActive: Boolean(src.keepAwakeActive ?? src.keep_awake_active),
+    keepAwakeBackend: asString(
+      src.keepAwakeBackend ?? src.keep_awake_backend,
+      "none",
+    ),
+    remoteControlEnabled: Boolean(
+      src.remoteControlEnabled ?? src.remote_control_enabled,
+    ),
+    remoteControlRequireConfirm:
+      (src.remoteControlRequireConfirm ?? src.remote_control_require_confirm) !==
+      false,
+    remoteControlHasPin: Boolean(
+      src.remoteControlHasPin ?? src.remote_control_has_pin,
+    ),
+    activeRemoteOps: asNumber(src.activeRemoteOps ?? src.active_remote_ops, 0),
+    auditLog,
+  };
+}
+
+let previewControlStatus: RemoteControlStatus | null = null;
+
+function getPreviewControlStatus(): RemoteControlStatus {
+  const remoteOn = getPreviewState().remoteEnabled;
+  if (!previewControlStatus) {
+    previewControlStatus = {
+      keepAwake: true,
+      keepAwakeActive: remoteOn,
+      keepAwakeBackend: "preview",
+      remoteControlEnabled: false,
+      remoteControlRequireConfirm: true,
+      remoteControlHasPin: false,
+      activeRemoteOps: 0,
+      auditLog: [],
+    };
+  } else {
+    previewControlStatus.keepAwakeActive =
+      previewControlStatus.keepAwake && remoteOn;
+  }
+  return previewControlStatus;
+}
+
+function cloneControlStatus(status: RemoteControlStatus): RemoteControlStatus {
+  return {
+    ...status,
+    auditLog: status.auditLog.map((entry) => ({ ...entry })),
+  };
+}
+
+export async function getRemoteControlStatus(): Promise<RemoteControlStatus> {
+  if (!isTauri()) {
+    return cloneControlStatus(getPreviewControlStatus());
+  }
+  const raw = await invoke<unknown>("remote_get_control_status");
+  return normalizeRemoteControlStatus(raw);
+}
+
+export async function setRemoteControlPrefs(
+  prefs: RemoteControlPrefsPayload,
+): Promise<RemoteControlStatus> {
+  if (!isTauri()) {
+    const next = getPreviewControlStatus();
+    if (typeof prefs.keepAwake === "boolean") {
+      next.keepAwake = prefs.keepAwake;
+      next.keepAwakeActive = prefs.keepAwake && getPreviewState().remoteEnabled;
+    }
+    if (typeof prefs.remoteControlEnabled === "boolean") {
+      next.remoteControlEnabled = prefs.remoteControlEnabled;
+    }
+    if (typeof prefs.remoteControlRequireConfirm === "boolean") {
+      next.remoteControlRequireConfirm = prefs.remoteControlRequireConfirm;
+    }
+    if (prefs.clearPin) {
+      next.remoteControlHasPin = false;
+    } else if (typeof prefs.newPin === "string" && prefs.newPin.trim().length > 0) {
+      next.remoteControlHasPin = true;
+    }
+    return cloneControlStatus(next);
+  }
+  const raw = await invoke<unknown>("remote_set_control_prefs", {
+    keepAwake: typeof prefs.keepAwake === "boolean" ? prefs.keepAwake : null,
+    remoteControlEnabled:
+      typeof prefs.remoteControlEnabled === "boolean" ? prefs.remoteControlEnabled : null,
+    remoteControlRequireConfirm:
+      typeof prefs.remoteControlRequireConfirm === "boolean"
+        ? prefs.remoteControlRequireConfirm
+        : null,
+    newPin: prefs.newPin ?? null,
+    clearPin: Boolean(prefs.clearPin),
+  });
+  return normalizeRemoteControlStatus(raw);
+}
+
+export async function emergencyDisconnectRemote(): Promise<RemoteControlStatus> {
+  if (!isTauri()) {
+    const next = getPreviewControlStatus();
+    next.remoteControlEnabled = false;
+    next.activeRemoteOps = 0;
+    const now = Date.now();
+    next.auditLog = [
+      {
+        id: `preview-emergency-${now}`,
+        tsMs: now,
+        method: "remote.emergency_disconnect",
+        summary: "已紧急断开远程操控",
+        ok: true,
+        riskLevel: "high",
+      },
+      ...next.auditLog,
+    ].slice(0, 50);
+    return cloneControlStatus(next);
+  }
+  const raw = await invoke<unknown>("remote_emergency_disconnect");
+  return normalizeRemoteControlStatus(raw);
+}
+
 export const remoteApi = {
   RemoteStateStaleError,
   isRemoteStateStaleError,
@@ -1150,4 +1319,8 @@ export const remoteApi = {
   triggerLocalSync,
   cancelRemoteTask,
   normalizeRemoteState,
+  normalizeRemoteControlStatus,
+  getRemoteControlStatus,
+  setRemoteControlPrefs,
+  emergencyDisconnectRemote,
 };
