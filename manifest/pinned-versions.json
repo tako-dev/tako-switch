@@ -9,7 +9,7 @@
     ],
     "notes": "所有桌面客户端与受控 CLI 工具（如 agy）版本由此锁文件统一管控。上线新版前须先拉取官方 changelog 分析并通过对应门禁验收（Desktop 三门禁 + Win-Lab；agy 须先在隔离测试台完成全平台真实 SHA-512 校验，并实测现役 Tako 网关模式与云端坐席代理模式），再由人工 promote 更新此文件并渲染 manifest/manifest.json 与 manifest/agy-cli/manifests/*.json。旧自研 agy-gateway 已退役，不再作为 agy 验收前置。"
   },
-  "updatedAt": "2026-12-29T07:00:29Z",
+  "updatedAt": "2026-12-29T08:07:55Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -64,7 +64,7 @@
       "version": "26.1218.102019",
       "status": "approved",
       "approvedAt": "2026-12-28T18:59:11Z",
-      "changelogSummary": "26.1218.102019: Sparkle appcast 无正文更新日志，上游零高危风险词，经双平台沙盒三门禁及跨版本解包差分确认无破坏性变更。已通过 macOS arm64 与 Windows 双端沙盒三门禁验收（TestBench run-20261228-024 / run-20261228-030，2026-12-28T18:48Z–18:58Z，6/6 PASS，cleaned=true）及 macOS 跨版本解包差分审核（run-20261228-025，cleaned=true）。macOS 端由 macos-sandbox-auto 池路由至 macos-sandbox-mac26（macos-sandbox 因宿主机 Swap 压力保护处于 degraded）；sha256 83c14e62bf4930b4bdc5b4c9898b6d4db389dbd9c1c976a88b4837afef9372cd，746945049 bytes，CFBundleVersion 48034→49173，内嵌 CLI codex-cli 0.180.0-alpha.5.1 未变，隐私权限键与顶层资源零增减，app.asar 806→806（+2/-2 early-bootstrap-601 哈希更名、4 文件变更、800 不变），全部配置与网关/MCP 锚点计数一致（model_catalog_url 2→2、default_tools_approval_mode 6→6、approval_mode 27→27、mcp_servers 44→44、config.toml 83→83、model_provider 59→59），Developer ID Application: OpenAI OpCo, LLC (2DC432GLL2)。Windows MSIX 三门禁 pass、overall=warn（run-20261228-030，exit 0，checks 3/3；sha256 d98ac5f5b85e76103f81706838c31a6efb944c6ae358f1cfad10b2970bbdf912，855231348 bytes；MSIX Identity=OpenAI.Codex v26.1218.6710.0；检出 zh-CN 全套语言资源 pak，desktop.localeOverride 锚点保留，config.toml 隔离沙箱干跑校验通过；anomalyAudit warn 仅因上游新增 Skydive 任务栏组件：Skydive.exe、MSIX uiAccess 能力、openai-skydive-taskbar.exe 执行别名及 Skydive 应用入口，以及 owlAppIni AppVersion 26.1201.41126→26.1218.51550，无配置/MCP 破坏性变更）。codex 不在打补丁名单，realPatch 按设计不执行，win11 Hyper-V 母盘未就位期间 Gate 4 冷启动按既定口径不阻塞。macOS 国内加速镜像待合入后由 mirror-pinned 流水线补齐。",
+      "changelogSummary": "26.1218.102019: Sparkle appcast 无正文更新日志，上游零高危风险词，经双平台沙盒三门禁及跨版本解包差分确认无破坏性变更。已通过 macOS arm64 与 Windows 双端沙盒三门禁验收（TestBench run-20261228-024 / run-20261229-019，2026-12-28T18:48Z–18:58Z，6/6 PASS，cleaned=true）及 macOS 跨版本解包差分审核（run-20261228-025，cleaned=true）。macOS 端由 macos-sandbox-auto 池路由至 macos-sandbox-mac26（macos-sandbox 因宿主机 Swap 压力保护处于 degraded）；sha256 83c14e62bf4930b4bdc5b4c9898b6d4db389dbd9c1c976a88b4837afef9372cd，746945049 bytes，CFBundleVersion 48034→49173，内嵌 CLI codex-cli 0.180.0-alpha.5.1 未变，隐私权限键与顶层资源零增减，app.asar 806→806（+2/-2 early-bootstrap-601 哈希更名、4 文件变更、800 不变），全部配置与网关/MCP 锚点计数一致（model_catalog_url 2→2、default_tools_approval_mode 6→6、approval_mode 27→27、mcp_servers 44→44、config.toml 83→83、model_provider 59→59），Developer ID Application: OpenAI OpCo, LLC (2DC432GLL2)。Windows MSIX 三门禁 pass、overall=warn（run-20261229-019，win11-sandbox，2026-12-29T07:57Z，exit 0，28.6s，cleaned=true，checks 3/3；sha256 616b57398349bc3585363302bf6033517cb80a796fa4b2ee545b9415c12f2fd4，855219759 bytes；MSIX Identity=OpenAI.Codex v26.1218.14179.0；汉化 PASS、注入 PASS，检出 zh-CN 全套语言资源 pak，desktop.localeOverride 锚点保留，config.toml 隔离沙箱干跑校验通过；anomalyAudit warn 仅与 26.1218.6710.0 一致的预期 Skydive 任务栏组件告警，无配置/MCP 破坏性变更）。codex 不在打补丁名单，realPatch 按设计不执行，win11 Hyper-V 母盘未就位期间 Gate 4 冷启动按既定口径不阻塞。macOS 国内加速镜像待合入后由 mirror-pinned 流水线补齐。",
       "gates": {
         "localization": "pass",
         "injection": "pass",
@@ -91,10 +91,11 @@
         },
         "windows-x64": {
           "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix",
-          "version": "26.1218.6710.0",
+          "version": "26.1218.14179.0",
           "installType": "msix",
           "packageFamilyName": "OpenAI.Codex_2p2nqsd0c76g0",
-          "size": 855231348
+          "size": 855219759,
+          "sha256": "616b57398349bc3585363302bf6033517cb80a796fa4b2ee545b9415c12f2fd4"
         }
       },
       "releaseNotes": "Codex Desktop 26.1218.102019：同步官方最新稳定版本，保持 macOS 与 Windows 双端对 Tako 服务及简体中文界面的完整兼容。",
@@ -106,7 +107,7 @@
       "publishedAt": "2026-12-28T16:15:30Z",
       "changelogUrl": "https://github.com/openai/codex/releases",
       "compatibilityNote": "已通过 macOS 与 Windows 双端兼容性及官方签名验证，支持简体中文界面与国内高速下载，安装后可直接使用 Tako 模型。",
-      "verificationAudit": "已通过 macOS arm64 与 Windows 双端沙盒三门禁验收（TestBench run-20261228-024 / run-20261228-030，2026-12-28T18:48Z–18:58Z，6/6 PASS，cleaned=true）及 macOS 跨版本解包差分审核（run-20261228-025，cleaned=true）。macOS 端由 macos-sandbox-auto 池路由至 macos-sandbox-mac26（macos-sandbox 因宿主机 Swap 压力保护处于 degraded）；sha256 83c14e62bf4930b4bdc5b4c9898b6d4db389dbd9c1c976a88b4837afef9372cd，746945049 bytes，CFBundleVersion 48034→49173，内嵌 CLI codex-cli 0.180.0-alpha.5.1 未变，隐私权限键与顶层资源零增减，app.asar 806→806（+2/-2 early-bootstrap-601 哈希更名、4 文件变更、800 不变），全部配置与网关/MCP 锚点计数一致（model_catalog_url 2→2、default_tools_approval_mode 6→6、approval_mode 27→27、mcp_servers 44→44、config.toml 83→83、model_provider 59→59），Developer ID Application: OpenAI OpCo, LLC (2DC432GLL2)。Windows MSIX 三门禁 pass、overall=warn（run-20261228-030，exit 0，checks 3/3；sha256 d98ac5f5b85e76103f81706838c31a6efb944c6ae358f1cfad10b2970bbdf912，855231348 bytes；MSIX Identity=OpenAI.Codex v26.1218.6710.0；检出 zh-CN 全套语言资源 pak，desktop.localeOverride 锚点保留，config.toml 隔离沙箱干跑校验通过；anomalyAudit warn 仅因上游新增 Skydive 任务栏组件：Skydive.exe、MSIX uiAccess 能力、openai-skydive-taskbar.exe 执行别名及 Skydive 应用入口，以及 owlAppIni AppVersion 26.1201.41126→26.1218.51550，无配置/MCP 破坏性变更）。codex 不在打补丁名单，realPatch 按设计不执行，win11 Hyper-V 母盘未就位期间 Gate 4 冷启动按既定口径不阻塞。macOS 国内加速镜像待合入后由 mirror-pinned 流水线补齐。"
+      "verificationAudit": "已通过 macOS arm64 与 Windows 双端沙盒三门禁验收（TestBench run-20261228-024 / run-20261229-019，2026-12-28T18:48Z–18:58Z，6/6 PASS，cleaned=true）及 macOS 跨版本解包差分审核（run-20261228-025，cleaned=true）。macOS 端由 macos-sandbox-auto 池路由至 macos-sandbox-mac26（macos-sandbox 因宿主机 Swap 压力保护处于 degraded）；sha256 83c14e62bf4930b4bdc5b4c9898b6d4db389dbd9c1c976a88b4837afef9372cd，746945049 bytes，CFBundleVersion 48034→49173，内嵌 CLI codex-cli 0.180.0-alpha.5.1 未变，隐私权限键与顶层资源零增减，app.asar 806→806（+2/-2 early-bootstrap-601 哈希更名、4 文件变更、800 不变），全部配置与网关/MCP 锚点计数一致（model_catalog_url 2→2、default_tools_approval_mode 6→6、approval_mode 27→27、mcp_servers 44→44、config.toml 83→83、model_provider 59→59），Developer ID Application: OpenAI OpCo, LLC (2DC432GLL2)。Windows MSIX 三门禁 pass、overall=warn（run-20261229-019，win11-sandbox，2026-12-29T07:57Z，exit 0，28.6s，cleaned=true，checks 3/3；sha256 616b57398349bc3585363302bf6033517cb80a796fa4b2ee545b9415c12f2fd4，855219759 bytes；MSIX Identity=OpenAI.Codex v26.1218.14179.0；汉化 PASS、注入 PASS，检出 zh-CN 全套语言资源 pak，desktop.localeOverride 锚点保留，config.toml 隔离沙箱干跑校验通过；anomalyAudit warn 仅与 26.1218.6710.0 一致的预期 Skydive 任务栏组件告警，无配置/MCP 破坏性变更）。codex 不在打补丁名单，realPatch 按设计不执行，win11 Hyper-V 母盘未就位期间 Gate 4 冷启动按既定口径不阻塞。macOS 国内加速镜像待合入后由 mirror-pinned 流水线补齐。"
     },
     "claude": {
       "displayName": "Claude Desktop",

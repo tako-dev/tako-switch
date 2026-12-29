@@ -1389,5 +1389,497 @@ class LineBufferedOutputTests(unittest.TestCase):
         configure_mock.assert_called_once_with()
 
 
+class DogeCloudStsRefreshTests(unittest.TestCase):
+    def _ok_run(self, stdout: str = "{}"):
+        import subprocess as sp
+
+        return sp.CompletedProcess(args=[], returncode=0, stdout=stdout, stderr="")
+
+    def test_fetch_dogecloud_s3_credentials_parses_expired_time_and_records_timestamp(self) -> None:
+        from unittest import mock
+
+        payload = {
+            "code": 200,
+            "msg": "OK",
+            "data": {
+                "Credentials": {
+                    "accessKeyId": "sts-ak",
+                    "secretAccessKey": "sts-sk",
+                    "sessionToken": "sts-token",
+                    "expiredTime": "2026-12-29T09:00:00Z",
+                },
+                "Buckets": [
+                    {
+                        "name": "tako-oss",
+                        "s3Bucket": "doge-bucket",
+                        "s3Endpoint": "https://cos.ap-shanghai.myqcloud.com",
+                    }
+                ],
+            },
+        }
+        meta: dict[str, object] = {}
+        with mock.patch.object(mod, "dogecloud_api_request", return_value=payload), \
+            mock.patch.object(mod.time, "time", return_value=1_790_000_000.0):
+            bucket, endpoint, region, env = mod.fetch_dogecloud_s3_credentials(
+                "doge_ak", "doge_sk", "tako-oss", metadata=meta
+            )
+        self.assertEqual(bucket, "doge-bucket")
+        self.assertEqual(endpoint, "https://cos.ap-shanghai.myqcloud.com")
+        self.assertEqual(region, "ap-shanghai")
+        self.assertEqual(env["AWS_ACCESS_KEY_ID"], "sts-ak")
+        self.assertEqual(meta["fetched_at"], 1_790_000_000.0)
+        # 2026-12-29T09:00:00Z in epoch seconds
+        self.assertEqual(meta["expires_at"], 1_798_534_800.0)
+
+        # Missing ExpiredTime still records fetched_at and leaves expires_at unset.
+        payload_no_expiry = {
+            "code": 200,
+            "msg": "OK",
+            "data": {
+                "Credentials": {
+                    "accessKeyId": "sts-ak",
+                    "secretAccessKey": "sts-sk",
+                    "sessionToken": "sts-token",
+                },
+                "Buckets": payload["data"]["Buckets"],
+            },
+        }
+        meta2: dict[str, object] = {}
+        with mock.patch.object(mod, "dogecloud_api_request", return_value=payload_no_expiry), \
+            mock.patch.object(mod.time, "time", return_value=1_790_000_100.0):
+            mod.fetch_dogecloud_s3_credentials("doge_ak", "doge_sk", "tako-oss", metadata=meta2)
+        self.assertEqual(meta2["fetched_at"], 1_790_000_100.0)
+        self.assertIsNone(meta2["expires_at"])
+
+        # DogeCloud production shape: top-level data.ExpiredAt (unix seconds).
+        payload_expired_at = {
+            "code": 200,
+            "msg": "OK",
+            "data": {
+                "Credentials": {
+                    "accessKeyId": "sts-ak",
+                    "secretAccessKey": "sts-sk",
+                    "sessionToken": "sts-token",
+                },
+                "ExpiredAt": 1_798_534_800,
+                "Buckets": payload["data"]["Buckets"],
+            },
+        }
+        meta3: dict[str, object] = {}
+        with mock.patch.object(mod, "dogecloud_api_request", return_value=payload_expired_at), \
+            mock.patch.object(mod.time, "time", return_value=1_790_000_200.0):
+            mod.fetch_dogecloud_s3_credentials("doge_ak", "doge_sk", "tako-oss", metadata=meta3)
+        self.assertEqual(meta3["fetched_at"], 1_790_000_200.0)
+        self.assertEqual(meta3["expires_at"], 1_798_534_800.0)
+
+        # Accepts epoch seconds / milliseconds / invalid values defensively.
+        self.assertEqual(mod._parse_dogecloud_expired_time(1_798_534_800), 1_798_534_800.0)
+        self.assertEqual(mod._parse_dogecloud_expired_time(1_798_534_800_000), 1_798_534_800.0)
+        self.assertIsNone(mod._parse_dogecloud_expired_time("not-a-time"))
+        self.assertIsNone(mod._parse_dogecloud_expired_time(None))
+
+    def test_s3client_proactively_refreshes_after_elapsed_threshold(self) -> None:
+        from unittest import mock
+
+        now = [1000.0]
+        refreshes: list[int] = []
+
+        def refresher():
+            refreshes.append(1)
+            return mod.CredentialsRefreshResult(
+                env_overrides={
+                    "AWS_ACCESS_KEY_ID": "fresh-ak",
+                    "AWS_SECRET_ACCESS_KEY": "fresh-sk",
+                    "AWS_SESSION_TOKEN": "fresh-token",
+                },
+                expires_at=1_000_000.0 + 7200,
+            )
+
+        with mock.patch.object(mod.time, "monotonic", side_effect=lambda: now[0]):
+            client = mod.S3Client(
+                bucket="b",
+                endpoint_url="https://ep.example.com",
+                region="auto",
+                env_overrides={"AWS_ACCESS_KEY_ID": "stale-ak"},
+                credentials_refresher=refresher,
+            )
+            with mock.patch.object(mod.subprocess, "run", return_value=self._ok_run()) as run_mock:
+                now[0] += 600  # well below the 50-minute threshold
+                client.head_object("apps/k")
+                self.assertEqual(refreshes, [])
+                self.assertEqual(run_mock.call_args.kwargs["env"]["AWS_ACCESS_KEY_ID"], "stale-ak")
+
+                now[0] += mod.DOGE_STS_REFRESH_AFTER_SECONDS
+                client.head_object("apps/k")
+                self.assertEqual(refreshes, [1])
+                self.assertEqual(run_mock.call_args.kwargs["env"]["AWS_ACCESS_KEY_ID"], "fresh-ak")
+                self.assertEqual(run_mock.call_args.kwargs["env"]["AWS_SESSION_TOKEN"], "fresh-token")
+
+    def test_s3client_proactively_refreshes_when_close_to_expired_time(self) -> None:
+        from unittest import mock
+
+        refreshes: list[int] = []
+
+        def refresher():
+            refreshes.append(1)
+            return {"AWS_ACCESS_KEY_ID": "fresh-ak"}
+
+        with mock.patch.object(mod.time, "monotonic", return_value=100.0), \
+            mock.patch.object(mod.time, "time", return_value=2_000_000.0):
+            near_expiry = mod.S3Client(
+                bucket="b",
+                endpoint_url="https://ep.example.com",
+                region="auto",
+                env_overrides={"AWS_ACCESS_KEY_ID": "stale-ak"},
+                credentials_refresher=refresher,
+                credentials_expires_at=2_000_000.0 + 5 * 60,
+            )
+            with mock.patch.object(
+                mod.subprocess, "run", return_value=self._ok_run('{"Contents": []}')
+            ) as run_mock:
+                near_expiry.list_objects("apps/codex/")
+            self.assertEqual(refreshes, [1])
+            self.assertEqual(run_mock.call_args.kwargs["env"]["AWS_ACCESS_KEY_ID"], "fresh-ak")
+
+            far_from_expiry = mod.S3Client(
+                bucket="b",
+                endpoint_url="https://ep.example.com",
+                region="auto",
+                env_overrides={"AWS_ACCESS_KEY_ID": "stale-ak"},
+                credentials_refresher=refresher,
+                credentials_expires_at=2_000_000.0 + 3600,
+            )
+            with mock.patch.object(
+                mod.subprocess, "run", return_value=self._ok_run('{"Contents": []}')
+            ) as run_mock:
+                far_from_expiry.list_objects("apps/codex/")
+            self.assertEqual(refreshes, [1])
+            self.assertEqual(run_mock.call_args.kwargs["env"]["AWS_ACCESS_KEY_ID"], "stale-ak")
+
+    def test_s3client_head_object_refreshes_and_retries_on_invalid_access_key(self) -> None:
+        import subprocess as sp
+        from unittest import mock
+
+        refreshes: list[int] = []
+
+        def refresher():
+            refreshes.append(1)
+            return {"AWS_ACCESS_KEY_ID": "fresh-ak", "AWS_SESSION_TOKEN": "fresh-token"}
+
+        expired = sp.CompletedProcess(
+            args=[],
+            returncode=255,
+            stdout="",
+            stderr=(
+                "An error occurred (InvalidAccessKeyId) when calling the HeadObject operation: "
+                "The Access Key Id you provided does not exist in our records."
+            ),
+        )
+        calls: list[dict] = []
+
+        def fake_run(cmd, **kwargs):
+            snapshot = dict(kwargs)
+            snapshot["env"] = dict(kwargs.get("env") or {})
+            calls.append(snapshot)
+            return expired if len(calls) == 1 else self._ok_run("{}")
+
+        client = mod.S3Client(
+            bucket="b",
+            endpoint_url="https://ep.example.com",
+            region="auto",
+            env_overrides={"AWS_ACCESS_KEY_ID": "stale-ak"},
+            credentials_refresher=refresher,
+        )
+        with mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(client.head_object("apps/k"), {})
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(refreshes, [1])
+        self.assertEqual(calls[0]["env"]["AWS_ACCESS_KEY_ID"], "stale-ak")
+        self.assertEqual(calls[1]["env"]["AWS_ACCESS_KEY_ID"], "fresh-ak")
+
+    def test_s3client_upload_file_refreshes_and_retries_on_expired_token(self) -> None:
+        import subprocess as sp
+        import tempfile
+        from unittest import mock
+
+        refreshes: list[int] = []
+
+        def refresher():
+            refreshes.append(1)
+            return mod.CredentialsRefreshResult(
+                env_overrides={"AWS_ACCESS_KEY_ID": "fresh-ak"},
+                expires_at=None,
+            )
+
+        expired = sp.CompletedProcess(
+            args=[],
+            returncode=1,
+            stdout="",
+            stderr=(
+                "An error occurred (ExpiredToken) when calling the PutObject operation: "
+                "The provided token has expired."
+            ),
+        )
+        calls: list[dict] = []
+
+        def fake_run(cmd, **kwargs):
+            snapshot = dict(kwargs)
+            snapshot["env"] = dict(kwargs.get("env") or {})
+            calls.append(snapshot)
+            return expired if len(calls) == 1 else self._ok_run("")
+
+        import io
+
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "x.msix"
+            f.write_bytes(b"payload")
+            client = mod.S3Client(
+                bucket="b",
+                endpoint_url="https://ep.example.com",
+                region="auto",
+                env_overrides={"AWS_ACCESS_KEY_ID": "stale-ak"},
+                credentials_refresher=refresher,
+            )
+            err_buf = io.StringIO()
+            with mock.patch.object(mod.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(mod.sys, "stderr", err_buf):
+                client.upload_file(f, "apps/x.msix", cache_control="x")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(refreshes, [1])
+        self.assertEqual(calls[1]["env"]["AWS_ACCESS_KEY_ID"], "fresh-ak")
+        # stdout stays inherited so aws s3 cp progress streams live; only stderr is captured.
+        self.assertEqual(calls[0].get("stderr"), sp.PIPE)
+        self.assertNotIn("capture_output", calls[0])
+        self.assertNotIn("stdout", calls[0])
+        self.assertIn("ExpiredToken", err_buf.getvalue())
+
+    def test_error_output_text_extracts_timeout_expired_stderr(self) -> None:
+        import subprocess as sp
+
+        exc = sp.TimeoutExpired(cmd="aws", timeout=1, stderr=b"ExpiredToken: token expired")
+        self.assertIn("ExpiredToken", mod._error_output_text(exc))
+        self.assertTrue(mod._is_expired_credentials_error(exc))
+
+    def test_s3client_list_and_delete_refresh_and_retry_on_token_refresh_required(self) -> None:
+        import subprocess as sp
+        from unittest import mock
+
+        for method_name, ok_stdout in (("list_objects", '{"Contents": []}'), ("delete_object", "")):
+            with self.subTest(method=method_name):
+                refreshes: list[int] = []
+
+                def refresher():
+                    refreshes.append(1)
+                    return {"AWS_ACCESS_KEY_ID": "fresh-ak"}
+
+                expired = sp.CompletedProcess(
+                    args=[],
+                    returncode=1,
+                    stdout="",
+                    stderr="An error occurred (TokenRefreshRequired) when calling the operation.",
+                )
+                calls: list[dict] = []
+
+                def fake_run(cmd, **kwargs):
+                    snapshot = dict(kwargs)
+                    snapshot["env"] = dict(kwargs.get("env") or {})
+                    calls.append(snapshot)
+                    if len(calls) == 1:
+                        if kwargs.get("check"):
+                            raise sp.CalledProcessError(1, cmd, output="", stderr=expired.stderr)
+                        return expired
+                    return self._ok_run(ok_stdout)
+
+                client = mod.S3Client(
+                    bucket="b",
+                    endpoint_url="https://ep.example.com",
+                    region="auto",
+                    env_overrides={"AWS_ACCESS_KEY_ID": "stale-ak"},
+                    credentials_refresher=refresher,
+                )
+                with mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
+                    if method_name == "list_objects":
+                        self.assertEqual(client.list_objects("apps/codex/"), [])
+                    else:
+                        self.assertIsNone(client.delete_object("apps/k"))
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(refreshes, [1])
+                self.assertEqual(calls[1]["env"]["AWS_ACCESS_KEY_ID"], "fresh-ak")
+
+    def test_main_wires_credentials_refresher_for_doge_sync_and_prefer_doge_paths(self) -> None:
+        import json
+        import os
+        import tempfile
+        from unittest import mock
+
+        fetched: list[dict] = []
+
+        def fake_fetch(access_key, secret_key, bucket_name, *, metadata=None):
+            fetched.append({"access_key": access_key, "bucket_name": bucket_name})
+            if metadata is not None:
+                metadata["fetched_at"] = 1_790_000_000.0
+                metadata["expires_at"] = 1_790_007_200.0
+            return (
+                "doge-bucket",
+                "https://cos.ap-shanghai.myqcloud.com",
+                "ap-shanghai",
+                {"AWS_ACCESS_KEY_ID": f"sts-{len(fetched)}"},
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mf_path = Path(tmp) / "manifest.json"
+            mf_path.write_text(
+                json.dumps({"schemaVersion": 1, "generatedAt": "2026-12-29T00:00:00Z", "apps": {}}),
+                encoding="utf-8",
+            )
+            r2_env = {
+                "R2_BUCKET": "r2-bucket",
+                "R2_ENDPOINT_URL": "https://r2.example.com",
+                "DOGE_ACCESS_KEY": "doge_ak",
+                "DOGE_SECRET_KEY": "doge_sk",
+                "DOGE_OSS_BUCKET": "tako-oss",
+            }
+            created: list[dict] = []
+
+            def make_s3(**kwargs):
+                created.append(kwargs)
+                return FakeS3()
+
+            with mock.patch.dict(os.environ, r2_env, clear=False), \
+                mock.patch.object(mod, "fetch_dogecloud_s3_credentials", side_effect=fake_fetch), \
+                mock.patch.object(mod, "S3Client", side_effect=make_s3), \
+                mock.patch.object(mod, "refresh_dogecloud_cdn_urls") as refresh_mock:
+                rc = mod.main(["--manifest", str(mf_path)])
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(created), 2)
+                primary_kwargs, doge_kwargs = created[0], created[1]
+                self.assertIsNone(primary_kwargs["credentials_refresher"])
+                self.assertIsNotNone(doge_kwargs["credentials_refresher"])
+                self.assertEqual(doge_kwargs["credentials_expires_at"], 1_790_007_200.0)
+                # Refresher re-exchanges STS credentials on demand.
+                refreshed = doge_kwargs["credentials_refresher"]()
+            self.assertEqual(refresh_mock.call_count, 1)
+            self.assertEqual(refreshed.env_overrides["AWS_ACCESS_KEY_ID"], "sts-2")
+            self.assertEqual(refreshed.expires_at, 1_790_007_200.0)
+            self.assertEqual(len(fetched), 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mf_path = Path(tmp) / "manifest.json"
+            mf_path.write_text(
+                json.dumps({"schemaVersion": 1, "generatedAt": "2026-12-29T00:00:00Z", "apps": {}}),
+                encoding="utf-8",
+            )
+            doge_only_env = {
+                "R2_BUCKET": "",
+                "R2_ENDPOINT_URL": "",
+                "DOGE_ACCESS_KEY": "doge_ak",
+                "DOGE_SECRET_KEY": "doge_sk",
+                "DOGE_OSS_BUCKET": "tako-oss",
+            }
+            created = []
+
+            def make_s3(**kwargs):
+                created.append(kwargs)
+                return FakeS3()
+
+            with mock.patch.dict(os.environ, doge_only_env, clear=False), \
+                mock.patch.object(mod, "fetch_dogecloud_s3_credentials", side_effect=fake_fetch), \
+                mock.patch.object(mod, "S3Client", side_effect=make_s3), \
+                mock.patch.object(mod, "refresh_dogecloud_cdn_urls") as refresh_mock:
+                rc = mod.main(["--manifest", str(mf_path)])
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(created), 1)
+                self.assertIsNotNone(created[0]["credentials_refresher"])
+                self.assertEqual(created[0]["credentials_expires_at"], 1_790_007_200.0)
+                self.assertIsInstance(
+                    created[0]["credentials_refresher"](), mod.CredentialsRefreshResult
+                )
+
+
+class PinnedManifestConsistencyTests(unittest.TestCase):
+    def _load_manifests(self):
+        import json
+
+        root = Path(__file__).resolve().parent.parent
+        pinned = json.loads((root / "manifest" / "pinned-versions.json").read_text(encoding="utf-8"))
+        manifest = json.loads((root / "manifest" / "manifest.json").read_text(encoding="utf-8"))
+        return pinned, manifest
+
+    def test_pinned_and_manifest_platform_metadata_stay_aligned(self) -> None:
+        pinned, manifest = self._load_manifests()
+        pinned_apps = pinned.get("apps") or {}
+        manifest_apps = manifest.get("apps") or {}
+        checked = 0
+        for app_id, m_entry in manifest_apps.items():
+            p_entry = pinned_apps.get(app_id)
+            self.assertIsNotNone(p_entry, f"{app_id} missing from pinned-versions.json")
+            p_plats = p_entry.get("platforms") or {}
+            m_plats = m_entry.get("platforms") or {}
+            self.assertEqual(
+                set(p_plats.keys()),
+                set(m_plats.keys()),
+                f"{app_id} platform set drifted between pinned-versions.json and manifest.json",
+            )
+            for plat, m_art in m_plats.items():
+                p_art = p_plats[plat]
+                self.assertEqual(
+                    m_art.get("version"),
+                    p_art.get("version"),
+                    f"{app_id}/{plat} version drifted between pinned and rendered manifest",
+                )
+                self.assertEqual(
+                    m_art.get("size"),
+                    p_art.get("size"),
+                    f"{app_id}/{plat} size drifted between pinned and rendered manifest",
+                )
+                if p_art.get("sha256"):
+                    self.assertEqual(
+                        str(m_art.get("sha256") or "").lower(),
+                        str(p_art["sha256"]).lower(),
+                        f"{app_id}/{plat} sha256 drifted between pinned and rendered manifest",
+                    )
+                checked += 1
+        self.assertGreater(checked, 0)
+        self.assertIn("codex", manifest_apps)
+
+    def test_mirror_manifest_skips_all_artifacts_when_remote_sizes_match(self) -> None:
+        import json
+        from unittest import mock
+
+        _, manifest = self._load_manifests()
+        apps_to_mirror = {
+            app_id for app_id in mod.DEFAULT_MIRROR_APPS if app_id in (manifest.get("apps") or {})
+        }
+        existing: dict[str, dict] = {}
+        for app_id in apps_to_mirror:
+            m_entry = manifest["apps"][app_id]
+            for plat, art in (m_entry.get("platforms") or {}).items():
+                official_url = str(art.get("fallbackUrl") or art.get("url") or "").strip()
+                version = str(art.get("version") or m_entry.get("version") or "").strip()
+                if not official_url or not version:
+                    continue
+                key = mod.build_object_key(
+                    mod.DEFAULT_KEY_PREFIX, app_id, plat, version, official_url
+                )
+                size = art.get("size")
+                existing[key] = {
+                    "ContentLength": size if isinstance(size, int) and not isinstance(size, bool) else 1
+                }
+        self.assertTrue(existing)
+        fake_r2 = FakeS3(existing=dict(existing))
+        fake_doge = FakeS3(existing=dict(existing))
+        with mock.patch.object(mod, "download_file") as dl_mock:
+            mod.mirror_manifest_to_r2(
+                manifest=json.loads(json.dumps(manifest)),
+                s3=fake_r2,
+                mirror_base="https://dl.lven.asia/apps",
+                apps_to_mirror=apps_to_mirror,
+                keep_versions=mod.DEFAULT_KEEP_VERSIONS,
+                doge_s3=fake_doge,
+            )
+        dl_mock.assert_not_called()
+        self.assertEqual(fake_r2.uploaded, [])
+        self.assertEqual(fake_doge.uploaded, [])
+
 if __name__ == "__main__":
     unittest.main()
