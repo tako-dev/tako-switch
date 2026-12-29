@@ -804,6 +804,254 @@ class DownloadFileTests(unittest.TestCase):
 
 
 
+class DesktopDogeMirrorTests(unittest.TestCase):
+    OFFICIAL_URL = (
+        "https://persistent.oaistatic.com/codex-app-prod/26.1218.6710.0/ChatGPT-x64.msix"
+    )
+    KEY = "apps/codex/windows-x64/26.1218.6710.0/ChatGPT-x64.msix"
+
+    def _manifest(self, payload_size: int) -> dict:
+        return {
+            "schemaVersion": 1,
+            "generatedAt": "2026-12-29T00:00:00Z",
+            "apps": {
+                "codex": {
+                    "displayName": "Codex Desktop",
+                    "version": "26.1218.6710.0",
+                    "platforms": {
+                        "windows-x64": {
+                            "url": self.OFFICIAL_URL,
+                            "version": "26.1218.6710.0",
+                            "installType": "msix",
+                            "size": payload_size,
+                        }
+                    },
+                }
+            },
+        }
+
+    def test_desktop_uploads_to_doge_when_primary_already_has_artifact(self) -> None:
+        import hashlib
+        import unittest.mock
+
+        payload = b"fake-codex-msix-payload"
+        sha256 = hashlib.sha256(payload).hexdigest()
+        fake_r2 = FakeS3(
+            existing={self.KEY: {"ContentLength": len(payload), "Metadata": {"sha256": sha256}}}
+        )
+        fake_doge = FakeS3()
+
+        def fake_download(url: str, dest: Path, expected_size: int | None = None) -> None:
+            dest.write_bytes(payload)
+
+        with unittest.mock.patch.object(mod, "download_file", side_effect=fake_download) as dl_mock:
+            out = mod.mirror_manifest_to_r2(
+                manifest=self._manifest(len(payload)),
+                s3=fake_r2,
+                mirror_base="https://dl.lven.asia/apps",
+                apps_to_mirror={"codex"},
+                keep_versions=2,
+                doge_s3=fake_doge,
+            )
+
+        # Primary hit must not skip the missing China bucket: re-download and backfill Doge only.
+        self.assertEqual(dl_mock.call_count, 1)
+        self.assertEqual(fake_r2.uploaded, [])
+        self.assertEqual([k for k, _, _ in fake_doge.uploaded], [self.KEY])
+        self.assertEqual(fake_doge.uploaded[0][2], {"sha256": sha256})
+        art = out["apps"]["codex"]["platforms"]["windows-x64"]
+        self.assertEqual(art["url"], f"https://dl.lven.asia/{self.KEY}")
+        self.assertEqual(art["fallbackUrl"], self.OFFICIAL_URL)
+        self.assertEqual(art["sha256"], sha256)
+
+    def test_desktop_uploads_to_doge_when_doge_size_mismatches(self) -> None:
+        import hashlib
+        import unittest.mock
+
+        payload = b"fake-codex-msix-payload"
+        sha256 = hashlib.sha256(payload).hexdigest()
+        fake_r2 = FakeS3(
+            existing={self.KEY: {"ContentLength": len(payload), "Metadata": {"sha256": sha256}}}
+        )
+        # DogeCloud has the key but with a truncated/wrong object size.
+        fake_doge = FakeS3(existing={self.KEY: {"ContentLength": len(payload) - 7}})
+
+        def fake_download(url: str, dest: Path, expected_size: int | None = None) -> None:
+            dest.write_bytes(payload)
+
+        with unittest.mock.patch.object(mod, "download_file", side_effect=fake_download) as dl_mock:
+            out = mod.mirror_manifest_to_r2(
+                manifest=self._manifest(len(payload)),
+                s3=fake_r2,
+                mirror_base="https://dl.lven.asia/apps",
+                apps_to_mirror={"codex"},
+                keep_versions=2,
+                doge_s3=fake_doge,
+            )
+
+        self.assertEqual(dl_mock.call_count, 1)
+        self.assertEqual(fake_r2.uploaded, [])
+        self.assertEqual([k for k, _, _ in fake_doge.uploaded], [self.KEY])
+        art = out["apps"]["codex"]["platforms"]["windows-x64"]
+        self.assertEqual(art["url"], f"https://dl.lven.asia/{self.KEY}")
+
+    def test_desktop_skips_when_both_buckets_have_matching_artifact(self) -> None:
+        import unittest.mock
+
+        payload = b"fake-codex-msix-payload"
+        fake_r2 = FakeS3(
+            existing={
+                self.KEY: {
+                    "ContentLength": len(payload),
+                    "Metadata": {"sha256": "deadbeef"},
+                }
+            }
+        )
+        fake_doge = FakeS3(existing={self.KEY: {"ContentLength": len(payload)}})
+
+        with unittest.mock.patch.object(mod, "download_file") as dl_mock:
+            out = mod.mirror_manifest_to_r2(
+                manifest=self._manifest(len(payload)),
+                s3=fake_r2,
+                mirror_base="https://dl.lven.asia/apps",
+                apps_to_mirror={"codex"},
+                keep_versions=2,
+                doge_s3=fake_doge,
+            )
+
+        dl_mock.assert_not_called()
+        self.assertEqual(fake_r2.uploaded, [])
+        self.assertEqual(fake_doge.uploaded, [])
+        art = out["apps"]["codex"]["platforms"]["windows-x64"]
+        self.assertEqual(art["url"], f"https://dl.lven.asia/{self.KEY}")
+        self.assertEqual(art["sha256"], "deadbeef")
+
+    def test_desktop_uploads_both_buckets_when_neither_has_artifact(self) -> None:
+        import unittest.mock
+
+        payload = b"fake-codex-msix-payload"
+        fake_r2 = FakeS3()
+        fake_doge = FakeS3()
+
+        def fake_download(url: str, dest: Path, expected_size: int | None = None) -> None:
+            dest.write_bytes(payload)
+
+        with unittest.mock.patch.object(mod, "download_file", side_effect=fake_download) as dl_mock:
+            out = mod.mirror_manifest_to_r2(
+                manifest=self._manifest(len(payload)),
+                s3=fake_r2,
+                mirror_base="https://dl.lven.asia/apps",
+                apps_to_mirror={"codex"},
+                keep_versions=2,
+                doge_s3=fake_doge,
+            )
+
+        self.assertEqual(dl_mock.call_count, 1)
+        self.assertEqual([k for k, _, _ in fake_r2.uploaded], [self.KEY])
+        self.assertEqual([k for k, _, _ in fake_doge.uploaded], [self.KEY])
+        art = out["apps"]["codex"]["platforms"]["windows-x64"]
+        self.assertEqual(art["url"], f"https://dl.lven.asia/{self.KEY}")
+
+    def test_main_backfills_doge_when_primary_has_desktop_artifact(self) -> None:
+        import json
+        import os
+        import tempfile
+        from unittest import mock
+
+        payload = b"fake-codex-msix-payload"
+        with tempfile.TemporaryDirectory() as tmp:
+            mf_path = Path(tmp) / "manifest.json"
+            mf_path.write_text(
+                json.dumps(self._manifest(len(payload))),
+                encoding="utf-8",
+            )
+
+            fake_r2 = FakeS3(existing={self.KEY: {"ContentLength": len(payload)}})
+            fake_doge = FakeS3()
+
+            def make_s3(bucket, endpoint_url, region="auto", env_overrides=None, **kwargs):
+                return fake_doge if bucket == "doge-bucket" else fake_r2
+
+            def fake_download(url: str, dest: Path, expected_size: int | None = None) -> None:
+                dest.write_bytes(payload)
+
+            env_patch = {
+                "R2_BUCKET": "r2-bucket",
+                "R2_ENDPOINT_URL": "https://r2.example.com",
+                "DOGE_ACCESS_KEY": "doge_ak",
+                "DOGE_SECRET_KEY": "doge_sk",
+                "DOGE_OSS_BUCKET": "tako-oss",
+                "MIRROR_APPS_BASE": "https://dl.lven.asia/apps",
+            }
+            with mock.patch.dict(os.environ, env_patch, clear=False), \
+                mock.patch.object(
+                    mod,
+                    "fetch_dogecloud_s3_credentials",
+                    return_value=("doge-bucket", "https://cos.ap-shanghai.myqcloud.com", "ap-shanghai", {}),
+                ), \
+                mock.patch.object(mod, "S3Client", side_effect=make_s3), \
+                mock.patch.object(mod, "download_file", side_effect=fake_download), \
+                mock.patch.object(mod, "refresh_dogecloud_cdn_urls") as refresh_mock:
+                rc = mod.main(["--manifest", str(mf_path)])
+
+            self.assertEqual(rc, 0)
+            doge_keys = [k for k, _, _ in fake_doge.uploaded]
+            self.assertIn(self.KEY, doge_keys)
+            self.assertIn("tako-switch/manifest.json", doge_keys)
+            self.assertEqual(fake_r2.uploaded[0][0], "tako-switch/manifest.json")
+            self.assertEqual(len(fake_r2.uploaded), 1)
+            updated = json.loads(mf_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                updated["apps"]["codex"]["platforms"]["windows-x64"]["url"],
+                f"https://dl.lven.asia/{self.KEY}",
+            )
+            refresh_mock.assert_called_once_with(
+                "doge_ak",
+                "doge_sk",
+                ["https://dl.lven.asia/tako-switch/manifest.json"],
+                rtype="url",
+            )
+
+    def test_main_fails_fast_when_doge_configured_but_client_unavailable(self) -> None:
+        import json
+        import os
+        import tempfile
+        from unittest import mock
+
+        payload = b"fake-codex-msix-payload"
+        with tempfile.TemporaryDirectory() as tmp:
+            mf_path = Path(tmp) / "manifest.json"
+            original = json.dumps(self._manifest(len(payload)))
+            mf_path.write_text(original, encoding="utf-8")
+
+            fake_r2 = FakeS3(existing={self.KEY: {"ContentLength": len(payload)}})
+
+            env_patch = {
+                "R2_BUCKET": "r2-bucket",
+                "R2_ENDPOINT_URL": "https://r2.example.com",
+                "DOGE_ACCESS_KEY": "doge_ak",
+                "DOGE_SECRET_KEY": "doge_sk",
+                "DOGE_OSS_BUCKET": "tako-oss",
+                "MIRROR_APPS_BASE": "https://dl.lven.asia/apps",
+            }
+            with mock.patch.dict(os.environ, env_patch, clear=False), \
+                mock.patch.object(
+                    mod,
+                    "fetch_dogecloud_s3_credentials",
+                    side_effect=RuntimeError("tmp_token down"),
+                ), \
+                mock.patch.object(mod, "S3Client", return_value=fake_r2), \
+                mock.patch.object(mod, "download_file") as dl_mock:
+                rc = mod.main(["--manifest", str(mf_path)])
+
+            self.assertEqual(rc, 1)
+            dl_mock.assert_not_called()
+            self.assertEqual(fake_r2.uploaded, [])
+            # Manifest must stay untouched (no dl.lven.asia URL published without a verified
+            # domestic object).
+            self.assertEqual(mf_path.read_text(encoding="utf-8"), original)
+
+
 class ManifestCdnRefreshTests(unittest.TestCase):
     def test_derive_cdn_origin(self) -> None:
         self.assertEqual(mod.derive_cdn_origin("https://dl.lven.asia/apps"), "https://dl.lven.asia")

@@ -3,9 +3,11 @@
 
 Design principles:
 - Zero third-party Python dependencies (stdlib + `aws` CLI + `curl` preinstalled on GitHub-hosted runners).
-- Idempotent & incremental: skips download/upload if the exact object key already exists in R2.
+- Idempotent & incremental: skips download/upload only when the exact object key already exists
+  (with matching size) in every configured target bucket (R2 and, when configured, DogeCloud OSS).
 - Safe manifest switching: only rewrites an artifact's `url` to the China CDN mirror (keeping the official
-  URL as `fallbackUrl`) AFTER confirming the object exists in R2. Never publishes broken 404 mirror URLs.
+  URL as `fallbackUrl`) AFTER confirming the object exists in R2 and, when configured, DogeCloud OSS.
+  Never publishes broken 404 mirror URLs.
 - Automatic retention pruning: keeps only the newest N versions per (app, platform) prefix so storage stays
   well within Cloudflare R2's 10 GB free tier.
 """
@@ -578,7 +580,15 @@ def mirror_manifest_to_r2(
     keep_versions: int = DEFAULT_KEEP_VERSIONS,
     dry_run: bool = False,
     skip_prune: bool = False,
+    doge_s3: S3Client | None = None,
 ) -> dict:
+    """Mirror desktop installers from manifest into the primary bucket, plus the China-facing
+    DogeCloud OSS bucket when `doge_s3` is configured.
+
+    When DogeCloud OSS is configured, an artifact is only considered ready (and its `url` only
+    rewritten to the China CDN mirror) once the same key exists with matching size in BOTH the
+    primary bucket and the DogeCloud bucket. A primary-only hit is never skipped for DogeCloud.
+    """
     apps = manifest.get("apps") or {}
     for app_id, app_entry in apps.items():
         if app_id.lower() not in apps_to_mirror:
@@ -598,7 +608,7 @@ def mirror_manifest_to_r2(
             expected_size = art.get("size") if isinstance(art.get("size"), int) else None
             head = None if dry_run else s3.head_object(key)
 
-            obj_ready = False
+            primary_ready = False
             obj_sha256 = art.get("sha256")
             obj_size = expected_size
 
@@ -606,16 +616,36 @@ def mirror_manifest_to_r2(
                 remote_size = head.get("ContentLength")
                 if expected_size is None or remote_size == expected_size:
                     print(f"[skip] {key} already exists in s3://{s3.bucket} ({remote_size} bytes)")
-                    obj_ready = True
+                    primary_ready = True
                     meta = {k.lower(): v for k, v in (head.get("Metadata") or {}).items()}
                     if not obj_sha256 and meta.get("sha256"):
                         obj_sha256 = meta["sha256"]
                     if isinstance(remote_size, int) and remote_size > 0:
                         obj_size = remote_size
 
-            if not obj_ready:
+            doge_ready = True
+            if doge_s3 is not None:
+                doge_ready = False
+                doge_head = doge_s3.head_object(key)
+                if doge_head is not None:
+                    doge_size = doge_head.get("ContentLength")
+                    if expected_size is None or doge_size == expected_size:
+                        print(
+                            f"[skip] {key} already exists in DogeCloud OSS "
+                            f"s3://{doge_s3.bucket} ({doge_size} bytes)"
+                        )
+                        doge_ready = True
+
+            obj_ready = primary_ready and doge_ready
+            if not primary_ready or not doge_ready:
                 if dry_run:
-                    print(f"[dry-run] would mirror {official_url} -> s3://{s3.bucket}/{key}")
+                    if not primary_ready:
+                        print(f"[dry-run] would mirror {official_url} -> s3://{s3.bucket}/{key}")
+                    if not doge_ready and doge_s3 is not None:
+                        print(
+                            f"[dry-run] would mirror {official_url} -> "
+                            f"DogeCloud OSS s3://{doge_s3.bucket}/{key}"
+                        )
                     obj_ready = True
                 else:
                     with tempfile.TemporaryDirectory(prefix="tako-r2-mirror-") as tmp_dir:
@@ -635,15 +665,33 @@ def mirror_manifest_to_r2(
                                 f"SHA-512 mismatch for {official_url}: expected {expected_sha512}, got {actual_sha512}"
                             )
 
-                        print(f"[upload] s3://{s3.bucket}/{key} ({actual_size} bytes, sha256={actual_sha256[:12]}...)")
-                        s3.upload_file(
-                            local_file,
-                            key,
-                            cache_control="public, max-age=31536000, immutable",
-                            content_type="application/octet-stream",
-                            metadata={"sha256": actual_sha256},
-                        )
-                        obj_ready = True
+                        if not primary_ready:
+                            print(
+                                f"[upload] s3://{s3.bucket}/{key} "
+                                f"({actual_size} bytes, sha256={actual_sha256[:12]}...)"
+                            )
+                            s3.upload_file(
+                                local_file,
+                                key,
+                                cache_control="public, max-age=31536000, immutable",
+                                content_type="application/octet-stream",
+                                metadata={"sha256": actual_sha256},
+                            )
+                            primary_ready = True
+                        if not doge_ready and doge_s3 is not None:
+                            print(
+                                f"[upload] to DogeCloud OSS s3://{doge_s3.bucket}/{key} "
+                                f"({actual_size} bytes, sha256={actual_sha256[:12]}...)"
+                            )
+                            doge_s3.upload_file(
+                                local_file,
+                                key,
+                                cache_control="public, max-age=31536000, immutable",
+                                content_type="application/octet-stream",
+                                metadata={"sha256": actual_sha256},
+                            )
+                            doge_ready = True
+                        obj_ready = primary_ready and doge_ready
                         obj_sha256 = actual_sha256
                         obj_size = actual_size
 
@@ -1140,7 +1188,14 @@ def main(argv: list[str] | None = None) -> int:
                 env_overrides=d_env,
             )
         except Exception as exc:
-            print(f"[warn] direct DogeCloud manifest sync skipped: {exc}", file=sys.stderr)
+            # The China CDN (dl.lven.asia) is backed by DogeCloud OSS. Without a usable domestic
+            # bucket client we cannot verify or backfill domestic objects, so publishing mirror
+            # URLs would risk pointing the manifest at 404s. Fail fast instead.
+            print(
+                f"[error] DogeCloud OSS is configured but its S3 client could not be created: {exc}",
+                file=sys.stderr,
+            )
+            return 1
 
     doge_manifest_keys: list[str] = []
 
@@ -1158,6 +1213,7 @@ def main(argv: list[str] | None = None) -> int:
             keep_versions=args.keep_versions,
             dry_run=args.dry_run,
             skip_prune=is_canary,
+            doge_s3=doge_sync_client,
         )
 
         if args.pinned:
