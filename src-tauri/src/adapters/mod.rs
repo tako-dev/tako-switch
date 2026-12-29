@@ -665,19 +665,23 @@ pub fn sync_managed_agy_feedback_markdown(
 }
 
 #[cfg(target_os = "macos")]
+use crate::adapters::asar_patch::run_command_with_timeout;
+#[cfg(target_os = "macos")]
 pub fn sync_macos_apple_languages(paths: &AppPaths, bundle_id: &str, enable: bool) {
     if paths.is_test {
         return;
     }
+    let mut cmd = std::process::Command::new("/usr/bin/defaults");
     if enable {
-        let _ = std::process::Command::new("/usr/bin/defaults")
-            .args(["write", bundle_id, "AppleLanguages", "-array", "zh-Hans"])
-            .output();
+        cmd.args(["write", bundle_id, "AppleLanguages", "-array", "zh-Hans"]);
     } else {
-        let _ = std::process::Command::new("/usr/bin/defaults")
-            .args(["delete", bundle_id, "AppleLanguages"])
-            .output();
+        cmd.args(["delete", bundle_id, "AppleLanguages"]);
     }
+    let _ = run_command_with_timeout(
+        &mut cmd,
+        std::time::Duration::from_secs(10),
+        "defaults 同步应用语言偏好",
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -686,12 +690,16 @@ pub fn read_macos_app_bundle_version(app_path: &Path) -> Option<String> {
     if !plist.exists() {
         return None;
     }
-    let out = std::process::Command::new("/usr/bin/defaults")
-        .arg("read")
+    let mut cmd = std::process::Command::new("/usr/bin/defaults");
+    cmd.arg("read")
         .arg(&plist)
-        .arg("CFBundleShortVersionString")
-        .output()
-        .ok()?;
+        .arg("CFBundleShortVersionString");
+    let out = run_command_with_timeout(
+        &mut cmd,
+        std::time::Duration::from_secs(10),
+        "defaults 读取应用版本",
+    )
+    .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -705,12 +713,14 @@ pub fn read_macos_bundle_id(app_path: &Path) -> Option<String> {
     if !plist.exists() {
         return None;
     }
-    let out = std::process::Command::new("/usr/bin/defaults")
-        .arg("read")
-        .arg(&plist)
-        .arg("CFBundleIdentifier")
-        .output()
-        .ok()?;
+    let mut cmd = std::process::Command::new("/usr/bin/defaults");
+    cmd.arg("read").arg(&plist).arg("CFBundleIdentifier");
+    let out = run_command_with_timeout(
+        &mut cmd,
+        std::time::Duration::from_secs(10),
+        "defaults 读取应用标识",
+    )
+    .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -720,29 +730,38 @@ pub fn read_macos_bundle_id(app_path: &Path) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 pub fn is_macos_bundle_id_running(bundle_id: &str) -> bool {
-    if let Ok(out) = std::process::Command::new("/usr/bin/lsappinfo")
-        .args(["find", &format!("bundleid={bundle_id}")])
-        .output()
-    {
+    let mut ls_cmd = std::process::Command::new("/usr/bin/lsappinfo");
+    ls_cmd.args(["find", &format!("bundleid={bundle_id}")]);
+    if let Ok(out) = run_command_with_timeout(
+        &mut ls_cmd,
+        std::time::Duration::from_secs(5),
+        "lsappinfo 查询应用运行状态",
+    ) {
         return out.status.success() && String::from_utf8_lossy(&out.stdout).contains("ASN:");
     }
     let script = format!("application id \"{bundle_id}\" is running");
-    std::process::Command::new("/usr/bin/osascript")
-        .arg("-e")
-        .arg(script)
-        .output()
-        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
-        .unwrap_or(false)
+    let mut osa_cmd = std::process::Command::new("/usr/bin/osascript");
+    osa_cmd.arg("-e").arg(script);
+    run_command_with_timeout(
+        &mut osa_cmd,
+        std::time::Duration::from_secs(8),
+        "osascript 查询应用运行状态",
+    )
+    .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
+    .unwrap_or(false)
 }
 
 #[cfg(target_os = "macos")]
 pub fn quit_macos_bundle_id(bundle_id: &str) -> Result<(), String> {
     let script = format!("tell application id \"{bundle_id}\" to quit");
-    let out = std::process::Command::new("/usr/bin/osascript")
-        .arg("-e")
-        .arg(script)
-        .output()
-        .map_err(|e| format!("退出应用失败: {e}"))?;
+    let mut osa_cmd = std::process::Command::new("/usr/bin/osascript");
+    osa_cmd.arg("-e").arg(script);
+    let out = run_command_with_timeout(
+        &mut osa_cmd,
+        std::time::Duration::from_secs(15),
+        "osascript 退出应用",
+    )
+    .map_err(|e| format!("退出应用失败: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "退出应用失败: {}",
@@ -766,11 +785,14 @@ pub fn launch_macos_app(app_path: Option<&Path>, fallback_bundle_id: &str) -> Re
 #[cfg(target_os = "macos")]
 pub fn reopen_and_activate_macos_bundle_id(bundle_id: &str) -> Result<(), String> {
     let script = format!("tell application id \"{bundle_id}\"\nreopen\nactivate\nend tell");
-    let out = std::process::Command::new("/usr/bin/osascript")
-        .arg("-e")
-        .arg(script)
-        .output()
-        .map_err(|e| format!("唤醒应用窗口失败: {e}"))?;
+    let mut osa_cmd = std::process::Command::new("/usr/bin/osascript");
+    osa_cmd.arg("-e").arg(script);
+    let out = run_command_with_timeout(
+        &mut osa_cmd,
+        std::time::Duration::from_secs(10),
+        "osascript 唤醒应用窗口",
+    )
+    .map_err(|e| format!("唤醒应用窗口失败: {e}"))?;
     if out.status.success() {
         Ok(())
     } else {

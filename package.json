@@ -18,6 +18,7 @@
     "tauri": "tauri",
     "test:claude-permission-ui": "node scripts/test_claude_permission_ui.mjs",
     "test:network-diag-ui": "node scripts/test_network_diagnostics_ui.mjs",
+    "test:ui-patch-progress": "node --test scripts/test_ui_patch_progress.mjs",
     "test:remote-state-cache": "node scripts/test_remote_state_cache.mjs"
   },
   "dependencies": {

@@ -1,7 +1,10 @@
 use crate::adapters::asar_patch::{
+    cleanup_stale_ui_patch_temp_files, cleanup_stale_ui_patch_temp_siblings,
     make_msix_readonly_prompt, probe_bundle_write_access, update_info_plist_asar_key_hash,
     write_bundle_file_checked,
 };
+#[cfg(target_os = "macos")]
+use crate::adapters::asar_patch::run_command_with_timeout;
 pub use crate::adapters::asar_patch::{
     classify_io_error_for_os, format_ui_patch_block_error, inspect_electron_asar_integrity_fuse,
     parse_ui_patch_block_error, patch_windows_pe_asar_integrity, UiPatchBlockKind,
@@ -28,6 +31,10 @@ pub const PATCH_GUARD_COMMENT: &str = "/* __TAKO_AGY_ZH_PATCH_V1__ */";
 pub const ANTIGRAVITY_UI_PATCH_ENGINE_REV: u32 = 2;
 pub const ANTIGRAVITY_ZH_DICT_JSON: &str = include_str!("antigravity_zh_dict.json");
 const ASAR_INTEGRITY_BLOCK_SIZE: usize = 4 * 1024 * 1024;
+#[cfg(target_os = "macos")]
+const PLUTIL_TIMEOUT_SECS: u64 = 30;
+#[cfg(target_os = "macos")]
+const MACOS_CODESIGN_TIMEOUT_SECS: u64 = 180;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1806,15 +1813,26 @@ fn update_target_info_plist_integrity(
 
     #[cfg(target_os = "macos")]
     if !is_test && raw_bytes.starts_with(b"bplist00") {
-        let _ = std::process::Command::new("/usr/bin/plutil")
-            .args([
-                "-replace",
-                r"ElectronAsarIntegrity.Resources/app\.asar.hash",
-                "-string",
-                new_header_sha256,
-            ])
-            .arg(info_plist_path)
-            .output();
+        let mut cmd = std::process::Command::new("/usr/bin/plutil");
+        cmd.args([
+            "-replace",
+            r"ElectronAsarIntegrity.Resources/app\.asar.hash",
+            "-string",
+            new_header_sha256,
+        ])
+        .arg(info_plist_path);
+        let out = run_command_with_timeout(
+            &mut cmd,
+            std::time::Duration::from_secs(PLUTIL_TIMEOUT_SECS),
+            "plutil 更新 Info.plist 完整性哈希",
+        )?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(format!(
+                "更新 {} 的 ElectronAsarIntegrity 哈希失败: {stderr}",
+                info_plist_path.display()
+            ));
+        }
     }
     #[cfg(not(target_os = "macos"))]
     let _ = is_test;
@@ -1961,19 +1979,23 @@ pub(crate) fn resign_macos_outer_bundle_for(
     let tmp_ent_path = backup_dir.join(format!(".entitlements.{}.plist", std::process::id()));
 
     let mut has_entitlements = false;
-    if let Ok(ent_out) = std::process::Command::new("/usr/bin/codesign")
+    let mut ent_cmd = std::process::Command::new("/usr/bin/codesign");
+    ent_cmd
         .args(["-d", "--entitlements", ":-"])
-        .arg(bundle_root)
-        .output()
-    {
-        if ent_out.status.success() && !ent_out.stdout.is_empty() {
-            let stdout_str = String::from_utf8_lossy(&ent_out.stdout);
-            if stdout_str.contains("<plist") {
-                if let Some(sanitized) = sanitize_macos_adhoc_entitlements_plist(&stdout_str) {
-                    fs::write(&tmp_ent_path, sanitized.as_bytes())
-                        .map_err(|e| format!("写入临时 entitlements 失败: {e}"))?;
-                    has_entitlements = true;
-                }
+        .arg(bundle_root);
+    let ent_out = run_command_with_timeout(
+        &mut ent_cmd,
+        std::time::Duration::from_secs(MACOS_CODESIGN_TIMEOUT_SECS),
+        "codesign 读取签名权限",
+    )
+    .map_err(|e| format!("读取 {} 签名权限失败: {e}", app_id.display_name()))?;
+    if ent_out.status.success() && !ent_out.stdout.is_empty() {
+        let stdout_str = String::from_utf8_lossy(&ent_out.stdout);
+        if stdout_str.contains("<plist") {
+            if let Some(sanitized) = sanitize_macos_adhoc_entitlements_plist(&stdout_str) {
+                fs::write(&tmp_ent_path, sanitized.as_bytes())
+                    .map_err(|e| format!("写入临时 entitlements 失败: {e}"))?;
+                has_entitlements = true;
             }
         }
     }
@@ -1986,12 +2008,16 @@ pub(crate) fn resign_macos_outer_bundle_for(
     }
     cmd.args(["--sign", "-"]).arg(bundle_root);
 
-    let sign_res = cmd.output();
+    let sign_res = run_command_with_timeout(
+        &mut cmd,
+        std::time::Duration::from_secs(MACOS_CODESIGN_TIMEOUT_SECS),
+        "codesign 本地重签",
+    );
     if tmp_ent_path.exists() {
         let _ = fs::remove_file(&tmp_ent_path);
     }
 
-    let out = sign_res.map_err(|e| format!("调用 codesign 失败: {e}"))?;
+    let out = sign_res.map_err(|e| format!("本地重签 {} 失败: {e}", app_id.display_name()))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         let lower = stderr.to_ascii_lowercase();
@@ -2165,6 +2191,13 @@ pub fn patch_antigravity_ui_for_paths(paths: &AppPaths) -> Result<UiPatchInfo, S
         TargetResolution::Found(t) => t,
     };
 
+    let backup_dir = ui_patch_backup_dir(paths);
+    cleanup_stale_ui_patch_temp_files(&backup_dir, true);
+    cleanup_stale_ui_patch_temp_siblings(&target.asar_path);
+    if let Some(ref plist_path) = target.info_plist_path {
+        cleanup_stale_ui_patch_temp_siblings(plist_path);
+    }
+
     let current_bytes = fs::read(&target.asar_path)
         .map_err(|e| format!("读取 {} 失败: {e}", target.asar_path.display()))?;
     if target
@@ -2180,7 +2213,6 @@ pub fn patch_antigravity_ui_for_paths(paths: &AppPaths) -> Result<UiPatchInfo, S
         )));
     }
     let current_archive = AsarArchive::parse(&current_bytes)?;
-    let backup_dir = ui_patch_backup_dir(paths);
 
     let target_patch_version = effective_ui_patch_version(paths, AppId::Antigravity);
 
@@ -2356,6 +2388,11 @@ pub fn restore_antigravity_ui_for_paths(paths: &AppPaths) -> Result<UiPatchInfo,
         .map_err(|e| format!("读取 {} 失败: {e}", target.asar_path.display()))?;
     let current_archive = AsarArchive::parse(&current_bytes)?;
     let backup_dir = ui_patch_backup_dir(paths);
+    cleanup_stale_ui_patch_temp_files(&backup_dir, true);
+    cleanup_stale_ui_patch_temp_siblings(&target.asar_path);
+    if let Some(ref plist_path) = target.info_plist_path {
+        cleanup_stale_ui_patch_temp_siblings(plist_path);
+    }
     let meta_path = backup_dir.join("patch-meta.json");
 
     // If current ASAR is unpatched (e.g. upgraded by official updater), NEVER overwrite with stale backup.

@@ -13,10 +13,13 @@ use crate::adapters::asar_patch::{
     patch_electron_integrity_digest_slots_in_file, scan_active_electron_integrity_digest_slots,
 };
 use crate::adapters::asar_patch::{
+    cleanup_stale_ui_patch_temp_files, cleanup_stale_ui_patch_temp_siblings,
     format_ui_patch_block_error, inspect_electron_asar_integrity_fuse, make_msix_readonly_prompt,
     patch_windows_pe_asar_integrity, probe_bundle_write_access, read_bundle_file_checked,
     update_info_plist_asar_key_hash, write_bundle_file_checked,
 };
+#[cfg(target_os = "macos")]
+use crate::adapters::asar_patch::run_command_with_timeout;
 use crate::adapters::claude_i18n_catalog::{
     has_supported_ion_i18n_catalog, patch_archive_frame_shell_i18n,
     patch_ion_index_html_catalogs_meta, prepare_ion_catalog, translate_en_to_zh,
@@ -1801,10 +1804,21 @@ fn update_claude_info_plist_integrity(
                 new_ion_header_sha256,
             ),
         ] {
-            let _ = std::process::Command::new("/usr/bin/plutil")
-                .args(["-replace", key, "-string", hash])
-                .arg(info_plist_path)
-                .output();
+            let mut cmd = std::process::Command::new("/usr/bin/plutil");
+            cmd.args(["-replace", key, "-string", hash])
+                .arg(info_plist_path);
+            let out = run_command_with_timeout(
+                &mut cmd,
+                std::time::Duration::from_secs(30),
+                "plutil 更新 Info.plist 完整性哈希",
+            )?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(format!(
+                    "更新 {} 的 ElectronAsarIntegrity 哈希失败: {stderr}",
+                    info_plist_path.display()
+                ));
+            }
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -1861,15 +1875,28 @@ fn copy_file_cow_or_regular(src: &Path, dst: &Path) -> Result<(), String> {
         std::process::id()
     ));
     let _ = fs::remove_file(&tmp);
-    let cow_ok = std::process::Command::new("/bin/cp")
-        .args(["-c", "-p"])
-        .arg(src)
-        .arg(&tmp)
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let mut cp_cmd = std::process::Command::new("/bin/cp");
+    cp_cmd.args(["-c", "-p"]).arg(src).arg(&tmp);
+    let cow_ok = match run_command_with_timeout(
+        &mut cp_cmd,
+        std::time::Duration::from_secs(120),
+        "复制大体积应用文件",
+    ) {
+        Ok(o) => o.status.success(),
+        Err(err) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!(
+                "复制 {} -> {} 失败: {err}",
+                src.display(),
+                dst.display()
+            ));
+        }
+    };
     if !cow_ok {
-        fs::copy(src, &tmp)
-            .map_err(|e| format!("复制 {} -> {} 失败: {e}", src.display(), dst.display()))?;
+        if let Err(e) = fs::copy(src, &tmp) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("复制 {} -> {} 失败: {e}", src.display(), dst.display()));
+        }
     }
     fs::rename(&tmp, dst).map_err(|e| {
         let _ = fs::remove_file(&tmp);
@@ -2179,6 +2206,13 @@ pub fn patch_claude_ui_for_paths(paths: &AppPaths) -> Result<UiPatchInfo, String
         }
         ClaudeTargetResolution::Found(t) => *t,
     };
+
+    cleanup_stale_ui_patch_temp_files(&ui_patch_backup_dir(paths), true);
+    cleanup_stale_ui_patch_temp_siblings(&target.app_asar_path);
+    cleanup_stale_ui_patch_temp_siblings(&target.ion_asar_path);
+    if let Some(ref plist_path) = target.info_plist_path {
+        cleanup_stale_ui_patch_temp_siblings(plist_path);
+    }
 
     let current_app_bytes = read_bundle_file_checked(AppId::Claude, "patch", &target.app_asar_path)?;
     let current_ion_bytes = read_bundle_file_checked(AppId::Claude, "patch", &target.ion_asar_path)?;
@@ -2557,6 +2591,13 @@ pub fn restore_claude_ui_for_paths(paths: &AppPaths) -> Result<UiPatchInfo, Stri
         }
         ClaudeTargetResolution::Found(t) => *t,
     };
+
+    cleanup_stale_ui_patch_temp_files(&ui_patch_backup_dir(paths), true);
+    cleanup_stale_ui_patch_temp_siblings(&target.app_asar_path);
+    cleanup_stale_ui_patch_temp_siblings(&target.ion_asar_path);
+    if let Some(ref plist_path) = target.info_plist_path {
+        cleanup_stale_ui_patch_temp_siblings(plist_path);
+    }
 
     let current_app_bytes =
         read_bundle_file_checked(AppId::Claude, "restore", &target.app_asar_path)?;
@@ -2998,6 +3039,243 @@ mod tests {
             zh_map.get("k2").and_then(Value::as_str),
             Some("全新会话（云端词典）")
         );
+    }
+
+    #[test]
+    fn auto_sync_failure_emits_terminal_error_progress_and_records_failed_app() {
+        let tmp = TempDir::new().unwrap();
+        let (paths, _app_dir) = setup_fake_macos_claude_bundle(tmp.path(), "1.1.0");
+
+        let mut st = crate::config::read_switch_state(&paths);
+        st.prefer_chinese_ui = true;
+        crate::config::save_switch_state(&paths, &st).unwrap();
+
+        patch_claude_ui_for_paths(&paths).unwrap();
+
+        // A newer overlay pack marks the existing patch as updatable.
+        let overlay = r#"{"New chat":"全新会话（云端词典）"}"#.as_bytes();
+        let sha = sha256_hex(overlay);
+        assert!(crate::adapters::install_i18n_pack_bytes(
+            &paths,
+            AppId::Claude,
+            "20261123.9",
+            overlay,
+            Some(&sha),
+            None,
+        )
+        .unwrap());
+        assert!(inspect_claude_ui_patch(&paths).update_available);
+
+        // Corrupt the clean backup so every patch attempt deterministically fails.
+        let backup_dir = ui_patch_backup_dir(&paths);
+        fs::write(backup_dir.join("app.asar.orig"), b"corrupted-backup").unwrap();
+
+        // Repeated auto-sync attempts must each terminate with a readable error event
+        // instead of stalling the UI progress bar at the first milestone (18% -> visual 40%).
+        // Parallel unit tests may briefly hold the global patch lock; retry until this call
+        // actually acquires it (busy calls intentionally return an empty report immediately).
+        for attempt in 0..2 {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let (report, events) = loop {
+                let mut events = Vec::new();
+                let report = crate::auto_sync_pending_ui_patches_for_paths_with_progress(
+                    &paths,
+                    None,
+                    |evt| events.push(evt),
+                );
+                if !events.is_empty()
+                    || !report.failed.is_empty()
+                    || !report.updated.is_empty()
+                    || std::time::Instant::now() >= deadline
+                {
+                    break (report, events);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            assert!(report.updated.is_empty(), "attempt {attempt}: no app should update");
+            assert_eq!(report.failed.len(), 1, "attempt {attempt}: must record failure");
+            assert_eq!(report.failed[0].0, AppId::Claude);
+            assert!(
+                report.failed[0].1.contains("SHA-256") || report.failed[0].1.contains("备份"),
+                "attempt {attempt}: readable failure expected, got {}",
+                report.failed[0].1
+            );
+
+            let first = events.first().expect("must emit start progress");
+            assert_eq!(first.stage, "patching");
+            assert_eq!(first.percent, 18);
+            let last = events.last().expect("must emit terminal progress event");
+            assert_eq!(last.stage, "error");
+            assert_eq!(last.percent, 100);
+            assert!(last.message.contains("自动更新汉化未完成"));
+            assert!(last.message.contains("Claude"));
+            assert!(last.message.contains("SHA-256") || last.message.contains("备份"));
+        }
+    }
+
+    #[test]
+    fn repeated_identical_auto_sync_failure_suppresses_whole_round_without_reopening_progress() {
+        let tmp = TempDir::new().unwrap();
+        let (paths, _app_dir) = setup_fake_macos_claude_bundle(tmp.path(), "1.1.0");
+        let mut st = crate::config::read_switch_state(&paths);
+        st.prefer_chinese_ui = true;
+        crate::config::save_switch_state(&paths, &st).unwrap();
+
+        patch_claude_ui_for_paths(&paths).unwrap();
+        let overlay = r#"{"New chat":"全新会话（云端词典）"}"#.as_bytes();
+        let sha = sha256_hex(overlay);
+        assert!(crate::adapters::install_i18n_pack_bytes(
+            &paths,
+            AppId::Claude,
+            "20261123.9",
+            overlay,
+            Some(&sha),
+            None,
+        )
+        .unwrap());
+        let backup_dir = ui_patch_backup_dir(&paths);
+        fs::write(backup_dir.join("app.asar.orig"), b"corrupted-backup").unwrap();
+
+        let run_round = |previous_error: Option<String>| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                let mut events = Vec::new();
+                let (report, next_error, progress_emitted) =
+                    crate::execute_auto_sync_round_with_dedupe(
+                        &paths,
+                        previous_error.clone(),
+                        |evt| events.push(evt.clone()),
+                    );
+                if !events.is_empty()
+                    || !report.failed.is_empty()
+                    || std::time::Instant::now() >= deadline
+                {
+                    return (report, next_error, progress_emitted, events);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+
+        // First failure round: start + terminal error are both delivered.
+        let (report1, error1, emitted1, events1) = run_round(None);
+        assert_eq!(report1.failed.len(), 1);
+        assert!(emitted1);
+        assert_eq!(events1.first().map(|e| e.stage.as_str()), Some("patching"));
+        assert_eq!(events1.first().map(|e| e.percent), Some(18));
+        assert_eq!(events1.last().map(|e| e.stage.as_str()), Some("error"));
+        assert_eq!(events1.last().map(|e| e.percent), Some(100));
+        let error1 = error1.expect("failure signature must be recorded");
+
+        // Identical retry: the WHOLE round is suppressed — no 18% patching event reopens the
+        // progress card only to miss its terminal event.
+        let (report2, error2, emitted2, events2) = run_round(Some(error1.clone()));
+        assert_eq!(report2.failed.len(), 1);
+        assert!(!emitted2, "identical repeated failure must not emit any progress event");
+        assert!(events2.is_empty(), "no start/terminal event may be emitted: {events2:?}");
+        assert_eq!(error2.as_deref(), Some(error1.as_str()));
+
+        // A changed failure message is delivered again (start + new terminal error).
+        fs::remove_file(backup_dir.join("app.asar.orig")).unwrap();
+        let (report3, error3, emitted3, events3) = run_round(error2);
+        assert_eq!(report3.failed.len(), 1);
+        assert!(emitted3);
+        assert_eq!(events3.first().map(|e| e.stage.as_str()), Some("patching"));
+        assert_eq!(events3.first().map(|e| e.percent), Some(18));
+        assert_eq!(events3.last().map(|e| e.stage.as_str()), Some("error"));
+        assert_eq!(events3.last().map(|e| e.percent), Some(100));
+        assert!(
+            events3
+                .last()
+                .is_some_and(|e| e.message.contains("缺少") || e.message.contains("备份")),
+            "expected missing-backup error, got {:?}",
+            events3.last()
+        );
+        let error3 = error3.expect("changed failure signature must be recorded");
+        assert_ne!(error3, error1);
+
+        // Identical changed failure again is also fully suppressed.
+        let (_report4, error4, emitted4, events4) = run_round(Some(error3.clone()));
+        assert!(!emitted4);
+        assert!(events4.is_empty());
+        assert_eq!(error4.as_deref(), Some(error3.as_str()));
+    }
+
+    #[test]
+    fn manual_toggle_surfaces_non_permission_patch_failures_instead_of_claiming_success() {
+        let tmp = TempDir::new().unwrap();
+        let (paths, _app_dir) = setup_fake_macos_claude_bundle(tmp.path(), "1.1.0");
+
+        let mut st = crate::config::read_switch_state(&paths);
+        st.prefer_chinese_ui = true;
+        crate::config::save_switch_state(&paths, &st).unwrap();
+
+        patch_claude_ui_for_paths(&paths).unwrap();
+        let overlay = r#"{"New chat":"全新会话（云端词典）"}"#.as_bytes();
+        let sha = sha256_hex(overlay);
+        assert!(crate::adapters::install_i18n_pack_bytes(
+            &paths,
+            AppId::Claude,
+            "20261123.9",
+            overlay,
+            Some(&sha),
+            None,
+        )
+        .unwrap());
+        fs::write(ui_patch_backup_dir(&paths).join("app.asar.orig"), b"corrupted-backup").unwrap();
+
+        let mut events = Vec::new();
+        let err = crate::apply_prefer_chinese_ui_for_paths_with_progress(
+            &paths,
+            true,
+            true,
+            false,
+            |evt| events.push(evt),
+        )
+        .expect_err("non-permission patch failure must surface as Err");
+        assert!(err.contains("界面汉化未完成"), "unexpected error: {err}");
+        assert!(err.contains("Claude"));
+        let last = events.last().expect("must emit terminal event");
+        assert_eq!(last.stage, "error");
+        assert_eq!(last.percent, 100);
+        // Config layer still committed before the ASAR failure.
+        assert!(crate::config::read_switch_state(&paths).prefer_chinese_ui);
+    }
+
+    #[test]
+    fn patch_cleans_stale_temp_leftovers_and_repeated_patches_keep_backups_clean() {
+        let tmp = TempDir::new().unwrap();
+        let (paths, app_dir) = setup_fake_macos_claude_bundle(tmp.path(), "1.1.0");
+        let res_dir = app_dir.join("Contents").join("Resources");
+        let backup_dir = ui_patch_backup_dir(&paths);
+        fs::create_dir_all(&backup_dir).unwrap();
+        let stale_files = [
+            res_dir.join(".app.asar.tako-tmp.99999.deadbeef"),
+            res_dir.join(".tako-perm-probe.99999.deadbeef"),
+            backup_dir.join(".entitlements.99999.plist"),
+            backup_dir.join(".patch-meta.json.tmp.99999.deadbeef"),
+        ];
+        for file in &stale_files {
+            fs::write(file, b"stale").unwrap();
+        }
+
+        patch_claude_ui_for_paths(&paths).expect("first patch must clean stale temps and succeed");
+        for file in &stale_files {
+            assert!(
+                !file.exists(),
+                "stale temp {} must be cleaned up",
+                file.display()
+            );
+        }
+
+        let orig_before = fs::read(backup_dir.join("app.asar.orig")).unwrap();
+        patch_claude_ui_for_paths(&paths).expect("second patch must be idempotent");
+        patch_claude_ui_for_paths(&paths).expect("third patch must be idempotent");
+        assert_eq!(
+            fs::read(backup_dir.join("app.asar.orig")).unwrap(),
+            orig_before,
+            "repeated patches must never overwrite the clean original backup"
+        );
+        assert_eq!(inspect_claude_ui_patch(&paths).status, UiPatchStatus::Patched);
     }
 
     #[test]
