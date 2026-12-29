@@ -69,6 +69,9 @@ const SELF_UPDATE_GITHUB_ENDPOINT: &str =
 const SELF_UPDATE_BG_INTERVAL_SECS: u64 = 1800;
 const SELF_UPDATE_OSS_CACHE_BUCKET_SECS: u64 = 120;
 const UI_PATCH_IDLE_SYNC_INTERVAL_SECS: u64 = 20;
+/// Upper bound for waiting on another UI patch/restore operation before surfacing a readable
+/// "busy" error instead of blocking a worker thread forever (e.g. after repeated clicks).
+const UI_PATCH_LOCK_WAIT_TIMEOUT_SECS: u64 = 180;
 
 static UI_PATCH_OP_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
 
@@ -76,10 +79,59 @@ fn ui_patch_op_lock() -> &'static std::sync::Mutex<()> {
     UI_PATCH_OP_LOCK.get_or_init(|| std::sync::Mutex::new(()))
 }
 
+/// Acquire the global UI patch lock with a bounded wait. A poisoned lock is recovered (a
+/// previous panic must never permanently wedge localization), and a timeout returns a readable
+/// error instead of hanging forever.
+fn acquire_ui_patch_op_lock(
+    timeout: std::time::Duration,
+) -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match ui_patch_op_lock().try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(
+                        "另一个界面汉化/还原任务仍在进行中，请稍候再试".to_string()
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+/// Non-blocking lock attempt that also recovers poisoned locks (used by background auto-sync,
+/// which must silently skip when a manual operation is already in progress).
+fn try_acquire_ui_patch_op_lock() -> Option<std::sync::MutexGuard<'static, ()>> {
+    match ui_patch_op_lock().try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// Convert an internal UI patch error into a user-readable message (unwrapping the structured
+/// permission-block payload when present).
+pub(crate) fn readable_ui_patch_error(err: &str) -> String {
+    adapters::parse_ui_patch_block_error(err)
+        .map(|p| p.message)
+        .unwrap_or_else(|| err.to_string())
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AutoUiSyncReport {
     pub updated: Vec<AppId>,
     pub deferred_running: Vec<AppId>,
+    pub failed: Vec<(AppId, String)>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiPatchFailureEvent {
+    pub app_id: AppId,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -87,6 +139,8 @@ pub struct AutoUiSyncReport {
 pub struct UiPatchAutoSyncEvent {
     pub updated_apps: Vec<AppId>,
     pub deferred_running_apps: Vec<AppId>,
+    #[serde(default)]
+    pub failures: Vec<UiPatchFailureEvent>,
 }
 
 pub struct InstallGuard {
@@ -3520,6 +3574,31 @@ fn run_raw_ui_patch_action(
     }
 }
 
+/// Run a raw patch/restore while isolating panics so one malformed bundle can never poison the
+/// global UI patch lock or silently abort the background sync loop.
+fn run_raw_ui_patch_action_catching(
+    paths: &AppPaths,
+    app_id: AppId,
+    action: &str,
+) -> Result<adapters::UiPatchInfo, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_raw_ui_patch_action(paths, app_id, action)
+    })) {
+        Ok(res) => res,
+        Err(payload) => {
+            let detail = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "未知内部错误".to_string());
+            Err(format!(
+                "{} 界面补丁内部异常: {detail}",
+                ui_patch_app_label(app_id)
+            ))
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn try_windows_elevated_ui_patch(
     paths: &AppPaths,
@@ -3584,13 +3663,15 @@ fn execute_ui_patch_action_for_paths(
     action: &str,
     auto_restart: bool,
 ) -> Result<adapters::UiPatchInfo, String> {
-    let _op_guard = ui_patch_op_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _op_guard = acquire_ui_patch_op_lock(std::time::Duration::from_secs(
+        UI_PATCH_LOCK_WAIT_TIMEOUT_SECS,
+    ))?;
     let quit_for_patch = quit_app_and_wait_for_ui_patch(paths, app_id, true, auto_restart)?;
 
     let res = {
         #[cfg(target_os = "windows")]
         {
-            match run_raw_ui_patch_action(paths, app_id, action) {
+            match run_raw_ui_patch_action_catching(paths, app_id, action) {
                 Ok(info) => Ok(info),
                 Err(err) => {
                     if !paths.is_test
@@ -3610,7 +3691,7 @@ fn execute_ui_patch_action_for_paths(
         }
         #[cfg(not(target_os = "windows"))]
         {
-            run_raw_ui_patch_action(paths, app_id, action)
+            run_raw_ui_patch_action_catching(paths, app_id, action)
         }
     };
 
@@ -3642,7 +3723,7 @@ where
     if !read_switch_state(paths).prefer_chinese_ui {
         return report;
     }
-    let Ok(_guard) = ui_patch_op_lock().try_lock() else {
+    let Some(_guard) = try_acquire_ui_patch_op_lock() else {
         return report;
     };
 
@@ -3669,6 +3750,9 @@ where
         let start_pct = 18u8
             .saturating_add(((idx as u16) * 72 / (total.max(1) as u16)) as u8)
             .min(86);
+        let done_pct = 18u8
+            .saturating_add((((idx + 1) as u16) * 72 / (total.max(1) as u16)) as u8)
+            .min(94);
         on_progress(UiPatchProgressEvent {
             scope: "auto".into(),
             action: "patch".into(),
@@ -3677,26 +3761,55 @@ where
             message: format!("检测到汉化版本更新，正在自动为 {label} 汉化中..."),
             current_app: Some(app_id),
         });
-        if run_raw_ui_patch_action(paths, app_id, "patch").is_ok() {
-            match app_id {
-                AppId::Claude => {
-                    let _ = adapters::claude::ClaudeAdapter::sync_standalone_chinese_locale(
-                        paths, true,
-                    );
-                }
-                AppId::Antigravity => {
-                    let _ =
-                        adapters::antigravity::AntigravityAdapter::sync_standalone_chinese_locale(
+        match run_raw_ui_patch_action_catching(paths, app_id, "patch") {
+            Ok(_) => {
+                match app_id {
+                    AppId::Claude => {
+                        let _ = adapters::claude::ClaudeAdapter::sync_standalone_chinese_locale(
                             paths, true,
                         );
+                    }
+                    AppId::Antigravity => {
+                        let _ = adapters::antigravity::AntigravityAdapter::sync_standalone_chinese_locale(
+                            paths, true,
+                        );
+                    }
+                    _ => {}
                 }
-                _ => {}
+                report.updated.push(app_id);
+                on_progress(UiPatchProgressEvent {
+                    scope: "auto".into(),
+                    action: "patch".into(),
+                    stage: "patching".into(),
+                    percent: done_pct,
+                    message: format!("{label} 简体中文已自动更新"),
+                    current_app: Some(app_id),
+                });
             }
-            report.updated.push(app_id);
+            Err(err) => {
+                let message = readable_ui_patch_error(&err);
+                report.failed.push((app_id, message));
+            }
         }
     }
 
-    if !report.updated.is_empty() {
+    if !report.failed.is_empty() {
+        let summary = report
+            .failed
+            .iter()
+            .map(|(id, msg)| format!("{}：{msg}", ui_patch_app_label(*id)))
+            .collect::<Vec<_>>()
+            .join("；");
+        let failed_app = report.failed.last().map(|(id, _)| *id);
+        on_progress(UiPatchProgressEvent {
+            scope: "auto".into(),
+            action: "patch".into(),
+            stage: "error".into(),
+            percent: 100,
+            message: format!("自动更新汉化未完成：{summary}"),
+            current_app: failed_app,
+        });
+    } else if !report.updated.is_empty() {
         let names = report
             .updated
             .iter()
@@ -3716,6 +3829,13 @@ where
     report
 }
 
+static AUTO_UI_SYNC_LAST_ERROR: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
+    std::sync::OnceLock::new();
+
+fn auto_ui_sync_last_error() -> &'static std::sync::Mutex<Option<String>> {
+    AUTO_UI_SYNC_LAST_ERROR.get_or_init(|| std::sync::Mutex::new(None))
+}
+
 async fn run_background_ui_patch_auto_sync(app: &AppHandle, fetch_remote_packs: bool) {
     let Ok(paths) = AppPaths::detect() else {
         return;
@@ -3731,24 +3851,73 @@ async fn run_background_ui_patch_auto_sync(app: &AppHandle, fetch_remote_packs: 
 
     let paths_for_sync = paths.clone();
     let app_for_progress = app.clone();
-    let report = tauri::async_runtime::spawn_blocking(move || {
-        auto_sync_pending_ui_patches_for_paths_with_progress(&paths_for_sync, None, |evt| {
-            let _ = app_for_progress.emit("ui-patch-progress", &evt);
-        })
+    let sync_result = tauri::async_runtime::spawn_blocking(move || {
+        let previous_error = auto_ui_sync_last_error()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut current_error: Option<String> = None;
+        let mut error_emitted = false;
+        let report = auto_sync_pending_ui_patches_for_paths_with_progress(
+            &paths_for_sync,
+            None,
+            |evt| {
+                if evt.stage == "error" {
+                    let is_new = previous_error.as_deref() != Some(evt.message.as_str());
+                    current_error = Some(evt.message.clone());
+                    if !is_new {
+                        return;
+                    }
+                    error_emitted = true;
+                }
+                let _ = app_for_progress.emit("ui-patch-progress", &evt);
+            },
+        );
+        *auto_ui_sync_last_error()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = current_error;
+        (report, error_emitted)
     })
-    .await
-    .unwrap_or_default();
+    .await;
 
-    if !report.updated.is_empty() || !fetched_packs.is_empty() {
+    let (report, error_emitted) = match sync_result {
+        Ok(pair) => pair,
+        Err(join_err) => {
+            let message = format!("自动更新汉化任务异常中断：{join_err}");
+            let _ = app.emit(
+                "ui-patch-progress",
+                UiPatchProgressEvent {
+                    scope: "auto".into(),
+                    action: "patch".into(),
+                    stage: "error".into(),
+                    percent: 100,
+                    message,
+                    current_app: None,
+                },
+            );
+            return;
+        }
+    };
+
+    if !report.updated.is_empty() || !fetched_packs.is_empty() || error_emitted {
         refresh_tray(app, &paths);
         let _ = app.emit("state-changed", ());
     }
-    if !report.updated.is_empty() || !report.deferred_running.is_empty() {
+    if !report.updated.is_empty()
+        || !report.deferred_running.is_empty()
+        || (error_emitted && !report.failed.is_empty())
+    {
+        let failures = report
+            .failed
+            .into_iter()
+            .map(|(app_id, message)| UiPatchFailureEvent { app_id, message })
+            .collect::<Vec<_>>();
         let _ = app.emit(
             "ui-patch-auto-synced",
             &UiPatchAutoSyncEvent {
                 updated_apps: report.updated,
                 deferred_running_apps: report.deferred_running,
+                failures,
             },
         );
     }
@@ -3806,6 +3975,7 @@ where
     sync_standalone_chinese_for_installed(paths, enable);
 
     let mut prompts: Vec<adapters::UiPatchPermissionPrompt> = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
     let mut handled_restarts: std::collections::HashSet<AppId> = std::collections::HashSet::new();
 
     if patch_ui {
@@ -3888,11 +4058,31 @@ where
                                 message: format!("{label} 需要系统授权后继续"),
                                 current_app: Some(app_id),
                             });
+                        } else {
+                            let message = readable_ui_patch_error(&err);
+                            failures.push(format!("{label}：{message}"));
                         }
                     }
                 }
             }
         }
+    }
+
+    if !failures.is_empty() {
+        let message = format!(
+            "界面{}未完成：{}",
+            if enable { "汉化" } else { "还原" },
+            failures.join("；")
+        );
+        on_progress(UiPatchProgressEvent {
+            scope: "all".into(),
+            action: action.into(),
+            stage: "error".into(),
+            percent: 100,
+            message: message.clone(),
+            current_app: None,
+        });
+        return Err(message);
     }
 
     if auto_restart && !paths.is_test {
@@ -3944,7 +4134,7 @@ async fn set_prefer_chinese_ui(
 ) -> Result<DashboardPayload, String> {
     let paths_for_sync = AppPaths::detect()?;
     let app_for_emit = app.clone();
-    let res = tauri::async_runtime::spawn_blocking(move || {
+    let res = match tauri::async_runtime::spawn_blocking(move || {
         apply_prefer_chinese_ui_for_paths_with_progress(
             &paths_for_sync,
             enable,
@@ -3956,7 +4146,24 @@ async fn set_prefer_chinese_ui(
         )
     })
     .await
-    .map_err(|err| format!("同步中文设置失败: {err}"))?;
+    {
+        Ok(res) => res,
+        Err(join_err) => {
+            let err = format!("同步中文设置失败: {join_err}");
+            let _ = app.emit(
+                "ui-patch-progress",
+                UiPatchProgressEvent {
+                    scope: "all".into(),
+                    action: if enable { "patch" } else { "restore" }.into(),
+                    stage: "error".into(),
+                    percent: 100,
+                    message: err.clone(),
+                    current_app: None,
+                },
+            );
+            return Err(err);
+        }
+    };
 
     let prompts = match res {
         Ok(p) => p,
@@ -4010,7 +4217,8 @@ async fn patch_app_ui(
     );
 
     let scope_worker = scope.clone();
-    let res = tauri::async_runtime::spawn_blocking(move || -> Result<AppSnapshot, String> {
+    let scope_for_join_err = scope.clone();
+    let res = match tauri::async_runtime::spawn_blocking(move || -> Result<AppSnapshot, String> {
         let _ = app_for_emit.emit(
             "ui-patch-progress",
             UiPatchProgressEvent {
@@ -4054,7 +4262,24 @@ async fn patch_app_ui(
         Ok(snapshot_app(&paths_clone, app_id))
     })
     .await
-    .map_err(|err| format!("执行界面汉化失败: {err}"))?;
+    {
+        Ok(res) => res,
+        Err(join_err) => {
+            let err = format!("执行界面汉化失败: {join_err}");
+            let _ = app.emit(
+                "ui-patch-progress",
+                UiPatchProgressEvent {
+                    scope: scope_for_join_err,
+                    action: "patch".into(),
+                    stage: "error".into(),
+                    percent: 100,
+                    message: format!("{label} 汉化未完成：{err}"),
+                    current_app: Some(app_id),
+                },
+            );
+            return Err(err);
+        }
+    };
 
     let snapshot = match res {
         Ok(snap) => {
@@ -4115,7 +4340,7 @@ async fn patch_app_ui(
                     action: "patch".into(),
                     stage: "error".into(),
                     percent: 100,
-                    message: format!("{label} 汉化未完成"),
+                    message: format!("{label} 汉化未完成：{}", readable_ui_patch_error(&err)),
                     current_app: Some(app_id),
                 },
             );
@@ -4153,7 +4378,8 @@ async fn restore_app_ui(
     );
 
     let scope_worker = scope.clone();
-    let res = tauri::async_runtime::spawn_blocking(move || -> Result<AppSnapshot, String> {
+    let scope_for_join_err = scope.clone();
+    let res = match tauri::async_runtime::spawn_blocking(move || -> Result<AppSnapshot, String> {
         let _ = app_for_emit.emit(
             "ui-patch-progress",
             UiPatchProgressEvent {
@@ -4180,7 +4406,24 @@ async fn restore_app_ui(
         Ok(snapshot_app(&paths_clone, app_id))
     })
     .await
-    .map_err(|err| format!("还原原版界面失败: {err}"))?;
+    {
+        Ok(res) => res,
+        Err(join_err) => {
+            let err = format!("还原原版界面失败: {join_err}");
+            let _ = app.emit(
+                "ui-patch-progress",
+                UiPatchProgressEvent {
+                    scope: scope_for_join_err,
+                    action: "restore".into(),
+                    stage: "error".into(),
+                    percent: 100,
+                    message: format!("{label} 还原未完成：{err}"),
+                    current_app: Some(app_id),
+                },
+            );
+            return Err(err);
+        }
+    };
 
     let snapshot = match res {
         Ok(snap) => {
@@ -4238,7 +4481,7 @@ async fn restore_app_ui(
                     action: "restore".into(),
                     stage: "error".into(),
                     percent: 100,
-                    message: format!("{label} 还原未完成"),
+                    message: format!("{label} 还原未完成：{}", readable_ui_patch_error(&err)),
                     current_app: Some(app_id),
                 },
             );
@@ -7671,6 +7914,41 @@ mod tests {
         assert_eq!(
             conf["bundle"]["windows"]["webviewInstallMode"]["type"],
             serde_json::json!("embedBootstrapper")
+        );
+    }
+
+    #[test]
+    fn ui_patch_lock_wait_times_out_with_readable_error_and_recovers_poison() {
+        // Bounded wait: a held lock must produce a readable busy error instead of hanging.
+        let guard = acquire_ui_patch_op_lock(std::time::Duration::from_secs(1))
+            .expect("initial lock acquisition must succeed");
+        let started = std::time::Instant::now();
+        let err = acquire_ui_patch_op_lock(std::time::Duration::from_millis(150))
+            .expect_err("held lock must time out");
+        assert!(err.contains("另一个界面汉化"), "unexpected error: {err}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "lock wait must be bounded, elapsed {:?}",
+            started.elapsed()
+        );
+        drop(guard);
+
+        // A panic while holding the lock must not permanently wedge localization.
+        let panicked = std::thread::spawn(|| {
+            let _held = ui_patch_op_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            panic!("simulated patch panic");
+        })
+        .join();
+        assert!(panicked.is_err());
+        assert!(
+            try_acquire_ui_patch_op_lock().is_some(),
+            "poisoned lock must still be recoverable"
+        );
+        assert!(
+            acquire_ui_patch_op_lock(std::time::Duration::from_millis(100)).is_ok(),
+            "bounded acquire must recover a poisoned lock"
         );
     }
 }

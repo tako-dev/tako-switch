@@ -370,6 +370,105 @@ pub(crate) fn write_bundle_file_checked(
     Ok(())
 }
 
+/// Run a child process with a hard timeout, capturing stdout/stderr on helper threads so a
+/// chatty child can never deadlock on full pipes. On timeout the child is killed and reaped
+/// and a readable error is returned, so a hung `codesign` / `plutil` / `osascript` can never
+/// leave UI localization stuck forever.
+pub(crate) fn run_command_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+    label: &str,
+) -> Result<std::process::Output, String> {
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 {label} 失败: {e}"))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    // Detach pipe-reader threads: if the killed child left a grandchild holding
+                    // stdout/stderr open, joining could block past the timeout budget.
+                    drop(stdout_handle);
+                    drop(stderr_handle);
+                    return Err(format!(
+                        "{label}执行超时（{} 秒），已强制终止",
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(stdout_handle);
+                drop(stderr_handle);
+                return Err(format!("等待 {label} 失败: {e}"));
+            }
+        }
+    };
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Remove stale temp leftovers (`.tako-tmp.*`, `.tako-perm-probe.*`, `.entitlements.*.plist`,
+/// and in dedicated backup dirs `.*.tmp.*` atomic-write temps) from an interrupted UI patch run.
+/// Only files matching these exact prefixes are touched; user / client files are never removed.
+pub(crate) fn cleanup_stale_ui_patch_temp_files(dir: &Path, include_atomic_tmp: bool) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let stale = name.starts_with(".tako-perm-probe.")
+            || name.contains(".tako-tmp.")
+            || (name.starts_with(".entitlements.") && name.ends_with(".plist"))
+            || (include_atomic_tmp && name.starts_with('.') && name.contains(".tmp."));
+        if stale {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Cleanup stale temp siblings next to a bundle target file (e.g. `app.asar`, `Info.plist`).
+pub(crate) fn cleanup_stale_ui_patch_temp_siblings(target_path: &Path) {
+    if let Some(parent) = target_path.parent() {
+        cleanup_stale_ui_patch_temp_files(parent, false);
+    }
+}
+
 /// Inspect Electron FuseV1 wire inside an executable (`Claude.exe` / macOS binary)
 /// and return `Some(true)` if `EnableEmbeddedAsarIntegrityValidation` (index 4) is `'1'`,
 /// `Some(false)` if `'0'`, or `None` if no FuseV1 sentinel is found.
@@ -674,11 +773,14 @@ pub fn compute_electron_asar_integrity_digest_from_plist_file(
     }
     #[cfg(target_os = "macos")]
     if raw.starts_with(b"bplist00") {
-        let out = std::process::Command::new("/usr/bin/plutil")
-            .args(["-convert", "xml1", "-o", "-"])
-            .arg(plist_path)
-            .output()
-            .map_err(|e| format!("转换二进制 Info.plist 失败: {e}"))?;
+        let mut cmd = std::process::Command::new("/usr/bin/plutil");
+        cmd.args(["-convert", "xml1", "-o", "-"]).arg(plist_path);
+        let out = run_command_with_timeout(
+            &mut cmd,
+            std::time::Duration::from_secs(30),
+            "plutil 转换二进制 Info.plist",
+        )
+        .map_err(|e| format!("转换二进制 Info.plist 失败: {e}"))?;
         if out.status.success() {
             if let Ok(xml) = std::str::from_utf8(&out.stdout) {
                 return Ok(compute_electron_asar_integrity_digest_from_plist_xml(xml));
@@ -1013,5 +1115,75 @@ mod tests {
         assert_eq!(after_slots[0], (100, new_digest));
         assert_eq!(after_slots[1], (700, new_digest));
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_with_timeout_returns_output_and_kills_hung_child() {
+        let mut ok_cmd = std::process::Command::new("/bin/sh");
+        ok_cmd.args(["-c", "printf hello; printf oops >&2"]);
+        let out = run_command_with_timeout(
+            &mut ok_cmd,
+            std::time::Duration::from_secs(5),
+            "测试命令",
+        )
+        .expect("short command must succeed");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "hello");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "oops");
+
+        let mut hung_cmd = std::process::Command::new("/bin/sh");
+        hung_cmd.args(["-c", "sleep 30"]);
+        let started = std::time::Instant::now();
+        let err = run_command_with_timeout(
+            &mut hung_cmd,
+            std::time::Duration::from_millis(200),
+            "卡死子进程",
+        )
+        .expect_err("hung command must time out");
+        assert!(err.contains("执行超时"), "unexpected timeout error: {err}");
+        assert!(err.contains("卡死子进程"), "label missing from error: {err}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "timeout must kill the child promptly, elapsed {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn cleanup_stale_ui_patch_temp_files_removes_only_tako_leftovers() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tako_test_cleanup_temps_{}_{:08x}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        for name in [
+            ".app.asar.tako-tmp.123.deadbeef",
+            ".tako-perm-probe.123.deadbeef",
+            ".entitlements.123.plist",
+            ".patch-meta.json.tmp.123.deadbeef",
+        ] {
+            fs::write(tmp.join(name), b"temp").unwrap();
+        }
+        fs::write(tmp.join("app.asar.orig"), b"orig").unwrap();
+        fs::write(tmp.join("user-note.txt"), b"keep").unwrap();
+
+        cleanup_stale_ui_patch_temp_files(&tmp, false);
+        assert!(!tmp.join(".app.asar.tako-tmp.123.deadbeef").exists());
+        assert!(!tmp.join(".tako-perm-probe.123.deadbeef").exists());
+        assert!(!tmp.join(".entitlements.123.plist").exists());
+        assert!(
+            tmp.join(".patch-meta.json.tmp.123.deadbeef").exists(),
+            "bundle-level cleanup must not touch atomic-write temps"
+        );
+        assert!(tmp.join("app.asar.orig").exists());
+        assert!(tmp.join("user-note.txt").exists());
+
+        cleanup_stale_ui_patch_temp_files(&tmp, true);
+        assert!(!tmp.join(".patch-meta.json.tmp.123.deadbeef").exists());
+        assert!(tmp.join("app.asar.orig").exists());
+        assert!(tmp.join("user-note.txt").exists());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
