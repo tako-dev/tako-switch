@@ -63,7 +63,7 @@ fn main() {
     }
 
     if matches!(subcmd.as_deref(), Some("gateway-proxy") | Some("agy-proxy")) {
-        let port = std::env::args()
+        let explicit_port = std::env::args()
             .skip(2)
             .collect::<Vec<_>>()
             .windows(2)
@@ -73,8 +73,14 @@ fn main() {
                 } else {
                     None
                 }
-            })
-            .unwrap_or(tako_switch_lib::agy_proxy::LOCAL_GATEWAY_PORT);
+            });
+        let port = explicit_port.unwrap_or_else(|| {
+            if let Ok(paths) = tako_switch_lib::config::AppPaths::detect() {
+                tako_switch_lib::agy_proxy::sync_active_gateway_port(&paths)
+            } else {
+                tako_switch_lib::agy_proxy::DEFAULT_GATEWAY_PORT
+            }
+        });
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()

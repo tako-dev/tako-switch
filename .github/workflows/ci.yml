@@ -35,6 +35,9 @@ jobs:
       - name: Remote state cache race regression
         run: npm run test:remote-state-cache
 
+      - name: UI patch progress regression
+        run: npm run test:ui-patch-progress
+
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
 

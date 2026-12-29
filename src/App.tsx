@@ -45,6 +45,11 @@ import {
 } from "./lib/api";
 import { CHANGELOG_RELEASES, parseReleaseNotesLines } from "./lib/changelog";
 import {
+  advanceUiPatchProgress,
+  applyUiPatchProgressEvent,
+  formatUiPatchFailureNote,
+} from "./lib/ui-patch-progress";
+import {
   formatUnsupportedPlatformMessage,
   isExternalInstallerHandoffError,
   isTerminalInstallStage,
@@ -569,6 +574,7 @@ export default function App() {
   const [loggingIn, setLoggingIn] = useState(false);
 
   const [togglingChineseUi, setTogglingChineseUi] = useState(false);
+  const togglingChineseUiRef = useRef(false);
   const [uiPatchProgress, setUiPatchProgress] = useState<UiPatchProgressEvent | null>(null);
   const [unpatchedPromptApps, setUnpatchedPromptApps] = useState<AppId[]>([]);
   const initialChinesePromptCheckedRef = useRef(false);
@@ -1374,17 +1380,10 @@ export default function App() {
           window.clearTimeout(uiPatchClearTimerRef.current);
           uiPatchClearTimerRef.current = null;
         }
-        uiPatchFloorRef.current = payload.percent;
         setUiPatchProgress((prev) => {
-          const sameRun =
-            prev && prev.scope === payload.scope && prev.action === payload.action;
-          const nextPercent =
-            payload.stage === "done" || payload.stage === "error"
-              ? 100
-              : sameRun
-                ? Math.max(prev.percent, payload.percent)
-                : payload.percent;
-          return { ...payload, percent: nextPercent };
+          const next = applyUiPatchProgressEvent(prev, payload);
+          uiPatchFloorRef.current = next.floor;
+          return next.progress;
         });
         if (payload.stage === "done" || payload.stage === "error") {
           uiPatchClearTimerRef.current = window.setTimeout(
@@ -1401,10 +1400,15 @@ export default function App() {
     const unlistenUiPatchAutoSyncedPromise = listen<{
       updatedApps: AppId[];
       deferredRunningApps: AppId[];
+      failures?: { appId: AppId; message: string }[];
     }>("ui-patch-auto-synced", (event) => {
       const updated = event.payload.updatedApps ?? [];
       const deferred = event.payload.deferredRunningApps ?? [];
-      if (updated.length > 0) {
+      const failures = event.payload.failures ?? [];
+      if (failures.length > 0) {
+        showTransientNote(formatUiPatchFailureNote(failures, APP_DISPLAY_NAMES));
+        void loadDashboard(false);
+      } else if (updated.length > 0) {
         const names = updated.map((id) => APP_DISPLAY_NAMES[id] ?? id).join("、");
         showTransientNote(`已自动更新至最新简体中文汉化（${names}）`);
         void loadDashboard(false);
@@ -1455,14 +1459,12 @@ export default function App() {
     ) {
       return;
     }
+    let ticks = 0;
     const timer = window.setInterval(() => {
-      setUiPatchProgress((prev) => {
-        if (!prev || prev.stage === "done" || prev.stage === "error") return prev;
-        const ceiling = Math.min(94, uiPatchFloorRef.current + 22);
-        if (prev.percent >= ceiling) return prev;
-        const step = prev.percent < ceiling - 8 ? 2 : 1;
-        return { ...prev, percent: Math.min(ceiling, prev.percent + step) };
-      });
+      ticks += 1;
+      setUiPatchProgress((prev) =>
+        advanceUiPatchProgress(prev, uiPatchFloorRef.current, ticks),
+      );
     }, 380);
     return () => window.clearInterval(timer);
   }, [uiPatchProgress?.scope, uiPatchProgress?.action, uiPatchProgress?.stage]);
@@ -1778,7 +1780,7 @@ export default function App() {
       if (ok) {
         showTransientNote("本地统一网关已就绪");
       } else {
-        setErrorMsg("本地统一网关未能启动，请检查 18419 端口是否被占用");
+        setErrorMsg("本地统一网关未能启动，请检查本地端口是否被其他程序占用");
       }
     } catch (err) {
       setErrorMsg(`拉起本地网关失败：${String(err)}`);
@@ -2243,7 +2245,25 @@ export default function App() {
     }
   };
 
+  const failUiPatchProgress = useCallback((message: string) => {
+    if (uiPatchClearTimerRef.current !== null) {
+      window.clearTimeout(uiPatchClearTimerRef.current);
+      uiPatchClearTimerRef.current = null;
+    }
+    setUiPatchProgress((prev) =>
+      prev && prev.stage !== "done" && prev.stage !== "error"
+        ? { ...prev, stage: "error", percent: 100, message }
+        : prev,
+    );
+    uiPatchClearTimerRef.current = window.setTimeout(() => {
+      setUiPatchProgress(null);
+      uiPatchClearTimerRef.current = null;
+    }, 800);
+  }, []);
+
   const runSetPreferChineseUi = async (nextEnable: boolean) => {
+    if (togglingChineseUiRef.current) return;
+    togglingChineseUiRef.current = true;
     setTogglingChineseUi(true);
     setErrorMsg(null);
     if (uiPatchClearTimerRef.current !== null) {
@@ -2301,15 +2321,18 @@ export default function App() {
         permissionRetryRef.current = () => runSetPreferChineseUi(nextEnable);
         setPermissionPrompts([block]);
       } else {
-        setErrorMsg(`切换三端汉化失败：${String(err)}`);
+        const message = `切换三端汉化失败：${String(err)}`;
+        setErrorMsg(message);
+        failUiPatchProgress(message);
       }
     } finally {
+      togglingChineseUiRef.current = false;
       setTogglingChineseUi(false);
     }
   };
 
   const handleToggleMainChineseUi = async () => {
-    if (!dashboard || togglingChineseUi || anyAppBusy) return;
+    if (!dashboard || togglingChineseUiRef.current || togglingChineseUi || anyAppBusy) return;
     const currentEnabled = dashboard.state.preferChineseUi ?? true;
     const needsUiPatch = dashboard.apps.some(
       (a) =>
@@ -2332,7 +2355,7 @@ export default function App() {
   };
 
   const handlePatchAppUi = async (app: AppSnapshot) => {
-    if (busyAppsRef.current[app.id]) return;
+    if (busyAppsRef.current[app.id] || togglingChineseUiRef.current) return;
     const label = APP_DISPLAY_NAMES[app.id] ?? app.name;
     setAppBusy(app.id, true);
     setErrorMsg(null);
@@ -2373,7 +2396,9 @@ export default function App() {
         permissionRetryRef.current = () => handlePatchAppUi(app);
         setPermissionPrompts([block]);
       } else {
-        setErrorMsg(`${label} 界面汉化失败：${String(err)}`);
+        const message = `${label} 界面汉化失败：${String(err)}`;
+        setErrorMsg(message);
+        failUiPatchProgress(message);
       }
     } finally {
       setAppBusy(app.id, false);
@@ -2381,7 +2406,7 @@ export default function App() {
   };
 
   const handleRestoreAppUi = async (app: AppSnapshot) => {
-    if (busyAppsRef.current[app.id]) return;
+    if (busyAppsRef.current[app.id] || togglingChineseUiRef.current) return;
     const label = APP_DISPLAY_NAMES[app.id] ?? app.name;
     setAppBusy(app.id, true);
     setErrorMsg(null);
@@ -2422,7 +2447,9 @@ export default function App() {
         permissionRetryRef.current = () => handleRestoreAppUi(app);
         setPermissionPrompts([block]);
       } else {
-        setErrorMsg(`还原 ${label} 原版失败：${String(err)}`);
+        const message = `还原 ${label} 原版失败：${String(err)}`;
+        setErrorMsg(message);
+        failUiPatchProgress(message);
       }
     } finally {
       setAppBusy(app.id, false);
@@ -4025,7 +4052,7 @@ export default function App() {
           ) : dashboard?.localGatewayHealthy ? (
             <span className="inline-flex items-center gap-1.5 text-[var(--text-secondary)] tabular-nums min-w-0">
               <span className="tako-live-dot" />
-              <span className="truncate">本地网关 127.0.0.1:18419</span>
+              <span className="truncate">本地网关 {(dashboard?.localGatewayUrl ?? "http://127.0.0.1:18419").replace(/^https?:\/\//, "")}</span>
               <span className="text-[var(--success)] font-medium shrink-0">· 运行中</span>
             </span>
           ) : (

@@ -1,9 +1,9 @@
 use crate::adapters::claude::ClaudeAdapter;
 use crate::adapters::{merge_tako_mcp_server, read_json_object_or_empty, AppMode, DesktopAppAdapter};
 use crate::agy_proxy::{
-    ensure_gateway_service, is_proxy_healthy, stop_gateway_service_if_unused,
-    CLAUDE_CODE_LOCAL_PLACEHOLDER_TOKEN, CLAUDE_CODE_PROXY_BASE_URL, LOCAL_GATEWAY_PORT,
-    LOCAL_GATEWAY_URL,
+    active_gateway_port, claude_code_proxy_base_url, ensure_gateway_service, gateway_route_url,
+    is_local_tako_gateway_url, is_proxy_healthy, local_gateway_url, stop_gateway_service_if_unused,
+    CLAUDE_CODE_LOCAL_PLACEHOLDER_TOKEN,
 };
 use crate::config::{
     apply_proxy_policy, backup_file_once, read_backup, read_main_api_id, read_main_api_key,
@@ -25,7 +25,9 @@ const DEFAULT_TRAEX_MODEL: &str = "gemini-4-neon";
 const DEFAULT_TRAEX_EFFORT: &str = "high";
 const DEFAULT_PI_CLI_MODEL: &str = "claude-sonnet-5-5";
 const DEFAULT_GROK_CLI_MODEL: &str = "grok-4.6";
-const TRAEX_LOCAL_BASE_URL: &str = "http://127.0.0.1:18419/v1";
+fn traex_local_base_url() -> String {
+    gateway_route_url("/v1")
+}
 
 #[cfg(not(target_os = "windows"))]
 const TAKO_CLI_INSTALL_CMD: &str =
@@ -369,7 +371,7 @@ fn doc_points_to_tako(doc: &DocumentMut) -> bool {
         .and_then(|i| i.as_table_like())
         .and_then(|t| t.get("base_url"))
         .and_then(|v| v.as_str())
-        .map(|u| u.starts_with(LOCAL_GATEWAY_URL))
+        .map(is_local_tako_gateway_url)
         .unwrap_or(false);
     provider_is_tako && url_is_local
 }
@@ -407,11 +409,48 @@ pub fn read_claude_cli_mode(paths: &AppPaths) -> AppMode {
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim();
-    if base_url.starts_with(LOCAL_GATEWAY_URL) {
+    if is_local_tako_gateway_url(base_url) {
         AppMode::Tako
     } else {
         AppMode::Official
     }
+}
+
+pub fn traex_endpoint_is_current(paths: &AppPaths, expected_base_url: &str) -> bool {
+    let mode = read_traex_mode(paths);
+    let path = match mode {
+        AppMode::Fusion => traex_tako_profile_path(paths),
+        AppMode::Tako => traex_base_config_path(paths),
+        AppMode::Official => return true,
+    };
+    let Ok(doc) = read_toml_doc(&path) else {
+        return false;
+    };
+    doc.get("model_providers")
+        .and_then(|i| i.as_table_like())
+        .and_then(|t| t.get("tako"))
+        .and_then(|i| i.as_table_like())
+        .and_then(|t| t.get("base_url"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .is_some_and(|url| {
+            url.trim_end_matches('/') == expected_base_url.trim().trim_end_matches('/')
+        })
+}
+
+pub fn claude_cli_endpoint_is_current(paths: &AppPaths, expected_base_url: &str) -> bool {
+    let path = claude_cli_settings_path(paths);
+    let Ok(root) = read_json_object_or_empty(&path) else {
+        return false;
+    };
+    root.get("env")
+        .and_then(Value::as_object)
+        .and_then(|env| env.get("ANTHROPIC_BASE_URL"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|url| {
+            url.trim_end_matches('/') == expected_base_url.trim().trim_end_matches('/')
+        })
 }
 
 pub fn any_cli_tool_uses_local_gateway(paths: &AppPaths) -> bool {
@@ -473,7 +512,7 @@ fn write_tako_provider_into_doc(doc: &mut DocumentMut, model: &str, effort: &str
             .cloned()
             .unwrap_or_else(Table::new);
         tako_tbl["name"] = toml_edit::value("Tako");
-        tako_tbl["base_url"] = toml_edit::value(TRAEX_LOCAL_BASE_URL);
+        tako_tbl["base_url"] = toml_edit::value(traex_local_base_url());
         tako_tbl["wire_api"] = toml_edit::value("responses");
         providers["tako"] = Item::Table(tako_tbl);
     }
@@ -912,7 +951,7 @@ fn build_traex_preview(mode: AppMode, model: &str, effort: &str) -> String {
             "",
             "[model_providers.tako]",
             "name = \"Tako\"",
-            &format!("base_url = \"{TRAEX_LOCAL_BASE_URL}\""),
+            &format!("base_url = \"{}\"", traex_local_base_url()),
             "wire_api = \"responses\"",
         ]
         .join("\n"),
@@ -924,7 +963,7 @@ fn build_traex_preview(mode: AppMode, model: &str, effort: &str) -> String {
             "",
             "[model_providers.tako]",
             "name = \"Tako\"",
-            &format!("base_url = \"{TRAEX_LOCAL_BASE_URL}\""),
+            &format!("base_url = \"{}\"", traex_local_base_url()),
             "wire_api = \"responses\"",
         ]
         .join("\n"),
@@ -940,7 +979,7 @@ fn build_claude_cli_preview(mode: AppMode, model: &str, launch_cmd: &str, uses_t
             "// ~/.claude/settings.json（同时兼容直接运行 claude）",
             "{",
             "  \"env\": {",
-            &format!("    \"ANTHROPIC_BASE_URL\": \"{CLAUDE_CODE_PROXY_BASE_URL}\","),
+            &format!("    \"ANTHROPIC_BASE_URL\": \"{}\"," , claude_code_proxy_base_url()),
             &format!("    \"ANTHROPIC_AUTH_TOKEN\": \"{CLAUDE_CODE_LOCAL_PLACEHOLDER_TOKEN}\","),
             &format!("    \"ANTHROPIC_MODEL\": \"{model}\""),
             "  }",
@@ -960,7 +999,7 @@ fn build_claude_cli_preview(mode: AppMode, model: &str, launch_cmd: &str, uses_t
             "// ~/.claude/settings.json (直连 Tako 本地网关 · 不含明文密钥)",
             "{",
             "  \"env\": {",
-            &format!("    \"ANTHROPIC_BASE_URL\": \"{CLAUDE_CODE_PROXY_BASE_URL}\","),
+            &format!("    \"ANTHROPIC_BASE_URL\": \"{}\"," , claude_code_proxy_base_url()),
             &format!("    \"ANTHROPIC_AUTH_TOKEN\": \"{CLAUDE_CODE_LOCAL_PLACEHOLDER_TOKEN}\","),
             &format!("    \"ANTHROPIC_MODEL\": \"{model}\""),
             "  }",
@@ -1216,7 +1255,7 @@ pub fn get_cli_tools_snapshot_for_paths(paths: &AppPaths) -> CliToolsSnapshot {
                 has_backup,
                 notes: vec![
                     "融合模式使用独立 Profile（~/.trae/tako.traecli.toml），完全保留官方默认配置".to_string(),
-                    "所有请求通过本地网关 127.0.0.1:18419/v1 自动注入当前 Tako 密钥".to_string(),
+                    format!("所有请求通过本地网关 {} 自动注入当前 Tako 密钥", gateway_route_url("/v1")),
                 ],
             });
             continue;
@@ -1385,8 +1424,8 @@ pub fn get_cli_tools_snapshot_for_paths(paths: &AppPaths) -> CliToolsSnapshot {
         terminals,
         recommended_terminal_id,
         default_work_dir,
-        local_gateway_healthy: !paths.is_test && is_proxy_healthy(LOCAL_GATEWAY_PORT),
-        local_gateway_url: LOCAL_GATEWAY_URL.to_string(),
+        local_gateway_healthy: !paths.is_test && is_proxy_healthy(active_gateway_port()),
+        local_gateway_url: local_gateway_url(),
     }
 }
 
@@ -1501,7 +1540,7 @@ pub fn set_cli_tool_mode_for_paths(
                     if let Some(env) = env_val.as_object_mut() {
                         env.insert(
                             "ANTHROPIC_BASE_URL".to_string(),
-                            Value::String(CLAUDE_CODE_PROXY_BASE_URL.to_string()),
+                            Value::String(claude_code_proxy_base_url()),
                         );
                         env.insert(
                             "ANTHROPIC_AUTH_TOKEN".to_string(),

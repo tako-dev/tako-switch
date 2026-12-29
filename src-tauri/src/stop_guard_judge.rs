@@ -1,4 +1,4 @@
-use crate::agy_proxy::{AGY_PROXY_PORT, CLAUDE_CODE_LOCAL_PLACEHOLDER_TOKEN};
+use crate::agy_proxy::{active_gateway_port, AGY_PROXY_PORT, CLAUDE_CODE_LOCAL_PLACEHOLDER_TOKEN};
 use crate::config::{effective_agy_api_key, read_switch_state, AppPaths};
 use crate::stop_guard::{
     env_is_disabled, judge_timeout_ms, TranscriptSummary, DEFAULT_JUDGE_MODEL,
@@ -37,7 +37,7 @@ fn is_usable_key(raw: &str) -> bool {
 fn is_local_tako_proxy(url: &Url) -> bool {
     url.scheme() == "http"
         && matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
-        && url.port() == Some(AGY_PROXY_PORT)
+        && (url.port() == Some(active_gateway_port()) || url.port() == Some(AGY_PROXY_PORT))
 }
 
 fn is_tako_origin(url: &Url, tako_base: &str) -> bool {

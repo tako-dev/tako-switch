@@ -858,9 +858,15 @@ export interface UiPatchInfo {
   note: string | null;
 }
 
+export interface UiPatchFailureEvent {
+  appId: AppId;
+  message: string;
+}
+
 export interface UiPatchAutoSyncEvent {
   updatedApps: AppId[];
   deferredRunningApps: AppId[];
+  failures?: UiPatchFailureEvent[];
 }
 
 export interface AppSnapshot {

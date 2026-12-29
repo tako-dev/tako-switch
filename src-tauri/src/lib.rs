@@ -69,6 +69,9 @@ const SELF_UPDATE_GITHUB_ENDPOINT: &str =
 const SELF_UPDATE_BG_INTERVAL_SECS: u64 = 1800;
 const SELF_UPDATE_OSS_CACHE_BUCKET_SECS: u64 = 120;
 const UI_PATCH_IDLE_SYNC_INTERVAL_SECS: u64 = 20;
+/// Upper bound for waiting on another UI patch/restore operation before surfacing a readable
+/// "busy" error instead of blocking a worker thread forever (e.g. after repeated clicks).
+const UI_PATCH_LOCK_WAIT_TIMEOUT_SECS: u64 = 180;
 
 static UI_PATCH_OP_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
 
@@ -76,10 +79,59 @@ fn ui_patch_op_lock() -> &'static std::sync::Mutex<()> {
     UI_PATCH_OP_LOCK.get_or_init(|| std::sync::Mutex::new(()))
 }
 
+/// Acquire the global UI patch lock with a bounded wait. A poisoned lock is recovered (a
+/// previous panic must never permanently wedge localization), and a timeout returns a readable
+/// error instead of hanging forever.
+fn acquire_ui_patch_op_lock(
+    timeout: std::time::Duration,
+) -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match ui_patch_op_lock().try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(
+                        "另一个界面汉化/还原任务仍在进行中，请稍候再试".to_string()
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+/// Non-blocking lock attempt that also recovers poisoned locks (used by background auto-sync,
+/// which must silently skip when a manual operation is already in progress).
+fn try_acquire_ui_patch_op_lock() -> Option<std::sync::MutexGuard<'static, ()>> {
+    match ui_patch_op_lock().try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// Convert an internal UI patch error into a user-readable message (unwrapping the structured
+/// permission-block payload when present).
+pub(crate) fn readable_ui_patch_error(err: &str) -> String {
+    adapters::parse_ui_patch_block_error(err)
+        .map(|p| p.message)
+        .unwrap_or_else(|| err.to_string())
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AutoUiSyncReport {
     pub updated: Vec<AppId>,
     pub deferred_running: Vec<AppId>,
+    pub failed: Vec<(AppId, String)>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiPatchFailureEvent {
+    pub app_id: AppId,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -87,6 +139,8 @@ pub struct AutoUiSyncReport {
 pub struct UiPatchAutoSyncEvent {
     pub updated_apps: Vec<AppId>,
     pub deferred_running_apps: Vec<AppId>,
+    #[serde(default)]
+    pub failures: Vec<UiPatchFailureEvent>,
 }
 
 pub struct InstallGuard {
@@ -1499,7 +1553,7 @@ async fn get_dashboard(app: AppHandle, refresh_account: bool) -> Result<Dashboar
                 .map(|&id| snapshot_app(&paths_for_local, id))
                 .collect::<Vec<_>>(),
             load_cached_manifest(&paths_for_local),
-            agy_proxy::is_proxy_healthy(agy_proxy::LOCAL_GATEWAY_PORT),
+            agy_proxy::is_proxy_healthy(agy_proxy::active_gateway_port()),
         )
     });
 
@@ -1528,7 +1582,7 @@ async fn get_dashboard(app: AppHandle, refresh_account: bool) -> Result<Dashboar
         cached_manifest,
         cached_updates,
         local_gateway_healthy,
-        local_gateway_url: agy_proxy::LOCAL_GATEWAY_URL.to_string(),
+        local_gateway_url: agy_proxy::local_gateway_url(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
@@ -3520,6 +3574,31 @@ fn run_raw_ui_patch_action(
     }
 }
 
+/// Run a raw patch/restore while isolating panics so one malformed bundle can never poison the
+/// global UI patch lock or silently abort the background sync loop.
+fn run_raw_ui_patch_action_catching(
+    paths: &AppPaths,
+    app_id: AppId,
+    action: &str,
+) -> Result<adapters::UiPatchInfo, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_raw_ui_patch_action(paths, app_id, action)
+    })) {
+        Ok(res) => res,
+        Err(payload) => {
+            let detail = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "未知内部错误".to_string());
+            Err(format!(
+                "{} 界面补丁内部异常: {detail}",
+                ui_patch_app_label(app_id)
+            ))
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn try_windows_elevated_ui_patch(
     paths: &AppPaths,
@@ -3584,13 +3663,15 @@ fn execute_ui_patch_action_for_paths(
     action: &str,
     auto_restart: bool,
 ) -> Result<adapters::UiPatchInfo, String> {
-    let _op_guard = ui_patch_op_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _op_guard = acquire_ui_patch_op_lock(std::time::Duration::from_secs(
+        UI_PATCH_LOCK_WAIT_TIMEOUT_SECS,
+    ))?;
     let quit_for_patch = quit_app_and_wait_for_ui_patch(paths, app_id, true, auto_restart)?;
 
     let res = {
         #[cfg(target_os = "windows")]
         {
-            match run_raw_ui_patch_action(paths, app_id, action) {
+            match run_raw_ui_patch_action_catching(paths, app_id, action) {
                 Ok(info) => Ok(info),
                 Err(err) => {
                     if !paths.is_test
@@ -3610,7 +3691,7 @@ fn execute_ui_patch_action_for_paths(
         }
         #[cfg(not(target_os = "windows"))]
         {
-            run_raw_ui_patch_action(paths, app_id, action)
+            run_raw_ui_patch_action_catching(paths, app_id, action)
         }
     };
 
@@ -3627,12 +3708,24 @@ pub fn auto_sync_pending_ui_patches_for_paths(
     paths: &AppPaths,
     include_unpatched_for: Option<AppId>,
 ) -> AutoUiSyncReport {
-    auto_sync_pending_ui_patches_for_paths_with_progress(paths, include_unpatched_for, |_| {})
+    auto_sync_pending_ui_patches_for_paths_impl(paths, include_unpatched_for, true, |_| {})
 }
 
 pub fn auto_sync_pending_ui_patches_for_paths_with_progress<F>(
     paths: &AppPaths,
     include_unpatched_for: Option<AppId>,
+    on_progress: F,
+) -> AutoUiSyncReport
+where
+    F: FnMut(UiPatchProgressEvent),
+{
+    auto_sync_pending_ui_patches_for_paths_impl(paths, include_unpatched_for, false, on_progress)
+}
+
+fn auto_sync_pending_ui_patches_for_paths_impl<F>(
+    paths: &AppPaths,
+    include_unpatched_for: Option<AppId>,
+    wait_for_lock: bool,
     mut on_progress: F,
 ) -> AutoUiSyncReport
 where
@@ -3642,8 +3735,18 @@ where
     if !read_switch_state(paths).prefer_chinese_ui {
         return report;
     }
-    let Ok(_guard) = ui_patch_op_lock().try_lock() else {
-        return report;
+    let _guard = if wait_for_lock {
+        // Explicit install/upgrade sync waits briefly so the freshly installed client gets its
+        // patch before launch; background auto-sync skips when another op is in progress.
+        match acquire_ui_patch_op_lock(std::time::Duration::from_secs(60)) {
+            Ok(guard) => guard,
+            Err(_) => return report,
+        }
+    } else {
+        match try_acquire_ui_patch_op_lock() {
+            Some(guard) => guard,
+            None => return report,
+        }
     };
 
     let mut pending_targets: Vec<AppId> = Vec::new();
@@ -3669,6 +3772,9 @@ where
         let start_pct = 18u8
             .saturating_add(((idx as u16) * 72 / (total.max(1) as u16)) as u8)
             .min(86);
+        let done_pct = 18u8
+            .saturating_add((((idx + 1) as u16) * 72 / (total.max(1) as u16)) as u8)
+            .min(94);
         on_progress(UiPatchProgressEvent {
             scope: "auto".into(),
             action: "patch".into(),
@@ -3677,26 +3783,55 @@ where
             message: format!("检测到汉化版本更新，正在自动为 {label} 汉化中..."),
             current_app: Some(app_id),
         });
-        if run_raw_ui_patch_action(paths, app_id, "patch").is_ok() {
-            match app_id {
-                AppId::Claude => {
-                    let _ = adapters::claude::ClaudeAdapter::sync_standalone_chinese_locale(
-                        paths, true,
-                    );
-                }
-                AppId::Antigravity => {
-                    let _ =
-                        adapters::antigravity::AntigravityAdapter::sync_standalone_chinese_locale(
+        match run_raw_ui_patch_action_catching(paths, app_id, "patch") {
+            Ok(_) => {
+                match app_id {
+                    AppId::Claude => {
+                        let _ = adapters::claude::ClaudeAdapter::sync_standalone_chinese_locale(
                             paths, true,
                         );
+                    }
+                    AppId::Antigravity => {
+                        let _ = adapters::antigravity::AntigravityAdapter::sync_standalone_chinese_locale(
+                            paths, true,
+                        );
+                    }
+                    _ => {}
                 }
-                _ => {}
+                report.updated.push(app_id);
+                on_progress(UiPatchProgressEvent {
+                    scope: "auto".into(),
+                    action: "patch".into(),
+                    stage: "patching".into(),
+                    percent: done_pct,
+                    message: format!("{label} 简体中文已自动更新"),
+                    current_app: Some(app_id),
+                });
             }
-            report.updated.push(app_id);
+            Err(err) => {
+                let message = readable_ui_patch_error(&err);
+                report.failed.push((app_id, message));
+            }
         }
     }
 
-    if !report.updated.is_empty() {
+    if !report.failed.is_empty() {
+        let summary = report
+            .failed
+            .iter()
+            .map(|(id, msg)| format!("{}：{msg}", ui_patch_app_label(*id)))
+            .collect::<Vec<_>>()
+            .join("；");
+        let failed_app = report.failed.last().map(|(id, _)| *id);
+        on_progress(UiPatchProgressEvent {
+            scope: "auto".into(),
+            action: "patch".into(),
+            stage: "error".into(),
+            percent: 100,
+            message: format!("自动更新汉化未完成：{summary}"),
+            current_app: failed_app,
+        });
+    } else if !report.updated.is_empty() {
         let names = report
             .updated
             .iter()
@@ -3716,6 +3851,67 @@ where
     report
 }
 
+static AUTO_UI_SYNC_LAST_ERROR: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
+    std::sync::OnceLock::new();
+
+fn auto_ui_sync_last_error() -> &'static std::sync::Mutex<Option<String>> {
+    AUTO_UI_SYNC_LAST_ERROR.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Decide whether an auto-sync round's buffered progress events should be delivered to the UI.
+///
+/// An identical repeated failure is suppressed as a **whole round** (including the initial
+/// 18% "patching" event) so the progress card is never reopened without a matching terminal
+/// event. When the round did not actually attempt anything (lock busy or nothing to sync),
+/// the previous failure signature is kept so the next real retry still dedupes correctly.
+fn auto_sync_should_emit_progress(
+    previous_error: Option<&str>,
+    events: &[UiPatchProgressEvent],
+    report: &AutoUiSyncReport,
+) -> (Option<String>, bool) {
+    let attempted =
+        !events.is_empty() || !report.updated.is_empty() || !report.failed.is_empty();
+    if !attempted {
+        return (previous_error.map(str::to_string), false);
+    }
+    let current_error = events
+        .iter()
+        .rev()
+        .find(|evt| evt.stage == "error")
+        .map(|evt| evt.message.clone());
+    let identical_failure = current_error.is_some()
+        && previous_error == current_error.as_deref()
+        && report.updated.is_empty()
+        && report.deferred_running.is_empty();
+    (current_error, !identical_failure)
+}
+
+/// Run one auto-sync round, buffering its progress events until the outcome is known so an
+/// identical repeated failure can be dropped as a whole instead of flashing the progress card
+/// at 40% with no terminal event. Returns `(report, next_failure_signature, progress_emitted)`.
+pub(crate) fn execute_auto_sync_round_with_dedupe<E>(
+    paths: &AppPaths,
+    previous_error: Option<String>,
+    mut emit: E,
+) -> (AutoUiSyncReport, Option<String>, bool)
+where
+    E: FnMut(&UiPatchProgressEvent),
+{
+    let mut buffered: Vec<UiPatchProgressEvent> = Vec::new();
+    let report = auto_sync_pending_ui_patches_for_paths_with_progress(paths, None, |evt| {
+        buffered.push(evt);
+    });
+    let (next_error, should_emit) =
+        auto_sync_should_emit_progress(previous_error.as_deref(), &buffered, &report);
+    let progress_emitted = should_emit && !buffered.is_empty();
+    if should_emit {
+        for evt in &buffered {
+            emit(evt);
+        }
+    }
+    (report, next_error, progress_emitted)
+}
+
 async fn run_background_ui_patch_auto_sync(app: &AppHandle, fetch_remote_packs: bool) {
     let Ok(paths) = AppPaths::detect() else {
         return;
@@ -3731,24 +3927,63 @@ async fn run_background_ui_patch_auto_sync(app: &AppHandle, fetch_remote_packs: 
 
     let paths_for_sync = paths.clone();
     let app_for_progress = app.clone();
-    let report = tauri::async_runtime::spawn_blocking(move || {
-        auto_sync_pending_ui_patches_for_paths_with_progress(&paths_for_sync, None, |evt| {
-            let _ = app_for_progress.emit("ui-patch-progress", &evt);
-        })
+    let sync_result = tauri::async_runtime::spawn_blocking(move || {
+        let previous_error = auto_ui_sync_last_error()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let (report, next_error, progress_emitted) = execute_auto_sync_round_with_dedupe(
+            &paths_for_sync,
+            previous_error,
+            |evt| {
+                let _ = app_for_progress.emit("ui-patch-progress", evt);
+            },
+        );
+        *auto_ui_sync_last_error()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = next_error;
+        (report, progress_emitted)
     })
-    .await
-    .unwrap_or_default();
+    .await;
 
-    if !report.updated.is_empty() || !fetched_packs.is_empty() {
+    let (report, progress_emitted) = match sync_result {
+        Ok(pair) => pair,
+        Err(join_err) => {
+            let message = format!("自动更新汉化任务异常中断：{join_err}");
+            let _ = app.emit(
+                "ui-patch-progress",
+                UiPatchProgressEvent {
+                    scope: "auto".into(),
+                    action: "patch".into(),
+                    stage: "error".into(),
+                    percent: 100,
+                    message,
+                    current_app: None,
+                },
+            );
+            return;
+        }
+    };
+
+    if !report.updated.is_empty() || !fetched_packs.is_empty() || progress_emitted {
         refresh_tray(app, &paths);
         let _ = app.emit("state-changed", ());
     }
-    if !report.updated.is_empty() || !report.deferred_running.is_empty() {
+    if !report.updated.is_empty()
+        || !report.deferred_running.is_empty()
+        || (progress_emitted && !report.failed.is_empty())
+    {
+        let failures = report
+            .failed
+            .into_iter()
+            .map(|(app_id, message)| UiPatchFailureEvent { app_id, message })
+            .collect::<Vec<_>>();
         let _ = app.emit(
             "ui-patch-auto-synced",
             &UiPatchAutoSyncEvent {
                 updated_apps: report.updated,
                 deferred_running_apps: report.deferred_running,
+                failures,
             },
         );
     }
@@ -3806,6 +4041,7 @@ where
     sync_standalone_chinese_for_installed(paths, enable);
 
     let mut prompts: Vec<adapters::UiPatchPermissionPrompt> = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
     let mut handled_restarts: std::collections::HashSet<AppId> = std::collections::HashSet::new();
 
     if patch_ui {
@@ -3888,11 +4124,31 @@ where
                                 message: format!("{label} 需要系统授权后继续"),
                                 current_app: Some(app_id),
                             });
+                        } else {
+                            let message = readable_ui_patch_error(&err);
+                            failures.push(format!("{label}：{message}"));
                         }
                     }
                 }
             }
         }
+    }
+
+    if !failures.is_empty() {
+        let message = format!(
+            "界面{}未完成：{}",
+            if enable { "汉化" } else { "还原" },
+            failures.join("；")
+        );
+        on_progress(UiPatchProgressEvent {
+            scope: "all".into(),
+            action: action.into(),
+            stage: "error".into(),
+            percent: 100,
+            message: message.clone(),
+            current_app: None,
+        });
+        return Err(message);
     }
 
     if auto_restart && !paths.is_test {
@@ -3944,7 +4200,7 @@ async fn set_prefer_chinese_ui(
 ) -> Result<DashboardPayload, String> {
     let paths_for_sync = AppPaths::detect()?;
     let app_for_emit = app.clone();
-    let res = tauri::async_runtime::spawn_blocking(move || {
+    let res = match tauri::async_runtime::spawn_blocking(move || {
         apply_prefer_chinese_ui_for_paths_with_progress(
             &paths_for_sync,
             enable,
@@ -3956,7 +4212,24 @@ async fn set_prefer_chinese_ui(
         )
     })
     .await
-    .map_err(|err| format!("同步中文设置失败: {err}"))?;
+    {
+        Ok(res) => res,
+        Err(join_err) => {
+            let err = format!("同步中文设置失败: {join_err}");
+            let _ = app.emit(
+                "ui-patch-progress",
+                UiPatchProgressEvent {
+                    scope: "all".into(),
+                    action: if enable { "patch" } else { "restore" }.into(),
+                    stage: "error".into(),
+                    percent: 100,
+                    message: err.clone(),
+                    current_app: None,
+                },
+            );
+            return Err(err);
+        }
+    };
 
     let prompts = match res {
         Ok(p) => p,
@@ -4010,7 +4283,8 @@ async fn patch_app_ui(
     );
 
     let scope_worker = scope.clone();
-    let res = tauri::async_runtime::spawn_blocking(move || -> Result<AppSnapshot, String> {
+    let scope_for_join_err = scope.clone();
+    let res = match tauri::async_runtime::spawn_blocking(move || -> Result<AppSnapshot, String> {
         let _ = app_for_emit.emit(
             "ui-patch-progress",
             UiPatchProgressEvent {
@@ -4054,7 +4328,24 @@ async fn patch_app_ui(
         Ok(snapshot_app(&paths_clone, app_id))
     })
     .await
-    .map_err(|err| format!("执行界面汉化失败: {err}"))?;
+    {
+        Ok(res) => res,
+        Err(join_err) => {
+            let err = format!("执行界面汉化失败: {join_err}");
+            let _ = app.emit(
+                "ui-patch-progress",
+                UiPatchProgressEvent {
+                    scope: scope_for_join_err,
+                    action: "patch".into(),
+                    stage: "error".into(),
+                    percent: 100,
+                    message: format!("{label} 汉化未完成：{err}"),
+                    current_app: Some(app_id),
+                },
+            );
+            return Err(err);
+        }
+    };
 
     let snapshot = match res {
         Ok(snap) => {
@@ -4115,7 +4406,7 @@ async fn patch_app_ui(
                     action: "patch".into(),
                     stage: "error".into(),
                     percent: 100,
-                    message: format!("{label} 汉化未完成"),
+                    message: format!("{label} 汉化未完成：{}", readable_ui_patch_error(&err)),
                     current_app: Some(app_id),
                 },
             );
@@ -4153,7 +4444,8 @@ async fn restore_app_ui(
     );
 
     let scope_worker = scope.clone();
-    let res = tauri::async_runtime::spawn_blocking(move || -> Result<AppSnapshot, String> {
+    let scope_for_join_err = scope.clone();
+    let res = match tauri::async_runtime::spawn_blocking(move || -> Result<AppSnapshot, String> {
         let _ = app_for_emit.emit(
             "ui-patch-progress",
             UiPatchProgressEvent {
@@ -4180,7 +4472,24 @@ async fn restore_app_ui(
         Ok(snapshot_app(&paths_clone, app_id))
     })
     .await
-    .map_err(|err| format!("还原原版界面失败: {err}"))?;
+    {
+        Ok(res) => res,
+        Err(join_err) => {
+            let err = format!("还原原版界面失败: {join_err}");
+            let _ = app.emit(
+                "ui-patch-progress",
+                UiPatchProgressEvent {
+                    scope: scope_for_join_err,
+                    action: "restore".into(),
+                    stage: "error".into(),
+                    percent: 100,
+                    message: format!("{label} 还原未完成：{err}"),
+                    current_app: Some(app_id),
+                },
+            );
+            return Err(err);
+        }
+    };
 
     let snapshot = match res {
         Ok(snap) => {
@@ -4238,7 +4547,7 @@ async fn restore_app_ui(
                     action: "restore".into(),
                     stage: "error".into(),
                     percent: 100,
-                    message: format!("{label} 还原未完成"),
+                    message: format!("{label} 还原未完成：{}", readable_ui_patch_error(&err)),
                     current_app: Some(app_id),
                 },
             );
@@ -4560,10 +4869,10 @@ fn build_switch_failure_telemetry(
     if let Some(diag) = gateway_diag {
         props["gateway_failure_reason"] = serde_json::json!(diag.reason);
         props["gateway_failure_detail"] = serde_json::json!(diag.detail);
-        props["gateway_port"] = serde_json::json!(agy_proxy::LOCAL_GATEWAY_PORT);
+        props["gateway_port"] = serde_json::json!(agy_proxy::active_gateway_port());
         ctx["gateway_failure_reason"] = serde_json::json!(diag.reason);
         ctx["gateway_failure_detail"] = serde_json::json!(diag.detail);
-        ctx["gateway_port"] = serde_json::json!(agy_proxy::LOCAL_GATEWAY_PORT);
+        ctx["gateway_port"] = serde_json::json!(agy_proxy::active_gateway_port());
     }
     (props, ctx)
 }
@@ -4638,6 +4947,7 @@ async fn set_app_mode(
             return Err(err);
         }
     };
+    resync_gateway_client_configs_to_active_port(&paths);
     telemetry::track_event(
         &paths,
         "client_switch",
@@ -5002,11 +5312,119 @@ fn codex_recover_official_auth(app: AppHandle) -> Result<AppSnapshot, String> {
     Ok(snapshot_app(&paths, AppId::Codex))
 }
 
+/// Reconciles all gateway-backed client configurations with the active local gateway
+/// endpoint. Only clients whose injected base URL differs from the current active port
+/// are re-applied, so a failed apply (e.g. client locked/running) is retried on the next
+/// startup/ensure even when the port itself did not change again.
+pub fn resync_gateway_client_configs_to_active_port(paths: &AppPaths) {
+    let expected_claude = agy_proxy::claude_proxy_base_url();
+    let expected_codex_fusion = agy_proxy::codex_fusion_proxy_base_url();
+    let expected_codex_managed = agy_proxy::codex_managed_proxy_base_url();
+    let expected_agy = agy_proxy::local_gateway_url();
+    let expected_workbuddy = agy_proxy::workbuddy_chat_completions_url();
+
+    for &app_id in AppId::all() {
+        if !app_id.requires_local_gateway() {
+            continue;
+        }
+        let adapter = get_adapter(app_id);
+        let mode = adapter.read_mode(paths);
+        if !matches!(mode, AppMode::Tako | AppMode::Fusion) {
+            continue;
+        }
+        let needs_sync = match app_id {
+            AppId::Claude => !adapters::claude::ClaudeAdapter::gateway_endpoint_is_current(
+                paths,
+                &expected_claude,
+            ),
+            AppId::Codex => {
+                let expected = if mode == AppMode::Fusion {
+                    &expected_codex_fusion
+                } else {
+                    &expected_codex_managed
+                };
+                !adapters::codex::CodexAdapter::gateway_endpoint_is_current(paths, expected)
+            }
+            AppId::Antigravity => {
+                !adapters::antigravity::AntigravityAdapter::gateway_endpoint_is_current(
+                    paths,
+                    &expected_agy,
+                )
+            }
+            AppId::WorkBuddy => {
+                !adapters::workbuddy::WorkBuddyAdapter::gateway_endpoint_is_current(
+                    paths,
+                    &expected_workbuddy,
+                )
+            }
+            _ => false,
+        };
+        if needs_sync {
+            if let Err(err) = adapter.apply_mode(paths, mode) {
+                eprintln!(
+                    "tako-switch gateway endpoint resync failed for {}: {err}",
+                    app_id.as_str()
+                );
+            }
+        }
+    }
+
+    let expected_cc = agy_proxy::claude_code_proxy_base_url();
+    for &editor in config::IdeEditorId::all() {
+        if ide_plugins::read_claude_code_editor_mode(paths, editor) == AppMode::Tako
+            && !ide_plugins::claude_code_editor_endpoint_is_current(paths, editor, &expected_cc)
+        {
+            if let Err(err) = ide_plugins::set_ide_plugin_mode_for_paths(
+                paths,
+                editor,
+                config::IdePluginId::ClaudeCode,
+                AppMode::Tako,
+            ) {
+                eprintln!(
+                    "tako-switch gateway endpoint resync failed for editor {editor:?}: {err}"
+                );
+            }
+        }
+    }
+
+    let traex_mode = cli_tools::read_traex_mode(paths);
+    if traex_mode != AppMode::Official
+        && !cli_tools::traex_endpoint_is_current(paths, &agy_proxy::gateway_route_url("/v1"))
+    {
+        let _ = cli_tools::set_cli_tool_mode_for_paths(
+            paths,
+            cli_tools::CliToolId::Traex,
+            traex_mode,
+        );
+    }
+    if cli_tools::read_claude_cli_mode(paths) == AppMode::Tako
+        && !cli_tools::claude_cli_endpoint_is_current(paths, &expected_cc)
+    {
+        let _ = cli_tools::set_cli_tool_mode_for_paths(
+            paths,
+            cli_tools::CliToolId::ClaudeCli,
+            AppMode::Tako,
+        );
+    }
+
+    // Claude Desktop's patched asar bakes the mirror port; re-patch when the marker's
+    // baked port differs from the active gateway port (even if patch version is current).
+    let claude_adapter = get_adapter(AppId::Claude);
+    if claude_adapter.read_mode(paths) == AppMode::Tako
+        && claude_adapter.detect_install(paths).installed
+    {
+        if let Err(err) = adapters::patch_claude_ui_for_paths(paths) {
+            eprintln!("tako-switch claude mirror port resync skipped: {err}");
+        }
+    }
+}
+
 #[tauri::command]
 fn ensure_local_gateway() -> Result<bool, String> {
     let paths = AppPaths::detect()?;
     agy_proxy::ensure_gateway_service(&paths)?;
-    Ok(agy_proxy::is_proxy_healthy(agy_proxy::LOCAL_GATEWAY_PORT))
+    resync_gateway_client_configs_to_active_port(&paths);
+    Ok(agy_proxy::is_proxy_healthy(agy_proxy::active_gateway_port()))
 }
 
 #[tauri::command]
@@ -5800,7 +6218,9 @@ pub fn run() {
             if any_gateway {
                 let gw_paths = paths.clone();
                 tauri::async_runtime::spawn_blocking(move || {
-                    let _ = agy_proxy::ensure_gateway_service(&gw_paths);
+                    if agy_proxy::ensure_gateway_service(&gw_paths).is_ok() {
+                        resync_gateway_client_configs_to_active_port(&gw_paths);
+                    }
                 });
             }
             adapters::claude_code_seed::spawn_background_claude_code_seed(
@@ -7671,6 +8091,128 @@ mod tests {
         assert_eq!(
             conf["bundle"]["windows"]["webviewInstallMode"]["type"],
             serde_json::json!("embedBootstrapper")
+        );
+    }
+
+    #[test]
+    fn auto_sync_dedupe_suppresses_identical_failure_and_preserves_state_on_busy_round() {
+        let error_evt = UiPatchProgressEvent {
+            scope: "auto".into(),
+            action: "patch".into(),
+            stage: "error".into(),
+            percent: 100,
+            message: "自动更新汉化未完成：Claude Desktop：备份校验失败".into(),
+            current_app: Some(AppId::Claude),
+        };
+        let start_evt = UiPatchProgressEvent {
+            scope: "auto".into(),
+            action: "patch".into(),
+            stage: "patching".into(),
+            percent: 18,
+            message: "检测到汉化版本更新，正在自动为 Claude Desktop 汉化中...".into(),
+            current_app: Some(AppId::Claude),
+        };
+        let mut report = AutoUiSyncReport::default();
+        report
+            .failed
+            .push((AppId::Claude, "备份校验失败".into()));
+
+        // First failure round: deliver start + terminal error.
+        let (stored, emit) = auto_sync_should_emit_progress(
+            None,
+            &[start_evt.clone(), error_evt.clone()],
+            &report,
+        );
+        assert!(emit);
+        assert_eq!(stored.as_deref(), Some(error_evt.message.as_str()));
+
+        // Identical failure round: suppress the whole round (including the 18% start event).
+        let (stored2, emit2) = auto_sync_should_emit_progress(
+            stored.as_deref(),
+            &[start_evt.clone(), error_evt.clone()],
+            &report,
+        );
+        assert!(!emit2, "identical failure must not reopen the progress card");
+        assert_eq!(stored2, stored);
+
+        // Busy / no-attempt round (lock held or nothing pending): keep the stored signature.
+        let (stored3, emit3) =
+            auto_sync_should_emit_progress(stored2.as_deref(), &[], &AutoUiSyncReport::default());
+        assert!(!emit3);
+        assert_eq!(stored3, stored2);
+
+        // Changed failure message: deliver again and update the stored signature.
+        let changed_evt = UiPatchProgressEvent {
+            message: "自动更新汉化未完成：Claude Desktop：缺少原始备份".into(),
+            ..error_evt.clone()
+        };
+        let (stored4, emit4) = auto_sync_should_emit_progress(
+            stored3.as_deref(),
+            &[start_evt, changed_evt.clone()],
+            &report,
+        );
+        assert!(emit4);
+        assert_eq!(stored4.as_deref(), Some(changed_evt.message.as_str()));
+
+        // Successful round clears the stored failure signature.
+        let done_evt = UiPatchProgressEvent {
+            scope: "auto".into(),
+            action: "patch".into(),
+            stage: "done".into(),
+            percent: 100,
+            message: "汉化版本已自动更新完成（Claude Desktop）".into(),
+            current_app: None,
+        };
+        let mut ok_report = AutoUiSyncReport::default();
+        ok_report.updated.push(AppId::Claude);
+        let (stored5, emit5) = auto_sync_should_emit_progress(
+            stored4.as_deref(),
+            &[
+                UiPatchProgressEvent {
+                    stage: "patching".into(),
+                    percent: 18,
+                    ..changed_evt
+                },
+                done_evt,
+            ],
+            &ok_report,
+        );
+        assert!(emit5);
+        assert_eq!(stored5, None);
+    }
+
+    #[test]
+    fn ui_patch_lock_wait_times_out_with_readable_error_and_recovers_poison() {
+        // Bounded wait: a held lock must produce a readable busy error instead of hanging.
+        let guard = acquire_ui_patch_op_lock(std::time::Duration::from_secs(1))
+            .expect("initial lock acquisition must succeed");
+        let started = std::time::Instant::now();
+        let err = acquire_ui_patch_op_lock(std::time::Duration::from_millis(150))
+            .expect_err("held lock must time out");
+        assert!(err.contains("另一个界面汉化"), "unexpected error: {err}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "lock wait must be bounded, elapsed {:?}",
+            started.elapsed()
+        );
+        drop(guard);
+
+        // A panic while holding the lock must not permanently wedge localization.
+        let panicked = std::thread::spawn(|| {
+            let _held = ui_patch_op_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            panic!("simulated patch panic");
+        })
+        .join();
+        assert!(panicked.is_err());
+        assert!(
+            try_acquire_ui_patch_op_lock().is_some(),
+            "poisoned lock must still be recoverable"
+        );
+        assert!(
+            acquire_ui_patch_op_lock(std::time::Duration::from_millis(100)).is_ok(),
+            "bounded acquire must recover a poisoned lock"
         );
     }
 }

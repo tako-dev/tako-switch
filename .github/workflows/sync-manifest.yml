@@ -69,7 +69,7 @@ jobs:
     name: Mirror Approved Pinned Versions & Companion Binaries
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'mirror-pinned'
     runs-on: ${{ vars.CDN_SYNC_RUNNER || 'tako-cdn-sync' }}
-    timeout-minutes: 90
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
 
@@ -83,6 +83,7 @@ jobs:
 
       - name: Mirror approved installers, companion binaries, and agy-cli to China OSS / R2
         env:
+          PYTHONUNBUFFERED: "1"
           DOGE_ACCESS_KEY: ${{ secrets.DOGE_ACCESS_KEY }}
           DOGE_SECRET_KEY: ${{ secrets.DOGE_SECRET_KEY }}
           DOGE_OSS_BUCKET: ${{ secrets.DOGE_OSS_BUCKET }}
@@ -131,7 +132,7 @@ jobs:
     name: Mirror Canary Pre-Release Channel (manifest-canary.json)
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'mirror-canary'
     runs-on: ${{ vars.CDN_SYNC_RUNNER || 'tako-cdn-sync' }}
-    timeout-minutes: 90
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
 
@@ -149,6 +150,7 @@ jobs:
 
       - name: Mirror canary installers to China OSS / R2 (never prunes stable)
         env:
+          PYTHONUNBUFFERED: "1"
           DOGE_ACCESS_KEY: ${{ secrets.DOGE_ACCESS_KEY }}
           DOGE_SECRET_KEY: ${{ secrets.DOGE_SECRET_KEY }}
           DOGE_OSS_BUCKET: ${{ secrets.DOGE_OSS_BUCKET }}
@@ -200,6 +202,7 @@ jobs:
 
       - name: Mirror approved agy-cli archives & sync manifests to China OSS / R2
         env:
+          PYTHONUNBUFFERED: "1"
           DOGE_ACCESS_KEY: ${{ secrets.DOGE_ACCESS_KEY }}
           DOGE_SECRET_KEY: ${{ secrets.DOGE_SECRET_KEY }}
           DOGE_OSS_BUCKET: ${{ secrets.DOGE_OSS_BUCKET }}
@@ -259,6 +262,7 @@ jobs:
 
       - name: Mirror approved agy-cli archives & sync manifests to China OSS / R2
         env:
+          PYTHONUNBUFFERED: "1"
           DOGE_ACCESS_KEY: ${{ secrets.DOGE_ACCESS_KEY }}
           DOGE_SECRET_KEY: ${{ secrets.DOGE_SECRET_KEY }}
           DOGE_OSS_BUCKET: ${{ secrets.DOGE_OSS_BUCKET }}
@@ -295,7 +299,7 @@ jobs:
     name: One-Click Direct Approve & Mirror Antigravity Desktop
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'approve-antigravity-desktop'
     runs-on: ${{ vars.CDN_SYNC_RUNNER || 'tako-cdn-sync' }}
-    timeout-minutes: 90
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
 
@@ -320,6 +324,7 @@ jobs:
 
       - name: Mirror approved Antigravity Desktop installers to China OSS / R2
         env:
+          PYTHONUNBUFFERED: "1"
           DOGE_ACCESS_KEY: ${{ secrets.DOGE_ACCESS_KEY }}
           DOGE_SECRET_KEY: ${{ secrets.DOGE_SECRET_KEY }}
           DOGE_OSS_BUCKET: ${{ secrets.DOGE_OSS_BUCKET }}
@@ -359,7 +364,7 @@ jobs:
     name: One-Click Merged Approve & Mirror Antigravity CLI + Desktop
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'approve-all'
     runs-on: ${{ vars.CDN_SYNC_RUNNER || 'tako-cdn-sync' }}
-    timeout-minutes: 90
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
 
@@ -393,6 +398,7 @@ jobs:
 
       - name: Mirror approved CLI + Desktop artifacts & sync manifests to China OSS / R2
         env:
+          PYTHONUNBUFFERED: "1"
           DOGE_ACCESS_KEY: ${{ secrets.DOGE_ACCESS_KEY }}
           DOGE_SECRET_KEY: ${{ secrets.DOGE_SECRET_KEY }}
           DOGE_OSS_BUCKET: ${{ secrets.DOGE_OSS_BUCKET }}
