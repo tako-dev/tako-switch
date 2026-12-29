@@ -3112,6 +3112,93 @@ mod tests {
     }
 
     #[test]
+    fn repeated_identical_auto_sync_failure_suppresses_whole_round_without_reopening_progress() {
+        let tmp = TempDir::new().unwrap();
+        let (paths, _app_dir) = setup_fake_macos_claude_bundle(tmp.path(), "1.1.0");
+        let mut st = crate::config::read_switch_state(&paths);
+        st.prefer_chinese_ui = true;
+        crate::config::save_switch_state(&paths, &st).unwrap();
+
+        patch_claude_ui_for_paths(&paths).unwrap();
+        let overlay = r#"{"New chat":"全新会话（云端词典）"}"#.as_bytes();
+        let sha = sha256_hex(overlay);
+        assert!(crate::adapters::install_i18n_pack_bytes(
+            &paths,
+            AppId::Claude,
+            "20261123.9",
+            overlay,
+            Some(&sha),
+            None,
+        )
+        .unwrap());
+        let backup_dir = ui_patch_backup_dir(&paths);
+        fs::write(backup_dir.join("app.asar.orig"), b"corrupted-backup").unwrap();
+
+        let run_round = |previous_error: Option<String>| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                let mut events = Vec::new();
+                let (report, next_error, progress_emitted) =
+                    crate::execute_auto_sync_round_with_dedupe(
+                        &paths,
+                        previous_error.clone(),
+                        |evt| events.push(evt.clone()),
+                    );
+                if !events.is_empty()
+                    || !report.failed.is_empty()
+                    || std::time::Instant::now() >= deadline
+                {
+                    return (report, next_error, progress_emitted, events);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+
+        // First failure round: start + terminal error are both delivered.
+        let (report1, error1, emitted1, events1) = run_round(None);
+        assert_eq!(report1.failed.len(), 1);
+        assert!(emitted1);
+        assert_eq!(events1.first().map(|e| e.stage.as_str()), Some("patching"));
+        assert_eq!(events1.first().map(|e| e.percent), Some(18));
+        assert_eq!(events1.last().map(|e| e.stage.as_str()), Some("error"));
+        assert_eq!(events1.last().map(|e| e.percent), Some(100));
+        let error1 = error1.expect("failure signature must be recorded");
+
+        // Identical retry: the WHOLE round is suppressed — no 18% patching event reopens the
+        // progress card only to miss its terminal event.
+        let (report2, error2, emitted2, events2) = run_round(Some(error1.clone()));
+        assert_eq!(report2.failed.len(), 1);
+        assert!(!emitted2, "identical repeated failure must not emit any progress event");
+        assert!(events2.is_empty(), "no start/terminal event may be emitted: {events2:?}");
+        assert_eq!(error2.as_deref(), Some(error1.as_str()));
+
+        // A changed failure message is delivered again (start + new terminal error).
+        fs::remove_file(backup_dir.join("app.asar.orig")).unwrap();
+        let (report3, error3, emitted3, events3) = run_round(error2);
+        assert_eq!(report3.failed.len(), 1);
+        assert!(emitted3);
+        assert_eq!(events3.first().map(|e| e.stage.as_str()), Some("patching"));
+        assert_eq!(events3.first().map(|e| e.percent), Some(18));
+        assert_eq!(events3.last().map(|e| e.stage.as_str()), Some("error"));
+        assert_eq!(events3.last().map(|e| e.percent), Some(100));
+        assert!(
+            events3
+                .last()
+                .is_some_and(|e| e.message.contains("缺少") || e.message.contains("备份")),
+            "expected missing-backup error, got {:?}",
+            events3.last()
+        );
+        let error3 = error3.expect("changed failure signature must be recorded");
+        assert_ne!(error3, error1);
+
+        // Identical changed failure again is also fully suppressed.
+        let (_report4, error4, emitted4, events4) = run_round(Some(error3.clone()));
+        assert!(!emitted4);
+        assert!(events4.is_empty());
+        assert_eq!(error4.as_deref(), Some(error3.as_str()));
+    }
+
+    #[test]
     fn manual_toggle_surfaces_non_permission_patch_failures_instead_of_claiming_success() {
         let tmp = TempDir::new().unwrap();
         let (paths, _app_dir) = setup_fake_macos_claude_bundle(tmp.path(), "1.1.0");

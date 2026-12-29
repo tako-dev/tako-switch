@@ -3708,12 +3708,24 @@ pub fn auto_sync_pending_ui_patches_for_paths(
     paths: &AppPaths,
     include_unpatched_for: Option<AppId>,
 ) -> AutoUiSyncReport {
-    auto_sync_pending_ui_patches_for_paths_with_progress(paths, include_unpatched_for, |_| {})
+    auto_sync_pending_ui_patches_for_paths_impl(paths, include_unpatched_for, true, |_| {})
 }
 
 pub fn auto_sync_pending_ui_patches_for_paths_with_progress<F>(
     paths: &AppPaths,
     include_unpatched_for: Option<AppId>,
+    on_progress: F,
+) -> AutoUiSyncReport
+where
+    F: FnMut(UiPatchProgressEvent),
+{
+    auto_sync_pending_ui_patches_for_paths_impl(paths, include_unpatched_for, false, on_progress)
+}
+
+fn auto_sync_pending_ui_patches_for_paths_impl<F>(
+    paths: &AppPaths,
+    include_unpatched_for: Option<AppId>,
+    wait_for_lock: bool,
     mut on_progress: F,
 ) -> AutoUiSyncReport
 where
@@ -3723,8 +3735,18 @@ where
     if !read_switch_state(paths).prefer_chinese_ui {
         return report;
     }
-    let Some(_guard) = try_acquire_ui_patch_op_lock() else {
-        return report;
+    let _guard = if wait_for_lock {
+        // Explicit install/upgrade sync waits briefly so the freshly installed client gets its
+        // patch before launch; background auto-sync skips when another op is in progress.
+        match acquire_ui_patch_op_lock(std::time::Duration::from_secs(60)) {
+            Ok(guard) => guard,
+            Err(_) => return report,
+        }
+    } else {
+        match try_acquire_ui_patch_op_lock() {
+            Some(guard) => guard,
+            None => return report,
+        }
     };
 
     let mut pending_targets: Vec<AppId> = Vec::new();
@@ -3836,6 +3858,60 @@ fn auto_ui_sync_last_error() -> &'static std::sync::Mutex<Option<String>> {
     AUTO_UI_SYNC_LAST_ERROR.get_or_init(|| std::sync::Mutex::new(None))
 }
 
+/// Decide whether an auto-sync round's buffered progress events should be delivered to the UI.
+///
+/// An identical repeated failure is suppressed as a **whole round** (including the initial
+/// 18% "patching" event) so the progress card is never reopened without a matching terminal
+/// event. When the round did not actually attempt anything (lock busy or nothing to sync),
+/// the previous failure signature is kept so the next real retry still dedupes correctly.
+fn auto_sync_should_emit_progress(
+    previous_error: Option<&str>,
+    events: &[UiPatchProgressEvent],
+    report: &AutoUiSyncReport,
+) -> (Option<String>, bool) {
+    let attempted =
+        !events.is_empty() || !report.updated.is_empty() || !report.failed.is_empty();
+    if !attempted {
+        return (previous_error.map(str::to_string), false);
+    }
+    let current_error = events
+        .iter()
+        .rev()
+        .find(|evt| evt.stage == "error")
+        .map(|evt| evt.message.clone());
+    let identical_failure = current_error.is_some()
+        && previous_error == current_error.as_deref()
+        && report.updated.is_empty()
+        && report.deferred_running.is_empty();
+    (current_error, !identical_failure)
+}
+
+/// Run one auto-sync round, buffering its progress events until the outcome is known so an
+/// identical repeated failure can be dropped as a whole instead of flashing the progress card
+/// at 40% with no terminal event. Returns `(report, next_failure_signature, progress_emitted)`.
+pub(crate) fn execute_auto_sync_round_with_dedupe<E>(
+    paths: &AppPaths,
+    previous_error: Option<String>,
+    mut emit: E,
+) -> (AutoUiSyncReport, Option<String>, bool)
+where
+    E: FnMut(&UiPatchProgressEvent),
+{
+    let mut buffered: Vec<UiPatchProgressEvent> = Vec::new();
+    let report = auto_sync_pending_ui_patches_for_paths_with_progress(paths, None, |evt| {
+        buffered.push(evt);
+    });
+    let (next_error, should_emit) =
+        auto_sync_should_emit_progress(previous_error.as_deref(), &buffered, &report);
+    let progress_emitted = should_emit && !buffered.is_empty();
+    if should_emit {
+        for evt in &buffered {
+            emit(evt);
+        }
+    }
+    (report, next_error, progress_emitted)
+}
+
 async fn run_background_ui_patch_auto_sync(app: &AppHandle, fetch_remote_packs: bool) {
     let Ok(paths) = AppPaths::detect() else {
         return;
@@ -3856,31 +3932,21 @@ async fn run_background_ui_patch_auto_sync(app: &AppHandle, fetch_remote_packs: 
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let mut current_error: Option<String> = None;
-        let mut error_emitted = false;
-        let report = auto_sync_pending_ui_patches_for_paths_with_progress(
+        let (report, next_error, progress_emitted) = execute_auto_sync_round_with_dedupe(
             &paths_for_sync,
-            None,
+            previous_error,
             |evt| {
-                if evt.stage == "error" {
-                    let is_new = previous_error.as_deref() != Some(evt.message.as_str());
-                    current_error = Some(evt.message.clone());
-                    if !is_new {
-                        return;
-                    }
-                    error_emitted = true;
-                }
-                let _ = app_for_progress.emit("ui-patch-progress", &evt);
+                let _ = app_for_progress.emit("ui-patch-progress", evt);
             },
         );
         *auto_ui_sync_last_error()
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = current_error;
-        (report, error_emitted)
+            .unwrap_or_else(|e| e.into_inner()) = next_error;
+        (report, progress_emitted)
     })
     .await;
 
-    let (report, error_emitted) = match sync_result {
+    let (report, progress_emitted) = match sync_result {
         Ok(pair) => pair,
         Err(join_err) => {
             let message = format!("自动更新汉化任务异常中断：{join_err}");
@@ -3899,13 +3965,13 @@ async fn run_background_ui_patch_auto_sync(app: &AppHandle, fetch_remote_packs: 
         }
     };
 
-    if !report.updated.is_empty() || !fetched_packs.is_empty() || error_emitted {
+    if !report.updated.is_empty() || !fetched_packs.is_empty() || progress_emitted {
         refresh_tray(app, &paths);
         let _ = app.emit("state-changed", ());
     }
     if !report.updated.is_empty()
         || !report.deferred_running.is_empty()
-        || (error_emitted && !report.failed.is_empty())
+        || (progress_emitted && !report.failed.is_empty())
     {
         let failures = report
             .failed
@@ -7915,6 +7981,93 @@ mod tests {
             conf["bundle"]["windows"]["webviewInstallMode"]["type"],
             serde_json::json!("embedBootstrapper")
         );
+    }
+
+    #[test]
+    fn auto_sync_dedupe_suppresses_identical_failure_and_preserves_state_on_busy_round() {
+        let error_evt = UiPatchProgressEvent {
+            scope: "auto".into(),
+            action: "patch".into(),
+            stage: "error".into(),
+            percent: 100,
+            message: "自动更新汉化未完成：Claude Desktop：备份校验失败".into(),
+            current_app: Some(AppId::Claude),
+        };
+        let start_evt = UiPatchProgressEvent {
+            scope: "auto".into(),
+            action: "patch".into(),
+            stage: "patching".into(),
+            percent: 18,
+            message: "检测到汉化版本更新，正在自动为 Claude Desktop 汉化中...".into(),
+            current_app: Some(AppId::Claude),
+        };
+        let mut report = AutoUiSyncReport::default();
+        report
+            .failed
+            .push((AppId::Claude, "备份校验失败".into()));
+
+        // First failure round: deliver start + terminal error.
+        let (stored, emit) = auto_sync_should_emit_progress(
+            None,
+            &[start_evt.clone(), error_evt.clone()],
+            &report,
+        );
+        assert!(emit);
+        assert_eq!(stored.as_deref(), Some(error_evt.message.as_str()));
+
+        // Identical failure round: suppress the whole round (including the 18% start event).
+        let (stored2, emit2) = auto_sync_should_emit_progress(
+            stored.as_deref(),
+            &[start_evt.clone(), error_evt.clone()],
+            &report,
+        );
+        assert!(!emit2, "identical failure must not reopen the progress card");
+        assert_eq!(stored2, stored);
+
+        // Busy / no-attempt round (lock held or nothing pending): keep the stored signature.
+        let (stored3, emit3) =
+            auto_sync_should_emit_progress(stored2.as_deref(), &[], &AutoUiSyncReport::default());
+        assert!(!emit3);
+        assert_eq!(stored3, stored2);
+
+        // Changed failure message: deliver again and update the stored signature.
+        let changed_evt = UiPatchProgressEvent {
+            message: "自动更新汉化未完成：Claude Desktop：缺少原始备份".into(),
+            ..error_evt.clone()
+        };
+        let (stored4, emit4) = auto_sync_should_emit_progress(
+            stored3.as_deref(),
+            &[start_evt, changed_evt.clone()],
+            &report,
+        );
+        assert!(emit4);
+        assert_eq!(stored4.as_deref(), Some(changed_evt.message.as_str()));
+
+        // Successful round clears the stored failure signature.
+        let done_evt = UiPatchProgressEvent {
+            scope: "auto".into(),
+            action: "patch".into(),
+            stage: "done".into(),
+            percent: 100,
+            message: "汉化版本已自动更新完成（Claude Desktop）".into(),
+            current_app: None,
+        };
+        let mut ok_report = AutoUiSyncReport::default();
+        ok_report.updated.push(AppId::Claude);
+        let (stored5, emit5) = auto_sync_should_emit_progress(
+            stored4.as_deref(),
+            &[
+                UiPatchProgressEvent {
+                    stage: "patching".into(),
+                    percent: 18,
+                    ..changed_evt
+                },
+                done_evt,
+            ],
+            &ok_report,
+        );
+        assert!(emit5);
+        assert_eq!(stored5, None);
     }
 
     #[test]

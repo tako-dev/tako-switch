@@ -25,6 +25,10 @@ timeout. The card therefore stayed at 40% indefinitely with no readable error.
    recovered.
 2. Non-permission failures in the manual toggle also return `Err` instead of
    reporting success; the frontend catch path always closes the progress card.
+   Identical repeated auto-sync failures are deduped by suppressing the whole
+   round (including its initial 18% start event), never by dropping only the
+   terminal event — so the progress card is never reopened without a matching
+   end state.
 3. The global UI patch lock has a bounded wait (180 s) returning a readable busy
    error, and macOS child processes have hard timeouts with kill-on-timeout.
 4. Stale `.tako-tmp.*` / `.tako-perm-probe.*` / `.entitlements.*.plist` /
