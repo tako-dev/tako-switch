@@ -11916,12 +11916,12 @@ pub fn ensure_gateway_service(paths: &AppPaths) -> Result<(), String> {
             #[cfg(not(target_os = "windows"))]
             {
                 match write_gateway_launch_agent_for_port(paths, port) {
-                    Ok((plist_path, _exe, changed)) => {
-                        if changed {
+                    Ok((_plist_path, _exe, _changed)) => {
+                        if _changed {
                             #[cfg(target_os = "macos")]
                             {
                                 if !reload_macos_gateway_launch_agent_for_running_gateway(
-                                    &plist_path, port,
+                                    &_plist_path, port,
                                 ) {
                                     restore_gateway_plist_after_failure(
                                         paths,
