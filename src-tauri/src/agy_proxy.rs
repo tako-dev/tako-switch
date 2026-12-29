@@ -11707,16 +11707,87 @@ where
 fn write_gateway_launch_agent_for_port(
     paths: &AppPaths,
     port: u16,
-) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+) -> Result<(std::path::PathBuf, std::path::PathBuf, bool), String> {
     let exe = paths.mcp_server_exe();
     let plist = render_gateway_launch_agent_plist(&exe.to_string_lossy(), port);
     let plist_path = gateway_plist_path(paths);
     let legacy_path = paths.launch_agents_dir.join(LEGACY_AGY_PROXY_PLIST_NAME);
+    let mut changed = false;
     if legacy_path.exists() {
         let _ = fs::remove_file(&legacy_path);
+        changed = true;
     }
-    write_atomic(&plist_path, plist.as_bytes(), false)?;
-    Ok((plist_path, exe))
+    let previous = fs::read_to_string(&plist_path).ok();
+    if previous.as_deref() != Some(plist.as_str()) {
+        write_atomic(&plist_path, plist.as_bytes(), false)?;
+        changed = true;
+    }
+    Ok((plist_path, exe, changed))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn restore_gateway_plist_after_failure(paths: &AppPaths, previous: Option<&[u8]>) {
+    let plist_path = gateway_plist_path(paths);
+    match previous {
+        Some(bytes) => {
+            let _ = write_atomic(&plist_path, bytes, false);
+        }
+        None => {
+            let _ = fs::remove_file(&plist_path);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if !paths.is_test {
+            if let Ok(uid_out) = std::process::Command::new("/usr/bin/id").arg("-u").output() {
+                let uid = String::from_utf8_lossy(&uid_out.stdout).trim().to_string();
+                if !uid.is_empty() {
+                    bootout_macos_label(&uid, GATEWAY_PLIST_LABEL);
+                }
+            }
+        }
+    }
+}
+
+/// Reloads the macOS LaunchAgent when an already-running gateway was found on `port`
+/// but the on-disk plist still pointed at a different (or default) port. Stops any old
+/// KeepAlive job first; only bootstraps the new job when no in-process/manual gateway
+/// already serves the port.
+#[cfg(target_os = "macos")]
+fn reload_macos_gateway_launch_agent_for_running_gateway(
+    plist_path: &std::path::Path,
+    port: u16,
+) -> bool {
+    if let Ok(uid_out) = std::process::Command::new("/usr/bin/id").arg("-u").output() {
+        let uid = String::from_utf8_lossy(&uid_out.stdout).trim().to_string();
+        if !uid.is_empty() {
+            bootout_macos_label(&uid, LEGACY_AGY_PROXY_PLIST_LABEL);
+            bootout_macos_label(&uid, GATEWAY_PLIST_LABEL);
+            for _ in 0..15 {
+                if !is_proxy_healthy(port) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if !is_proxy_healthy(port) {
+                let _ = std::process::Command::new("/bin/launchctl")
+                    .args([
+                        "bootstrap",
+                        &format!("gui/{uid}"),
+                        &plist_path.to_string_lossy(),
+                    ])
+                    .output();
+                for _ in 0..24 {
+                    if is_proxy_healthy(port) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+            }
+            return is_proxy_healthy(port);
+        }
+    }
+    is_proxy_healthy(port)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -11742,7 +11813,7 @@ fn launch_gateway_on_port(
 ) -> Option<GatewayFailureDiagnosis> {
     #[cfg(target_os = "macos")]
     {
-        let (plist_path, exe) = match write_gateway_launch_agent_for_port(paths, port) {
+        let (plist_path, exe, _changed) = match write_gateway_launch_agent_for_port(paths, port) {
             Ok(value) => value,
             Err(err) => {
                 return Some(GatewayFailureDiagnosis {
@@ -11792,6 +11863,13 @@ fn initial_gateway_port(paths: &AppPaths, state_preferred: Option<u16>) -> u16 {
         .unwrap_or(DEFAULT_GATEWAY_PORT)
 }
 
+fn persist_gateway_port(paths: &AppPaths, port: u16, preferred: Option<u16>) {
+    set_active_gateway_port(port);
+    if let Err(err) = write_gateway_endpoint(paths, port, preferred) {
+        eprintln!("tako-switch gateway endpoint persist failed: {err}");
+    }
+}
+
 pub fn ensure_gateway_service(paths: &AppPaths) -> Result<(), String> {
     clear_last_gateway_failure();
 
@@ -11809,6 +11887,9 @@ pub fn ensure_gateway_service(paths: &AppPaths) -> Result<(), String> {
         return Ok(());
     }
 
+    #[cfg(not(target_os = "windows"))]
+    let previous_plist = fs::read(gateway_plist_path(paths)).ok();
+
     let expected_mtime = std::env::current_exe()
         .ok()
         .and_then(|p| file_mtime_secs(&p));
@@ -11824,36 +11905,74 @@ pub fn ensure_gateway_service(paths: &AppPaths) -> Result<(), String> {
         ) {
             Ok(choice) => choice,
             Err(diag) => {
+                #[cfg(not(target_os = "windows"))]
+                restore_gateway_plist_after_failure(paths, previous_plist.as_deref());
                 record_last_gateway_failure(diag.clone());
                 return Err(format_gateway_not_ready_message(&diag));
             }
         };
         let port = choice.port;
-        set_active_gateway_port(port);
-        if let Err(err) = write_gateway_endpoint(paths, port, state_preferred) {
-            eprintln!("tako-switch gateway endpoint persist failed: {err}");
-        }
         if choice.already_running {
-            // Keep the macOS LaunchAgent pinned to the selected port (best effort).
             #[cfg(not(target_os = "windows"))]
             {
-                let _ = write_gateway_launch_agent_for_port(paths, port);
+                match write_gateway_launch_agent_for_port(paths, port) {
+                    Ok((plist_path, _exe, changed)) => {
+                        if changed {
+                            #[cfg(target_os = "macos")]
+                            {
+                                if !reload_macos_gateway_launch_agent_for_running_gateway(
+                                    &plist_path, port,
+                                ) {
+                                    restore_gateway_plist_after_failure(
+                                        paths,
+                                        previous_plist.as_deref(),
+                                    );
+                                    let diag = GatewayFailureDiagnosis {
+                                        reason: "health_timeout",
+                                        detail: format!(
+                                            "gateway on {port} unhealthy after launch agent reload"
+                                        ),
+                                    };
+                                    record_last_gateway_failure(diag.clone());
+                                    return Err(format_gateway_not_ready_message(&diag));
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        restore_gateway_plist_after_failure(paths, previous_plist.as_deref());
+                        let diag = GatewayFailureDiagnosis {
+                            reason: "bind_failed",
+                            detail: err,
+                        };
+                        record_last_gateway_failure(diag.clone());
+                        return Err(format_gateway_not_ready_message(&diag));
+                    }
+                }
             }
+            persist_gateway_port(paths, port, state_preferred);
             return Ok(());
         }
         match launch_gateway_on_port(paths, port, expected_mtime) {
-            None => return Ok(()),
+            None => {
+                persist_gateway_port(paths, port, state_preferred);
+                return Ok(());
+            }
             Some(diag) => {
                 if matches!(diag.reason, "port_occupied" | "stale_gateway") && attempt + 1 < 3 {
                     excluded.insert(port);
                     last_diag = Some(diag);
                     continue;
                 }
+                #[cfg(not(target_os = "windows"))]
+                restore_gateway_plist_after_failure(paths, previous_plist.as_deref());
                 record_last_gateway_failure(diag.clone());
                 return Err(format_gateway_not_ready_message(&diag));
             }
         }
     }
+    #[cfg(not(target_os = "windows"))]
+    restore_gateway_plist_after_failure(paths, previous_plist.as_deref());
     let diag = last_diag.unwrap_or(GatewayFailureDiagnosis {
         reason: "port_occupied",
         detail: "gateway port selection retries exhausted".to_string(),
@@ -12481,6 +12600,34 @@ mod tests {
         assert!(plist.contains("<string>--port</string>"));
         assert!(plist.contains("<string>18519</string>"));
         assert!(!plist.contains("<string>18419</string>"));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn launch_agent_plist_reports_changes_and_restores_previous_state_on_failure() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let plist_path = gateway_plist_path(&paths);
+        assert!(!plist_path.exists());
+
+        let (_, _, changed_first) = write_gateway_launch_agent_for_port(&paths, 18419).unwrap();
+        assert!(changed_first);
+        let previous = fs::read(&plist_path).unwrap();
+        let (_, _, changed_same) = write_gateway_launch_agent_for_port(&paths, 18419).unwrap();
+        assert!(!changed_same, "unchanged plist must not force a LaunchAgent reload");
+
+        let (_, _, changed_new_port) =
+            write_gateway_launch_agent_for_port(&paths, 18420).unwrap();
+        assert!(changed_new_port);
+        assert!(fs::read_to_string(&plist_path)
+            .unwrap()
+            .contains("<string>18420</string>"));
+
+        restore_gateway_plist_after_failure(&paths, Some(&previous));
+        assert_eq!(fs::read(&plist_path).unwrap(), previous);
+
+        restore_gateway_plist_after_failure(&paths, None);
+        assert!(!plist_path.exists());
     }
 
     #[tokio::test]

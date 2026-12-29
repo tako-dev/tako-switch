@@ -623,6 +623,19 @@ impl CodexAdapter {
         backup_file_once(paths, "codex", "auth.json", &auth_path)
     }
 
+    /// True when `openai_base_url` already points at the expected local gateway route.
+    pub fn gateway_endpoint_is_current(paths: &AppPaths, expected_base_url: &str) -> bool {
+        let Ok(doc) = Self::read_doc(paths) else {
+            return false;
+        };
+        doc.get("openai_base_url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_some_and(|url| {
+                url.trim_end_matches('/') == expected_base_url.trim().trim_end_matches('/')
+            })
+    }
+
     pub(crate) fn read_doc(paths: &AppPaths) -> Result<DocumentMut, String> {
         let path = Self::config_path(paths);
         if !path.exists() {

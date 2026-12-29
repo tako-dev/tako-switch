@@ -656,6 +656,23 @@ pub fn read_claude_code_editor_mode(paths: &AppPaths, editor: IdeEditorId) -> Ap
     }
 }
 
+/// True when the editor's Claude Code env already points at the expected local gateway URL.
+pub fn claude_code_editor_endpoint_is_current(
+    paths: &AppPaths,
+    editor: IdeEditorId,
+    expected_base_url: &str,
+) -> bool {
+    let settings_path = editor_settings_path(paths, editor);
+    let Ok(settings) = read_jsonc_object_or_empty(&settings_path) else {
+        return false;
+    };
+    read_claude_code_env_var(&settings, "ANTHROPIC_BASE_URL")
+        .map(str::trim)
+        .is_some_and(|url| {
+            url.trim_end_matches('/') == expected_base_url.trim().trim_end_matches('/')
+        })
+}
+
 pub fn any_ide_claude_code_in_tako_mode(paths: &AppPaths) -> bool {
     IdeEditorId::all()
         .iter()

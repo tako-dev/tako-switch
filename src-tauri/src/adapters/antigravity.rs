@@ -359,6 +359,16 @@ impl AntigravityAdapter {
         paths.switch_dir().join("agy-test-env.json")
     }
 
+    /// True when the user-level gateway env points at the expected local gateway origin.
+    pub fn gateway_endpoint_is_current(paths: &AppPaths, expected_base_url: &str) -> bool {
+        Self::read_gateway_env(paths)
+            .get("AGY_LLM_GATEWAY_URL")
+            .map(|url| {
+                url.trim().trim_end_matches('/') == expected_base_url.trim().trim_end_matches('/')
+            })
+            .unwrap_or(false)
+    }
+
     pub(crate) fn read_gateway_env(paths: &AppPaths) -> BTreeMap<String, String> {
         #[cfg(target_os = "windows")]
         {

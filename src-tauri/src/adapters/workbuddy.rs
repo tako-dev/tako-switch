@@ -92,6 +92,33 @@ pub struct WorkBuddyModelEntrySpec {
 }
 
 impl WorkBuddyAdapter {
+    /// True when every Tako-managed model entry already points at the expected gateway URL.
+    pub fn gateway_endpoint_is_current(paths: &AppPaths, expected_url: &str) -> bool {
+        let path = Self::models_json_path(paths);
+        let Ok(raw) = fs::read_to_string(path) else {
+            return false;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            return false;
+        };
+        let list = val
+            .as_array()
+            .cloned()
+            .or_else(|| val.get("models").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let mut found = false;
+        for model in list {
+            if model.get("takoManaged").and_then(Value::as_bool) == Some(true) {
+                found = true;
+                let url = model.get("url").and_then(Value::as_str).unwrap_or("").trim();
+                if url.trim_end_matches('/') != expected_url.trim().trim_end_matches('/') {
+                    return false;
+                }
+            }
+        }
+        found
+    }
+
     pub fn models_json_path(paths: &AppPaths) -> PathBuf {
         paths.workbuddy_dir.join("models.json")
     }

@@ -416,6 +416,43 @@ pub fn read_claude_cli_mode(paths: &AppPaths) -> AppMode {
     }
 }
 
+pub fn traex_endpoint_is_current(paths: &AppPaths, expected_base_url: &str) -> bool {
+    let mode = read_traex_mode(paths);
+    let path = match mode {
+        AppMode::Fusion => traex_tako_profile_path(paths),
+        AppMode::Tako => traex_base_config_path(paths),
+        AppMode::Official => return true,
+    };
+    let Ok(doc) = read_toml_doc(&path) else {
+        return false;
+    };
+    doc.get("model_providers")
+        .and_then(|i| i.as_table_like())
+        .and_then(|t| t.get("tako"))
+        .and_then(|i| i.as_table_like())
+        .and_then(|t| t.get("base_url"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .is_some_and(|url| {
+            url.trim_end_matches('/') == expected_base_url.trim().trim_end_matches('/')
+        })
+}
+
+pub fn claude_cli_endpoint_is_current(paths: &AppPaths, expected_base_url: &str) -> bool {
+    let path = claude_cli_settings_path(paths);
+    let Ok(root) = read_json_object_or_empty(&path) else {
+        return false;
+    };
+    root.get("env")
+        .and_then(Value::as_object)
+        .and_then(|env| env.get("ANTHROPIC_BASE_URL"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|url| {
+            url.trim_end_matches('/') == expected_base_url.trim().trim_end_matches('/')
+        })
+}
+
 pub fn any_cli_tool_uses_local_gateway(paths: &AppPaths) -> bool {
     matches!(read_traex_mode(paths), AppMode::Tako | AppMode::Fusion)
         || read_claude_cli_mode(paths) == AppMode::Tako

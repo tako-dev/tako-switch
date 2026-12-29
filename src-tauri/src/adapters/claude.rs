@@ -230,6 +230,20 @@ impl ClaudeAdapter {
         paths.home.join(".claude").join("settings.json")
     }
 
+    /// True when the managed 3p profile points at the expected local gateway base URL.
+    pub fn gateway_endpoint_is_current(paths: &AppPaths, expected_base_url: &str) -> bool {
+        let Ok(profile) = read_json_object_or_empty(&Self::profile_3p_path(paths)) else {
+            return false;
+        };
+        profile
+            .get("inferenceGatewayBaseUrl")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|url| {
+                url.trim_end_matches('/') == expected_base_url.trim().trim_end_matches('/')
+            })
+    }
+
     /// Read-only inspection of subagent and tier model overrides in `~/.claude/settings.json`
     /// (`env.*`). Never modifies or creates the file.
     pub fn read_claude_local_subagent_config(paths: &AppPaths) -> ClaudeLocalSubagentConfig {

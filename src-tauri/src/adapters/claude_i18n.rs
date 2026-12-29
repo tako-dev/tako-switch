@@ -171,6 +171,17 @@ struct ClaudePatchMarker {
     original_asar_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     app_version: Option<String>,
+    /// Loopback port baked into the Claude Code mirror base URL snippet.
+    /// `None` means a legacy patch baked with the default port (18419).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gateway_port: Option<u16>,
+}
+
+fn marker_gateway_port_matches(marker: &ClaudePatchMarker, active_port: u16) -> bool {
+    marker
+        .gateway_port
+        .unwrap_or(crate::agy_proxy::DEFAULT_GATEWAY_PORT)
+        == active_port
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -894,35 +905,71 @@ fn is_inside_single_quoted_json_parse(raw: &str, match_pos: usize) -> bool {
 /// (`http://127.0.0.1:18419/claude-code-releases<suffix>`, China CDN mirror with official
 /// upstream fallback), while Official (1P) mode continues using
 /// `https://downloads.claude.ai/claude-code-releases<suffix>` directly.
-fn patch_claude_code_mirror_base_url(raw: &str) -> (String, bool) {
-    let mut out = String::with_capacity(raw.len() + 768);
+fn rewrite_injected_claude_code_mirror_port(raw: &str, active_port: u16) -> (String, bool) {
+    let needle = r#"endsWith("/claude-3p")?"http://127.0.0.1:"#;
+    let active = active_port.to_string();
+    let mut out = String::with_capacity(raw.len());
     let mut cursor = 0usize;
     let mut changed = false;
+    while let Some(rel) = raw[cursor..].find(needle) {
+        let start = cursor + rel;
+        let port_start = start + needle.len();
+        let rest = &raw[port_start..];
+        let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len == 0 || rest.as_bytes().get(digits_len) != Some(&b'/') {
+            out.push_str(&raw[cursor..port_start]);
+            cursor = port_start;
+            continue;
+        }
+        let port_str = &rest[..digits_len];
+        out.push_str(&raw[cursor..port_start]);
+        if port_str != active && port_str.parse::<u16>().is_ok() {
+            out.push_str(&active);
+            changed = true;
+        } else {
+            out.push_str(port_str);
+        }
+        cursor = port_start + digits_len;
+    }
+    out.push_str(&raw[cursor..]);
+    (out, changed)
+}
 
-    while let Some(rel_pos) = raw[cursor..].find(CLAUDE_CODE_BASE_URL_JSON_PREFIX) {
+#[cfg(test)]
+fn patch_claude_code_mirror_base_url(raw: &str) -> (String, bool) {
+    patch_claude_code_mirror_base_url_for_port(raw, crate::agy_proxy::active_gateway_port())
+}
+
+fn patch_claude_code_mirror_base_url_for_port(raw: &str, gateway_port: u16) -> (String, bool) {
+    let (normalized, mut changed) = rewrite_injected_claude_code_mirror_port(raw, gateway_port);
+    let source = normalized.as_str();
+    let mut out = String::with_capacity(source.len() + 768);
+    let mut cursor = 0usize;
+
+    while let Some(rel_pos) = source[cursor..].find(CLAUDE_CODE_BASE_URL_JSON_PREFIX) {
         let match_pos = cursor + rel_pos;
         let suffix_start = match_pos + CLAUDE_CODE_BASE_URL_JSON_PREFIX.len();
-        let mut search_end = (suffix_start + 164).min(raw.len());
-        while search_end > suffix_start && !raw.is_char_boundary(search_end) {
+        let mut search_end = (suffix_start + 164).min(source.len());
+        while search_end > suffix_start && !source.is_char_boundary(search_end) {
             search_end -= 1;
         }
-        let Some(close_rel) = raw[suffix_start..search_end].find('"') else {
-            out.push_str(&raw[cursor..suffix_start]);
+        let Some(close_rel) = source[suffix_start..search_end].find('"') else {
+            out.push_str(&source[cursor..suffix_start]);
             cursor = suffix_start;
             continue;
         };
         let close_quote = suffix_start + close_rel;
-        let suffix = &raw[suffix_start..close_quote];
+        let suffix = &source[suffix_start..close_quote];
         if !is_valid_claude_code_base_url_suffix(suffix)
-            || !is_inside_single_quoted_json_parse(raw, match_pos)
+            || !is_inside_single_quoted_json_parse(source, match_pos)
         {
-            out.push_str(&raw[cursor..=close_quote]);
+            out.push_str(&source[cursor..=close_quote]);
             cursor = close_quote + 1;
             continue;
         }
 
-        out.push_str(&raw[cursor..match_pos]);
-        let port = crate::agy_proxy::active_gateway_port().to_string();
+        out.push_str(&source[cursor..match_pos]);
+        let port = gateway_port.to_string();
         let template = CLAUDE_CODE_BASE_URL_JSON_PROP_TEMPLATE
             .replace("__PORT__", &port)
             .replace("__SUFFIX__", suffix);
@@ -932,9 +979,9 @@ fn patch_claude_code_mirror_base_url(raw: &str) -> (String, bool) {
     }
 
     if !changed {
-        return (raw.to_string(), false);
+        return (source.to_string(), false);
     }
-    out.push_str(&raw[cursor..]);
+    out.push_str(&source[cursor..]);
     (out, true)
 }
 
@@ -1460,6 +1507,7 @@ fn patch_app_asar_in_memory(
     target_patch_version: &str,
     ion_en_map: &HashMap<String, String>,
     dict: &HashMap<String, String>,
+    gateway_port: u16,
 ) -> Result<HashMap<String, String>, String> {
     let mut shell_en_to_zh: HashMap<String, String> = HashMap::new();
     let mut app_en_strings: HashMap<String, String> = HashMap::new();
@@ -1534,7 +1582,8 @@ fn patch_app_asar_in_memory(
             }
             (patched, changed)
         };
-        let (after_ccd, ccd_changed) = patch_claude_code_mirror_base_url(&working);
+        let (after_ccd, ccd_changed) =
+            patch_claude_code_mirror_base_url_for_port(&working, gateway_port);
         let (final_js, keychain_changed) = if rel == ".vite/build/index.js" {
             patch_claude_macos_mock_keychain(&after_ccd)
         } else {
@@ -1558,6 +1607,7 @@ fn patch_app_asar_in_memory(
         patch_version: target_patch_version.to_string(),
         original_asar_sha256: orig_sha256.to_string(),
         app_version: app_version.map(str::to_string),
+        gateway_port: Some(gateway_port),
     };
     let marker_bytes = serde_json::to_vec_pretty(&marker)
         .map_err(|e| format!("序列化 app.asar 补丁标识失败: {e}"))?;
@@ -1596,9 +1646,11 @@ fn patch_ion_asar_in_memory(
         shell_en_to_zh,
         dict,
         &resolved,
+        crate::agy_proxy::active_gateway_port(),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn patch_ion_asar_in_memory_with_catalog(
     archive: &mut AsarArchive,
     orig_sha256: &str,
@@ -1607,6 +1659,7 @@ fn patch_ion_asar_in_memory_with_catalog(
     shell_en_to_zh: &HashMap<String, String>,
     dict: &HashMap<String, String>,
     resolved: &IonResolvedCatalog,
+    gateway_port: u16,
 ) -> Result<(), String> {
     // 1. Scan assets/**/*.js for 11-locale whitelist arrays and display name map.
     let js_paths: Vec<String> = archive
@@ -1749,6 +1802,7 @@ fn patch_ion_asar_in_memory_with_catalog(
         patch_version: target_patch_version.to_string(),
         original_asar_sha256: orig_sha256.to_string(),
         app_version: app_version.map(str::to_string),
+        gateway_port: Some(gateway_port),
     };
     let marker_bytes = serde_json::to_vec_pretty(&marker)
         .map_err(|e| format!("序列化 ion-dist.asar 补丁标识失败: {e}"))?;
@@ -2164,6 +2218,13 @@ pub fn inspect_claude_ui_patch(paths: &AppPaths) -> UiPatchInfo {
 }
 
 pub fn patch_claude_ui_for_paths(paths: &AppPaths) -> Result<UiPatchInfo, String> {
+    patch_claude_ui_for_paths_for_port(paths, crate::agy_proxy::active_gateway_port())
+}
+
+fn patch_claude_ui_for_paths_for_port(
+    paths: &AppPaths,
+    gateway_port: u16,
+) -> Result<UiPatchInfo, String> {
     let target = match resolve_claude_target(paths) {
         ClaudeTargetResolution::NotInstalled => {
             return Err("未检测到 Claude Desktop 安装目录".to_string());
@@ -2215,8 +2276,10 @@ pub fn patch_claude_ui_for_paths(paths: &AppPaths) -> Result<UiPatchInfo, String
             .unwrap_or("");
         if app_marker.as_ref().is_some_and(|m| {
             is_ui_patch_version_current(AppId::Claude, Some(&m.patch_version), &target_patch_version)
+                && marker_gateway_port_matches(m, gateway_port)
         }) && ion_marker.as_ref().is_some_and(|m| {
             is_ui_patch_version_current(AppId::Claude, Some(&m.patch_version), &target_patch_version)
+                && marker_gateway_port_matches(m, gateway_port)
         })
             && verify_clean_backup_file(paths, "app.asar.orig", expected_app_sha).is_ok()
             && verify_clean_backup_file(paths, "ion-dist.asar.orig", expected_ion_sha).is_ok()
@@ -2392,6 +2455,7 @@ pub fn patch_claude_ui_for_paths(paths: &AppPaths) -> Result<UiPatchInfo, String
         &target_patch_version,
         &ion_catalog.en_map,
         effective_dict.as_ref(),
+        gateway_port,
     )?;
     patch_ion_asar_in_memory_with_catalog(
         &mut base_ion_archive,
@@ -2401,6 +2465,7 @@ pub fn patch_claude_ui_for_paths(paths: &AppPaths) -> Result<UiPatchInfo, String
         &shell_en_to_zh,
         effective_dict.as_ref(),
         &ion_catalog,
+        gateway_port,
     )?;
 
     let (patched_app_bytes, patched_app_header_json) = base_app_archive.pack()?;
@@ -2746,7 +2811,7 @@ mod tests {
         let shell_zh = r#"{
             "existingKey":"设置（原厂）"
         }"#;
-        let index_js = r#"const QVe={en:"en-US",de:"de-DE",fr:"fr-FR",ko:"ko-KR",ja:"ja-JP","es-419":"es-419","es-ES":"es-ES",it:"it-IT",hi:"hi-IN","pt-BR":"pt-BR","id-ID":"id-ID"};function sHe(f){return /[a-z]{2}-[A-Z]{2}/.test(f);}"#;
+        let index_js = r#"const QVe={en:"en-US",de:"de-DE",fr:"fr-FR",ko:"ko-KR",ja:"ja-JP","es-419":"es-419","es-ES":"es-ES",it:"it-IT",hi:"hi-IN","pt-BR":"pt-BR","id-ID":"id-ID"};function sHe(f){return /[a-z]{2}-[A-Z]{2}/.test(f);}function nc(){return JSON.parse('{"version":"2.1.331","baseUrl":"https://downloads.claude.ai/claude-code-releases","sdkWrapperVersion":"0.3.331"}')}"#;
         let (app_asar_bytes, app_hdr_json) = build_synthetic_asar(&[
             ("package.json", pkg_json.as_bytes()),
             ("resources/i18n/en-US.json", shell_en.as_bytes()),
@@ -3023,6 +3088,67 @@ mod tests {
         let (untouched, dq_changed) = patch_claude_code_mirror_base_url(double_quoted);
         assert!(!dq_changed);
         assert_eq!(untouched, double_quoted);
+    }
+
+    #[test]
+    fn claude_code_mirror_patch_rebakes_port_when_active_port_changes() {
+        let sample = r#"function nc(){return JSON.parse('{"version":"2.1.331","baseUrl":"https://downloads.claude.ai/claude-code-releases","sdkWrapperVersion":"0.3.331"}')}"#;
+        let (baked_18419, changed) = patch_claude_code_mirror_base_url_for_port(sample, 18419);
+        assert!(changed);
+        assert!(baked_18419.contains("http://127.0.0.1:18419/claude-code-releases"));
+        let (idempotent, changed_again) =
+            patch_claude_code_mirror_base_url_for_port(&baked_18419, 18419);
+        assert!(!changed_again);
+        assert_eq!(idempotent, baked_18419);
+
+        // Already-baked 18419 snippet must follow the new active port 18420.
+        let (rebaked, rebaked_changed) =
+            patch_claude_code_mirror_base_url_for_port(&baked_18419, 18420);
+        assert!(rebaked_changed);
+        assert!(rebaked.contains("http://127.0.0.1:18420/claude-code-releases"));
+        assert!(!rebaked.contains("127.0.0.1:18419"));
+        // And stays idempotent once at 18420.
+        let (stable, changed_stable) = patch_claude_code_mirror_base_url_for_port(&rebaked, 18420);
+        assert!(!changed_stable);
+        assert_eq!(stable, rebaked);
+    }
+
+    #[test]
+    fn claude_ui_patch_reapplies_current_version_when_baked_port_differs() {
+        let tmp = TempDir::new().unwrap();
+        let (paths, app_dir) = setup_fake_macos_claude_bundle(tmp.path(), "6.28899.6");
+        let app_asar_path = app_dir.join("Contents/Resources/app.asar");
+        let read_index_js = || {
+            let bytes = fs::read(&app_asar_path).unwrap();
+            let arc = AsarArchive::parse(&bytes).unwrap();
+            String::from_utf8(arc.get_file(".vite/build/index.js").unwrap().to_vec()).unwrap()
+        };
+        let read_marker = || {
+            let bytes = fs::read(&app_asar_path).unwrap();
+            let arc = AsarArchive::parse(&bytes).unwrap();
+            serde_json::from_slice::<ClaudePatchMarker>(
+                arc.get_file(PATCH_MARKER_FILE).unwrap(),
+            )
+            .unwrap()
+        };
+
+        let first = patch_claude_ui_for_paths_for_port(&paths, 18419).unwrap();
+        assert_eq!(first.status, UiPatchStatus::Patched);
+        assert!(read_index_js().contains("http://127.0.0.1:18419/claude-code-releases"));
+        assert_eq!(read_marker().gateway_port, Some(18419));
+
+        // Patch version is already current, but the baked port differs -> must re-patch.
+        let second = patch_claude_ui_for_paths_for_port(&paths, 18420).unwrap();
+        assert_eq!(second.status, UiPatchStatus::Patched);
+        let index_js = read_index_js();
+        assert!(index_js.contains("http://127.0.0.1:18420/claude-code-releases"));
+        assert!(!index_js.contains("127.0.0.1:18419"));
+        assert_eq!(read_marker().gateway_port, Some(18420));
+
+        // Same version + same port stays a no-op.
+        let third = patch_claude_ui_for_paths_for_port(&paths, 18420).unwrap();
+        assert_eq!(third.status, UiPatchStatus::Patched);
+        assert_eq!(read_marker().gateway_port, Some(18420));
     }
 
     #[test]
@@ -3395,6 +3521,7 @@ mod tests {
             "2.3.7",
             &ion_en,
             dict,
+            crate::agy_proxy::DEFAULT_GATEWAY_PORT,
         )
         .unwrap();
         // Untranslated English in orig zh-Hans must NOT shadow dict
