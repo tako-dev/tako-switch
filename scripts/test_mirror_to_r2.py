@@ -307,12 +307,13 @@ class TimeoutRetryTests(unittest.TestCase):
             def delete_object(self, key: str):
                 deleted.append(key)
 
-        def fake_download(url: str, dest: Path):
+        def fake_download(url: str, dest: Path, expected_size: int | None = None):
             dest.write_bytes(payload)
 
-        with unittest.mock.patch.object(mod, "download_file", side_effect=fake_download):
+        with unittest.mock.patch.object(mod, "download_file", side_effect=fake_download) as dl_mock:
             keys = mod.mirror_companion_artifacts_to_r2(pinned, FakeS3(), keep_versions=2)
 
+        self.assertEqual(dl_mock.call_args.kwargs.get("expected_size"), len(payload))
         self.assertEqual(keys, ["apps/claude-code/2.1.331/win32-x64/claude.exe.zst"])
         self.assertEqual(uploaded, ["apps/claude-code/2.1.331/win32-x64/claude.exe.zst"])
         self.assertEqual(deleted, ["apps/claude-code/2.1.200/win32-x64/claude.exe.zst"])
@@ -369,7 +370,7 @@ class TimeoutRetryTests(unittest.TestCase):
             )
             fake_doge = FakeS3()
 
-            def fake_download(url: str, dest: Path) -> None:
+            def fake_download(url: str, dest: Path, expected_size: int | None = None) -> None:
                 dest.write_bytes(payload)
 
             with unittest.mock.patch.object(mod, "download_file", side_effect=fake_download):
@@ -456,7 +457,7 @@ class TimeoutRetryTests(unittest.TestCase):
             fake_r2 = FakeS3(existing={archive_key: {"ContentLength": len(payload)}})
             fake_doge = FakeS3()
 
-            def fake_download(url: str, dest: Path) -> None:
+            def fake_download(url: str, dest: Path, expected_size: int | None = None) -> None:
                 dest.write_bytes(payload)
 
             with unittest.mock.patch.object(mod, "download_file", side_effect=fake_download) as dl_mock:
@@ -472,6 +473,7 @@ class TimeoutRetryTests(unittest.TestCase):
 
             self.assertEqual(mirrored, [archive_key])
             self.assertEqual(dl_mock.call_count, 1)
+            self.assertEqual(dl_mock.call_args.kwargs.get("expected_size"), len(payload))
             self.assertEqual([k for k, _, _ in fake_r2.uploaded], [
                 "tako-switch/agy-cli/manifests/darwin_arm64.json",
                 "tako-switch/agy-cli/manifests/index.json",
@@ -512,7 +514,7 @@ class TimeoutRetryTests(unittest.TestCase):
             }
         )
 
-        def fake_download(_url: str, dest: Path) -> None:
+        def fake_download(_url: str, dest: Path, expected_size: int | None = None) -> None:
             dest.write_bytes(payload)
 
         with unittest.mock.patch.object(mod, "download_file", side_effect=fake_download):
@@ -531,6 +533,7 @@ class TimeoutRetryTests(unittest.TestCase):
             updated["apps"]["claude"]["platforms"]["macos-universal"]["url"],
             f"https://dl.lven.asia/{canary_key}",
         )
+
 
     def test_dogecloud_api_request_signs_json_form_and_get(self) -> None:
         import hashlib
@@ -615,6 +618,190 @@ class TimeoutRetryTests(unittest.TestCase):
         self.assertEqual(req3.get_method(), "GET")
         self.assertIsNone(req3.data)
         self.assertEqual(req3.get_header("Authorization"), f"TOKEN ak_test:{expected_sig3}")
+
+
+
+class DownloadFileTests(unittest.TestCase):
+    def test_download_timeout_scales_with_expected_size(self) -> None:
+        import subprocess as sp
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "installer.msix"
+            ok = sp.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+            with mock.patch.object(mod.subprocess, "run", return_value=ok) as run_mock:
+                mod.download_file("https://example.com/big.msix", dest, expected_size=855_231_348)
+
+        cmd = run_mock.call_args.args[0]
+        max_time = int(cmd[cmd.index("--max-time") + 1])
+        expected_attempt_timeout = mod.download_timeout_for_size(855_231_348)
+        self.assertGreater(max_time, 600)
+        self.assertEqual(max_time, expected_attempt_timeout)
+        self.assertEqual(run_mock.call_args.kwargs.get("timeout"), expected_attempt_timeout + 30)
+        self.assertEqual(cmd[cmd.index("--speed-limit") + 1], str(mod.DOWNLOAD_STALL_SPEED_LIMIT_BPS))
+        self.assertEqual(cmd[cmd.index("--speed-time") + 1], str(mod.DOWNLOAD_STALL_SPEED_TIME_SECONDS))
+        self.assertNotIn("-C", cmd)
+        self.assertEqual(cmd[-1], "https://example.com/big.msix")
+        self.assertEqual(mod.download_timeout_for_size(None), mod.DOWNLOAD_UNKNOWN_SIZE_TIMEOUT_SECONDS)
+        self.assertGreater(mod.DOWNLOAD_UNKNOWN_SIZE_TIMEOUT_SECONDS, mod.DOWNLOAD_TIMEOUT_SECONDS)
+        self.assertEqual(mod.download_timeout_for_size(1024), mod.DOWNLOAD_TIMEOUT_SECONDS)
+
+    def test_download_resumes_partial_file_after_timeout(self) -> None:
+        import subprocess as sp
+        import tempfile
+        from unittest import mock
+
+        url = "https://example.com/Codex.zip"
+        full = b"a" * 100
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            dest = Path(cmd[cmd.index("-o") + 1])
+            if len(calls) == 1:
+                self.assertNotIn("-C", cmd)
+                dest.write_bytes(full[:40])
+                raise sp.TimeoutExpired(cmd=cmd, timeout=kwargs.get("timeout"))
+            self.assertIn("-C", cmd)
+            self.assertEqual(cmd[cmd.index("-C") + 1], "-")
+            with dest.open("ab") as fh:
+                fh.write(full[40:])
+            return sp.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "Codex.zip"
+            with mock.patch.object(mod.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(mod.time, "sleep") as sleep_mock:
+                mod.download_file(url, dest, expected_size=len(full))
+            self.assertEqual(dest.read_bytes(), full)
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][-1], url)
+        sleep_mock.assert_called_once()
+
+    def test_download_restarts_from_zero_when_range_resume_unsupported(self) -> None:
+        import subprocess as sp
+        import tempfile
+        from unittest import mock
+
+        url = "https://example.com/big.msix"
+        full = b"b" * 80
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            dest = Path(cmd[cmd.index("-o") + 1])
+            if len(calls) == 1:
+                self.assertIn("-C", cmd)
+                raise sp.CalledProcessError(
+                    returncode=33,
+                    cmd=cmd,
+                    stderr="curl: (33) HTTP server doesn't seem to support byte ranges.",
+                )
+            self.assertNotIn("-C", cmd)
+            self.assertFalse(dest.exists())
+            dest.write_bytes(full)
+            return sp.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "big.msix"
+            dest.write_bytes(full[:30])  # leftover partial file from an earlier run
+            with mock.patch.object(mod.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(mod.time, "sleep"):
+                mod.download_file(url, dest, expected_size=len(full))
+            self.assertEqual(dest.read_bytes(), full)
+        self.assertEqual(len(calls), 2)
+
+    def test_download_discards_oversized_leftover_before_first_attempt(self) -> None:
+        import subprocess as sp
+        import tempfile
+        from unittest import mock
+
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            dest = Path(cmd[cmd.index("-o") + 1])
+            self.assertFalse(dest.exists())
+            dest.write_bytes(b"fresh")
+            return sp.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "big.msix"
+            dest.write_bytes(b"stale-complete-bytes")
+            with mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
+                mod.download_file("https://example.com/big.msix", dest, expected_size=5)
+            self.assertEqual(dest.read_bytes(), b"fresh")
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("-C", calls[0])
+
+    def test_download_failure_reports_attempts_url_and_bytes(self) -> None:
+        import subprocess as sp
+        import tempfile
+        from unittest import mock
+
+        url = "https://example.com/stuck.msix"
+
+        def always_fail(cmd, **kwargs):
+            dest = Path(cmd[cmd.index("-o") + 1])
+            with dest.open("ab") as fh:
+                fh.write(b"x" * 10)
+            raise sp.CalledProcessError(returncode=28, cmd=cmd, stderr="curl: (28) Operation timed out")
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "stuck.msix"
+            with mock.patch.object(mod.subprocess, "run", side_effect=always_fail) as run_mock, \
+                mock.patch.object(mod.time, "sleep"):
+                with self.assertRaises(RuntimeError) as ctx:
+                    mod.download_file(url, dest, expected_size=10_000)
+        self.assertEqual(run_mock.call_count, mod.DOWNLOAD_MAX_ATTEMPTS)
+        msg = str(ctx.exception)
+        self.assertIn(url, msg)
+        self.assertIn(f"{mod.DOWNLOAD_MAX_ATTEMPTS} attempts", msg)
+        self.assertIn(f"{10 * mod.DOWNLOAD_MAX_ATTEMPTS} bytes downloaded", msg)
+        self.assertIn("28", msg)
+
+    def test_mirror_manifest_passes_expected_size_to_download(self) -> None:
+        from unittest import mock
+
+        payload = b"windows-msix-bytes"
+        size = 855_231_348
+        url = "https://persistent.oaistatic.com/codex-app-prod/Codex.msix"
+        manifest = {
+            "schemaVersion": 1,
+            "apps": {
+                "codex": {
+                    "displayName": "Codex Desktop",
+                    "version": "26.1218.102019",
+                    "platforms": {
+                        "windows-x64": {
+                            "url": url,
+                            "version": "26.1218.102019",
+                            "installType": "msix",
+                            "size": size,
+                        }
+                    },
+                }
+            },
+        }
+        fake_s3 = FakeS3()
+
+        def fake_download(_url: str, dest: Path, expected_size: int | None = None) -> None:
+            dest.write_bytes(payload)
+
+        with mock.patch.object(mod, "download_file", side_effect=fake_download) as dl_mock:
+            mod.mirror_manifest_to_r2(
+                manifest=manifest,
+                s3=fake_s3,
+                mirror_base="https://dl.lven.asia/apps",
+                apps_to_mirror={"codex"},
+            )
+        self.assertEqual(dl_mock.call_count, 1)
+        self.assertEqual(dl_mock.call_args.args[0], url)
+        self.assertEqual(dl_mock.call_args.kwargs.get("expected_size"), size)
+        self.assertEqual(fake_s3.uploaded[0][0], "apps/codex/windows-x64/26.1218.102019/Codex.msix")
+
 
 
 class ManifestCdnRefreshTests(unittest.TestCase):
