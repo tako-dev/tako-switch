@@ -94,6 +94,92 @@ pub fn build_http_client_for_state_sync(
         .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
 }
 
+/// Client pair used for downloads: a primary client on the chosen route and, in `Auto`
+/// mode when a live system proxy is available and does not bypass the target host, a
+/// system-proxy fallback client.
+///
+/// Download origins such as `downloads.claude.ai` or `github.com` do not expose the
+/// Tako `/api/status` probe endpoint, so the auto probe observes non-2xx (or connect
+/// failure) on both routes and falls back to `Direct`. That must not permanently lock
+/// the download to `.no_proxy()`: when direct transfer fails, callers retry the same
+/// candidate URL once through `system_fallback`.
+#[derive(Debug, Clone)]
+pub struct DownloadRouteClients {
+    pub primary: Client,
+    pub system_fallback: Option<Client>,
+}
+
+impl DownloadRouteClients {
+    pub fn direct_only(client: Client) -> Self {
+        Self {
+            primary: client,
+            system_fallback: None,
+        }
+    }
+}
+
+/// Build route-aware download clients for `target_url`'s own origin.
+pub async fn build_route_aware_download_clients(
+    paths: &AppPaths,
+    builder: impl Fn() -> ClientBuilder,
+    target_url: &str,
+) -> Result<DownloadRouteClients, String> {
+    let state = read_switch_state(paths);
+    let base_for_route = extract_origin(target_url).unwrap_or_else(|| state.normalized_base_url());
+    let route = resolve_effective_route(paths, &base_for_route, state.proxy_mode).await;
+
+    match route {
+        EffectiveRoute::Direct => {
+            let primary =
+                build_client_for_route(builder(), EffectiveRoute::Direct, None, false, paths.is_test)?;
+            let system_fallback = if state.proxy_mode == ProxyMode::Auto {
+                let probe_target = format!("{}/api/status", base_for_route.trim_end_matches('/'));
+                let proxy_cfg =
+                    resolve_proxy_config(paths, &probe_target, true, !paths.is_test, false).await;
+                let proxy_viable = proxy_cfg
+                    .raw_effective_proxy_url
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                    && !proxy_cfg.snapshot.target_bypassed_by_rule
+                    && !proxy_cfg.snapshot.is_dead_port;
+                if proxy_viable {
+                    build_client_for_route(
+                        builder(),
+                        EffectiveRoute::System,
+                        proxy_cfg.raw_effective_proxy_url.as_deref(),
+                        proxy_cfg.snapshot.target_bypassed_by_rule,
+                        paths.is_test,
+                    )
+                    .ok()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            Ok(DownloadRouteClients {
+                primary,
+                system_fallback,
+            })
+        }
+        EffectiveRoute::System => {
+            let (_, raw_proxy, bypassed, _) =
+                current_system_proxy_signature(paths, &base_for_route).await;
+            let primary = build_client_for_route(
+                builder(),
+                EffectiveRoute::System,
+                raw_proxy.as_deref(),
+                bypassed,
+                paths.is_test,
+            )?;
+            Ok(DownloadRouteClients {
+                primary,
+                system_fallback: None,
+            })
+        }
+    }
+}
+
 /// Async helper that builds a fresh proxy-aware client for `target_url` obeying `SwitchState.proxy_mode`
 /// and automatically skipping dead system proxy ports in `Auto`/`Direct` modes.
 pub async fn build_http_client_for_paths(

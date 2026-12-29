@@ -8,6 +8,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use std::fs;
+use std::future::Future;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,11 +42,11 @@ pub struct InstallOutcome {
 }
 
 #[derive(Debug, Clone)]
-struct DownloadMetrics {
-    route: String,
-    bytes: u64,
-    duration_ms: u64,
-    speed_kbps: u64,
+pub struct DownloadMetrics {
+    pub route: String,
+    pub bytes: u64,
+    pub duration_ms: u64,
+    pub speed_kbps: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,17 +198,143 @@ fn route_display_label(url: &str) -> &'static str {
     }
 }
 
+const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_SAME_SOURCE_RESUME_ATTEMPTS: u8 = 2;
+
+#[derive(Debug, Clone, Copy)]
+struct DownloadTuning {
+    stall_timeout: Duration,
+    max_resume_attempts: u8,
+}
+
+impl Default for DownloadTuning {
+    fn default() -> Self {
+        Self {
+            stall_timeout: DOWNLOAD_STALL_TIMEOUT,
+            max_resume_attempts: MAX_SAME_SOURCE_RESUME_ATTEMPTS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DownloadClientPurpose {
+    Probe,
+    Download,
+}
+
+/// Build HTTP clients whose proxy route is resolved independently for `url`'s own origin.
+/// Each candidate download source must get its own client: a domestic mirror may resolve to
+/// `Direct` (no_proxy) while the overseas fallback needs the system proxy. In `Auto` mode a
+/// system-proxy fallback client is also returned when a live proxy is available, so a direct
+/// connect failure on a non-Tako download origin can be retried through the proxy.
+async fn build_route_aware_download_client_for_paths(
+    paths: &AppPaths,
+    purpose: DownloadClientPurpose,
+    url: String,
+) -> Result<crate::network::DownloadRouteClients, String> {
+    let builder = || match purpose {
+        DownloadClientPurpose::Probe => Client::builder()
+            .connect_timeout(Duration::from_millis(2500))
+            .timeout(Duration::from_millis(3800)),
+        DownloadClientPurpose::Download => Client::builder()
+            .connect_timeout(Duration::from_secs(12))
+            .timeout(Duration::from_secs(600)),
+    };
+    crate::network::build_route_aware_download_clients(paths, builder, &url)
+        .await
+        .or_else(|_| {
+            builder()
+                .no_proxy()
+                .build()
+                .map(crate::network::DownloadRouteClients::direct_only)
+                .map_err(|e| e.to_string())
+        })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ContentRange {
+    start: u64,
+    end: u64,
+    total: Option<u64>,
+}
+
+fn parse_content_range(value: &str) -> Option<ContentRange> {
+    let rest = value.trim().strip_prefix("bytes")?.trim_start();
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_s, end_s) = range_part.trim().split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let end = end_s.trim().parse::<u64>().ok()?;
+    if end < start {
+        return None;
+    }
+    let total_raw = total_part.trim();
+    let total = if total_raw == "*" {
+        None
+    } else {
+        Some(total_raw.parse::<u64>().ok()?)
+    };
+    Some(ContentRange { start, end, total })
+}
+
+fn response_accepts_ranges(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get(reqwest::header::ACCEPT_RANGES)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("bytes"))
+}
+
+async fn fetch_full_download_response(
+    client: &Client,
+    url: &str,
+) -> Result<reqwest::Response, String> {
+    let resp = client.get(url).send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    Ok(resp)
+}
+
+fn reset_download_file_for_full_response(
+    full_resp: reqwest::Response,
+    dest_path: &Path,
+    artifact: &PlatformArtifact,
+    route_label: &'static str,
+) -> Result<(fs::File, Option<u64>, bool, reqwest::Response), InstallError> {
+    let new_total = full_resp.content_length().or(artifact.size);
+    let new_accept = response_accepts_ranges(full_resp.headers());
+    let out = fs::File::create(dest_path).map_err(|e| {
+        InstallError::new(
+            "download",
+            format!("创建临时安装包 {} 失败: {e}", dest_path.display()),
+        )
+        .with_route(route_label)
+    })?;
+    Ok((out, new_total, new_accept, full_resp))
+}
+
 /// Probe a single candidate URL by fetching up to 256 KiB (via `Range: bytes=0-262143`)
 /// so we measure real connection + TLS + TTFB + actual download throughput instead of just HEAD.
-async fn probe_download_speed(client: &Client, url: &str) -> Option<f64> {
+/// When the primary route fails to send at all (e.g. direct is blocked) and `Auto` provided a
+/// system-proxy fallback, retry the probe once through the proxy.
+async fn probe_download_speed(clients: &crate::network::DownloadRouteClients, url: &str) -> Option<f64> {
     const PROBE_CAP_BYTES: usize = 256 * 1024;
     let started = Instant::now();
-    let resp = client
-        .get(url)
-        .header(reqwest::header::RANGE, "bytes=0-262143")
-        .send()
-        .await
-        .ok()?;
+    let send_probe = |client: &Client| {
+        client
+            .get(url)
+            .header(reqwest::header::RANGE, "bytes=0-262143")
+            .send()
+    };
+    let resp = match send_probe(&clients.primary).await {
+        Ok(resp) => resp,
+        Err(_primary_err) => {
+            let fallback = clients.system_fallback.as_ref()?;
+            match send_probe(fallback).await {
+                Ok(resp) => resp,
+                Err(_) => return None,
+            }
+        }
+    };
     if !resp.status().is_success() {
         return None;
     }
@@ -233,32 +360,46 @@ async fn probe_download_speed(client: &Client, url: &str) -> Option<f64> {
 /// Concurrently probe multiple candidate download URLs and return them ordered fastest-first.
 /// Healthy routes are ranked by measured throughput (bytes/sec); unreachable or timed-out routes
 /// are placed at the end in their original order as last-resort fallbacks.
-pub(crate) async fn rank_fastest_download_urls(urls: Vec<String>) -> Vec<(String, Option<f64>)> {
+pub async fn rank_fastest_download_urls(
+    paths: &AppPaths,
+    urls: Vec<String>,
+) -> Vec<(String, Option<f64>)> {
+    let paths = paths.clone();
+    rank_fastest_download_urls_with(urls, move |url| {
+        let paths = paths.clone();
+        async move {
+            build_route_aware_download_client_for_paths(
+                &paths,
+                DownloadClientPurpose::Probe,
+                url,
+            )
+            .await
+        }
+    })
+    .await
+}
+
+async fn rank_fastest_download_urls_with<F, Fut>(
+    urls: Vec<String>,
+    make_client: F,
+) -> Vec<(String, Option<f64>)>
+where
+    F: Fn(String) -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = Result<crate::network::DownloadRouteClients, String>> + Send + 'static,
+{
     if urls.len() <= 1 {
         return urls.into_iter().map(|u| (u, None)).collect();
     }
 
-    let probe_builder = || {
-        Client::builder()
-            .connect_timeout(Duration::from_millis(2500))
-            .timeout(Duration::from_millis(3800))
-    };
-    let probe_client = match AppPaths::detect() {
-        Ok(paths) => crate::network::build_http_client_for_paths(&paths, probe_builder(), &urls[0])
-            .await
-            .or_else(|_| probe_builder().no_proxy().build().map_err(|e| e.to_string())),
-        Err(_) => probe_builder().no_proxy().build().map_err(|e| e.to_string()),
-    };
-    let Ok(probe_client) = probe_client else {
-        return urls.into_iter().map(|u| (u, None)).collect();
-    };
-
     let mut set = tokio::task::JoinSet::new();
     for (idx, url) in urls.iter().enumerate() {
-        let client = probe_client.clone();
         let url_owned = url.clone();
+        let make_client = make_client.clone();
         set.spawn(async move {
-            let speed = probe_download_speed(&client, &url_owned).await;
+            let speed = match make_client(url_owned.clone()).await {
+                Ok(clients) => probe_download_speed(&clients, &url_owned).await,
+                Err(_) => None,
+            };
             (idx, url_owned, speed)
         });
     }
@@ -285,23 +426,95 @@ pub(crate) async fn rank_fastest_download_urls(urls: Vec<String>) -> Vec<(String
 
 async fn download_artifact(
     app: Option<&AppHandle>,
+    paths: &AppPaths,
     app_id: AppId,
     artifact: &PlatformArtifact,
     dest_path: &Path,
     cancel_flag: Option<&Arc<AtomicBool>>,
 ) -> Result<DownloadMetrics, InstallError> {
-    download_artifact_with_progress(artifact, dest_path, cancel_flag, |stage, percent, msg| {
-        emit_progress(app, app_id, stage, percent, msg);
-    })
+    download_artifact_with_progress(
+        paths,
+        artifact,
+        dest_path,
+        cancel_flag,
+        |stage, percent, msg| {
+            emit_progress(app, app_id, stage, percent, msg);
+        },
+    )
     .await
 }
 
+/// Download a single platform artifact to `dest_path` using the production route-aware
+/// client selection (exposed for integration tests and diagnostics).
+pub async fn download_artifact_to_path(
+    paths: &AppPaths,
+    artifact: &PlatformArtifact,
+    dest_path: &Path,
+) -> Result<DownloadMetrics, InstallError> {
+    download_artifact_with_progress(paths, artifact, dest_path, None, |_, _, _| {}).await
+}
+
 async fn download_artifact_with_progress(
+    paths: &AppPaths,
     artifact: &PlatformArtifact,
     dest_path: &Path,
     cancel_flag: Option<&Arc<AtomicBool>>,
     mut on_progress: impl FnMut(&str, u8, String),
 ) -> Result<DownloadMetrics, InstallError> {
+    let raw_urls = collect_candidate_download_urls(artifact);
+    let ranked_urls = if raw_urls.len() > 1 {
+        on_progress(
+            "downloading",
+            1,
+            "正在自动测速，选择最快下载线路...".to_string(),
+        );
+        rank_fastest_download_urls(paths, raw_urls).await
+    } else {
+        raw_urls.into_iter().map(|u| (u, None)).collect()
+    };
+    download_ranked_urls_with(
+        artifact,
+        dest_path,
+        cancel_flag,
+        on_progress,
+        DownloadTuning::default(),
+        ranked_urls,
+        |url| {
+            build_route_aware_download_client_for_paths(
+                paths,
+                DownloadClientPurpose::Download,
+                url,
+            )
+        },
+    )
+    .await
+}
+
+fn collect_candidate_download_urls(artifact: &PlatformArtifact) -> Vec<String> {
+    let mut raw_urls = vec![artifact.url.clone()];
+    if let Some(fb) = artifact
+        .fallback_url
+        .as_ref()
+        .filter(|u| !u.is_empty() && *u != &artifact.url)
+    {
+        raw_urls.push(fb.clone());
+    }
+    raw_urls
+}
+
+async fn download_ranked_urls_with<F, Fut>(
+    artifact: &PlatformArtifact,
+    dest_path: &Path,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+    mut on_progress: impl FnMut(&str, u8, String),
+    tuning: DownloadTuning,
+    ranked_urls: Vec<(String, Option<f64>)>,
+    make_client: F,
+) -> Result<DownloadMetrics, InstallError>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Result<crate::network::DownloadRouteClients, String>>,
+{
     if let Some(parent) = dest_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| InstallError::new("download", format!("创建下载缓存目录失败: {e}")))?;
@@ -313,36 +526,7 @@ async fn download_artifact_with_progress(
             .unwrap_or(false)
     };
 
-    let dl_builder = || {
-        Client::builder()
-            .connect_timeout(Duration::from_secs(12))
-            .timeout(Duration::from_secs(600))
-    };
-    let client = match AppPaths::detect() {
-        Ok(paths) => crate::network::build_http_client_for_paths(&paths, dl_builder(), &artifact.url)
-            .await
-            .or_else(|_| dl_builder().no_proxy().build().map_err(|e| e.to_string())),
-        Err(_) => dl_builder().no_proxy().build().map_err(|e| e.to_string()),
-    }
-    .map_err(|e| InstallError::new("download", format!("创建下载客户端失败: {e}")))?;
-
-    let mut raw_urls = vec![artifact.url.clone()];
-    if let Some(fb) = artifact
-        .fallback_url
-        .as_ref()
-        .filter(|u| !u.is_empty() && *u != &artifact.url)
-    {
-        raw_urls.push(fb.clone());
-    }
-
-    let ranked_urls = if raw_urls.len() > 1 {
-        on_progress("downloading", 1, "正在自动测速，选择最快下载线路...".to_string());
-        rank_fastest_download_urls(raw_urls).await
-    } else {
-        raw_urls.into_iter().map(|u| (u, None)).collect()
-    };
-
-    let mut last_err = String::new();
+    let mut attempt_errors: Vec<String> = Vec::new();
     let mut attempted_routes: Vec<&'static str> = Vec::new();
     for (route_idx, (url, probed_bps)) in ranked_urls.into_iter().enumerate() {
         if is_cancelled() {
@@ -363,19 +547,54 @@ async fn download_artifact_with_progress(
             format!("正在连接下载源（{route_label}）...")
         };
         on_progress("downloading", 1, connect_msg);
-        let resp = match client.get(&url).send().await {
-            Ok(r) if r.status().is_success() => r,
-            Ok(r) => {
-                last_err = format!("{route_label} ({url}): HTTP {}", r.status().as_u16());
+
+        // Resolve route/client per candidate URL so fallback mirrors never inherit the
+        // primary mirror's proxy policy.
+        let clients = match make_client(url.clone()).await {
+            Ok(c) => c,
+            Err(e) => {
+                attempt_errors.push(format!("{route_label} ({url}): 创建下载客户端失败: {e}"));
                 continue;
             }
-            Err(e) => {
-                last_err = format!("{route_label} ({url}): {e}");
+        };
+        let mut active_client: &Client = &clients.primary;
+        let resp = match clients.primary.get(&url).send().await {
+            Ok(r) => r,
+            Err(primary_err) => {
+                // In Auto mode a non-2xx /api/status probe leaves overseas origins on Direct;
+                // if the direct transfer cannot even be sent, retry the same candidate URL once
+                // through the system proxy before giving up on this route.
+                let Some(fallback) = clients.system_fallback.as_ref() else {
+                    attempt_errors.push(format!("{route_label} ({url}): {primary_err}"));
+                    continue;
+                };
+                match fallback.get(&url).send().await {
+                    Ok(r) => {
+                        active_client = fallback;
+                        r
+                    }
+                    Err(fallback_err) => {
+                        attempt_errors.push(format!(
+                            "{route_label} ({url}): 直连失败: {primary_err}；系统代理重试失败: {fallback_err}"
+                        ));
+                        continue;
+                    }
+                }
+            }
+        };
+        let resp = match resp.status().is_success() {
+            true => resp,
+            false => {
+                attempt_errors.push(format!(
+                    "{route_label} ({url}): HTTP {}",
+                    resp.status().as_u16()
+                ));
                 continue;
             }
         };
 
-        let total = resp.content_length().or(artifact.size);
+        let mut total = resp.content_length().or(artifact.size);
+        let mut accept_ranges = response_accepts_ranges(resp.headers());
         let mut out = fs::File::create(dest_path).map_err(|e| {
             InstallError::new(
                 "download",
@@ -388,76 +607,243 @@ async fn download_artifact_with_progress(
         let mut last_emit = started_at;
         let mut downloaded: u64 = 0;
         let mut last_pct: u8 = 1;
-        let mut stream_err: Option<String> = None;
+        let mut resume_attempts: u8 = 0;
+        let mut route_err: Option<String> = None;
 
-        loop {
-            let chunk_res = match tokio::time::timeout(Duration::from_secs(20), stream.next()).await
-            {
-                Ok(Some(item)) => item,
-                Ok(None) => break,
-                Err(_) => {
-                    stream_err = Some(format!("{route_label} 下载停滞超时，正在切换备用线路"));
-                    break;
+        'stream: loop {
+            let mut stream_failure: Option<String> = None;
+
+            loop {
+                let chunk_res =
+                    match tokio::time::timeout(tuning.stall_timeout, stream.next()).await {
+                        Ok(Some(item)) => item,
+                        Ok(None) => {
+                            if let Some(expected) = total.filter(|&t| t > 0) {
+                                if downloaded < expected {
+                                    stream_failure = Some(format!(
+                                        "下载提前结束（已接收 {} / {} 字节）",
+                                        downloaded, expected
+                                    ));
+                                }
+                            }
+                            break;
+                        }
+                        Err(_) => {
+                            stream_failure = Some(format!(
+                                "下载停滞超时（{} 秒无数据）",
+                                tuning.stall_timeout.as_secs().max(1)
+                            ));
+                            break;
+                        }
+                    };
+                if is_cancelled() {
+                    drop(out);
+                    let _ = fs::remove_file(dest_path);
+                    on_progress("cancelled", 0, "已取消下载".to_string());
+                    return Err(InstallError::new("download", "已取消下载").with_route(route_label));
                 }
+                match chunk_res {
+                    Ok(chunk) => {
+                        if let Err(e) = out.write_all(&chunk) {
+                            stream_failure = Some(format!("写入磁盘失败: {e}"));
+                            break;
+                        }
+                        downloaded += chunk.len() as u64;
+                        let elapsed = started_at.elapsed().as_secs_f64().max(0.1);
+                        let speed_mb = (downloaded as f64 / 1_048_576.0) / elapsed;
+                        let pct = total
+                            .filter(|&t| t > 0)
+                            .map(|t| ((downloaded.saturating_mul(75)) / t).min(75) as u8)
+                            .unwrap_or_else(|| {
+                                // Incremental visual movement when server omits Content-Length
+                                (1 + ((downloaded / (8 * 1_048_576)).min(70) as u8)).min(72)
+                            });
+                        let due_time = last_emit.elapsed() >= Duration::from_millis(250);
+                        let due_pct = pct >= last_pct.saturating_add(2);
+                        let finished = total.is_some_and(|t| t > 0 && downloaded >= t);
+                        if due_time || due_pct || finished {
+                            last_pct = pct;
+                            last_emit = Instant::now();
+                            let msg = if let Some(tot) = total.filter(|&t| t > 0) {
+                                let rem_bytes = tot.saturating_sub(downloaded) as f64;
+                                let bytes_per_sec = (downloaded as f64 / elapsed).max(1.0);
+                                let eta_secs = (rem_bytes / bytes_per_sec).round() as u64;
+                                format!(
+                                    "{route_label} · 已下载 {:.1} / {:.1} MB · {:.1} MB/s · {}",
+                                    downloaded as f64 / 1_048_576.0,
+                                    tot as f64 / 1_048_576.0,
+                                    speed_mb,
+                                    format_eta(eta_secs)
+                                )
+                            } else {
+                                format!(
+                                    "{route_label} · 已下载 {:.1} MB · {:.1} MB/s",
+                                    downloaded as f64 / 1_048_576.0,
+                                    speed_mb
+                                )
+                            };
+                            on_progress("downloading", pct, msg);
+                        }
+                    }
+                    Err(e) => {
+                        stream_failure = Some(format!("下载中断: {e}"));
+                        break;
+                    }
+                }
+            }
+            let _ = out.flush();
+
+            let Some(failure) = stream_failure else {
+                break 'stream;
             };
+
+            let can_resume = downloaded > 0
+                && accept_ranges
+                && resume_attempts < tuning.max_resume_attempts
+                && !failure.starts_with("写入磁盘失败");
+            if !can_resume {
+                route_err = Some(failure);
+                break 'stream;
+            }
+
             if is_cancelled() {
                 drop(out);
                 let _ = fs::remove_file(dest_path);
                 on_progress("cancelled", 0, "已取消下载".to_string());
                 return Err(InstallError::new("download", "已取消下载").with_route(route_label));
             }
-            match chunk_res {
-                Ok(chunk) => {
-                    if let Err(e) = out.write_all(&chunk) {
-                        stream_err = Some(format!("写入磁盘失败: {e}"));
-                        break;
-                    }
-                    downloaded += chunk.len() as u64;
-                    let elapsed = started_at.elapsed().as_secs_f64().max(0.1);
-                    let speed_mb = (downloaded as f64 / 1_048_576.0) / elapsed;
-                    let pct = total
-                        .filter(|&t| t > 0)
-                        .map(|t| ((downloaded.saturating_mul(75)) / t).min(75) as u8)
-                        .unwrap_or_else(|| {
-                            // Incremental visual movement when server omits Content-Length
-                            (1 + ((downloaded / (8 * 1_048_576)).min(70) as u8)).min(72)
-                        });
-                    let due_time = last_emit.elapsed() >= Duration::from_millis(250);
-                    let due_pct = pct >= last_pct.saturating_add(2);
-                    let finished = total.is_some_and(|t| t > 0 && downloaded >= t);
-                    if due_time || due_pct || finished {
-                        last_pct = pct;
-                        last_emit = Instant::now();
-                        let msg = if let Some(tot) = total.filter(|&t| t > 0) {
-                            let rem_bytes = tot.saturating_sub(downloaded) as f64;
-                            let bytes_per_sec = (downloaded as f64 / elapsed).max(1.0);
-                            let eta_secs = (rem_bytes / bytes_per_sec).round() as u64;
-                            format!(
-                                "{route_label} · 已下载 {:.1} / {:.1} MB · {:.1} MB/s · {}",
-                                downloaded as f64 / 1_048_576.0,
-                                tot as f64 / 1_048_576.0,
-                                speed_mb,
-                                format_eta(eta_secs)
-                            )
-                        } else {
-                            format!(
-                                "{route_label} · 已下载 {:.1} MB · {:.1} MB/s",
-                                downloaded as f64 / 1_048_576.0,
-                                speed_mb
-                            )
-                        };
-                        on_progress("downloading", pct, msg);
+
+            resume_attempts += 1;
+            on_progress(
+                "downloading",
+                last_pct,
+                format!(
+                    "{route_label} · {failure}，正在从 {:.1} MB 处断点续传（第 {}/{} 次）...",
+                    downloaded as f64 / 1_048_576.0,
+                    resume_attempts,
+                    tuning.max_resume_attempts
+                ),
+            );
+
+            let range_header = format!("bytes={downloaded}-");
+            let resume_resp = match active_client
+                .get(&url)
+                .header(reqwest::header::RANGE, range_header)
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    route_err = Some(format!("{failure}；断点续传请求失败: {e}"));
+                    break 'stream;
+                }
+            };
+
+            match resume_resp.status() {
+                reqwest::StatusCode::PARTIAL_CONTENT => {
+                    let parsed = resume_resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(parse_content_range);
+                    match parsed {
+                        Some(range) if range.start == downloaded => {
+                            if let Some(cr_total) = range.total.filter(|&t| t > 0) {
+                                total = Some(cr_total);
+                            }
+                            stream = resume_resp.bytes_stream();
+                            continue 'stream;
+                        }
+                        _ => {
+                            on_progress(
+                                "downloading",
+                                last_pct,
+                                format!(
+                                    "{route_label} · 断点续传响应偏移不匹配，已回退全量重新下载..."
+                                ),
+                            );
+                            match fetch_full_download_response(active_client, &url).await {
+                                Ok(full_resp) => {
+                                    let (new_out, new_total, new_accept, full_resp) =
+                                        reset_download_file_for_full_response(
+                                            full_resp,
+                                            dest_path,
+                                            artifact,
+                                            route_label,
+                                        )?;
+                                    out = new_out;
+                                    downloaded = 0;
+                                    last_pct = 1;
+                                    total = new_total;
+                                    accept_ranges = new_accept;
+                                    stream = full_resp.bytes_stream();
+                                    continue 'stream;
+                                }
+                                Err(e) => {
+                                    route_err = Some(format!("{failure}；回退全量重下失败: {e}"));
+                                    break 'stream;
+                                }
+                            }
+                        }
                     }
                 }
-                Err(e) => {
-                    stream_err = Some(format!("下载中断: {e}"));
-                    break;
+                reqwest::StatusCode::OK => {
+                    // Server ignored Range and returned the full payload; reuse its body.
+                    let (new_out, new_total, new_accept, full_resp) =
+                        reset_download_file_for_full_response(
+                            resume_resp,
+                            dest_path,
+                            artifact,
+                            route_label,
+                        )?;
+                    out = new_out;
+                    downloaded = 0;
+                    last_pct = 1;
+                    total = new_total;
+                    accept_ranges = new_accept;
+                    stream = full_resp.bytes_stream();
+                    continue 'stream;
+                }
+                status => {
+                    on_progress(
+                        "downloading",
+                        last_pct,
+                        format!(
+                            "{route_label} · 断点续传被源拒绝（HTTP {}），已回退全量重新下载...",
+                            status.as_u16()
+                        ),
+                    );
+                    match fetch_full_download_response(active_client, &url).await {
+                        Ok(full_resp) => {
+                            let (new_out, new_total, new_accept, full_resp) =
+                                reset_download_file_for_full_response(
+                                    full_resp,
+                                    dest_path,
+                                    artifact,
+                                    route_label,
+                                )?;
+                            out = new_out;
+                            downloaded = 0;
+                            last_pct = 1;
+                            total = new_total;
+                            accept_ranges = new_accept;
+                            stream = full_resp.bytes_stream();
+                            continue 'stream;
+                        }
+                        Err(e) => {
+                            route_err = Some(format!(
+                                "{failure}；HTTP {} 后回退全量重下失败: {e}",
+                                status.as_u16()
+                            ));
+                            break 'stream;
+                        }
+                    }
                 }
             }
         }
-        let _ = out.flush();
-        if let Some(err) = stream_err {
-            last_err = format!("{url}: {err}");
+
+        if let Some(err) = route_err {
+            attempt_errors.push(format!("{route_label} ({url}): {err}"));
             let _ = fs::remove_file(dest_path);
             continue;
         }
@@ -472,8 +858,15 @@ async fn download_artifact_with_progress(
     }
 
     let route_summary = attempted_routes.join(" -> ");
-    Err(InstallError::new("download", format!("下载安装包失败: {last_err}"))
-        .with_route(route_summary))
+    let error_summary = if attempt_errors.is_empty() {
+        "所有候选下载源均未返回可用响应".to_string()
+    } else {
+        attempt_errors.join(" | ")
+    };
+    Err(
+        InstallError::new("download", format!("下载安装包失败: {error_summary}"))
+            .with_route(route_summary),
+    )
 }
 
 fn infer_filename(app_id: AppId, artifact: &PlatformArtifact) -> String {
@@ -1805,7 +2198,7 @@ pub async fn install_or_upgrade_app_with_lock_detailed(
         let _ = fs::remove_dir_all(&work_dir);
         fs::create_dir_all(&work_dir)
             .map_err(|e| InstallError::new("download", format!("创建工作目录失败: {e}")))?;
-        match download_artifact(app, app_id, artifact, &pkg_path, cancel_flag.as_ref()).await {
+        match download_artifact(app, paths, app_id, artifact, &pkg_path, cancel_flag.as_ref()).await {
             Ok(m) => m,
             Err(err) => {
                 let _ = fs::remove_dir_all(&work_dir);
@@ -2159,11 +2552,16 @@ mod tests {
         let slow_url = format!("http://{slow_addr}/pkg.zip");
         let fast_url = format!("http://{fast_addr}/pkg.zip");
 
-        let ranked = rank_fastest_download_urls(vec![
-            broken_url.clone(),
-            slow_url.clone(),
-            fast_url.clone(),
-        ])
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let ranked = rank_fastest_download_urls(
+            &paths,
+            vec![
+                broken_url.clone(),
+                slow_url.clone(),
+                fast_url.clone(),
+            ],
+        )
         .await;
 
         assert_eq!(ranked.len(), 3);
@@ -2390,11 +2788,12 @@ mod tests {
 
         let dest_a = tmp.path().join("antigravity").join("a.bin");
         let dest_b = tmp.path().join("claude").join("b.bin");
+        let paths = AppPaths::for_test(tmp.path());
 
         let (res_a, res_b) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(
-                download_artifact_with_progress(&art_a, &dest_a, None, |_, _, _| {}),
-                download_artifact_with_progress(&art_b, &dest_b, None, |_, _, _| {}),
+                download_artifact_with_progress(&paths, &art_a, &dest_a, None, |_, _, _| {}),
+                download_artifact_with_progress(&paths, &art_b, &dest_b, None, |_, _, _| {}),
             )
         })
         .await
@@ -2424,6 +2823,7 @@ mod tests {
         });
 
         let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
         let dest = tmp.path().join("pkg.zip");
         let art = PlatformArtifact {
             url: format!("http://{addr}/pkg.zip"),
@@ -2437,7 +2837,7 @@ mod tests {
             silent_args: None,
             package_family_name: None,
         };
-        let err = download_artifact_with_progress(&art, &dest, None, |_, _, _| {})
+        let err = download_artifact_with_progress(&paths, &art, &dest, None, |_, _, _| {})
             .await
             .expect_err("502 must fail download");
         assert_eq!(err.stage, "download");
@@ -2628,5 +3028,727 @@ mod tests {
         assert!(ps.contains("ProcessId -ne 4242"));
         assert!(ps.contains("tako-switch*"));
         assert!(ps.contains("WorkBuddy\\"));
+    }
+
+    type MockResponse = (Vec<u8>, Option<Duration>);
+
+    async fn read_http_request_head(sock: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::with_capacity(1024);
+        let mut chunk = [0u8; 1024];
+        loop {
+            match tokio::time::timeout(Duration::from_secs(2), sock.read(&mut chunk)).await {
+                Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
+                Ok(Ok(n)) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 16 * 1024 {
+                        break;
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
+    async fn spawn_mock_http_server<H>(
+        handler: H,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    )
+    where
+        H: Fn(&str, usize) -> MockResponse + Send + Sync + 'static,
+    {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let handler = Arc::new(handler);
+        let count_srv = count.clone();
+        let requests_srv = requests.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = handler.clone();
+                let count = count_srv.clone();
+                let requests = requests_srv.clone();
+                tokio::spawn(async move {
+                    let req = read_http_request_head(&mut sock).await;
+                    let idx = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    requests.lock().unwrap().push(req.clone());
+                    let (bytes, delay) = handler(&req, idx);
+                    let _ = sock.write_all(&bytes).await;
+                    let _ = sock.flush().await;
+                    if let Some(delay) = delay {
+                        tokio::time::sleep(delay).await;
+                    }
+                });
+            }
+        });
+        (addr, count, requests)
+    }
+
+    fn mock_http_response(status: &str, headers: &[(&str, String)], body: &[u8]) -> Vec<u8> {
+        let mut head = format!("HTTP/1.1 {status}\r\n");
+        for (k, v) in headers {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        head.push_str("Connection: close\r\n\r\n");
+        let mut out = head.into_bytes();
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn request_range_start(req: &str) -> Option<u64> {
+        let lower = req.to_ascii_lowercase();
+        let idx = lower.find("range: bytes=")?;
+        let rest = &lower[idx + "range: bytes=".len()..];
+        let start = rest.split('-').next()?.trim();
+        start.parse::<u64>().ok()
+    }
+
+    fn proxy_client_builder(proxy_addr: std::net::SocketAddr) -> Client {
+        Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(30))
+            .no_proxy()
+            .proxy(reqwest::Proxy::all(format!("http://{proxy_addr}")).unwrap())
+            .build()
+            .unwrap()
+    }
+
+    fn direct_client_builder() -> Client {
+        Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(30))
+            .no_proxy()
+            .build()
+            .unwrap()
+    }
+
+    async fn download_with_clients<F, Fut>(
+        artifact: &PlatformArtifact,
+        dest_path: &Path,
+        tuning: DownloadTuning,
+        make_client: F,
+    ) -> Result<DownloadMetrics, InstallError>
+    where
+        F: Fn(String) -> Fut + Clone + Send + 'static,
+        Fut: Future<Output = Result<crate::network::DownloadRouteClients, String>> + Send + 'static,
+    {
+        let raw_urls = collect_candidate_download_urls(artifact);
+        let ranked_urls = if raw_urls.len() > 1 {
+            rank_fastest_download_urls_with(raw_urls, make_client.clone()).await
+        } else {
+            raw_urls.into_iter().map(|u| (u, None)).collect()
+        };
+        download_ranked_urls_with(
+            artifact,
+            dest_path,
+            None,
+            |_, _, _| {},
+            tuning,
+            ranked_urls,
+            make_client,
+        )
+        .await
+    }
+
+    #[test]
+    fn parses_content_range_offsets_and_rejects_malformed_values() {
+        assert_eq!(
+            parse_content_range("bytes 100-199/200"),
+            Some(ContentRange {
+                start: 100,
+                end: 199,
+                total: Some(200),
+            })
+        );
+        assert_eq!(
+            parse_content_range("bytes 0-9/*"),
+            Some(ContentRange {
+                start: 0,
+                end: 9,
+                total: None,
+            })
+        );
+        assert!(parse_content_range("bytes 200-100/200").is_none());
+        assert!(parse_content_range("items 0-1/2").is_none());
+        assert!(parse_content_range("bytes 0-1/abc").is_none());
+    }
+
+    #[tokio::test]
+    async fn rank_fastest_download_urls_resolves_client_per_candidate_url() {
+        let payload = vec![b'P'; 64 * 1024];
+        let (proxy_addr, proxy_count, _) = {
+            let payload = payload.clone();
+            spawn_mock_http_server(move |_, _| {
+                (
+                    mock_http_response(
+                        "206 Partial Content",
+                        &[
+                            ("Content-Length", payload.len().to_string()),
+                            (
+                                "Content-Range",
+                                format!("bytes 0-{}/{}", payload.len() - 1, payload.len()),
+                            ),
+                        ],
+                        &payload,
+                    ),
+                    None,
+                )
+            })
+            .await
+        };
+        let direct_payload = payload.clone();
+        let (direct_addr, direct_count, _) = spawn_mock_http_server(move |_, _| {
+            (
+                mock_http_response(
+                    "206 Partial Content",
+                    &[("Content-Length", direct_payload.len().to_string())],
+                    &direct_payload,
+                ),
+                None,
+            )
+        })
+        .await;
+
+        let primary_url = format!("http://{direct_addr}/pkg.zip");
+        let fallback_url = "http://downloads.claude.ai/pkg.zip".to_string();
+        let make_client = move |url: String| {
+            let proxy_addr = proxy_addr;
+            async move {
+                if url.contains("downloads.claude.ai") {
+                    Ok(crate::network::DownloadRouteClients::direct_only(
+                        proxy_client_builder(proxy_addr),
+                    ))
+                } else {
+                    Ok(crate::network::DownloadRouteClients::direct_only(
+                        direct_client_builder(),
+                    ))
+                }
+            }
+        };
+
+        let ranked = rank_fastest_download_urls_with(
+            vec![primary_url.clone(), fallback_url.clone()],
+            make_client,
+        )
+        .await;
+        assert_eq!(ranked.len(), 2);
+        let primary = ranked.iter().find(|(u, _)| u == &primary_url).unwrap();
+        let fallback = ranked.iter().find(|(u, _)| u == &fallback_url).unwrap();
+        assert!(
+            primary.1.is_some(),
+            "primary direct URL should be probed with its own direct client"
+        );
+        assert!(
+            fallback.1.is_some(),
+            "fallback overseas URL must be probed through its own proxy client"
+        );
+        assert_eq!(direct_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(proxy_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn download_fallback_uses_independently_resolved_proxy_client() {
+        let payload = vec![b'F'; 48 * 1024];
+        let proxy_payload = payload.clone();
+        let (proxy_addr, proxy_count, proxy_requests) = spawn_mock_http_server(move |_, _| {
+            (
+                mock_http_response(
+                    "200 OK",
+                    &[
+                        ("Content-Length", proxy_payload.len().to_string()),
+                        ("Accept-Ranges", "bytes".to_string()),
+                    ],
+                    &proxy_payload,
+                ),
+                None,
+            )
+        })
+        .await;
+        let (primary_addr, _, _) = spawn_mock_http_server(|_, _| {
+            (
+                mock_http_response(
+                    "502 Bad Gateway",
+                    &[("Content-Length", "0".to_string())],
+                    b"",
+                ),
+                None,
+            )
+        })
+        .await;
+
+        let primary_url = format!("http://{primary_addr}/pkg.zip");
+        let fallback_url = "http://downloads.claude.ai/releases/pkg.zip".to_string();
+        let make_client = move |url: String| {
+            let proxy_addr = proxy_addr;
+            async move {
+                if url.contains("downloads.claude.ai") {
+                    Ok(crate::network::DownloadRouteClients::direct_only(
+                        proxy_client_builder(proxy_addr),
+                    ))
+                } else {
+                    Ok(crate::network::DownloadRouteClients::direct_only(
+                        direct_client_builder(),
+                    ))
+                }
+            }
+        };
+        let tmp = TempDir::new().unwrap();
+        let dest = tmp.path().join("pkg.zip");
+        let artifact = PlatformArtifact {
+            url: primary_url,
+            fallback_url: Some(fallback_url),
+            version: Some("19.39161.8".into()),
+            sha256: None,
+            sha512: None,
+            size: Some(payload.len() as u64),
+            install_type: "zip".into(),
+            app_bundle_name: None,
+            silent_args: None,
+            package_family_name: None,
+        };
+
+        let metrics =
+            download_with_clients(&artifact, &dest, DownloadTuning::default(), make_client)
+                .await
+                .expect("fallback must download through its own proxy client");
+        assert_eq!(metrics.bytes, payload.len() as u64);
+        assert_eq!(fs::read(&dest).unwrap(), payload);
+        assert!(proxy_count.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+        assert!(proxy_requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.contains("/releases/pkg.zip")));
+    }
+
+    #[tokio::test]
+    async fn download_resumes_same_source_with_range_after_stream_interruption() {
+        let payload: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
+        let split = 100 * 1024usize;
+        let total = payload.len();
+        let server_payload = payload.clone();
+        let (addr, count, requests) = spawn_mock_http_server(move |req, idx| {
+            if idx == 1 {
+                let body = &server_payload[..split];
+                (
+                    mock_http_response(
+                        "200 OK",
+                        &[
+                            ("Accept-Ranges", "bytes".to_string()),
+                            ("Content-Length", total.to_string()),
+                        ],
+                        body,
+                    ),
+                    None,
+                )
+            } else {
+                let start = request_range_start(req).unwrap_or(0) as usize;
+                let body = &server_payload[start..];
+                (
+                    mock_http_response(
+                        "206 Partial Content",
+                        &[
+                            (
+                                "Content-Range",
+                                format!("bytes {start}-{}/{total}", total - 1),
+                            ),
+                            ("Content-Length", body.len().to_string()),
+                        ],
+                        body,
+                    ),
+                    None,
+                )
+            }
+        })
+        .await;
+
+        let tmp = TempDir::new().unwrap();
+        let dest = tmp.path().join("Claude.zip");
+        let artifact = PlatformArtifact {
+            url: format!("http://{addr}/Claude.zip"),
+            fallback_url: None,
+            version: Some("19.39161.8".into()),
+            sha256: None,
+            sha512: None,
+            size: Some(total as u64),
+            install_type: "zip".into(),
+            app_bundle_name: None,
+            silent_args: None,
+            package_family_name: None,
+        };
+        let metrics =
+            download_with_clients(&artifact, &dest, DownloadTuning::default(), |_| async {
+                Ok(crate::network::DownloadRouteClients::direct_only(
+                    direct_client_builder(),
+                ))
+            })
+            .await
+            .expect("interrupted stream must resume via Range");
+        assert_eq!(metrics.bytes, total as u64);
+        assert_eq!(fs::read(&dest).unwrap(), payload);
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let reqs = requests.lock().unwrap();
+        assert!(reqs[1]
+            .to_ascii_lowercase()
+            .contains(&format!("range: bytes={split}-")));
+    }
+
+    #[tokio::test]
+    async fn download_resumes_same_source_after_stall_timeout() {
+        let payload: Vec<u8> = (0..64 * 1024).map(|i| (i % 239) as u8).collect();
+        let split = 16 * 1024usize;
+        let total = payload.len();
+        let server_payload = payload.clone();
+        let (addr, count, requests) = spawn_mock_http_server(move |req, idx| {
+            if idx == 1 {
+                let body = &server_payload[..split];
+                (
+                    mock_http_response(
+                        "200 OK",
+                        &[
+                            ("Accept-Ranges", "bytes".to_string()),
+                            ("Content-Length", total.to_string()),
+                        ],
+                        body,
+                    ),
+                    Some(Duration::from_secs(2)),
+                )
+            } else {
+                let start = request_range_start(req).unwrap_or(0) as usize;
+                let body = &server_payload[start..];
+                (
+                    mock_http_response(
+                        "206 Partial Content",
+                        &[
+                            (
+                                "Content-Range",
+                                format!("bytes {start}-{}/{total}", total - 1),
+                            ),
+                            ("Content-Length", body.len().to_string()),
+                        ],
+                        body,
+                    ),
+                    None,
+                )
+            }
+        })
+        .await;
+
+        let tmp = TempDir::new().unwrap();
+        let dest = tmp.path().join("stalled.zip");
+        let artifact = PlatformArtifact {
+            url: format!("http://{addr}/stalled.zip"),
+            fallback_url: None,
+            version: Some("1.0.0".into()),
+            sha256: None,
+            sha512: None,
+            size: Some(total as u64),
+            install_type: "zip".into(),
+            app_bundle_name: None,
+            silent_args: None,
+            package_family_name: None,
+        };
+        let tuning = DownloadTuning {
+            stall_timeout: Duration::from_millis(150),
+            max_resume_attempts: 2,
+        };
+        let metrics = download_with_clients(&artifact, &dest, tuning, |_| async {
+            Ok(crate::network::DownloadRouteClients::direct_only(
+                    direct_client_builder(),
+                ))
+        })
+        .await
+        .expect("stalled stream must resume via Range");
+        assert_eq!(metrics.bytes, total as u64);
+        assert_eq!(fs::read(&dest).unwrap(), payload);
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(requests.lock().unwrap()[1]
+            .to_ascii_lowercase()
+            .contains(&format!("range: bytes={split}-")));
+    }
+
+    #[tokio::test]
+    async fn download_resume_content_range_mismatch_falls_back_to_full_redownload() {
+        let payload: Vec<u8> = (0..64 * 1024).map(|i| (i % 241) as u8).collect();
+        let split = 16 * 1024usize;
+        let total = payload.len();
+        let server_payload = payload.clone();
+        let (addr, count, requests) = spawn_mock_http_server(move |_, idx| {
+            match idx {
+                1 => (
+                    mock_http_response(
+                        "200 OK",
+                        &[
+                            ("Accept-Ranges", "bytes".to_string()),
+                            ("Content-Length", total.to_string()),
+                        ],
+                        &server_payload[..split],
+                    ),
+                    None,
+                ),
+                2 => (
+                    // Wrong Content-Range start offset must be rejected.
+                    mock_http_response(
+                        "206 Partial Content",
+                        &[
+                            ("Content-Range", format!("bytes 0-{}/{total}", total - 1)),
+                            ("Content-Length", total.to_string()),
+                        ],
+                        &server_payload,
+                    ),
+                    None,
+                ),
+                _ => (
+                    mock_http_response(
+                        "200 OK",
+                        &[
+                            ("Accept-Ranges", "bytes".to_string()),
+                            ("Content-Length", total.to_string()),
+                        ],
+                        &server_payload,
+                    ),
+                    None,
+                ),
+            }
+        })
+        .await;
+
+        let tmp = TempDir::new().unwrap();
+        let dest = tmp.path().join("mismatch.zip");
+        let artifact = PlatformArtifact {
+            url: format!("http://{addr}/mismatch.zip"),
+            fallback_url: None,
+            version: Some("1.0.0".into()),
+            sha256: None,
+            sha512: None,
+            size: Some(total as u64),
+            install_type: "zip".into(),
+            app_bundle_name: None,
+            silent_args: None,
+            package_family_name: None,
+        };
+        let metrics =
+            download_with_clients(&artifact, &dest, DownloadTuning::default(), |_| async {
+                Ok(crate::network::DownloadRouteClients::direct_only(
+                    direct_client_builder(),
+                ))
+            })
+            .await
+            .expect("mismatched Content-Range must safely re-download from scratch");
+        assert_eq!(metrics.bytes, total as u64);
+        assert_eq!(fs::read(&dest).unwrap(), payload);
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let reqs = requests.lock().unwrap();
+        assert!(reqs[1].to_ascii_lowercase().contains("range: bytes="));
+        assert!(!reqs[2].to_ascii_lowercase().contains("range:"));
+    }
+
+    #[tokio::test]
+    async fn download_resume_range_ignored_with_200_reuses_full_body() {
+        let payload: Vec<u8> = (0..32 * 1024).map(|i| (i % 233) as u8).collect();
+        let split = 8 * 1024usize;
+        let total = payload.len();
+        let server_payload = payload.clone();
+        let (addr, count, _) = spawn_mock_http_server(move |_, idx| {
+            if idx == 1 {
+                (
+                    mock_http_response(
+                        "200 OK",
+                        &[
+                            ("Accept-Ranges", "bytes".to_string()),
+                            ("Content-Length", total.to_string()),
+                        ],
+                        &server_payload[..split],
+                    ),
+                    None,
+                )
+            } else {
+                (
+                    mock_http_response(
+                        "200 OK",
+                        &[
+                            ("Accept-Ranges", "bytes".to_string()),
+                            ("Content-Length", total.to_string()),
+                        ],
+                        &server_payload,
+                    ),
+                    None,
+                )
+            }
+        })
+        .await;
+
+        let tmp = TempDir::new().unwrap();
+        let dest = tmp.path().join("ignored-range.zip");
+        let artifact = PlatformArtifact {
+            url: format!("http://{addr}/ignored-range.zip"),
+            fallback_url: None,
+            version: Some("1.0.0".into()),
+            sha256: None,
+            sha512: None,
+            size: Some(total as u64),
+            install_type: "zip".into(),
+            app_bundle_name: None,
+            silent_args: None,
+            package_family_name: None,
+        };
+        let metrics =
+            download_with_clients(&artifact, &dest, DownloadTuning::default(), |_| async {
+                Ok(crate::network::DownloadRouteClients::direct_only(
+                    direct_client_builder(),
+                ))
+            })
+            .await
+            .expect("200 response to Range must be reused as full re-download");
+        assert_eq!(metrics.bytes, total as u64);
+        assert_eq!(fs::read(&dest).unwrap(), payload);
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn download_resume_retries_are_bounded_to_two_per_source() {
+        let payload: Vec<u8> = (0..4096).map(|i| (i % 199) as u8).collect();
+        let total = payload.len();
+        let server_payload = payload.clone();
+        let (addr, count, _) = spawn_mock_http_server(move |req, idx| {
+            let start = request_range_start(req).unwrap_or(0) as usize;
+            let body_end = (start + 100).min(total);
+            let body = &server_payload[start..body_end];
+            if idx == 1 && start == 0 {
+                (
+                    mock_http_response(
+                        "200 OK",
+                        &[
+                            ("Accept-Ranges", "bytes".to_string()),
+                            ("Content-Length", total.to_string()),
+                        ],
+                        body,
+                    ),
+                    None,
+                )
+            } else {
+                (
+                    mock_http_response(
+                        "206 Partial Content",
+                        &[
+                            (
+                                "Content-Range",
+                                format!("bytes {start}-{}/{total}", total - 1),
+                            ),
+                            ("Content-Length", (total - start).to_string()),
+                        ],
+                        body,
+                    ),
+                    None,
+                )
+            }
+        })
+        .await;
+
+        let tmp = TempDir::new().unwrap();
+        let dest = tmp.path().join("bounded.zip");
+        let artifact = PlatformArtifact {
+            url: format!("http://{addr}/bounded.zip"),
+            fallback_url: None,
+            version: Some("1.0.0".into()),
+            sha256: None,
+            sha512: None,
+            size: Some(total as u64),
+            install_type: "zip".into(),
+            app_bundle_name: None,
+            silent_args: None,
+            package_family_name: None,
+        };
+        let err = download_with_clients(&artifact, &dest, DownloadTuning::default(), |_| async {
+            Ok(crate::network::DownloadRouteClients::direct_only(
+                    direct_client_builder(),
+                ))
+        })
+        .await
+        .expect_err("persistent truncation must fail after bounded resume retries");
+        assert_eq!(err.stage, "download");
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert!(!dest.exists());
+    }
+
+    #[tokio::test]
+    async fn download_failure_preserves_all_attempt_route_errors() {
+        let (proxy_addr, _, _) = spawn_mock_http_server(|_, _| {
+            (
+                mock_http_response(
+                    "502 Bad Gateway",
+                    &[("Content-Length", "0".to_string())],
+                    b"",
+                ),
+                None,
+            )
+        })
+        .await;
+
+        let make_client = move |_url: String| {
+            let proxy_addr = proxy_addr;
+            async move {
+                Ok(crate::network::DownloadRouteClients::direct_only(
+                    proxy_client_builder(proxy_addr),
+                ))
+            }
+        };
+        let tmp = TempDir::new().unwrap();
+        let dest = tmp.path().join("chain.zip");
+        let artifact = PlatformArtifact {
+            url: "http://dl.lven.asia/apps/claude/pkg.zip".into(),
+            fallback_url: Some("http://downloads.claude.ai/releases/pkg.zip".into()),
+            version: Some("19.39161.8".into()),
+            sha256: None,
+            sha512: None,
+            size: None,
+            install_type: "zip".into(),
+            app_bundle_name: None,
+            silent_args: None,
+            package_family_name: None,
+        };
+        let err = download_with_clients(&artifact, &dest, DownloadTuning::default(), make_client)
+            .await
+            .expect_err("all routes returning 502 must fail");
+        assert_eq!(err.stage, "download");
+        assert_eq!(err.route.as_deref(), Some("国内加速 -> 官方源"));
+        assert!(
+            err.message.contains("国内加速"),
+            "first-hop domestic error must be preserved: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("官方源"),
+            "fallback official error must be preserved: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains(" | "),
+            "errors must be joined: {}",
+            err.message
+        );
+        assert_eq!(
+            err.message.matches("HTTP 502").count(),
+            2,
+            "{}",
+            err.message
+        );
+
+        let (props, ctx) = build_install_failure_telemetry(AppId::Claude, &err);
+        let telemetry_error = props["error"].as_str().unwrap();
+        assert!(telemetry_error.contains("国内加速"));
+        assert!(telemetry_error.contains("官方源"));
+        assert_eq!(props["route"], serde_json::json!("国内加速 -> 官方源"));
+        assert_eq!(ctx["route"], serde_json::json!("国内加速 -> 官方源"));
     }
 }

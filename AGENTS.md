@@ -87,6 +87,7 @@
    - `manifest/manifest.json` 中的第三方客户端安装 URL 始终指向原厂官方无墙分发域名，不在仓库或自建 OSS 中转存第三方二进制包。
 7. **三态连接模式、智能择优与本地网关断连中止规则（`config.rs`、`network/`、`agy_proxy.rs`、`auth.rs`、`mcp_server.rs`）**：
    - `SwitchState.proxy_mode`（`auto` | `direct` | `system`，新装默认 `auto`，与 `bypassSystemProxy` 双向兼容且存量无损迁移）；因 `reqwest` 的 `Matcher::from_system()` 在建客户端时冻结代理快照，系统代理客户端按上游主机与实时签名动态刷新（`spawn_blocking` 防阻塞异步线程），且 `Auto` 回退仅限建连前失败并始终受下游断连中止保护，严禁跨切官方与 Tako 上游。
+   - 下载安装包按候选 URL 的 origin 独立选路：海外下载源没有 `/api/status` 2xx 探活端点，`Auto` 探测拿到非 2xx 回落 `Direct` 时不得锁死 `no_proxy`；只要系统代理可用且主机不在绕过列表，测速与正式下载在直连传输失败后必须再经系统代理重试一次同一 URL（国内源直连成功、`direct` 模式与显式 `system` 模式行为不变）。
    - 本地网关转发无需改写的超大请求体（> 64 KiB）采用流式透传并在下游断连时立即中止上游请求。
 8. **通用扩展中心（`extensions/`）**：
    - 只纳管 `Claude`、`Codex` 和 `Antigravity`（严禁触碰 `~/.dsh-tako`）。全部核心入口接收 `&AppPaths`，测试强制使用 `TempDir` 和 `AppPaths::for_test`（`paths.is_test == true` 时禁止读取宿主机 PATH 或外网）。
