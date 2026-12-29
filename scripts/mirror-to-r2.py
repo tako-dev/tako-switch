@@ -15,6 +15,8 @@ Design principles:
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 import importlib.util
 import json
@@ -26,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Callable
 import urllib.parse
 import urllib.request
 
@@ -34,6 +37,20 @@ DEFAULT_MIRROR_APPS = ("dsh-tako", "codex", "claude", "antigravity")
 DEFAULT_KEY_PREFIX = "apps"
 DEFAULT_KEEP_VERSIONS = 2
 DEFAULT_CDN_ORIGIN = "https://dl.lven.asia"
+
+# DogeCloud /auth/tmp_token.json STS credentials live for ~2 hours, while desktop mirror
+# jobs can run up to 240 minutes. Refresh proactively well before expiry and also reactively
+# whenever the aws CLI reports an expired/invalid temporary key.
+DOGE_STS_REFRESH_AFTER_SECONDS = 50 * 60  # refresh after 50 min even without ExpiredTime
+DOGE_STS_REFRESH_BEFORE_EXPIRY_SECONDS = 10 * 60  # refresh when <=10 min remain
+STS_EXPIRED_ERROR_MARKERS = (
+    "invalidaccesskeyid",
+    "expiredtoken",
+    "expiredtokenexception",
+    "tokenrefreshrequired",
+    "the security token included in the request is expired",
+    "the access key id you provided does not exist in our records",
+)
 
 # Hard per-attempt timeouts for aws CLI subprocess calls. Cross-border half-open TCP
 # connections can otherwise hang for hours with zero error output.
@@ -233,12 +250,126 @@ def refresh_dogecloud_manifest_urls(
     return False
 
 
+def _parse_dogecloud_expired_time(value: object) -> float | None:
+    """Parse a DogeCloud STS ExpiredTime (epoch seconds/ms or ISO-8601) into epoch seconds."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        if not math.isfinite(num) or num <= 0:
+            return None
+        # Some providers return milliseconds since epoch.
+        return num / 1000.0 if num > 1e12 else num
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return _parse_dogecloud_expired_time(float(text))
+    except ValueError:
+        pass
+    iso = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        parsed = datetime.fromisoformat(iso)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def _extract_dogecloud_expired_time(data: dict, creds: dict) -> float | None:
+    for container in (creds, data):
+        if not isinstance(container, dict):
+            continue
+        for key in (
+            "ExpiredTime",
+            "expiredTime",
+            "ExpireTime",
+            "expireTime",
+            "ExpiresAt",
+            "expiresAt",
+            "Expiration",
+            "expiration",
+        ):
+            if key in container:
+                parsed = _parse_dogecloud_expired_time(container.get(key))
+                if parsed is not None:
+                    return parsed
+    return None
+
+
+@dataclass
+class CredentialsRefreshResult:
+    """Fresh AWS env overrides returned by an S3Client credentials_refresher callback."""
+
+    env_overrides: dict[str, str]
+    expires_at: float | None = None  # unix epoch seconds, when the provider reports one
+
+
+def _normalize_credentials_refresh_result(result: object) -> CredentialsRefreshResult:
+    if isinstance(result, CredentialsRefreshResult):
+        return result
+    if isinstance(result, dict):
+        return CredentialsRefreshResult(env_overrides=result, expires_at=None)
+    if (
+        isinstance(result, (tuple, list))
+        and len(result) == 2
+        and isinstance(result[0], dict)
+    ):
+        raw_expires = result[1]
+        expires_at = (
+            float(raw_expires)
+            if isinstance(raw_expires, (int, float)) and not isinstance(raw_expires, bool)
+            else None
+        )
+        return CredentialsRefreshResult(env_overrides=result[0], expires_at=expires_at)
+    raise TypeError(
+        "credentials_refresher must return a dict of env overrides, "
+        "(env_overrides, expires_at), or CredentialsRefreshResult"
+    )
+
+
+def _coerce_expires_at(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return None
+
+
+def _error_output_text(value: object) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if isinstance(value, str):
+        return value
+    if isinstance(value, subprocess.CalledProcessError):
+        parts: list[str] = []
+        for part in (value.stderr, value.output):
+            if isinstance(part, bytes):
+                part = part.decode("utf-8", errors="replace")
+            if isinstance(part, str) and part.strip():
+                parts.append(part)
+        return "\n".join(parts)
+    return ""
+
+
+def _is_expired_credentials_error(value: object) -> bool:
+    text = _error_output_text(value).lower()
+    return any(marker in text for marker in STS_EXPIRED_ERROR_MARKERS)
+
+
 def fetch_dogecloud_s3_credentials(
     access_key: str,
     secret_key: str,
     bucket_name: str,
+    *,
+    metadata: dict[str, object] | None = None,
 ) -> tuple[str, str, str, dict[str, str]]:
-    """Exchange DogeCloud master AK/SK for temporary S3-compatible STS credentials."""
+    """Exchange DogeCloud master AK/SK for temporary S3-compatible STS credentials.
+
+    When `metadata` is supplied, it receives `fetched_at` (unix epoch seconds) and
+    `expires_at` (parsed from the response's ExpiredTime/expiredTime field when present,
+    otherwise None so callers fall back to a conservative elapsed-time refresh threshold).
+    """
+    fetched_at = time.time()
     payload = dogecloud_api_request(
         access_key,
         secret_key,
@@ -268,7 +399,33 @@ def fetch_dogecloud_s3_credentials(
         "AWS_REQUEST_CHECKSUM_CALCULATION": "when_required",
         "AWS_RESPONSE_CHECKSUM_VALIDATION": "when_required",
     }
+    if metadata is not None:
+        metadata["fetched_at"] = fetched_at
+        metadata["expires_at"] = _extract_dogecloud_expired_time(data, creds)
     return s3_bucket, s3_endpoint, region, env_overrides
+
+
+def make_dogecloud_credentials_refresher(
+    access_key: str,
+    secret_key: str,
+    bucket_name: str,
+) -> Callable[[], CredentialsRefreshResult]:
+    """Build a credentials_refresher that re-exchanges DogeCloud STS credentials on demand."""
+
+    def refresh() -> CredentialsRefreshResult:
+        metadata: dict[str, object] = {}
+        _, _, _, env_overrides = fetch_dogecloud_s3_credentials(
+            access_key,
+            secret_key,
+            bucket_name,
+            metadata=metadata,
+        )
+        return CredentialsRefreshResult(
+            env_overrides=env_overrides,
+            expires_at=_coerce_expires_at(metadata.get("expires_at")),
+        )
+
+    return refresh
 
 
 class S3Client:
@@ -280,6 +437,10 @@ class S3Client:
         env_overrides: dict[str, str] | None = None,
         multipart_threshold_mb: int = 5,
         max_concurrency: int = 2,
+        credentials_refresher: Callable[[], object] | None = None,
+        credentials_expires_at: float | None = None,
+        credentials_refresh_after_seconds: float = DOGE_STS_REFRESH_AFTER_SECONDS,
+        credentials_refresh_before_expiry_seconds: float = DOGE_STS_REFRESH_BEFORE_EXPIRY_SECONDS,
     ) -> None:
         self.bucket = bucket
         self.endpoint_url = endpoint_url
@@ -289,6 +450,11 @@ class S3Client:
         self.env.setdefault("AWS_RESPONSE_CHECKSUM_VALIDATION", "when_required")
         if env_overrides:
             self.env.update({k: v for k, v in env_overrides.items() if v is not None})
+        self.credentials_refresher = credentials_refresher
+        self.credentials_refresh_after_seconds = credentials_refresh_after_seconds
+        self.credentials_refresh_before_expiry_seconds = credentials_refresh_before_expiry_seconds
+        self._credentials_fetched_at = time.monotonic()
+        self._credentials_expires_at = _coerce_expires_at(credentials_expires_at)
         lower_ep = endpoint_url.lower()
         if "myqcloud.com" in lower_ep or "aliyuncs.com" in lower_ep:
             # Tencent COS (DogeCloud OSS) and Aliyun OSS require virtual-hosted-style addressing.
@@ -314,6 +480,44 @@ class S3Client:
             cfg_file.close()
             self.env["AWS_CONFIG_FILE"] = cfg_file.name
 
+    def _apply_refreshed_credentials(self, result: object) -> None:
+        refreshed = _normalize_credentials_refresh_result(result)
+        self.env.update({k: v for k, v in refreshed.env_overrides.items() if v is not None})
+        self._credentials_fetched_at = time.monotonic()
+        self._credentials_expires_at = _coerce_expires_at(refreshed.expires_at)
+
+    def _credentials_refresh_due(self) -> bool:
+        if self.credentials_refresher is None:
+            return False
+        if time.monotonic() - self._credentials_fetched_at >= self.credentials_refresh_after_seconds:
+            return True
+        if self._credentials_expires_at is not None:
+            if self._credentials_expires_at - time.time() <= self.credentials_refresh_before_expiry_seconds:
+                return True
+        return False
+
+    def _refresh_credentials(self, *, reason: str, strict: bool = False) -> bool:
+        if self.credentials_refresher is None:
+            return False
+        try:
+            result = self.credentials_refresher()
+            self._apply_refreshed_credentials(result)
+        except Exception as exc:
+            if strict:
+                raise
+            print(
+                f"[warn] DogeCloud STS credential refresh failed ({reason}): {exc}",
+                file=sys.stderr,
+            )
+            return False
+        print(f"[auth] refreshed DogeCloud STS credentials ({reason})", file=sys.stderr)
+        return True
+
+    def _maybe_refresh_credentials(self) -> None:
+        if not self._credentials_refresh_due():
+            return
+        self._refresh_credentials(reason="proactive TTL/expiry threshold", strict=False)
+
     def _base_cmd(self) -> list[str]:
         return [
             "aws",
@@ -333,31 +537,77 @@ class S3Client:
         check: bool,
         attempts: int = AWS_MAX_ATTEMPTS,
     ) -> subprocess.CompletedProcess:
-        """Run an aws CLI command with a hard per-attempt timeout. TimeoutExpired alone is
-        retried (up to `attempts` total tries); non-zero exits follow `check` unchanged.
-        Raises RuntimeError naming the object key and elapsed seconds when retries exhaust."""
+        """Run an aws CLI command with a hard per-attempt timeout. TimeoutExpired is
+        retried (up to `attempts` total tries); expired/invalid STS credentials trigger a
+        single credentials_refresher call and retry; non-zero exits otherwise follow `check`.
+        Raises RuntimeError naming the object key and elapsed seconds when timeouts exhaust."""
         last_timeout: subprocess.TimeoutExpired | None = None
         start = time.monotonic()
-        for attempt in range(1, max(1, attempts) + 1):
+        total_attempts = max(1, attempts)
+        attempt = 1
+        auth_refreshed = False
+        while attempt <= total_attempts:
+            self._maybe_refresh_credentials()
             try:
                 if capture:
-                    return subprocess.run(
+                    res = subprocess.run(
                         cmd, capture_output=True, text=True, check=check, env=self.env, timeout=timeout
                     )
-                return subprocess.run(cmd, check=check, env=self.env, timeout=timeout)
+                else:
+                    res = subprocess.run(cmd, check=check, env=self.env, timeout=timeout)
             except subprocess.TimeoutExpired as exc:
                 last_timeout = exc
-                if attempt < max(1, attempts):
+                if attempt < total_attempts:
                     print(
                         f"[retry] aws operation timed out after {timeout:.0f}s for {key} "
                         f"(attempt {attempt}/{attempts}); retrying...",
                         file=sys.stderr,
                     )
+                attempt += 1
+                continue
+            except subprocess.CalledProcessError as exc:
+                if (
+                    not auth_refreshed
+                    and self.credentials_refresher is not None
+                    and _is_expired_credentials_error(exc)
+                ):
+                    auth_refreshed = True
+                    if self._refresh_credentials(
+                        reason=f"expired credentials during aws operation for {key}",
+                        strict=False,
+                    ):
+                        print(
+                            f"[retry] aws operation for {key} failed with expired credentials; "
+                            "credentials refreshed, retrying...",
+                            file=sys.stderr,
+                        )
+                        continue
+                raise
+
+            if (
+                res.returncode != 0
+                and not auth_refreshed
+                and self.credentials_refresher is not None
+                and _is_expired_credentials_error(res.stderr or "")
+            ):
+                auth_refreshed = True
+                if self._refresh_credentials(
+                    reason=f"expired credentials during aws operation for {key}",
+                    strict=False,
+                ):
+                    print(
+                        f"[retry] aws operation for {key} failed with expired credentials; "
+                        "credentials refreshed, retrying...",
+                        file=sys.stderr,
+                    )
+                    continue
+            return res
+
         elapsed = time.monotonic() - start
         assert last_timeout is not None
         raise RuntimeError(
             f"aws operation for {key} timed out after {elapsed:.0f}s total "
-            f"({max(1, attempts)} attempts x {timeout:.0f}s cap)"
+            f"({total_attempts} attempts x {timeout:.0f}s cap)"
         ) from last_timeout
 
     def head_object(self, key: str) -> dict | None:
@@ -403,22 +653,58 @@ class S3Client:
         timeout = max(UPLOAD_TIMEOUT_SECONDS, int(size // UPLOAD_TIMEOUT_FLOOR_BPS))
         last_err: Exception | None = None
         start = time.monotonic()
-        for attempt in range(1, AWS_MAX_ATTEMPTS + 1):
+        attempt = 1
+        auth_refreshed = False
+        while attempt <= AWS_MAX_ATTEMPTS:
+            self._maybe_refresh_credentials()
             try:
-                subprocess.run(cmd, check=True, env=self.env, timeout=timeout)
+                res = subprocess.run(
+                    cmd, capture_output=True, text=True, env=self.env, timeout=timeout
+                )
+                if res.returncode != 0:
+                    raise subprocess.CalledProcessError(
+                        res.returncode, cmd, output=res.stdout, stderr=res.stderr
+                    )
                 return
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            except subprocess.TimeoutExpired as exc:
                 last_err = exc
                 if attempt < AWS_MAX_ATTEMPTS:
                     print(
                         f"[retry] upload attempt {attempt}/{AWS_MAX_ATTEMPTS} failed for {key}; retrying...",
                         file=sys.stderr,
                     )
+                attempt += 1
+            except subprocess.CalledProcessError as exc:
+                last_err = exc
+                if (
+                    not auth_refreshed
+                    and self.credentials_refresher is not None
+                    and _is_expired_credentials_error(exc)
+                ):
+                    auth_refreshed = True
+                    if self._refresh_credentials(
+                        reason=f"expired credentials during upload for {key}",
+                        strict=False,
+                    ):
+                        print(
+                            f"[retry] upload for {key} failed with expired credentials; "
+                            "credentials refreshed, retrying...",
+                            file=sys.stderr,
+                        )
+                        continue
+                if attempt < AWS_MAX_ATTEMPTS:
+                    print(
+                        f"[retry] upload attempt {attempt}/{AWS_MAX_ATTEMPTS} failed for {key}; retrying...",
+                        file=sys.stderr,
+                    )
+                attempt += 1
         elapsed = time.monotonic() - start
         assert last_err is not None
+        detail = _error_output_text(last_err).strip()
+        suffix = f" | {detail}" if detail else ""
         raise RuntimeError(
             f"upload failed for {key} after {elapsed:.0f}s total "
-            f"({AWS_MAX_ATTEMPTS} attempts x {timeout:.0f}s cap): {last_err}"
+            f"({AWS_MAX_ATTEMPTS} attempts x {timeout:.0f}s cap): {last_err}{suffix}"
         ) from last_err
 
     def list_objects(self, prefix: str) -> list[dict]:
@@ -445,7 +731,7 @@ class S3Client:
             "--key",
             key,
         ]
-        self._run_with_timeout(cmd, key=key, timeout=API_TIMEOUT_SECONDS, capture=False, check=True)
+        self._run_with_timeout(cmd, key=key, timeout=API_TIMEOUT_SECONDS, capture=True, check=True)
 
 
 def download_timeout_for_size(expected_size: int | None) -> int:
@@ -1149,6 +1435,7 @@ def main(argv: list[str] | None = None) -> int:
     s3_endpoint = args.endpoint_url.strip()
     s3_region = infer_s3_region(s3_endpoint, os.environ.get("AWS_DEFAULT_REGION"))
     env_overrides: dict[str, str] | None = None
+    doge_sts_meta: dict[str, object] = {}
 
     use_doge = (args.prefer_doge or not (s3_bucket and s3_endpoint)) and bool(
         doge_ak and doge_sk and doge_bucket
@@ -1156,7 +1443,7 @@ def main(argv: list[str] | None = None) -> int:
     if use_doge:
         print(f"[auth] exchanging DogeCloud STS token for OSS space '{doge_bucket}'")
         s3_bucket, s3_endpoint, s3_region, env_overrides = fetch_dogecloud_s3_credentials(
-            doge_ak, doge_sk, doge_bucket
+            doge_ak, doge_sk, doge_bucket, metadata=doge_sts_meta
         )
         print(f"[auth] DogeCloud S3 target: s3://{s3_bucket} ({s3_endpoint}, region={s3_region})")
     elif not s3_bucket or not s3_endpoint:
@@ -1172,20 +1459,31 @@ def main(argv: list[str] | None = None) -> int:
         endpoint_url=s3_endpoint,
         region=s3_region,
         env_overrides=env_overrides,
+        credentials_refresher=(
+            make_dogecloud_credentials_refresher(doge_ak, doge_sk, doge_bucket)
+            if use_doge
+            else None
+        ),
+        credentials_expires_at=_coerce_expires_at(doge_sts_meta.get("expires_at")),
     )
     mirror_base = args.mirror_base.strip() or None
 
     doge_sync_client: S3Client | None = None
     if not args.dry_run and not use_doge and doge_ak and doge_sk and doge_bucket:
         try:
+            doge_sync_meta: dict[str, object] = {}
             d_bucket, d_ep, d_reg, d_env = fetch_dogecloud_s3_credentials(
-                doge_ak, doge_sk, doge_bucket
+                doge_ak, doge_sk, doge_bucket, metadata=doge_sync_meta
             )
             doge_sync_client = S3Client(
                 bucket=d_bucket,
                 endpoint_url=d_ep,
                 region=d_reg,
                 env_overrides=d_env,
+                credentials_refresher=make_dogecloud_credentials_refresher(
+                    doge_ak, doge_sk, doge_bucket
+                ),
+                credentials_expires_at=_coerce_expires_at(doge_sync_meta.get("expires_at")),
             )
         except Exception as exc:
             # The China CDN (dl.lven.asia) is backed by DogeCloud OSS. Without a usable domestic
