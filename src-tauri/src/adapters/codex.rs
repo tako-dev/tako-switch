@@ -3,8 +3,9 @@ use crate::adapters::{
     DiagnosticResult, InstallInfo, EDGEONE_MCP_SERVER_KEY,
 };
 use crate::agy_proxy::{
-    ensure_gateway_service, is_proxy_healthy, stop_gateway_service_if_unused,
-    CODEX_FUSION_PROXY_BASE_URL, CODEX_MANAGED_PROXY_BASE_URL, LOCAL_GATEWAY_PORT,
+    active_gateway_port, codex_fusion_proxy_base_url, codex_managed_proxy_base_url,
+    ensure_gateway_service, is_proxy_healthy, is_tako_gateway_route_url,
+    stop_gateway_service_if_unused,
 };
 use crate::config::{
     backup_file_once, read_backup, read_main_api_key, read_switch_state, write_atomic, AppPaths,
@@ -206,7 +207,7 @@ impl CodexAdapter {
     pub fn is_fusion_config_doc(doc: &DocumentMut) -> bool {
         doc.get("openai_base_url")
             .and_then(|v| v.as_str())
-            .map(|s| s.trim().starts_with(CODEX_FUSION_PROXY_BASE_URL))
+            .map(|s| is_tako_gateway_route_url(s, "/codex/v1"))
             .unwrap_or(false)
     }
 
@@ -217,7 +218,7 @@ impl CodexAdapter {
     pub fn is_managed_config_doc(doc: &DocumentMut) -> bool {
         doc.get("openai_base_url")
             .and_then(|v| v.as_str())
-            .map(|s| s.trim().starts_with(CODEX_MANAGED_PROXY_BASE_URL))
+            .map(|s| is_tako_gateway_route_url(s, "/codex-managed/v1"))
             .unwrap_or(false)
     }
 
@@ -620,6 +621,19 @@ impl CodexAdapter {
             }
         }
         backup_file_once(paths, "codex", "auth.json", &auth_path)
+    }
+
+    /// True when `openai_base_url` already points at the expected local gateway route.
+    pub fn gateway_endpoint_is_current(paths: &AppPaths, expected_base_url: &str) -> bool {
+        let Ok(doc) = Self::read_doc(paths) else {
+            return false;
+        };
+        doc.get("openai_base_url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_some_and(|url| {
+                url.trim_end_matches('/') == expected_base_url.trim().trim_end_matches('/')
+            })
     }
 
     pub(crate) fn read_doc(paths: &AppPaths) -> Result<DocumentMut, String> {
@@ -1204,7 +1218,7 @@ impl DesktopAppAdapter for CodexAdapter {
                 // The fusion catalog holds prefixed rows and must never be
                 // shared with full-managed; point at the managed file instead.
                 Self::remove_local_proxy_keys(&mut doc, paths);
-                doc["openai_base_url"] = toml_edit::value(CODEX_MANAGED_PROXY_BASE_URL);
+                doc["openai_base_url"] = toml_edit::value(codex_managed_proxy_base_url());
                 Self::ensure_managed_catalog_file(paths)?;
                 let managed_catalog = Self::managed_catalog_path(paths).to_string_lossy().to_string();
                 doc["model_catalog_json"] = toml_edit::value(managed_catalog);
@@ -1261,7 +1275,7 @@ impl DesktopAppAdapter for CodexAdapter {
                 // are detoured through the local fusion proxy via the top-level
                 // openai_base_url override (no custom provider table).
                 doc["model_provider"] = toml_edit::value("openai");
-                doc["openai_base_url"] = toml_edit::value(CODEX_FUSION_PROXY_BASE_URL);
+                doc["openai_base_url"] = toml_edit::value(codex_fusion_proxy_base_url());
 
                 // The legacy custom provider table is fusion-incompatible: in
                 // fusion the proxy decides routing by model prefix.
@@ -1361,13 +1375,14 @@ impl DesktopAppAdapter for CodexAdapter {
                         );
                     }
                     if !paths.is_test {
-                        if is_proxy_healthy(LOCAL_GATEWAY_PORT) {
+                        let port = active_gateway_port();
+                        if is_proxy_healthy(port) {
                             notes.push(format!(
-                                "本地统一网关: 运行中 (127.0.0.1:{LOCAL_GATEWAY_PORT})"
+                                "本地统一网关: 运行中 (127.0.0.1:{port})"
                             ));
                         } else {
                             issues.push(format!(
-                                "本地统一网关 (127.0.0.1:{LOCAL_GATEWAY_PORT}) 未运行，请重新切换融合模式或重启 Tako Switch"
+                                "本地统一网关 (127.0.0.1:{port}) 未运行，请重新切换融合模式或重启 Tako Switch"
                             ));
                         }
                     }
@@ -1436,13 +1451,14 @@ impl DesktopAppAdapter for CodexAdapter {
                             );
                         }
                         if !paths.is_test {
-                            if is_proxy_healthy(LOCAL_GATEWAY_PORT) {
+                            let port = active_gateway_port();
+                            if is_proxy_healthy(port) {
                                 notes.push(format!(
-                                    "本地统一网关: 运行中 (127.0.0.1:{LOCAL_GATEWAY_PORT})"
+                                    "本地统一网关: 运行中 (127.0.0.1:{port})"
                                 ));
                             } else {
                                 issues.push(format!(
-                                    "本地统一网关 (127.0.0.1:{LOCAL_GATEWAY_PORT}) 未运行，请重新切换全托管或重启 Tako Switch"
+                                    "本地统一网关 (127.0.0.1:{port}) 未运行，请重新切换全托管或重启 Tako Switch"
                                 ));
                             }
                         }

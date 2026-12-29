@@ -196,7 +196,7 @@ impl AppPaths {
             .unwrap_or_else(|| home.join(".workbuddy"));
         let launch_agents_dir = home.join("Library").join("LaunchAgents");
 
-        Ok(Self {
+        let paths = Self {
             home,
             tako_dir,
             dsh_tako_dir,
@@ -210,7 +210,9 @@ impl AppPaths {
             agy_app_override_dir: None,
             claude_app_override_dir: None,
             is_test: false,
-        })
+        };
+        crate::agy_proxy::sync_active_gateway_port(&paths);
+        Ok(paths)
     }
 
     pub fn for_test(root: &Path) -> Self {
@@ -1584,6 +1586,11 @@ pub struct SwitchState {
     pub series_overrides: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_overrides: BTreeMap<String, u64>,
+    /// Optional user-preferred loopback port for the local Tako gateway.
+    /// When unset (default), the gateway prefers 18419 and automatically falls back
+    /// to the next free loopback port if another local process occupies it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_port: Option<u16>,
 }
 
 impl SwitchState {
@@ -1633,6 +1640,7 @@ impl SwitchState {
             max_context_window: None,
             series_overrides: BTreeMap::new(),
             model_overrides: BTreeMap::new(),
+            gateway_port: None,
         }
     }
 
