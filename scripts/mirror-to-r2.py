@@ -16,6 +16,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -40,6 +41,20 @@ UPLOAD_TIMEOUT_SECONDS = 300  # baseline for a single PUT attempt
 # assume a worst-case sustained throughput floor of ~256 KiB/s across the Pacific.
 UPLOAD_TIMEOUT_FLOOR_BPS = 256 * 1024
 AWS_MAX_ATTEMPTS = 3  # 1 try + up to 2 retries for timed-out operations
+
+# Download timeouts likewise scale with the declared artifact size: a fixed 600s cap kills
+# multi-hundred-MB installers on slow runners (e.g. ~1 MB/s sustained -> ~12 min for 750 MB).
+DOWNLOAD_TIMEOUT_SECONDS = 600  # baseline single-attempt cap
+DOWNLOAD_TIMEOUT_FLOOR_BPS = 256 * 1024  # worst-case sustained throughput floor (~256 KiB/s)
+DOWNLOAD_MAX_TIMEOUT_SECONDS = 3600  # upper bound for a single attempt
+DOWNLOAD_UNKNOWN_SIZE_TIMEOUT_SECONDS = 1800  # generous cap when expected_size is unknown
+DOWNLOAD_MAX_ATTEMPTS = 4  # 1 try + up to 3 retries in the Python loop
+DOWNLOAD_RETRY_BACKOFF_SECONDS = 5
+# Fail fast on stalled transfers (~32 KiB/s for 90s) instead of burning the whole attempt timeout.
+DOWNLOAD_STALL_SPEED_LIMIT_BPS = 32768
+DOWNLOAD_STALL_SPEED_TIME_SECONDS = 90
+CURL_EXIT_RANGE_UNSUPPORTED = 33
+CURL_EXIT_HTTP_ERROR = 22
 
 
 def parse_app_filter(raw: str | None) -> set[str]:
@@ -431,24 +446,127 @@ class S3Client:
         self._run_with_timeout(cmd, key=key, timeout=API_TIMEOUT_SECONDS, capture=False, check=True)
 
 
-def download_file(url: str, dest: Path) -> None:
-    cmd = [
-        "curl",
-        "-fL",
-        "--retry",
-        "3",
-        "--retry-delay",
-        "3",
-        "--connect-timeout",
-        "20",
-        "--max-time",
-        "600",
-        "-sS",
-        "-o",
-        str(dest),
-        url,
-    ]
-    subprocess.run(cmd, check=True, timeout=630)  # hard cap slightly above curl --max-time 600
+def download_timeout_for_size(expected_size: int | None) -> int:
+    """Return the per-attempt download timeout for an artifact of `expected_size` bytes."""
+    if isinstance(expected_size, int) and not isinstance(expected_size, bool) and expected_size > 0:
+        scaled = math.ceil(expected_size / DOWNLOAD_TIMEOUT_FLOOR_BPS) + 60
+        return min(DOWNLOAD_MAX_TIMEOUT_SECONDS, max(DOWNLOAD_TIMEOUT_SECONDS, scaled))
+    return DOWNLOAD_UNKNOWN_SIZE_TIMEOUT_SECONDS
+
+
+def _is_resume_unsupported(exc: subprocess.CalledProcessError) -> bool:
+    if exc.returncode == CURL_EXIT_RANGE_UNSUPPORTED:
+        return True
+    stderr = exc.stderr if isinstance(exc.stderr, str) else ""
+    return exc.returncode == CURL_EXIT_HTTP_ERROR and "416" in stderr
+
+
+def _describe_download_error(exc: Exception) -> str:
+    if isinstance(exc, subprocess.CalledProcessError):
+        detail = f"curl exit code {exc.returncode}"
+        stderr = exc.stderr.strip() if isinstance(exc.stderr, str) else ""
+        if stderr:
+            detail = f"{detail}: {stderr}"
+        return detail
+    return str(exc)
+
+
+def _partial_size(dest: Path) -> int:
+    try:
+        return dest.stat().st_size if dest.exists() else 0
+    except OSError:
+        return 0
+
+
+def _discard_partial(dest: Path) -> None:
+    try:
+        dest.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def download_file(url: str, dest: Path, expected_size: int | None = None) -> None:
+    size_hint = (
+        expected_size
+        if isinstance(expected_size, int) and not isinstance(expected_size, bool) and expected_size > 0
+        else None
+    )
+    attempt_timeout = download_timeout_for_size(size_hint)
+    subprocess_timeout = attempt_timeout + 30
+
+    resume = False
+    existing_size = _partial_size(dest)
+    if existing_size > 0:
+        if size_hint is not None and existing_size >= size_hint:
+            # A leftover at or beyond the declared size is untrustworthy (truncated/corrupt or
+            # already complete); discard it and start clean instead of risking a 416.
+            _discard_partial(dest)
+        else:
+            resume = True
+
+    last_err: Exception | None = None
+    start = time.monotonic()
+    for attempt in range(1, DOWNLOAD_MAX_ATTEMPTS + 1):
+        cmd = [
+            "curl",
+            "-fL",
+            "--connect-timeout",
+            "20",
+            "--max-time",
+            str(attempt_timeout),
+            "--speed-limit",
+            str(DOWNLOAD_STALL_SPEED_LIMIT_BPS),
+            "--speed-time",
+            str(DOWNLOAD_STALL_SPEED_TIME_SECONDS),
+            "-sS",
+            "-o",
+            str(dest),
+        ]
+        if resume:
+            cmd.extend(["-C", "-"])
+        cmd.append(url)
+        try:
+            subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=subprocess_timeout)
+            return
+        except subprocess.CalledProcessError as exc:
+            last_err = exc
+            if _is_resume_unsupported(exc):
+                # Server refused the range (exit 33 / HTTP 416): drop the partial file and
+                # retry the whole artifact from byte 0.
+                _discard_partial(dest)
+                resume = False
+            else:
+                current_size = _partial_size(dest)
+                if size_hint is not None and current_size >= size_hint:
+                    _discard_partial(dest)
+                    resume = False
+                else:
+                    resume = current_size > 0
+        except subprocess.TimeoutExpired as exc:
+            last_err = exc
+            current_size = _partial_size(dest)
+            if size_hint is not None and current_size >= size_hint:
+                _discard_partial(dest)
+                resume = False
+            else:
+                resume = current_size > 0
+
+        if attempt < DOWNLOAD_MAX_ATTEMPTS:
+            print(
+                f"[retry] download attempt {attempt}/{DOWNLOAD_MAX_ATTEMPTS} failed for {url} "
+                f"({_describe_download_error(last_err)}); "
+                f"{'resuming' if resume else 'restarting'} after backoff...",
+                file=sys.stderr,
+            )
+            time.sleep(DOWNLOAD_RETRY_BACKOFF_SECONDS * attempt)
+
+    elapsed = time.monotonic() - start
+    downloaded = _partial_size(dest)
+    assert last_err is not None
+    raise RuntimeError(
+        f"download failed for {url} after {DOWNLOAD_MAX_ATTEMPTS} attempts "
+        f"({elapsed:.0f}s total, {downloaded} bytes downloaded): {_describe_download_error(last_err)}"
+    ) from last_err
 
 
 def mirror_manifest_to_r2(
@@ -503,7 +621,7 @@ def mirror_manifest_to_r2(
                     with tempfile.TemporaryDirectory(prefix="tako-r2-mirror-") as tmp_dir:
                         local_file = Path(tmp_dir) / os.path.basename(key)
                         print(f"[download] {app_id}/{plat} {version} <- {official_url}")
-                        download_file(official_url, local_file)
+                        download_file(official_url, local_file, expected_size=expected_size)
                         actual_size, actual_sha256, actual_sha512 = compute_file_hashes(local_file)
 
                         expected_sha256 = str(art.get("sha256") or "").strip().lower()
@@ -608,7 +726,7 @@ def mirror_companion_artifacts_to_r2(
                         continue
                     dest = tmp_root / f"{comp_id}-{plat}-{basename}"
                     print(f"[download] companion {official_url}")
-                    download_file(official_url, dest)
+                    download_file(official_url, dest, expected_size=expected_size)
                     actual_size, actual_sha256, _ = compute_file_hashes(dest)
                     if expected_sha256 and actual_sha256 != expected_sha256:
                         raise RuntimeError(
@@ -756,7 +874,7 @@ def mirror_agy_cli_manifests_to_r2(
                 with tempfile.TemporaryDirectory(prefix="tako-mirror-agy-cli-") as tmpdir:
                     local_file = Path(tmpdir) / os.path.basename(key)
                     print(f"[download] agy-cli/{plat} {version} <- {official_url}")
-                    download_file(official_url, local_file)
+                    download_file(official_url, local_file, expected_size=expected_size)
                     actual_size, actual_sha256, actual_sha512 = compute_file_hashes(local_file)
                     if expected_sha512 and actual_sha512 != expected_sha512:
                         raise RuntimeError(
