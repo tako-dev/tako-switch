@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-28T18:59:30Z",
+  "generatedAt": "2026-12-29T03:28:10Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -51,26 +51,31 @@
       "compatibilityNote": "已通过 macOS 与 Windows 双端兼容性及官方签名验证，支持简体中文界面与国内高速下载，安装后可直接使用 Tako 模型。",
       "platforms": {
         "macos-arm64": {
-          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1218.102019.zip",
+          "url": "https://dl.lven.asia/apps/codex/macos-arm64/26.1218.102019/ChatGPT-darwin-arm64-26.1218.102019.zip",
           "version": "26.1218.102019",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
           "size": 746945049,
-          "sha256": "83c14e62bf4930b4bdc5b4c9898b6d4db389dbd9c1c976a88b4837afef9372cd"
+          "sha256": "83c14e62bf4930b4bdc5b4c9898b6d4db389dbd9c1c976a88b4837afef9372cd",
+          "fallbackUrl": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-arm64-26.1218.102019.zip"
         },
         "macos-x64": {
-          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1218.102019.zip",
+          "url": "https://dl.lven.asia/apps/codex/macos-x64/26.1218.102019/ChatGPT-darwin-x64-26.1218.102019.zip",
           "version": "26.1218.102019",
           "installType": "zip",
           "appBundleName": "ChatGPT.app",
-          "size": 763595143
+          "size": 763595143,
+          "sha256": "54162692a202708bc481ef4d525b65da935b5ae21c538a8d1f0789c5996c0fa6",
+          "fallbackUrl": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-darwin-x64-26.1218.102019.zip"
         },
         "windows-x64": {
-          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix",
+          "url": "https://dl.lven.asia/apps/codex/windows-x64/26.1218.6710.0/ChatGPT-x64.msix",
           "version": "26.1218.6710.0",
           "installType": "msix",
           "packageFamilyName": "OpenAI.Codex_2p2nqsd0c76g0",
-          "size": 855231348
+          "size": 855219759,
+          "sha256": "616b57398349bc3585363302bf6033517cb80a796fa4b2ee545b9415c12f2fd4",
+          "fallbackUrl": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix"
         }
       }
     },
