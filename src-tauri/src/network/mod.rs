@@ -29,12 +29,13 @@ pub use proxy_inspect::{
 };
 pub use verdict::{analyze_diagnostics, build_sanitized_summary};
 pub use routing::{
-    build_http_client_for_paths, build_http_client_for_state_sync, cached_effective_route,
-    effective_bypass_for_state, execute_with_auto_fallback, get_network_runtime_status,
-    invalidate_auto_route_cache, is_connect_retryable_error,
-    is_idempotent_transport_retryable_error, note_route_failure_and_fallback,
-    pick_auto_route_from_latencies, probe_and_decide_auto_route, resolve_bypass_for_state,
-    resolve_effective_route,
+    build_http_client_for_paths, build_http_client_for_state_sync,
+    build_route_aware_download_clients, cached_effective_route, effective_bypass_for_state,
+    execute_with_auto_fallback, get_network_runtime_status, invalidate_auto_route_cache,
+    is_connect_retryable_error, is_idempotent_transport_retryable_error,
+    note_route_failure_and_fallback, pick_auto_route_from_latencies,
+    probe_and_decide_auto_route, resolve_bypass_for_state, resolve_effective_route,
+    DownloadRouteClients,
 };
 pub use sanitize::{redact_proxy_url, sanitize_diagnostic_text, sanitize_target_url};
 
