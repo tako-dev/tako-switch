@@ -114,10 +114,12 @@ fn request_target(request: &str) -> String {
 }
 
 /// Mock origin server for a domestic mirror. `/api/status` is 2xx (healthy direct route) and
-/// `/domestic.zip` succeeds directly after a deliberate delay so the overseas proxy route wins
-/// the throughput ranking.
+/// range probes for `/domestic.zip` succeed directly after a deliberate delay. When
+/// `fail_full_download` is set, the non-range package request returns 502 so the installer must
+/// fall back to the overseas mirror regardless of which route wins the throughput ranking.
 async fn spawn_domestic_origin(
     payload: Vec<u8>,
+    fail_full_download: bool,
 ) -> (
     std::net::SocketAddr,
     Arc<AtomicUsize>,
@@ -140,10 +142,13 @@ async fn spawn_domestic_origin(
             tokio::spawn(async move {
                 let req = read_request_head(&mut sock).await;
                 let target = request_target(&req);
+                let is_range_probe = req.to_ascii_lowercase().contains("range:");
                 count.fetch_add(1, Ordering::SeqCst);
                 requests.lock().unwrap().push(req);
                 let response = if target.contains("/api/status") {
                     http_response("200 OK", b"{}", &[])
+                } else if fail_full_download && !is_range_probe {
+                    http_response("502 Bad Gateway", b"mirror down", &[])
                 } else {
                     tokio::time::sleep(Duration::from_millis(700)).await;
                     http_response(
@@ -239,7 +244,7 @@ async fn auto_mode_overseas_download_retries_direct_failure_through_system_proxy
     let payload: Vec<u8> = (0..96 * 1024).map(|i| (i % 251) as u8).collect();
 
     let (domestic_addr, domestic_count, domestic_requests) =
-        spawn_domestic_origin(payload.clone()).await;
+        spawn_domestic_origin(payload.clone(), true).await;
     let (proxy_addr, proxy_requests) = spawn_mock_proxy(payload.clone()).await;
     env.set_proxy(proxy_addr);
 
@@ -311,7 +316,7 @@ async fn auto_mode_domestic_download_stays_direct_without_proxy_retry() {
     let payload: Vec<u8> = (0..32 * 1024).map(|i| (i % 239) as u8).collect();
 
     let (domestic_addr, _domestic_count, _domestic_requests) =
-        spawn_domestic_origin(payload.clone()).await;
+        spawn_domestic_origin(payload.clone(), false).await;
     let (proxy_addr, proxy_requests) = spawn_mock_proxy(payload.clone()).await;
     env.set_proxy(proxy_addr);
 
