@@ -1,6 +1,6 @@
 {
   "version": "1.6.5",
-  "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.5-6320729260687360/darwin-x64/cli_mac_x64.tar.gz",
+  "url": "https://dl.lven.asia/apps/agy-cli/darwin_amd64/1.6.5/cli_mac_x64.tar.gz",
   "sha512": "84c539be4bf2cb4032cd1b5be0d8824c24df2951ace4642958ce1973a521cf83e566d971d601dcb7540715de21a3f00eb1e7f0300351c99973cf80f3d1f9a5ad",
   "size": 122410412,
   "minSupportedVersion": "1.6.4",
@@ -9,5 +9,6 @@
     "1.6.5"
   ],
   "channel": "tako-managed",
-  "approvedAt": "2026-12-29T07:00:29Z"
+  "approvedAt": "2026-12-29T07:00:29Z",
+  "fallbackUrl": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.5-6320729260687360/darwin-x64/cli_mac_x64.tar.gz"
 }
