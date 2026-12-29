@@ -991,7 +991,26 @@ def mirror_agy_cli_manifests_to_r2(
     return mirrored_keys
 
 
+def configure_line_buffered_output() -> None:
+    """Flush stdout/stderr per line so CI logs survive abrupt job timeouts.
+
+    GitHub Actions captures Python stdout through a pipe, where CPython defaults to
+    block buffering. If a long desktop-installer job is cancelled mid-upload, buffered
+    ``[download]``/``[skip]``/``[upload]`` lines are lost and only subprocess progress
+    output remains. Line buffering emits every log line immediately.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(line_buffering=True)
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    configure_line_buffered_output()
     parser = argparse.ArgumentParser(description="Mirror Tako Switch installers into Cloudflare R2")
     parser.add_argument(
         "--channel",
