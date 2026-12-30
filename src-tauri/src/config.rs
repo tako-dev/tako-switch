@@ -2866,6 +2866,22 @@ pub fn has_backup(paths: &AppPaths, app_id: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Detects a co-installed CC Switch (`~/.cc-switch`), which manages the same
+/// `~/.claude/settings.json`, `~/.codex/config.toml` and `~/.codex/auth.json`
+/// files as Tako Switch. Used only for user-facing coexistence hints; Tako
+/// never writes into CC Switch's own directory.
+pub fn cc_switch_data_dir(paths: &AppPaths) -> Option<PathBuf> {
+    let dir = paths.home.join(".cc-switch");
+    let has_state = dir.join("cc-switch.db").exists()
+        || dir.join("config.json").exists()
+        || dir.join("settings.json").exists();
+    has_state.then_some(dir)
+}
+
+pub fn detect_cc_switch_coexistence(paths: &AppPaths) -> bool {
+    cc_switch_data_dir(paths).is_some()
+}
+
 fn is_valid_device_id(id: &str) -> bool {
     (8..=16).contains(&id.len())
         && id

@@ -1595,6 +1595,8 @@ fn sync_after_account_login(paths: &AppPaths) {
     for &app_id in AppId::all() {
         let adapter = get_adapter(app_id);
         let should_sync = adapter.read_mode(paths) == AppMode::Tako
+            && !(app_id == AppId::Codex
+                && adapters::codex::CodexAdapter::live_auth_is_external_credential(paths))
             || (app_id == AppId::DshTako
                 && adapter.detect_install(paths).installed
                 && !adapters::dsh_tako::has_any_dsh_tako_key(paths));
@@ -2780,7 +2782,10 @@ pub fn apply_settings_patch_for_paths(
             continue;
         }
         let adapter = get_adapter(app_id);
-        if adapter.read_mode(paths) == AppMode::Tako {
+        if adapter.read_mode(paths) == AppMode::Tako
+            && !(app_id == AppId::Codex
+                && adapters::codex::CodexAdapter::live_auth_is_external_credential(paths))
+        {
             if let Err(err) = adapter.apply_mode(paths, AppMode::Tako) {
                 report.failures.insert(app_id.as_str().into(), err);
             }
@@ -3179,7 +3184,10 @@ fn sync_legacy_edgeone_mcp_for_tako_clients(paths: &AppPaths) {
                 .unwrap_or(false);
         {
             let _guard = catalog_sync::lock();
+            let codex_external_auth =
+                adapters::codex::CodexAdapter::live_auth_is_external_credential(paths);
             if codex.read_mode(paths) == AppMode::Tako
+                && !codex_external_auth
                 && (adapters::codex::CodexAdapter::needs_mcp_refresh(paths) || legacy_managed)
             {
                 // needs_mcp_refresh covers MCP drift; legacy_managed migrates the
@@ -4033,7 +4041,10 @@ where
 
         for &app_id in &[AppId::Codex, AppId::Claude, AppId::Antigravity] {
             let adapter = get_adapter(app_id);
-            if adapter.read_mode(paths) == AppMode::Tako {
+            if adapter.read_mode(paths) == AppMode::Tako
+                && !(app_id == AppId::Codex
+                    && adapters::codex::CodexAdapter::live_auth_is_external_credential(paths))
+            {
                 let _ = adapter.apply_mode(paths, AppMode::Tako);
             }
         }
@@ -4718,6 +4729,17 @@ async fn ensure_default_tako_mode_before_launch(
     if !is_official {
         return Ok(false);
     }
+    // Never auto-takeover a client that already carries a third-party switcher
+    // (e.g. CC Switch) provider configuration.
+    if app_id == AppId::Codex && adapters::codex::CodexAdapter::has_external_provider_config(paths)
+    {
+        return Ok(false);
+    }
+    if app_id == AppId::Claude
+        && adapters::claude::ClaudeAdapter::has_external_applied_profile(paths)
+    {
+        return Ok(false);
+    }
     // In Simple Mode, Codex defaults to full-managed (`AppMode::Tako`) so first
     // launch works out of the box without hitting the OpenAI login page.
     // In Developer Mode, keep the dynamic login probe (`Fusion` when an official
@@ -5316,6 +5338,15 @@ fn codex_recover_official_auth(app: AppHandle) -> Result<AppSnapshot, String> {
 /// endpoint. Only clients whose injected base URL differs from the current active port
 /// are re-applied, so a failed apply (e.g. client locked/running) is retried on the next
 /// startup/ensure even when the port itself did not change again.
+/// Tako-mode Codex with an external (CC Switch / official OAuth) credential must
+/// not be overwritten by background endpoint resync. Fusion keeps the official
+/// OAuth login by design and must still resync after a gateway port fallback.
+fn resync_should_skip_codex_apply(app_id: AppId, mode: AppMode, paths: &AppPaths) -> bool {
+    app_id == AppId::Codex
+        && mode == AppMode::Tako
+        && adapters::codex::CodexAdapter::live_auth_is_external_credential(paths)
+}
+
 pub fn resync_gateway_client_configs_to_active_port(paths: &AppPaths) {
     let expected_claude = agy_proxy::claude_proxy_base_url();
     let expected_codex_fusion = agy_proxy::codex_fusion_proxy_base_url();
@@ -5359,7 +5390,7 @@ pub fn resync_gateway_client_configs_to_active_port(paths: &AppPaths) {
             }
             _ => false,
         };
-        if needs_sync {
+        if needs_sync && !resync_should_skip_codex_apply(app_id, mode, paths) {
             if let Err(err) = adapter.apply_mode(paths, mode) {
                 eprintln!(
                     "tako-switch gateway endpoint resync failed for {}: {err}",
@@ -8214,5 +8245,140 @@ mod tests {
             acquire_ui_patch_op_lock(std::time::Duration::from_millis(100)).is_ok(),
             "bounded acquire must recover a poisoned lock"
         );
+    }
+
+    #[tokio::test]
+    async fn cc_switch_codex_provider_is_never_auto_taken_over_on_launch_or_login_sync() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        std::fs::create_dir_all(&paths.codex_dir).unwrap();
+        config::save_switch_auth(&paths, Some("cr_launch_key"), Some("1"), Some("oauth"))
+            .unwrap();
+        std::fs::write(
+            paths.codex_dir.join("config.toml"),
+            "model_provider = \"packy\"\nmodel = \"gpt-5\"\n\n[model_providers.packy]\nname = \"Packy\"\nbase_url = \"https://cc-switch.example/v1\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            paths.codex_dir.join("auth.json"),
+            r#"{"OPENAI_API_KEY":"sk-cc-purchased"}"#,
+        )
+        .unwrap();
+
+        let switched = ensure_default_tako_mode_before_launch(&paths, AppId::Codex)
+            .await
+            .unwrap();
+        assert!(!switched);
+        let doc = adapters::codex::CodexAdapter::read_doc(&paths).unwrap();
+        assert_eq!(
+            doc.get("model_provider").and_then(|v| v.as_str()),
+            Some("packy")
+        );
+        assert!(std::fs::read_to_string(paths.codex_dir.join("auth.json"))
+            .unwrap()
+            .contains("sk-cc-purchased"));
+
+        // Even if config was left Tako-managed, an external OAuth login must
+        // not be overwritten by the login-sync self-heal.
+        get_adapter(AppId::Codex)
+            .apply_mode(&paths, AppMode::Tako)
+            .unwrap();
+        std::fs::write(
+            paths.codex_dir.join("auth.json"),
+            r#"{"auth_mode":"chatgpt","tokens":{"access_token":"official_tok"}}"#,
+        )
+        .unwrap();
+        sync_after_account_login(&paths);
+        assert!(std::fs::read_to_string(paths.codex_dir.join("auth.json"))
+            .unwrap()
+            .contains("official_tok"));
+    }
+
+    #[test]
+    fn resync_guard_keeps_codex_fusion_with_official_oauth() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        config::save_switch_auth(&paths, Some("cr_fusion_key"), Some("1"), Some("oauth")).unwrap();
+        std::fs::create_dir_all(&paths.codex_dir).unwrap();
+        std::fs::write(
+            paths.codex_dir.join("auth.json"),
+            r#"{"auth_mode":"chatgpt","tokens":{"access_token":"official_tok"}}"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            paths.codex_dir.join("config.toml"),
+            format!(
+                "model_provider = \"openai\"\nopenai_base_url = \"{}\"\n",
+                agy_proxy::codex_fusion_proxy_base_url()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            get_adapter(AppId::Codex).read_mode(&paths),
+            AppMode::Fusion
+        );
+        assert!(
+            !resync_should_skip_codex_apply(AppId::Codex, AppMode::Fusion, &paths),
+            "Fusion keeps official OAuth by design and must still resync after port fallback"
+        );
+
+        std::fs::write(
+            paths.codex_dir.join("config.toml"),
+            format!(
+                "model_provider = \"openai\"\nopenai_base_url = \"{}\"\n",
+                agy_proxy::codex_managed_proxy_base_url()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            get_adapter(AppId::Codex).read_mode(&paths),
+            AppMode::Tako
+        );
+        assert!(
+            resync_should_skip_codex_apply(AppId::Codex, AppMode::Tako, &paths),
+            "Tako mode with external OAuth must not be overwritten by resync"
+        );
+    }
+
+    #[test]
+    fn chinese_ui_sync_not_skipped_for_tako_codex_with_leftover_provider_table() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        config::save_switch_auth(&paths, Some("cr_tako_key"), Some("1"), Some("oauth")).unwrap();
+        let codex = adapters::codex::CodexAdapter;
+        codex.apply_mode(&paths, AppMode::Tako).unwrap();
+
+        // CC Switch left an inactive provider table while the user is now fully on Tako.
+        let mut doc = adapters::codex::CodexAdapter::read_doc(&paths).unwrap();
+        doc["model_providers"] = toml_edit::Item::Table({
+            let mut t = toml_edit::Table::new();
+            let mut packy = toml_edit::Table::new();
+            packy["name"] = toml_edit::value("Packy");
+            packy["base_url"] = toml_edit::value("https://cc-switch.example/v1");
+            t.insert("packy", toml_edit::Item::Table(packy));
+            t
+        });
+        std::fs::write(
+            paths.codex_dir.join("config.toml"),
+            doc.to_string(),
+        )
+        .unwrap();
+
+        apply_prefer_chinese_ui_for_paths(&paths, true, false, false).unwrap();
+        let after = adapters::codex::CodexAdapter::read_doc(&paths).unwrap();
+        assert_eq!(
+            after
+                .get("desktop")
+                .and_then(|i| i.as_table_like())
+                .and_then(|t| t.get("localeOverride"))
+                .and_then(|v| v.as_str()),
+            Some("zh-CN"),
+            "Tako-managed Codex with leftover provider tables must still receive settings/i18n sync"
+        );
+        assert!(after
+            .get("openai_base_url")
+            .and_then(|v| v.as_str())
+            .is_some_and(|u| u.contains("/codex-managed/v1")));
     }
 }
