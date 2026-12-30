@@ -323,7 +323,7 @@ export function NetworkDiagnosticsCard({
         {!report && !running && !runError && (
           <div className="rounded-[9px] border border-dashed border-[var(--border-strong)] bg-[var(--bg-canvas)]/55 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[var(--text-secondary)]">
             <span className="min-w-0">
-              点击「一键网络诊断」并发实测直连 vs 系统代理延迟、检测死端口与代理环境变量，并提供一键修复建议。
+              点击「一键网络诊断」对比直连与系统代理延迟，自动检测死端口与环境变量。
             </span>
             {runtimeStatus?.systemProxyEnabled && runtimeStatus.proxyHostPort && (
               <span className="font-mono text-[11px] text-[var(--text-muted)] shrink-0">
@@ -340,7 +340,7 @@ export function NetworkDiagnosticsCard({
             className="rounded-[9px] border border-[var(--border)] bg-[var(--bg-canvas)]/60 px-3 py-4 flex items-center justify-center gap-2 text-[12px] text-[var(--text-secondary)]"
           >
             <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
-            <span>正在并发探测直连与系统代理链路，请稍候...</span>
+            <span>正在并发探测直连与系统代理...</span>
           </div>
         )}
 
@@ -518,7 +518,7 @@ export function NetworkDiagnosticsCard({
               <div className="flex flex-wrap items-center gap-1.5 text-[var(--text-muted)]">
                 <span>代理环境变量：</span>
                 {report.systemProxy.envProxies.length === 0 ? (
-                  <span>无（HTTP_PROXY / HTTPS_PROXY / ALL_PROXY 未设置）</span>
+                  <span>未设置</span>
                 ) : (
                   report.systemProxy.envProxies.map((envItem) => (
                     <span

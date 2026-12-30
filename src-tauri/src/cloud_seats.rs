@@ -2,15 +2,25 @@ use crate::cli_tools::{
     detect_tako_cli_engine, find_tako_cli_binary, launch_custom_command_in_terminal_for_paths,
     sync_tako_cli_auth_for_paths,
 };
-use crate::config::{apply_proxy_policy, read_main_api_key, read_switch_state, AppPaths};
+use crate::config::{
+    apply_proxy_policy, read_main_api_key, read_switch_state, write_atomic, AppPaths,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
 pub const DEFAULT_SEAT_GATEWAY_URL: &str = "https://seat.shiroha.tech";
 pub const TAKO_SEATS_WEB_URL: &str = "https://tako.shiroha.tech/seats";
+pub const SEAT_ACCESS_DENIED_MSG: &str =
+    "当前账号暂未获得云端坐席访问权限，请确认账号状态正常";
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -106,6 +116,23 @@ pub struct CloudSeatSubscription {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+pub struct CloudSeatPoolSummary {
+    #[serde(default)]
+    pub unit_price_cny: f64,
+    #[serde(default)]
+    pub min_purchase_seats: i64,
+    #[serde(default)]
+    pub seat_step: i64,
+    #[serde(default)]
+    pub seats_per_account: i64,
+    #[serde(default)]
+    pub purchasable: bool,
+    #[serde(default)]
+    pub max_purchasable_seats: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct CloudSeatAssignedAccount {
     #[serde(default)]
     pub index: i64,
@@ -124,6 +151,8 @@ pub struct CloudSeatAssignedAccount {
     #[serde(default)]
     pub exclusive: bool,
     #[serde(default)]
+    pub in_use: bool,
+    #[serde(default)]
     pub status: String,
     #[serde(default)]
     pub quota_known: bool,
@@ -132,9 +161,21 @@ pub struct CloudSeatAssignedAccount {
     #[serde(default)]
     pub my_usable_7d_pct: f64,
     #[serde(default)]
+    pub gemini_usable_5h_pct: f64,
+    #[serde(default)]
+    pub gemini_usable_7d_pct: f64,
+    #[serde(default)]
+    pub claude_usable_5h_pct: Option<f64>,
+    #[serde(default)]
+    pub claude_usable_7d_pct: Option<f64>,
+    #[serde(default)]
     pub window_5h_reset_at: String,
     #[serde(default)]
     pub window_7d_reset_at: String,
+    #[serde(default)]
+    pub claude_5h_reset_at: String,
+    #[serde(default)]
+    pub claude_7d_reset_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -149,9 +190,25 @@ pub struct CloudSeatCombinedQuota {
     #[serde(default)]
     pub my_usable_7d_pct: f64,
     #[serde(default)]
+    pub gemini_usable_5h_pct: f64,
+    #[serde(default)]
+    pub gemini_usable_7d_pct: f64,
+    #[serde(default)]
+    pub claude_usable_5h_pct: Option<f64>,
+    #[serde(default)]
+    pub claude_usable_7d_pct: Option<f64>,
+    #[serde(default)]
     pub next_5h_reset_at: String,
     #[serde(default)]
     pub next_7d_reset_at: String,
+    #[serde(default)]
+    pub claude_5h_reset_at: String,
+    #[serde(default)]
+    pub claude_7d_reset_at: String,
+    #[serde(default)]
+    pub active_seats: i64,
+    #[serde(default)]
+    pub total_assigned_seats: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -243,10 +300,17 @@ pub struct CloudSeatsSnapshot {
     pub seats_web_url: String,
     pub tako_cli_installed: bool,
     pub tako_cli_version: Option<String>,
+    #[serde(default = "default_true")]
+    pub seat_runtime_ready: bool,
     pub user: Option<CloudSeatUser>,
+    #[serde(default)]
     pub active_leases: Vec<CloudSeatLease>,
+    #[serde(default)]
     pub vehicles: Vec<CloudSeatVehicle>,
+    #[serde(default)]
     pub active_subscriptions: Vec<CloudSeatSubscription>,
+    #[serde(default)]
+    pub pool_summary: Option<CloudSeatPoolSummary>,
     #[serde(default)]
     pub my_summary: Option<CloudSeatMySummary>,
     #[serde(default)]
@@ -261,20 +325,34 @@ impl CloudSeatsSnapshot {
             seats_web_url: TAKO_SEATS_WEB_URL.to_string(),
             tako_cli_installed,
             tako_cli_version,
+            seat_runtime_ready: true,
             user: None,
             active_leases: Vec::new(),
             vehicles: Vec::new(),
             active_subscriptions: Vec::new(),
+            pool_summary: None,
             my_summary: None,
             usage_telemetry: None,
         }
     }
 }
 
+fn strip_bonjour_collision_suffix(s: &str) -> &str {
+    if let Some((prefix, tail)) = s.rsplit_once('-') {
+        if !prefix.is_empty()
+            && (1..=3).contains(&tail.len())
+            && tail.bytes().all(|b| b.is_ascii_digit())
+        {
+            return prefix;
+        }
+    }
+    s
+}
 
-fn normalize_hardware_host(host: &str) -> String {
+pub fn normalize_hardware_host(host: &str) -> String {
     let h = host.trim().to_ascii_lowercase();
-    h.strip_suffix(".local").unwrap_or(&h).to_string()
+    let without_local = h.strip_suffix(".local").unwrap_or(&h);
+    strip_bonjour_collision_suffix(without_local).to_string()
 }
 
 fn normalize_hardware_arch(arch: &str) -> String {
@@ -309,6 +387,154 @@ pub fn format_canonical_hardware_id(
     };
     let digest = Sha256::digest(input.as_bytes());
     format!("hw-{}", hex::encode(&digest[..16]))
+}
+
+pub fn hardware_id_cache_path(paths: &AppPaths) -> PathBuf {
+    paths.tako_dir.join("agy-seat").join("hardware-id.json")
+}
+
+fn is_valid_canonical_hw_id(s: &str) -> bool {
+    let Some(hex_part) = s.strip_prefix("hw-") else {
+        return false;
+    };
+    hex_part.len() == 32 && hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn canonical_os_label() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "windows",
+        other => other,
+    }
+}
+
+fn detect_system_hostname_and_uuid(paths: &AppPaths) -> (String, String) {
+    let host = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .unwrap_or_else(|_| "tako-host".to_string());
+    if paths.is_test {
+        return (host, String::new());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = crate::win_quiet::quiet(std::process::Command::new("/usr/sbin/ioreg"))
+            .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if line.contains("IOPlatformUUID") {
+                    if let Some(val) = line.split('"').nth(3) {
+                        let trimmed = val.trim();
+                        if !trimmed.is_empty() {
+                            return (host, trimmed.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for p in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+            if let Ok(raw) = fs::read_to_string(p) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    return (host, trimmed.to_string());
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
+        use winreg::RegKey;
+        if let Ok(key) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(
+            "SOFTWARE\\Microsoft\\Cryptography",
+            KEY_READ | KEY_WOW64_64KEY,
+        ) {
+            if let Ok(guid) = key.get_value::<String, _>("MachineGuid") {
+                let trimmed = guid.trim();
+                if !trimmed.is_empty() {
+                    return (host, trimmed.to_string());
+                }
+            }
+        }
+    }
+    (host, String::new())
+}
+
+/// Reads or atomically persists `~/.tako/agy-seat/hardware-id.json` (`0600` on Unix)
+/// so Rust (`tako-switch`) and TypeScript (`tako-cli v0.3.105+`) share 100% identical `hw-<32hex>`.
+pub fn resolve_or_persist_hardware_id_with(
+    paths: &AppPaths,
+    os_name: &str,
+    raw_uuid: &str,
+    host: &str,
+    arch: &str,
+) -> Result<String, String> {
+    let cache_path = hardware_id_cache_path(paths);
+    let norm_os = match os_name.trim().to_ascii_lowercase().as_str() {
+        "win32" | "windows" => "windows".to_string(),
+        "macos" => "darwin".to_string(),
+        other => other.to_string(),
+    };
+
+    let mut effective_uuid = raw_uuid.trim().to_string();
+    if let Ok(raw_json) = fs::read_to_string(&cache_path) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw_json) {
+            if val.get("version").and_then(Value::as_i64) == Some(1) {
+                if effective_uuid.is_empty() {
+                    if let Some(cached_uuid) = val
+                        .get("raw_uuid")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        effective_uuid = cached_uuid.to_string();
+                    }
+                }
+                if effective_uuid.is_empty() {
+                    for key in ["hardware_id", "device_hardware_id"] {
+                        if let Some(hw) = val.get(key).and_then(Value::as_str).map(str::trim) {
+                            if is_valid_canonical_hw_id(hw) {
+                                return Ok(hw.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let hw_id = format_canonical_hardware_id(&norm_os, &effective_uuid, host, arch);
+    let mut payload = json!({
+        "version": 1,
+        "hardware_id": hw_id,
+        "device_hardware_id": hw_id,
+        "platform": norm_os,
+    });
+    if !effective_uuid.is_empty() {
+        payload["raw_uuid"] = Value::String(effective_uuid);
+    }
+    let serialized = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&payload)
+            .map_err(|e| format!("序列化 hardware-id.json 失败: {e}"))?
+    );
+    write_atomic(&cache_path, serialized.as_bytes(), true)?;
+    Ok(hw_id)
+}
+
+pub fn resolve_or_persist_hardware_id(paths: &AppPaths) -> Result<String, String> {
+    let (host, raw_uuid) = detect_system_hostname_and_uuid(paths);
+    resolve_or_persist_hardware_id_with(
+        paths,
+        canonical_os_label(),
+        &raw_uuid,
+        &host,
+        std::env::consts::ARCH,
+    )
 }
 
 fn resolve_gateway_url(override_url: Option<&str>) -> String {
@@ -612,24 +838,29 @@ pub async fn get_cloud_seats_snapshot_for_paths(
 ) -> CloudSeatsSnapshot {
     let gateway_url = resolve_gateway_url(gateway_override);
     let cli_info = detect_tako_cli_engine(paths);
+    let seat_runtime_ready = crate::module_host::is_seat_runtime_ready(paths);
+    let make_denied = || CloudSeatsSnapshot {
+        seat_runtime_ready,
+        ..CloudSeatsSnapshot::denied(&gateway_url, cli_info.installed, cli_info.version.clone())
+    };
     let Some(api_key) = read_main_api_key(paths) else {
-        return CloudSeatsSnapshot::denied(&gateway_url, cli_info.installed, cli_info.version);
+        return make_denied();
     };
     if paths.is_test && gateway_override.is_none() {
-        return CloudSeatsSnapshot::denied(&gateway_url, cli_info.installed, cli_info.version);
+        return make_denied();
     }
 
     let Ok(access_client) = build_seat_http_client(paths, Duration::from_secs(5)) else {
-        return CloudSeatsSnapshot::denied(&gateway_url, cli_info.installed, cli_info.version);
+        return make_denied();
     };
     if !check_access_remote(&access_client, &gateway_url, &api_key).await {
-        return CloudSeatsSnapshot::denied(&gateway_url, cli_info.installed, cli_info.version);
+        return make_denied();
     }
 
     let Ok(hall_client) = build_seat_http_client(paths, Duration::from_secs(12)) else {
         return CloudSeatsSnapshot {
             allowed: true,
-            ..CloudSeatsSnapshot::denied(&gateway_url, cli_info.installed, cli_info.version)
+            ..make_denied()
         };
     };
 
@@ -649,10 +880,14 @@ pub async fn get_cloud_seats_snapshot_for_paths(
     let mut active_leases = Vec::new();
     let mut vehicles = Vec::new();
     let mut active_subscriptions = Vec::new();
+    let mut pool_summary = None;
     let mut my_summary = None;
     let mut usage_telemetry = None;
 
     if let Some(hall) = hall_val {
+        if let Some(ps) = hall.get("pool_summary") {
+            pool_summary = parse_pool_summary(ps);
+        }
         if let Some(u) = hall.get("user") {
             if let Some(uid) = u.get("user_id").and_then(Value::as_i64) {
                 user = Some(CloudSeatUser {
@@ -728,30 +963,124 @@ pub async fn get_cloud_seats_snapshot_for_paths(
         seats_web_url: TAKO_SEATS_WEB_URL.to_string(),
         tako_cli_installed: cli_info.installed,
         tako_cli_version: cli_info.version,
+        seat_runtime_ready,
         user,
         active_leases,
         vehicles,
         active_subscriptions,
+        pool_summary,
         my_summary,
         usage_telemetry,
     }
+}
+
+fn parse_pool_summary(v: &Value) -> Option<CloudSeatPoolSummary> {
+    let obj = v.as_object()?;
+    let target = if obj.contains_key("unit_price_cny")
+        || obj.contains_key("seats_per_account")
+        || obj.contains_key("purchasable")
+    {
+        v
+    } else {
+        obj.get("gemini").or_else(|| obj.values().next())?
+    };
+    if !target.is_object() {
+        return None;
+    }
+    Some(CloudSeatPoolSummary {
+        unit_price_cny: target
+            .get("unit_price_cny")
+            .and_then(Value::as_f64)
+            .filter(|&p| p > 0.0)
+            .unwrap_or(75.0),
+        min_purchase_seats: target
+            .get("min_purchase_seats")
+            .and_then(Value::as_i64)
+            .filter(|&n| n > 0)
+            .unwrap_or(1),
+        seat_step: target
+            .get("seat_step")
+            .and_then(Value::as_i64)
+            .filter(|&n| n > 0)
+            .unwrap_or(1),
+        seats_per_account: target
+            .get("seats_per_account")
+            .and_then(Value::as_i64)
+            .filter(|&n| n > 0)
+            .unwrap_or(20),
+        purchasable: target
+            .get("purchasable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        max_purchasable_seats: target
+            .get("max_purchasable_seats")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0),
+    })
 }
 
 fn parse_my_summary(v: &Value) -> Option<CloudSeatMySummary> {
     if !v.is_object() {
         return None;
     }
+    let summary_total_seats = v.get("total_seats").and_then(Value::as_i64).unwrap_or(0);
     let combined_quota = v.get("combined_quota").and_then(|c| {
         if !c.is_object() {
             return None;
         }
+        let my_5h = c.get("my_usable_5h_pct").and_then(Value::as_f64).unwrap_or(-1.0);
+        let my_7d = c.get("my_usable_7d_pct").and_then(Value::as_f64).unwrap_or(-1.0);
         Some(CloudSeatCombinedQuota {
             account_count: c.get("account_count").and_then(Value::as_i64).unwrap_or(0),
             quota_known: c.get("quota_known").and_then(Value::as_bool).unwrap_or(false),
-            my_usable_5h_pct: c.get("my_usable_5h_pct").and_then(Value::as_f64).unwrap_or(-1.0),
-            my_usable_7d_pct: c.get("my_usable_7d_pct").and_then(Value::as_f64).unwrap_or(-1.0),
-            next_5h_reset_at: c.get("next_5h_reset_at").and_then(Value::as_str).unwrap_or("").to_string(),
-            next_7d_reset_at: c.get("next_7d_reset_at").and_then(Value::as_str).unwrap_or("").to_string(),
+            my_usable_5h_pct: my_5h,
+            my_usable_7d_pct: my_7d,
+            gemini_usable_5h_pct: c
+                .get("gemini_usable_5h_pct")
+                .and_then(Value::as_f64)
+                .unwrap_or(my_5h),
+            gemini_usable_7d_pct: c
+                .get("gemini_usable_7d_pct")
+                .and_then(Value::as_f64)
+                .unwrap_or(my_7d),
+            claude_usable_5h_pct: c
+                .get("claude_usable_5h_pct")
+                .or_else(|| c.get("claude_5h_pct"))
+                .and_then(Value::as_f64)
+                .filter(|&x| x >= 0.0),
+            claude_usable_7d_pct: c
+                .get("claude_usable_7d_pct")
+                .or_else(|| c.get("claude_7d_pct"))
+                .and_then(Value::as_f64)
+                .filter(|&x| x >= 0.0),
+            next_5h_reset_at: c
+                .get("next_5h_reset_at")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            next_7d_reset_at: c
+                .get("next_7d_reset_at")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            claude_5h_reset_at: c
+                .get("claude_5h_reset_at")
+                .or_else(|| c.get("next_claude_5h_reset_at"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            claude_7d_reset_at: c
+                .get("claude_7d_reset_at")
+                .or_else(|| c.get("next_claude_7d_reset_at"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            active_seats: c.get("active_seats").and_then(Value::as_i64).unwrap_or(0),
+            total_assigned_seats: c
+                .get("total_assigned_seats")
+                .and_then(Value::as_i64)
+                .unwrap_or(summary_total_seats),
         })
     });
     let assigned_accounts = v
@@ -763,6 +1092,8 @@ fn parse_my_summary(v: &Value) -> Option<CloudSeatMySummary> {
                     if !a.is_object() {
                         return None;
                     }
+                    let my_5h = a.get("my_usable_5h_pct").and_then(Value::as_f64).unwrap_or(-1.0);
+                    let my_7d = a.get("my_usable_7d_pct").and_then(Value::as_f64).unwrap_or(-1.0);
                     Some(CloudSeatAssignedAccount {
                         index: a.get("index").and_then(Value::as_i64).unwrap_or(0),
                         account_tag: a.get("account_tag").and_then(Value::as_str).unwrap_or("").to_string(),
@@ -772,12 +1103,37 @@ fn parse_my_summary(v: &Value) -> Option<CloudSeatMySummary> {
                         total_seats: a.get("total_seats").and_then(Value::as_i64).unwrap_or(20),
                         reserved_pct: a.get("reserved_pct").and_then(Value::as_f64).unwrap_or(0.0),
                         exclusive: a.get("exclusive").and_then(Value::as_bool).unwrap_or(false),
+                        in_use: a
+                            .get("in_use")
+                            .or_else(|| a.get("is_current_lease"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
                         status: a.get("status").and_then(Value::as_str).unwrap_or("active").to_string(),
                         quota_known: a.get("quota_known").and_then(Value::as_bool).unwrap_or(false),
-                        my_usable_5h_pct: a.get("my_usable_5h_pct").and_then(Value::as_f64).unwrap_or(-1.0),
-                        my_usable_7d_pct: a.get("my_usable_7d_pct").and_then(Value::as_f64).unwrap_or(-1.0),
+                        my_usable_5h_pct: my_5h,
+                        my_usable_7d_pct: my_7d,
+                        gemini_usable_5h_pct: a
+                            .get("gemini_usable_5h_pct")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(my_5h),
+                        gemini_usable_7d_pct: a
+                            .get("gemini_usable_7d_pct")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(my_7d),
+                        claude_usable_5h_pct: a
+                            .get("claude_usable_5h_pct")
+                            .or_else(|| a.get("claude_5h_pct"))
+                            .and_then(Value::as_f64)
+                            .filter(|&x| x >= 0.0),
+                        claude_usable_7d_pct: a
+                            .get("claude_usable_7d_pct")
+                            .or_else(|| a.get("claude_7d_pct"))
+                            .and_then(Value::as_f64)
+                            .filter(|&x| x >= 0.0),
                         window_5h_reset_at: a.get("window_5h_reset_at").and_then(Value::as_str).unwrap_or("").to_string(),
                         window_7d_reset_at: a.get("window_7d_reset_at").and_then(Value::as_str).unwrap_or("").to_string(),
+                        claude_5h_reset_at: a.get("claude_5h_reset_at").and_then(Value::as_str).unwrap_or("").to_string(),
+                        claude_7d_reset_at: a.get("claude_7d_reset_at").and_then(Value::as_str).unwrap_or("").to_string(),
                     })
                 })
                 .collect()
@@ -866,18 +1222,19 @@ pub async fn launch_cloud_seat_session_for_paths(
     let api_key = read_main_api_key(paths).ok_or_else(|| "请先登录 Tako 账号".to_string())?;
     let client = build_seat_http_client(paths, Duration::from_secs(5))?;
     if !check_access_remote(&client, &gateway_url, &api_key).await {
-        return Err("云端坐席当前仅对白名单用户开放".to_string());
+        return Err(SEAT_ACCESS_DENIED_MSG.to_string());
     }
 
-    let tako_bin = find_tako_cli_binary(paths).ok_or_else(|| {
-        "尚未检测到 Tako CLI，请先在首页「终端 CLI」中一键安装或更新 Tako CLI".to_string()
-    })?;
+    let _ = resolve_or_persist_hardware_id(paths);
     let clean_account = sanitize_account_code(account_code);
     let normalized = target.trim().to_ascii_lowercase();
 
     match normalized.as_str() {
         "hub" | "desktop" => {
-            let mut cmd = crate::win_quiet::quiet(std::process::Command::new(&tako_bin));
+            let (program, prefix_args) =
+                crate::module_host::resolve_cloud_seat_runner(paths).await?;
+            let mut cmd = crate::win_quiet::quiet(std::process::Command::new(&program));
+            cmd.args(&prefix_args);
             cmd.args(["agy", "seat", "start", "hub", "--restore-on-exit"]);
             if let Some(code) = clean_account.as_deref() {
                 cmd.args(["--account", code]);
@@ -886,9 +1243,13 @@ pub async fn launch_cloud_seat_session_for_paths(
                 cmd.args(["--gateway", &gateway_url]);
             }
             cmd.env("TAKO_SEAT_API_KEY", &api_key)
+                .env("TAKO_HOME", &paths.tako_dir)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
+            if paths.is_test {
+                cmd.env("HOME", &paths.home);
+            }
             cmd.spawn()
                 .map_err(|e| format!("启动云端坐席桌面版失败: {e}"))?;
             Ok(match clean_account {
@@ -897,6 +1258,9 @@ pub async fn launch_cloud_seat_session_for_paths(
             })
         }
         "cli" | "tui" => {
+            if find_tako_cli_binary(paths).is_none() {
+                crate::module_host::ensure_tako_cli_on_demand(paths).await?;
+            }
             // Ensure Tako CLI auth is synced before opening interactive terminal (never leak API key into shell history).
             let _ = sync_tako_cli_auth_for_paths(paths);
             let shell_cmd = if normalized == "tui" {
@@ -927,23 +1291,27 @@ pub async fn run_cloud_seat_action_for_paths(
     let api_key = read_main_api_key(paths).ok_or_else(|| "请先登录 Tako 账号".to_string())?;
     let client = build_seat_http_client(paths, Duration::from_secs(5))?;
     if !check_access_remote(&client, &gateway_url, &api_key).await {
-        return Err("云端坐席当前仅对白名单用户开放".to_string());
+        return Err(SEAT_ACCESS_DENIED_MSG.to_string());
     }
 
-    let tako_bin = find_tako_cli_binary(paths).ok_or_else(|| {
-        "尚未检测到 Tako CLI，请先在首页「终端 CLI」中一键安装或更新 Tako CLI".to_string()
-    })?;
+    let _ = resolve_or_persist_hardware_id(paths);
+    let (program, prefix_args) = crate::module_host::resolve_cloud_seat_runner(paths).await?;
     let clean_account = sanitize_account_code(account_code);
     let act = action.trim().to_ascii_lowercase();
 
     let run_cli = |args: Vec<String>| -> Result<Value, String> {
-        let mut cmd = crate::win_quiet::quiet(std::process::Command::new(&tako_bin));
-        cmd.args(&args)
+        let mut cmd = crate::win_quiet::quiet(std::process::Command::new(&program));
+        cmd.args(&prefix_args)
+            .args(&args)
             .env("TAKO_SEAT_API_KEY", &api_key)
+            .env("TAKO_HOME", &paths.tako_dir)
             .stdin(Stdio::null());
+        if paths.is_test {
+            cmd.env("HOME", &paths.home);
+        }
         let output = cmd
             .output()
-            .map_err(|e| format!("执行 Tako CLI 坐席指令失败: {e}"))?;
+            .map_err(|e| format!("执行云端坐席运行时指令失败: {e}"))?;
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let parsed = serde_json::from_str::<Value>(&stdout).ok();
@@ -1159,5 +1527,181 @@ mod tests {
         assert_eq!(ms.bound_devices.len(), 1);
         assert_eq!(ms.bound_devices[0].device_name, "MacBook-Pro");
         assert_eq!(ms.bound_devices[0].client_kinds.len(), 2);
+        // Gemini usable pct falls back to my_usable_* when gemini_usable_* is omitted
+        let cq = ms.combined_quota.as_ref().unwrap();
+        assert!((cq.gemini_usable_5h_pct - 100.0).abs() < 0.001);
+        assert!((cq.gemini_usable_7d_pct - 94.0).abs() < 0.001);
+        assert_eq!(cq.total_assigned_seats, 4);
+        assert!((ms.assigned_accounts[0].gemini_usable_5h_pct - 100.0).abs() < 0.001);
+        assert!((ms.assigned_accounts[0].gemini_usable_7d_pct - 94.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn normalize_hardware_host_strips_bonjour_suffix_and_shares_hardware_id_json() {
+        assert_eq!(
+            normalize_hardware_host("wangshiandeMacBook-Pro-2.local"),
+            "wangshiandemacbook-pro"
+        );
+        assert_eq!(
+            normalize_hardware_host("wangshiandeMacBook-Pro-15"),
+            "wangshiandemacbook-pro"
+        );
+        assert_eq!(normalize_hardware_host("macbook-pro-2.local"), "macbook-pro");
+        assert_eq!(normalize_hardware_host("workstation-2026"), "workstation-2026");
+
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let hw1 = resolve_or_persist_hardware_id_with(
+            &paths,
+            "darwin",
+            "AABBCCDD-1122-3344-5566-77889900AABB",
+            "MacBook-Pro-2.local",
+            "arm64",
+        )
+        .unwrap();
+        assert_eq!(hw1, "hw-c296ccaaa8cea6ef0ec2e4511d0e0eb7");
+        let cache_file = hardware_id_cache_path(&paths);
+        assert!(cache_file.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&cache_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let persisted: Value = serde_json::from_str(&fs::read_to_string(&cache_file).unwrap()).unwrap();
+        assert_eq!(persisted["version"], 1);
+        assert_eq!(persisted["hardware_id"], hw1);
+        assert_eq!(persisted["device_hardware_id"], hw1);
+
+        // Even if transient OS UUID probe returns "", persisted hardware-id.json prevents drift!
+        let hw2 = resolve_or_persist_hardware_id_with(&paths, "darwin", "", "MacBook-Pro-9.local", "arm64")
+            .unwrap();
+        assert_eq!(hw2, hw1);
+    }
+
+    #[test]
+    fn dual_track_pool_summary_and_v24x_snapshot_json_roundtrip_compat() {
+        let ps_raw: Value = serde_json::from_str(
+            r#"{"gemini":{"unit_price_cny":75.0,"min_purchase_seats":2,"seat_step":2,"seats_per_account":20,"purchasable":true,"max_purchasable_seats":40}}"#,
+        )
+        .unwrap();
+        let ps = parse_pool_summary(&ps_raw).unwrap();
+        assert!((ps.unit_price_cny - 75.0).abs() < 0.001);
+        assert_eq!(ps.min_purchase_seats, 2);
+        assert_eq!(ps.seat_step, 2);
+        assert_eq!(ps.seats_per_account, 20);
+        assert!(ps.purchasable);
+        assert_eq!(ps.max_purchasable_seats, 40);
+
+        let dual_ms: Value = serde_json::from_str(
+            r#"{
+                "total_seats": 6,
+                "combined_quota": {
+                    "account_count": 2,
+                    "quota_known": true,
+                    "my_usable_5h_pct": 88.0,
+                    "my_usable_7d_pct": 76.0,
+                    "gemini_usable_5h_pct": 92.5,
+                    "gemini_usable_7d_pct": 84.0,
+                    "claude_usable_5h_pct": 70.0,
+                    "claude_usable_7d_pct": 61.5,
+                    "claude_5h_reset_at": "2026-12-30T16:00:00Z",
+                    "claude_7d_reset_at": "2027-01-05T00:00:00Z",
+                    "active_seats": 2,
+                    "total_assigned_seats": 6
+                },
+                "assigned_accounts": [{
+                    "index": 1,
+                    "account_tag": "U20-••B12F",
+                    "in_use": true,
+                    "my_usable_5h_pct": 88.0,
+                    "my_usable_7d_pct": 76.0,
+                    "gemini_usable_5h_pct": 92.5,
+                    "gemini_usable_7d_pct": 84.0,
+                    "claude_usable_5h_pct": 70.0,
+                    "claude_usable_7d_pct": 61.5,
+                    "claude_5h_reset_at": "2026-12-30T16:00:00Z",
+                    "claude_7d_reset_at": "2027-01-05T00:00:00Z"
+                }]
+            }"#,
+        )
+        .unwrap();
+        let ms = parse_my_summary(&dual_ms).unwrap();
+        let cq = ms.combined_quota.unwrap();
+        assert!((cq.gemini_usable_5h_pct - 92.5).abs() < 0.001);
+        assert_eq!(cq.claude_usable_5h_pct, Some(70.0));
+        assert_eq!(cq.active_seats, 2);
+        assert_eq!(cq.total_assigned_seats, 6);
+        assert!(ms.assigned_accounts[0].in_use);
+        assert_eq!(ms.assigned_accounts[0].claude_usable_7d_pct, Some(61.5));
+
+        // Legacy v2.4.x CloudSeatsSnapshot JSON (missing seatRuntimeReady & poolSummary) deserializes cleanly.
+        let legacy_v24 = r#"{
+            "allowed": true,
+            "gatewayUrl": "https://seat.shiroha.tech",
+            "seatsWebUrl": "https://tako.shiroha.tech/seats",
+            "takoCliInstalled": false,
+            "takoCliVersion": null,
+            "user": null,
+            "activeLeases": [],
+            "vehicles": [],
+            "activeSubscriptions": []
+        }"#;
+        let snap: CloudSeatsSnapshot = serde_json::from_str(legacy_v24).unwrap();
+        assert!(snap.seat_runtime_ready);
+        assert!(snap.pool_summary.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cloud_seat_actions_work_via_standalone_mjs_without_tako_cli_and_enforce_access_msg() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("sk-test-key"), None, Some("manual")).unwrap();
+
+        // Denied gateway returns updated non-whitelist phrasing.
+        let (denied_url, h_denied) = spawn_mock_seat_gateway(false).await;
+        let err = run_cloud_seat_action_for_paths(&paths, "switch".into(), None, Some(&denied_url))
+            .await
+            .unwrap_err();
+        assert_eq!(err, SEAT_ACCESS_DENIED_MSG);
+        h_denied.abort();
+
+        // Allowed gateway + standalone agy-seat-runtime.mjs + fake JS runtime (ZERO tako-cli installed!).
+        assert!(find_tako_cli_binary(&paths).is_none());
+        let fake_js = paths.tako_dir.join("bin").join("bun");
+        fs::create_dir_all(fake_js.parent().unwrap()).unwrap();
+        fs::write(
+            &fake_js,
+            "#!/bin/sh\necho '{\"ok\":true,\"switched\":true,\"account_code\":\"ultra-own-s2\"}'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_js, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mjs_bytes = b"// standalone agy-seat-runtime.mjs\n";
+        let mjs_path = crate::module_host::module_versions_dir(&paths, "cloud-seats")
+            .join("1.0.0")
+            .join("agy-seat-runtime.mjs");
+        write_atomic(&mjs_path, mjs_bytes, false).unwrap();
+        crate::module_host::activate_module_version(
+            &paths,
+            "cloud-seats",
+            "1.0.0",
+            &crate::module_host::sha256_hex(mjs_bytes),
+        )
+        .unwrap();
+
+        let (ok_url, h_ok) = spawn_mock_seat_gateway(true).await;
+        let sw_msg = run_cloud_seat_action_for_paths(&paths, "switch".into(), None, Some(&ok_url))
+            .await
+            .unwrap();
+        assert!(sw_msg.contains("ultra-own-s2"));
+        let rel_msg =
+            run_cloud_seat_action_for_paths(&paths, "release".into(), None, Some(&ok_url))
+                .await
+                .unwrap();
+        assert!(rel_msg.contains("已归还云端坐席"));
+        h_ok.abort();
     }
 }

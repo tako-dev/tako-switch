@@ -22,11 +22,13 @@ pub mod manifest;
 pub mod local_sync;
 pub mod mcp_bridge;
 pub mod mcp_server;
+pub mod module_host;
 pub mod network;
 pub mod remote_bridge;
 pub mod remote_control;
 pub mod session_mesh;
 pub mod telemetry;
+pub mod window_lifecycle;
 pub mod worktree_approval;
 pub mod win_quiet;
 
@@ -54,12 +56,12 @@ use manifest::{
 use serde::{Deserialize, Serialize};
 use tauri::menu::{IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_autostart::ManagerExt as AutostartManagerExt;
 use tauri_plugin_updater::UpdaterExt;
 use tokio::sync::Mutex;
 
-const TRAY_ID: &str = "main-tray";
+pub(crate) const TRAY_ID: &str = "main-tray";
 const SELF_UPDATE_GATEWAY_ENDPOINT: &str =
     "https://tako.shiroha.tech/tako-switch/updater.json";
 const SELF_UPDATE_OSS_ENDPOINT: &str =
@@ -1470,19 +1472,25 @@ fn restore_and_focus_window<W: FocusableWindow>(win: &W) {
     win.restore_focus();
 }
 
-/// Bring the existing Tako Switch main window to the foreground.
-///
-/// Unhides the app on macOS, restores the window only if it is currently minimized
-/// (preserving maximized state), shows a tray-hidden window, and focuses it.
+/// Bring the existing Tako Switch main window to the foreground, or seamlessly
+/// recreate it from config (~100ms) if it was destroyed after 30s idle in tray.
 pub fn focus_existing_main_window<R: tauri::Runtime>(app: &AppHandle<R>) {
+    let was_visible = window_lifecycle::is_main_window_visible(app);
+    window_lifecycle::mark_main_window_shown();
+    window_lifecycle::bump_close_epoch();
+
     #[cfg(target_os = "macos")]
     let _ = app.show();
 
     let target_win = app
         .get_webview_window("main")
-        .or_else(|| app.webview_windows().into_values().next());
+        .or_else(|| app.webview_windows().into_values().next())
+        .or_else(|| window_lifecycle::recreate_main_window_if_configured(app));
     if let Some(win) = target_win {
         restore_and_focus_window(&win);
+    }
+    if !was_visible {
+        window_lifecycle::notify_main_window_reopened();
     }
 }
 
@@ -1508,15 +1516,23 @@ pub fn build_single_instance_plugin<R: tauri::Runtime>() -> tauri::plugin::Tauri
 
 /// Handle top-level Tauri runtime lifecycle events.
 pub fn handle_run_event<R: tauri::Runtime>(app_handle: &AppHandle<R>, event: &tauri::RunEvent) {
-    if let tauri::RunEvent::Exit = event {
-        keep_awake::release_keep_awake();
+    match event {
+        tauri::RunEvent::ExitRequested { api, code, .. } => {
+            let has_tray_host = window_lifecycle::is_tray_host_armed()
+                || app_handle.tray_by_id(TRAY_ID).is_some();
+            if window_lifecycle::should_prevent_exit(has_tray_host, *code) {
+                api.prevent_exit();
+            }
+        }
+        tauri::RunEvent::Exit => {
+            keep_awake::release_keep_awake();
+        }
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Reopen { .. } => {
+            focus_existing_main_window(app_handle);
+        }
+        _ => {}
     }
-    #[cfg(target_os = "macos")]
-    if let tauri::RunEvent::Reopen { .. } = event {
-        focus_existing_main_window(app_handle);
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = app_handle;
 }
 
 fn parse_tray_mode_id(id: &str) -> Option<(AppId, AppMode)> {
@@ -1639,6 +1655,7 @@ async fn sync_after_key_change(paths: &AppPaths) {
 
 #[tauri::command]
 async fn login_oauth(app: AppHandle) -> Result<AccountStatus, String> {
+    let _tx_guard = window_lifecycle::SwitchTxGuard::acquire();
     let started_at = std::time::Instant::now();
     let paths = AppPaths::detect()?;
     let ui_mode = read_switch_state(&paths).ui_mode;
@@ -1666,6 +1683,7 @@ async fn login_oauth(app: AppHandle) -> Result<AccountStatus, String> {
         let app_for_manual = app.clone();
         let paths_for_manual = paths.clone();
         tokio::spawn(async move {
+            let _manual_tx_guard = window_lifecycle::SwitchTxGuard::acquire();
             let manual_res = manual.await;
             let elapsed_ms = started_at.elapsed().as_millis() as u64;
             match manual_res {
@@ -1875,6 +1893,7 @@ async fn register_account(
 
 #[tauri::command]
 async fn login_with_key(app: AppHandle, key: String) -> Result<AccountStatus, String> {
+    let _tx_guard = window_lifecycle::SwitchTxGuard::acquire();
     let started_at = std::time::Instant::now();
     let paths = AppPaths::detect()?;
     let ui_mode = read_switch_state(&paths).ui_mode;
@@ -1992,6 +2011,7 @@ async fn add_saved_key(
 
 #[tauri::command]
 async fn switch_saved_key(app: AppHandle, key_id: String) -> Result<AccountStatus, String> {
+    let _tx_guard = window_lifecycle::SwitchTxGuard::acquire();
     let paths = AppPaths::detect()?;
     let status = auth_switch_saved_key(&paths, &key_id).await?;
     sync_after_key_change(&paths).await;
@@ -2973,7 +2993,10 @@ fn mark_announcements_read(ids: Vec<String>) -> Result<SwitchState, String> {
 }
 
 #[cfg(target_os = "windows")]
-fn apply_windows_dwm_frame_attributes(win: &tauri::WebviewWindow, is_dark: bool) {
+fn apply_windows_dwm_frame_attributes<R: tauri::Runtime>(
+    win: &tauri::WebviewWindow<R>,
+    is_dark: bool,
+) {
     let Ok(hwnd_raw) = win.hwnd() else { return };
     let hwnd = hwnd_raw.0;
     if hwnd.is_null() {
@@ -3013,8 +3036,8 @@ fn apply_windows_dwm_frame_attributes(win: &tauri::WebviewWindow, is_dark: bool)
     }
 }
 
-fn apply_native_window_appearance(
-    win: &tauri::WebviewWindow,
+pub(crate) fn apply_native_window_appearance<R: tauri::Runtime>(
+    win: &tauri::WebviewWindow<R>,
     theme_pref: config::ThemePref,
     resolved_dark: Option<bool>,
 ) {
@@ -4263,6 +4286,7 @@ async fn patch_app_ui(
     app_id: AppId,
     auto_restart: bool,
 ) -> Result<AppSnapshot, String> {
+    let _tx_guard = window_lifecycle::SwitchTxGuard::acquire();
     let paths = AppPaths::detect()?;
     let started_at = std::time::Instant::now();
     let paths_clone = paths.clone();
@@ -4424,6 +4448,7 @@ async fn restore_app_ui(
     app_id: AppId,
     auto_restart: bool,
 ) -> Result<AppSnapshot, String> {
+    let _tx_guard = window_lifecycle::SwitchTxGuard::acquire();
     let paths = AppPaths::detect()?;
     let started_at = std::time::Instant::now();
     let paths_clone = paths.clone();
@@ -4884,6 +4909,7 @@ async fn set_app_mode(
     mode: AppMode,
     auto_restart: bool,
 ) -> Result<AppSnapshot, String> {
+    let _tx_guard = window_lifecycle::SwitchTxGuard::acquire();
     let paths = AppPaths::detect()?;
     let mode_str = match mode {
         AppMode::Tako => "tako",
@@ -5694,21 +5720,8 @@ async fn check_self_update_smart(app: AppHandle) -> Result<SelfUpdateCheckResult
     perform_self_update_check(&app).await
 }
 
-#[cfg(target_os = "windows")]
-fn stop_auxiliary_windows_gateway_processes() {
-    let current_pid = std::process::id();
-    let script = format!(
-        "Get-CimInstance Win32_Process -Filter \"Name='tako-switch.exe'\" | Where-Object {{ $_.ProcessId -ne {current_pid} -and $_.CommandLine -match 'gateway-proxy|agy-proxy' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
-    );
-    let _ = { let mut cmd = std::process::Command::new("powershell"); cmd.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            &script,
-        ]); crate::win_quiet::quiet(cmd) }
-    .output();
+fn stop_auxiliary_windows_gateway_processes(paths: Option<&AppPaths>) {
+    agy_proxy::shutdown_local_gateway_for_exit(paths);
 }
 
 #[tauri::command]
@@ -5803,8 +5816,8 @@ async fn install_self_update(
         }
     };
 
-    #[cfg(target_os = "windows")]
-    stop_auxiliary_windows_gateway_processes();
+    stop_auxiliary_windows_gateway_processes(paths_opt.as_ref());
+    window_lifecycle::mark_explicit_quit();
 
     // Arm the pre-exit hook right before `update.install(&bytes)`:
     // on Windows, `tauri-plugin-updater` spawns NSIS and calls `std::process::exit(0)`
@@ -5819,6 +5832,7 @@ async fn install_self_update(
     });
 
     if let Err(e) = update.install(&bytes) {
+        window_lifecycle::clear_explicit_quit();
         pre_exit_hook.disarm();
         let err_msg = format!("安装 Tako Switch 更新包失败: {e}");
         if let Some(ref paths) = paths_opt {
@@ -5863,6 +5877,7 @@ async fn install_or_upgrade_app(
     guard: tauri::State<'_, InstallGuard>,
     app_id: AppId,
 ) -> Result<InstallOutcome, String> {
+    let _tx_guard = window_lifecycle::SwitchTxGuard::acquire();
     let cancel_flag = guard.try_begin(app_id)?;
     let _permit = InstallTaskPermit {
         guard: guard.inner(),
@@ -6038,6 +6053,7 @@ async fn launch_cloud_seat_session(
     target: String,
     account_code: Option<String>,
 ) -> Result<String, String> {
+    let _tx_guard = window_lifecycle::SwitchTxGuard::acquire();
     let paths = AppPaths::detect()?;
     cloud_seats::launch_cloud_seat_session_for_paths(&paths, target, account_code, None).await
 }
@@ -6047,6 +6063,7 @@ async fn run_cloud_seat_action(
     action: String,
     account_code: Option<String>,
 ) -> Result<String, String> {
+    let _tx_guard = window_lifecycle::SwitchTxGuard::acquire();
     let paths = AppPaths::detect()?;
     cloud_seats::run_cloud_seat_action_for_paths(&paths, action, account_code, None).await
 }
@@ -6116,12 +6133,14 @@ pub fn run() {
                         show_main_window(app);
                         let _ = app.emit("request-check-updates", ());
                     } else if id == "tray:quit" {
+                        window_lifecycle::mark_explicit_quit();
                         keep_awake::release_keep_awake();
                         app.exit(0);
                     } else if let Some(key_id) = id.strip_prefix("key:") {
                         let key_id_owned = key_id.to_string();
                         let handle = app.clone();
                         tauri::async_runtime::spawn(async move {
+                            let _tx_guard = window_lifecycle::SwitchTxGuard::acquire();
                             if let Ok(paths) = AppPaths::detect() {
                                 if let Ok(status) =
                                     auth_switch_saved_key(&paths, &key_id_owned).await
@@ -6146,6 +6165,7 @@ pub fn run() {
                     } else if let Some((app_id, mode)) = parse_tray_mode_id(id) {
                         let handle = app.clone();
                         tauri::async_runtime::spawn(async move {
+                            let _tx_guard = window_lifecycle::SwitchTxGuard::acquire();
                             let Ok(paths) = AppPaths::detect() else {
                                 return;
                             };
@@ -6267,11 +6287,21 @@ pub fn run() {
                 loop {
                     if let Ok(bg_paths) = AppPaths::detect() {
                         if config::read_main_api_key(&bg_paths).is_some() {
+                            let visible = window_lifecycle::is_main_window_visible(&bg_handle);
                             let status = fetch_account_status(&bg_paths).await;
-                            update_account_and_tray(&bg_handle, &bg_paths, status, true);
+                            update_account_and_tray(&bg_handle, &bg_paths, status, visible);
                         }
                     }
-                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    let visible = window_lifecycle::is_main_window_visible(&bg_handle);
+                    let wait_dur = window_lifecycle::balance_poll_interval(visible);
+                    if visible {
+                        tokio::time::sleep(wait_dur).await;
+                    } else {
+                        tokio::select! {
+                            _ = tokio::time::sleep(wait_dur) => {}
+                            _ = window_lifecycle::wait_for_window_reopen() => {}
+                        }
+                    }
                 }
             });
 
@@ -6302,13 +6332,23 @@ pub fn run() {
             let i18n_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
-                run_background_ui_patch_auto_sync(&i18n_handle, true).await;
+                if AppPaths::detect()
+                    .ok()
+                    .is_some_and(|p| read_switch_state(&p).prefer_chinese_ui)
+                {
+                    run_background_ui_patch_auto_sync(&i18n_handle, true).await;
+                }
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(
                         UI_PATCH_IDLE_SYNC_INTERVAL_SECS,
                     ))
                     .await;
-                    run_background_ui_patch_auto_sync(&i18n_handle, false).await;
+                    if AppPaths::detect()
+                        .ok()
+                        .is_some_and(|p| read_switch_state(&p).prefer_chinese_ui)
+                    {
+                        run_background_ui_patch_auto_sync(&i18n_handle, false).await;
+                    }
                 }
             });
 
@@ -6330,22 +6370,9 @@ pub fn run() {
                 }
             });
 
+            window_lifecycle::arm_tray_host();
             if let Some(win) = app.get_webview_window("main") {
-                let init_state = read_switch_state(&paths);
-                #[cfg(target_os = "windows")]
-                {
-                    let _ = win.set_decorations(false);
-                    let _ = win.set_shadow(true);
-                }
-                apply_native_window_appearance(&win, init_state.theme_pref, None);
-
-                let win_clone = win.clone();
-                win.on_window_event(move |event| {
-                    if let WindowEvent::CloseRequested { api, .. } = event {
-                        api.prevent_close();
-                        let _ = win_clone.hide();
-                    }
-                });
+                window_lifecycle::attach_main_window_handlers(app.handle(), &win);
             }
 
             Ok(())

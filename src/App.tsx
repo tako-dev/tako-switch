@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { AlertCircle, ExternalLink, FileText, Globe, MessageSquare, Trash2, Wifi, X } from "lucide-react";
@@ -67,23 +67,12 @@ import {
   isAnnouncementRead,
 } from "./components/AnnouncementCenter";
 import { ClientRestartConfirm, ClientSettingsPanel } from "./components/ClientSettingsPanel";
-import { CliToolDetailPanel } from "./components/CliToolDetailPanel";
 import { FeedbackModal } from "./components/FeedbackModal";
-import { GeneralSettingsPanel } from "./components/GeneralSettingsPanel";
-import { GrowthPanel } from "./components/GrowthPanel";
-import { IdePluginsPanel } from "./components/IdePluginsPanel";
-import { ExtensionsHubPanel } from "./components/ExtensionsHubPanel";
 import type { ExtensionNavigationGuard } from "./components/extensions/ExtensionPrimitives";
-import { McpCenterPanel } from "./components/McpCenterPanel";
 import type { McpToolKey } from "./components/McpInlineTheater";
-import {
-  ModelPickerModal,
-  type ModelSquareTarget,
-} from "./components/ModelPickerModal";
+import type { ModelSquareTarget } from "./components/ModelPickerModal";
 import { ModeOnboardingModal } from "./components/ModeOnboardingModal";
-import { NetworkDiagnosticsModal } from "./components/NetworkDiagnosticsModal";
-import { CloudSeatsPanel } from "./components/CloudSeatsPanel";
-import { RemoteSyncPanel } from "./components/RemoteSyncPanel";
+import { maskAccountCode } from "./components/cloud-seat-format";
 import {
   clearCachedRemoteState,
   getCachedRemoteState,
@@ -97,7 +86,6 @@ import {
   type SimpleModelTier,
 } from "./components/SimpleOverviewPanel";
 import { SIMPLE_TIER_TARGET_APP } from "./lib/simple-roster";
-import { WebPagePanel } from "./components/WebPagePanel";
 import { RegisterModal } from "./components/RegisterModal";
 import { InviteWelcomeStrip } from "./components/InviteWelcomeStrip";
 import { TopHeaderBar } from "./components/TopHeaderBar";
@@ -106,6 +94,77 @@ import {
   UpdatePreviewModal,
   type UpdatePreviewTarget,
 } from "./components/UpdatePreviewModal";
+
+const CliToolDetailPanel = lazy(() =>
+  import("./components/CliToolDetailPanel").then((m) => ({
+    default: m.CliToolDetailPanel,
+  })),
+);
+const GeneralSettingsPanel = lazy(() =>
+  import("./components/GeneralSettingsPanel").then((m) => ({
+    default: m.GeneralSettingsPanel,
+  })),
+);
+const GrowthPanel = lazy(() =>
+  import("./components/GrowthPanel").then((m) => ({
+    default: m.GrowthPanel,
+  })),
+);
+const IdePluginsPanel = lazy(() =>
+  import("./components/IdePluginsPanel").then((m) => ({
+    default: m.IdePluginsPanel,
+  })),
+);
+const ExtensionsHubPanel = lazy(() =>
+  import("./components/ExtensionsHubPanel").then((m) => ({
+    default: m.ExtensionsHubPanel,
+  })),
+);
+const McpCenterPanel = lazy(() =>
+  import("./components/McpCenterPanel").then((m) => ({
+    default: m.McpCenterPanel,
+  })),
+);
+const ModelPickerModal = lazy(() =>
+  import("./components/ModelPickerModal").then((m) => ({
+    default: m.ModelPickerModal,
+  })),
+);
+const NetworkDiagnosticsModal = lazy(() =>
+  import("./components/NetworkDiagnosticsModal").then((m) => ({
+    default: m.NetworkDiagnosticsModal,
+  })),
+);
+const CloudSeatsPanel = lazy(() =>
+  import("./components/CloudSeatsPanel").then((m) => ({
+    default: m.CloudSeatsPanel,
+  })),
+);
+const RemoteSyncPanel = lazy(() =>
+  import("./components/RemoteSyncPanel").then((m) => ({
+    default: m.RemoteSyncPanel,
+  })),
+);
+const WebPagePanel = lazy(() =>
+  import("./components/WebPagePanel").then((m) => ({
+    default: m.WebPagePanel,
+  })),
+);
+
+function RoutePanelFallback() {
+  return (
+    <div
+      aria-busy="true"
+      className="w-full flex-1 min-h-[240px] bg-[var(--bg-app,var(--bg-canvas))] px-[var(--density-page-px)] py-6 flex items-start justify-center"
+    >
+      <div className="w-full max-w-[var(--density-page-max-w)] flex flex-col gap-3 opacity-55">
+        <div className="h-7 w-44 rounded-[8px] bg-[var(--bg-subtle)]" />
+        <div className="h-28 w-full rounded-[12px] border border-[var(--border)] bg-[var(--bg-card)]/60" />
+        <span className="sr-only text-[var(--text-muted)]">加载中…</span>
+      </div>
+    </div>
+  );
+}
 import {
   APP_DISPLAY_NAMES,
   extractCliToolId,
@@ -320,12 +379,14 @@ function browserPreviewCloudSeats(params: URLSearchParams): CloudSeatsSnapshot {
       seatsWebUrl: "https://tako.shiroha.tech/seats",
       takoCliInstalled: true,
       takoCliVersion: "0.3.84",
+      seatRuntimeReady: true,
       user: null,
       activeLeases: [],
       vehicles: [],
       activeSubscriptions: [],
     };
   }
+  const emptySeats = params.get("seats_empty") === "1";
   const now = Date.now();
   const in3h = new Date(now + 3 * 3600 * 1000).toISOString();
   const in5d = new Date(now + 5 * 24 * 3600 * 1000).toISOString();
@@ -336,112 +397,138 @@ function browserPreviewCloudSeats(params: URLSearchParams): CloudSeatsSnapshot {
     seatsWebUrl: "https://tako.shiroha.tech/seats",
     takoCliInstalled: params.get("cli") !== "0",
     takoCliVersion: params.get("cli") !== "0" ? "0.3.84" : null,
+    seatRuntimeReady: true,
+    poolSummary: {
+      unitPriceCny: 75,
+      minPurchaseSeats: 5,
+      seatStep: 5,
+      seatsPerAccount: 20,
+      purchasable: true,
+      maxPurchasableSeats: 40,
+    },
     user: {
       userId: 1,
       username: "shiroha",
       group: "vip",
       remainCny: 825.0,
     },
-    activeLeases: [
-      {
-        id: 101,
-        provider: "antigravity",
-        accountCode: "ultra-own-s1",
-        slotNo: 1,
-        autoSwitch: true,
-        clientKind: "hub",
-        status: "active",
-        expiresAt: in3h,
-      },
-    ],
-    vehicles: [
-      {
-        accountCode: "ultra-own-s1",
-        provider: "antigravity",
-        tier: "ultra_20",
-        tierLabel: "Ultra 20",
-        status: "active",
-        visibility: "invite_only",
-        isExclusiveLocked: false,
-        isPinnedByMe: true,
-        isCurrentLease: true,
-        totalUnits: 20,
-        soldUnits: 10,
-        availableUnits: 10,
-        minPurchaseUnits: 5,
-        unitSeatPriceCny: 75,
-        packagePriceCny: 1500,
-        maxCarpoolers: 3,
-        activeCarpoolers: 2,
-        myPurchasedUnits: 5,
-        maxDevices: 8,
-        quotaKnown: true,
-        window5hPct: 88,
-        window5hResetAt: in3h,
-        window7dPct: 76,
-        window7dResetAt: in5d,
-        claude5hPct: 92,
-        claude7dPct: 81,
-        mySharePct: 25,
-        myUsable5hPct: 84,
-        myUsable7dPct: 72,
-        slots: [
-          { slotNo: 1, occupied: true, reserved: false, isMine: true, memberBadge: "我" },
-          { slotNo: 2, occupied: true, reserved: false, isMine: false, memberBadge: "拼友 A" },
-          { slotNo: 3, occupied: false, reserved: false, isMine: false, memberBadge: "" },
+    activeLeases: emptySeats
+      ? []
+      : [
+          {
+            id: 101,
+            provider: "antigravity",
+            accountCode: "U20-••FC8D",
+            slotNo: 1,
+            autoSwitch: true,
+            clientKind: "hub",
+            status: "active",
+            expiresAt: in3h,
+          },
         ],
-      },
-      {
-        accountCode: "ultra-own-s2",
-        provider: "antigravity",
-        tier: "ultra_20",
-        tierLabel: "Ultra 20",
-        status: "active",
-        visibility: "invite_only",
-        isExclusiveLocked: false,
-        isPinnedByMe: false,
-        isCurrentLease: false,
-        totalUnits: 20,
-        soldUnits: 5,
-        availableUnits: 15,
-        minPurchaseUnits: 5,
-        unitSeatPriceCny: 75,
-        packagePriceCny: 1500,
-        maxCarpoolers: 3,
-        activeCarpoolers: 1,
-        myPurchasedUnits: 0,
-        maxDevices: 8,
-        quotaKnown: true,
-        window5hPct: 96,
-        window5hResetAt: in3h,
-        window7dPct: 91,
-        window7dResetAt: in5d,
-        claude5hPct: 100,
-        claude7dPct: 94,
-        mySharePct: null,
-        myUsable5hPct: null,
-        myUsable7dPct: null,
-        slots: [
-          { slotNo: 1, occupied: true, reserved: false, isMine: false, memberBadge: "拼友 B" },
-          { slotNo: 2, occupied: false, reserved: false, isMine: false, memberBadge: "" },
-          { slotNo: 3, occupied: false, reserved: false, isMine: false, memberBadge: "" },
+    vehicles: [],
+    activeSubscriptions: emptySeats
+      ? []
+      : [
+          {
+            id: 201,
+            orderNo: "SEAT-20261224-0001",
+            provider: "antigravity",
+            planCode: "seat_5x",
+            seatsPurchased: 5,
+            proUnitsEquiv: 5,
+            pinnedAccountCode: "",
+            exclusiveLock: false,
+            priceCny: 375,
+            expiresAt: in25d,
+          },
         ],
-      },
-    ],
-    activeSubscriptions: [
-      {
-        id: 201,
-        orderNo: "SEAT-20261224-0001",
-        provider: "antigravity",
-        planCode: "carpool_5",
-        seatsPurchased: 5,
-        proUnitsEquiv: 5,
-        pinnedAccountCode: "ultra-own-s1",
-        exclusiveLock: false,
-        priceCny: 375,
-        expiresAt: in25d,
-      },
-    ],
+    mySummary: emptySeats
+      ? {
+          totalSeats: 0,
+          equivalentProCount: 0,
+          monthlyDevicesUsed: 0,
+          monthlyDevicesLimit: 2,
+          activeDevicesUsed: 0,
+          activeDevicesLimit: 2,
+          unbindsRemaining: 1,
+          usable5hPct: 0,
+          usable7dPct: 0,
+          hasActiveLease: false,
+          autoSwitchEnabled: true,
+          cycleDaysLeft: 0,
+          cycleUsedCny: 0,
+          combinedQuota: null,
+          assignedAccounts: [],
+          boundDevices: [],
+        }
+      : {
+          totalSeats: 5,
+          equivalentProCount: 5,
+          monthlyDevicesUsed: 1,
+          monthlyDevicesLimit: 2,
+          activeDevicesUsed: 1,
+          activeDevicesLimit: 2,
+          unbindsRemaining: 1,
+          usable5hPct: 84,
+          usable7dPct: 72,
+          hasActiveLease: true,
+          autoSwitchEnabled: true,
+          cycleExpiresAt: in25d,
+          cycleDaysLeft: 25,
+          cycleUsedCny: 128.4,
+          combinedQuota: {
+            accountCount: 1,
+            quotaKnown: true,
+            myUsable5hPct: 84,
+            myUsable7dPct: 72,
+            geminiUsable5hPct: 84,
+            geminiUsable7dPct: 72,
+            claudeUsable5hPct: 91,
+            claudeUsable7dPct: 79,
+            next5hResetAt: in3h,
+            next7dResetAt: in5d,
+            claude5hResetAt: in3h,
+            claude7dResetAt: in5d,
+            activeSeats: 5,
+            totalAssignedSeats: 5,
+          },
+          assignedAccounts: [
+            {
+              index: 1,
+              accountTag: "U20-••FC8D",
+              provider: "antigravity",
+              tierLabel: "Ultra 20",
+              assignedSeats: 5,
+              totalSeats: 20,
+              reservedPct: 25,
+              exclusive: false,
+              status: "active",
+              inUse: true,
+              quotaKnown: true,
+              myUsable5hPct: 84,
+              myUsable7dPct: 72,
+              geminiUsable5hPct: 84,
+              geminiUsable7dPct: 72,
+              claudeUsable5hPct: 91,
+              claudeUsable7dPct: 79,
+              window5hResetAt: in3h,
+              window7dResetAt: in5d,
+              claude5hResetAt: in3h,
+              claude7dResetAt: in5d,
+            },
+          ],
+          boundDevices: [
+            {
+              deviceTag: "MAC-••8A2E",
+              deviceName: "MacBook Pro",
+              deviceOs: "macOS",
+              deviceOsVersion: "macOS 15.2",
+              isOnline: true,
+              locked: false,
+            },
+          ],
+        },
   };
 }
 
@@ -1007,14 +1094,28 @@ export default function App() {
             "写入 ~/.codex/config.toml 失败（EACCES）。已全部回滚，没有写一半；官方登录和历史都没动。",
           );
         }
-        // Route selection for browser preview screenshots.
+        // Route selection for browser preview screenshots & per-page E2E harnesses.
         const previewRoute = params.get("route");
-        if (previewRoute === "overview") {
-          setActiveRoute("overview");
-        } else if (previewRoute === "antigravity") {
-          setActiveRoute("antigravity");
-        } else if (previewRoute === "cloud-seats") {
+        if (previewRoute === "cloud-seats") {
           setActiveRoute(previewSeats.allowed ? "cloud-seats" : "overview");
+        } else if (
+          previewRoute === "overview" ||
+          previewRoute === "general" ||
+          previewRoute === "mcp" ||
+          previewRoute === "remote" ||
+          previewRoute === "webpage" ||
+          previewRoute === "extensions" ||
+          previewRoute === "growth" ||
+          previewRoute === "ide-plugins" ||
+          previewRoute === "model-square" ||
+          previewRoute === "claude" ||
+          previewRoute === "codex" ||
+          previewRoute === "antigravity" ||
+          previewRoute === "workbuddy" ||
+          previewRoute === "dsh-tako" ||
+          (previewRoute && previewRoute.startsWith("cli:"))
+        ) {
+          setActiveRoute(previewRoute as NavRoute);
         } else {
           setActiveRoute("codex");
         }
@@ -1696,9 +1797,11 @@ export default function App() {
           target === "hub"
             ? "Antigravity 桌面云端坐席"
             : target === "tui"
-              ? "终端选车 TUI (tako agy seat)"
+              ? "终端坐席 TUI"
               : "Antigravity CLI 云端坐席";
-        showTransientNote(`预览模式：已触发启动 ${label}${accountCode ? ` (${accountCode})` : ""}`);
+        showTransientNote(
+          `预览模式：已触发启动 ${label}${accountCode ? ` (${maskAccountCode(accountCode)})` : ""}`,
+        );
         return;
       }
       setBusyCloudSeatKey(key);
@@ -1726,7 +1829,7 @@ export default function App() {
         showTransientNote(
           action === "release"
             ? "预览模式：已归还坐席并还原个人号"
-            : `预览模式：已热切至${accountCode ?? "高额度车舱"}`,
+            : `预览模式：已热切至${accountCode ? maskAccountCode(accountCode) : "高额度节点"}`,
         );
         return;
       }
@@ -3670,313 +3773,333 @@ export default function App() {
         )}
 
         {activeRoute === "general" && (
-          <GeneralSettingsPanel
-            dashboard={dashboard}
-            themePref={themePref}
-            onChangeTheme={handleChangeTheme}
-            uiDensity={uiDensity}
-            onChangeDensity={handleChangeDensity}
-            anyTakoMode={anyTakoMode}
-            fixingGateway={fixingGateway}
-            loggingIn={loggingIn}
-            switchingKeyId={switchingKeyId}
-            savingSettings={savingSettings}
-            checkingUpdates={checkingUpdates}
-            lastCheckedAt={lastCheckedAt}
-            updatableApps={updatableApps}
-            updatesMap={updatesMap}
-            installProgress={installProgress}
-            cancellingApps={cancellingApps}
-            busyApps={busyApps}
-            selfUpdateView={{
-              status: selfUpdateStatus,
-              version: selfUpdate?.version,
-              source: selfUpdate?.source,
-              percent: selfUpdateProgress?.percent,
-              error: selfUpdateError,
-            }}
-            mcpEnabledCount={mcpEnabledCount}
-            mcpTotalCount={5}
-            remoteHubAllowed={remoteHubAllowed}
-            onEnsureGateway={() => void handleEnsureGateway()}
-            onOAuthLogin={() => void handleOAuthLogin()}
-            onOpenKeyModal={handleOpenKeyModal}
-            onSwitchKey={(keyId) => void handleSwitchSavedKey(keyId)}
-            onRemoveKey={handleRequestRemoveSavedKey}
-            onRenameKeyAlias={handleRenameSavedKeyAlias}
-            onLogout={() => void handleLogout()}
-            onRefreshAccount={() => {
-              void loadDashboard(true);
-              void refreshRemoteHubAccess(true);
-            }}
-            onSavePatch={handleSaveSettingsPatch}
-            onCheckUpdates={() => void runUpdateChecks(false)}
-            onInstallSelfUpdate={requestSelfUpdate}
-            onInstallOrUpgrade={requestInstallOrUpgrade}
-            onCancelInstall={(id) => void handleCancelAppInstall(id)}
-            onOpenChangelog={() => setShowChangelogModal(true)}
-            onOpenFeedback={() => handleOpenFeedbackModal("general_settings")}
-            onNavigate={navigate}
-          />
+          <Suspense fallback={<RoutePanelFallback />}>
+            <GeneralSettingsPanel
+              dashboard={dashboard}
+              themePref={themePref}
+              onChangeTheme={handleChangeTheme}
+              uiDensity={uiDensity}
+              onChangeDensity={handleChangeDensity}
+              anyTakoMode={anyTakoMode}
+              fixingGateway={fixingGateway}
+              loggingIn={loggingIn}
+              switchingKeyId={switchingKeyId}
+              savingSettings={savingSettings}
+              checkingUpdates={checkingUpdates}
+              lastCheckedAt={lastCheckedAt}
+              updatableApps={updatableApps}
+              updatesMap={updatesMap}
+              installProgress={installProgress}
+              cancellingApps={cancellingApps}
+              busyApps={busyApps}
+              selfUpdateView={{
+                status: selfUpdateStatus,
+                version: selfUpdate?.version,
+                source: selfUpdate?.source,
+                percent: selfUpdateProgress?.percent,
+                error: selfUpdateError,
+              }}
+              mcpEnabledCount={mcpEnabledCount}
+              mcpTotalCount={5}
+              remoteHubAllowed={remoteHubAllowed}
+              onEnsureGateway={() => void handleEnsureGateway()}
+              onOAuthLogin={() => void handleOAuthLogin()}
+              onOpenKeyModal={handleOpenKeyModal}
+              onSwitchKey={(keyId) => void handleSwitchSavedKey(keyId)}
+              onRemoveKey={handleRequestRemoveSavedKey}
+              onRenameKeyAlias={handleRenameSavedKeyAlias}
+              onLogout={() => void handleLogout()}
+              onRefreshAccount={() => {
+                void loadDashboard(true);
+                void refreshRemoteHubAccess(true);
+              }}
+              onSavePatch={handleSaveSettingsPatch}
+              onCheckUpdates={() => void runUpdateChecks(false)}
+              onInstallSelfUpdate={requestSelfUpdate}
+              onInstallOrUpgrade={requestInstallOrUpgrade}
+              onCancelInstall={(id) => void handleCancelAppInstall(id)}
+              onOpenChangelog={() => setShowChangelogModal(true)}
+              onOpenFeedback={() => handleOpenFeedbackModal("general_settings")}
+              onNavigate={navigate}
+            />
+          </Suspense>
         )}
 
         {activeRoute === "remote" && remoteHubAllowed && (
-          <RemoteSyncPanel
-            key={remoteAccountIdentity}
-            uiMode={uiMode}
-            onAccessRevoked={handleRemoteHubAccessRevoked}
-          />
+          <Suspense fallback={<RoutePanelFallback />}>
+            <RemoteSyncPanel
+              key={remoteAccountIdentity}
+              uiMode={uiMode}
+              onAccessRevoked={handleRemoteHubAccessRevoked}
+            />
+          </Suspense>
         )}
 
         {activeRoute === "mcp" && (
-          <McpCenterPanel
-            mcp={dashboard?.state.mcp ?? null}
-            savingMcp={savingMcp}
-            loggedIn={Boolean(dashboard?.account.loggedIn)}
-            loggingIn={loggingIn}
-            edgeOneStatus={edgeOneStatus}
-            edgeOneSites={edgeOneSites}
-            initialDrawerTab={mcpInitialTab}
-            onConsumeInitialTab={() => setMcpInitialTab(null)}
-            onGoHome={() => setActiveRoute("overview")}
-            onOpenWebPage={() => navigate("webpage")}
-            onToggleCoreTool={(key) => void handleToggleMcpTool(key)}
-            onToggleWebPage={handleToggleWebPage}
-            onSelectConsultModel={(model) => void handleSelectConsultModel(model)}
-            onRequestLogin={() => void handleOAuthLogin()}
-            onNotify={showTransientNote}
-          />
+          <Suspense fallback={<RoutePanelFallback />}>
+            <McpCenterPanel
+              mcp={dashboard?.state.mcp ?? null}
+              savingMcp={savingMcp}
+              loggedIn={Boolean(dashboard?.account.loggedIn)}
+              loggingIn={loggingIn}
+              edgeOneStatus={edgeOneStatus}
+              edgeOneSites={edgeOneSites}
+              initialDrawerTab={mcpInitialTab}
+              onConsumeInitialTab={() => setMcpInitialTab(null)}
+              onGoHome={() => setActiveRoute("overview")}
+              onOpenWebPage={() => navigate("webpage")}
+              onToggleCoreTool={(key) => void handleToggleMcpTool(key)}
+              onToggleWebPage={handleToggleWebPage}
+              onSelectConsultModel={(model) => void handleSelectConsultModel(model)}
+              onRequestLogin={() => void handleOAuthLogin()}
+              onNotify={showTransientNote}
+            />
+          </Suspense>
         )}
 
         {activeRoute === "webpage" && (
-          <WebPagePanel
-            mcp={dashboard?.state.mcp ?? null}
-            savingMcp={savingMcp}
-            edgeOneStatus={edgeOneStatus}
-            sites={edgeOneSites}
-            autoFocusDeploy={webPageAutoDeploy}
-            onConsumeAutoFocusDeploy={() => setWebPageAutoDeploy(false)}
-            onStatusChange={(st) => {
-              setEdgeOneStatus(st);
-              void loadDashboard(false);
-            }}
-            onSitesChange={setEdgeOneSites}
-            onRefreshStatus={refreshEdgeOneStatus}
-            onRefreshSites={refreshEdgeOneSites}
-            onToggleWebPage={handleToggleWebPage}
-            onSaveEdgeOneConfig={handleSaveEdgeOneConfig}
-            onNotify={showTransientNote}
-          />
+          <Suspense fallback={<RoutePanelFallback />}>
+            <WebPagePanel
+              mcp={dashboard?.state.mcp ?? null}
+              savingMcp={savingMcp}
+              edgeOneStatus={edgeOneStatus}
+              sites={edgeOneSites}
+              autoFocusDeploy={webPageAutoDeploy}
+              onConsumeAutoFocusDeploy={() => setWebPageAutoDeploy(false)}
+              onStatusChange={(st) => {
+                setEdgeOneStatus(st);
+                void loadDashboard(false);
+              }}
+              onSitesChange={setEdgeOneSites}
+              onRefreshStatus={refreshEdgeOneStatus}
+              onRefreshSites={refreshEdgeOneSites}
+              onToggleWebPage={handleToggleWebPage}
+              onSaveEdgeOneConfig={handleSaveEdgeOneConfig}
+              onNotify={showTransientNote}
+            />
+          </Suspense>
         )}
 
         {activeRoute === "extensions" && (
-          <ExtensionsHubPanel
-            activeTab={extensionTab}
-            onTabChange={changeExtensionTab}
-            summary={extensionsSummary}
-            onCountChange={handleExtensionCountChange}
-            onGoSuperMcp={() => setActiveRoute("mcp")}
-            onNotify={showTransientNote}
-            onNavigationGuardChange={onExtensionNavigationGuardChange}
-          />
+          <Suspense fallback={<RoutePanelFallback />}>
+            <ExtensionsHubPanel
+              activeTab={extensionTab}
+              onTabChange={changeExtensionTab}
+              summary={extensionsSummary}
+              onCountChange={handleExtensionCountChange}
+              onGoSuperMcp={() => setActiveRoute("mcp")}
+              onNotify={showTransientNote}
+              onNavigationGuardChange={onExtensionNavigationGuardChange}
+            />
+          </Suspense>
         )}
 
         {activeRoute === "growth" && (
-          <GrowthPanel
-            account={dashboard?.account}
-            baseUrl={dashboard?.state.baseUrl}
-            refreshNonce={growthRefreshNonce}
-            autoOpenPoster={growthAutoOpenPoster}
-            onAutoOpenPosterHandled={() => setGrowthAutoOpenPoster(false)}
-            loggingIn={loggingIn}
-            switchingKeyId={switchingKeyId}
-            onOAuthLogin={() => void handleOAuthLogin()}
-            onOpenKeyModal={handleOpenKeyModal}
-            onSwitchKey={(keyId) => void handleSwitchSavedKey(keyId)}
-            onGoHome={() => navigate("overview")}
-            onSummaryUpdated={setGrowthSummary}
-            onToast={showTransientNote}
-          />
+          <Suspense fallback={<RoutePanelFallback />}>
+            <GrowthPanel
+              account={dashboard?.account}
+              baseUrl={dashboard?.state.baseUrl}
+              refreshNonce={growthRefreshNonce}
+              autoOpenPoster={growthAutoOpenPoster}
+              onAutoOpenPosterHandled={() => setGrowthAutoOpenPoster(false)}
+              loggingIn={loggingIn}
+              switchingKeyId={switchingKeyId}
+              onOAuthLogin={() => void handleOAuthLogin()}
+              onOpenKeyModal={handleOpenKeyModal}
+              onSwitchKey={(keyId) => void handleSwitchSavedKey(keyId)}
+              onGoHome={() => navigate("overview")}
+              onSummaryUpdated={setGrowthSummary}
+              onToast={showTransientNote}
+            />
+          </Suspense>
         )}
 
         {activeRoute === "ide-plugins" && (
-          <IdePluginsPanel
-            dashboard={dashboard}
-            snapshot={ideSnapshot}
-            loading={ideLoading}
-            busyIdeKey={busyIdeKey}
-            fixingGateway={fixingGateway}
-            needsIdeRestart={needsIdeRestart}
-            focusedPluginId={ideFocusPluginId}
-            onConsumeFocusPlugin={() => setIdeFocusPluginId(null)}
-            onRefresh={() => void loadIdePlugins()}
-            onSaveLayoutPatch={handleSaveLayoutPatch}
-            onSetIdePluginMode={(editorId, pluginId, mode) =>
-              void handleSetIdePluginMode(editorId, pluginId, mode)
-            }
-            onBatchClaudeCodeMode={(mode) => void handleBatchClaudeCodeMode(mode)}
-            onInstallIdePlugin={(editorId, pluginId) =>
-              void handleInstallIdePlugin(editorId, pluginId)
-            }
-            onUninstallIdePlugin={(editorId, pluginId) =>
-              void handleUninstallIdePlugin(editorId, pluginId)
-            }
-            onLaunchIdeEditor={(editorId) => void handleLaunchIdeEditor(editorId)}
-            onRestartIdeEditor={(editorId) => void handleRestartIdeEditor(editorId)}
-            onRestoreEditorBackup={(editorId) => void handleRestoreIdeEditorBackup(editorId)}
-            onEnsureGateway={() => void handleEnsureGateway()}
-            onNavigate={navigate}
-            onOpenModelSquare={(targetApp) => openModelSquarePage(targetApp)}
-            onNotify={showTransientNote}
-          />
+          <Suspense fallback={<RoutePanelFallback />}>
+            <IdePluginsPanel
+              dashboard={dashboard}
+              snapshot={ideSnapshot}
+              loading={ideLoading}
+              busyIdeKey={busyIdeKey}
+              fixingGateway={fixingGateway}
+              needsIdeRestart={needsIdeRestart}
+              focusedPluginId={ideFocusPluginId}
+              onConsumeFocusPlugin={() => setIdeFocusPluginId(null)}
+              onRefresh={() => void loadIdePlugins()}
+              onSaveLayoutPatch={handleSaveLayoutPatch}
+              onSetIdePluginMode={(editorId, pluginId, mode) =>
+                void handleSetIdePluginMode(editorId, pluginId, mode)
+              }
+              onBatchClaudeCodeMode={(mode) => void handleBatchClaudeCodeMode(mode)}
+              onInstallIdePlugin={(editorId, pluginId) =>
+                void handleInstallIdePlugin(editorId, pluginId)
+              }
+              onUninstallIdePlugin={(editorId, pluginId) =>
+                void handleUninstallIdePlugin(editorId, pluginId)
+              }
+              onLaunchIdeEditor={(editorId) => void handleLaunchIdeEditor(editorId)}
+              onRestartIdeEditor={(editorId) => void handleRestartIdeEditor(editorId)}
+              onRestoreEditorBackup={(editorId) => void handleRestoreIdeEditorBackup(editorId)}
+              onEnsureGateway={() => void handleEnsureGateway()}
+              onNavigate={navigate}
+              onOpenModelSquare={(targetApp) => openModelSquarePage(targetApp)}
+              onNotify={showTransientNote}
+            />
+          </Suspense>
         )}
 
         {activeRoute === "cloud-seats" && cloudSeats?.allowed === true && (
-          <CloudSeatsPanel
-            snapshot={cloudSeats}
-            loading={cloudSeatsLoading}
-            busyKey={busyCloudSeatKey}
-            onRefresh={() => void refreshCloudSeats()}
-            onLaunch={(target, accountCode) =>
-              void handleLaunchCloudSeat(target, accountCode)
-            }
-            onAction={(action, accountCode) =>
-              void handleCloudSeatAction(action, accountCode)
-            }
-            onOpenWebSeats={(url) => {
-              if (isBrowserPreview()) {
-                window.open(url, "_blank", "noopener,noreferrer");
-                return;
+          <Suspense fallback={<RoutePanelFallback />}>
+            <CloudSeatsPanel
+              snapshot={cloudSeats}
+              loading={cloudSeatsLoading}
+              busyKey={busyCloudSeatKey}
+              onRefresh={() => void refreshCloudSeats()}
+              onLaunch={(target, accountCode) =>
+                void handleLaunchCloudSeat(target, accountCode)
               }
-              void api.openUrl(url).catch((err) => setErrorMsg(String(err)));
-            }}
-            onGoCliSetup={() => navigate("overview")}
-          />
+              onAction={(action, accountCode) =>
+                void handleCloudSeatAction(action, accountCode)
+              }
+              onOpenWebSeats={(url) => {
+                if (isBrowserPreview()) {
+                  window.open(url, "_blank", "noopener,noreferrer");
+                  return;
+                }
+                void api.openUrl(url).catch((err) => setErrorMsg(String(err)));
+              }}
+              onGoCliSetup={() => navigate("overview")}
+            />
+          </Suspense>
         )}
 
         {activeRoute === "model-square" && (
           <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-            <ModelPickerModal
-              appId={
-                modelSquareTarget.startsWith("cli:") || modelSquareTarget === "pareto"
-                  ? "dsh-tako"
-                  : (modelSquareTarget as AppId)
-              }
-              target={modelSquareTarget}
-              presentation="page"
-              uiMode={uiMode}
-              onSwitchToDeveloperMode={() =>
-                handleChangeUiMode(
-                  "developer",
-                  "已切换到开发者模式，已恢复完整模型目录与原自定义配置",
-                )
-              }
-              appName={
-                modelSquareTarget.startsWith("cli:") || modelSquareTarget === "pareto"
-                  ? ""
-                  : APP_DISPLAY_NAMES[modelSquareTarget as AppId]
-              }
-              appRunning={
-                !modelSquareTarget.startsWith("cli:") &&
-                modelSquareTarget !== "pareto" &&
-                Boolean(
-                  dashboard?.apps.find((a) => a.id === modelSquareTarget)?.running,
-                )
-              }
-              loggedIn={Boolean(dashboard?.account.loggedIn)}
-              apps={dashboard?.apps}
-              cliSnapshot={cliSnapshot}
-              busyCliKey={busyCliKey}
-              onSelectCliModel={(toolId, modelId) =>
-                void handleUpdateCliToolConfig(toolId, { model: modelId })
-              }
-              onLaunchCliWithModel={(toolId, modelId) =>
-                void handleLaunchCliInTerminal(
-                  toolId,
-                  dashboard?.state.preferredTerminal,
-                  dashboard?.state.cliWorkDir,
-                  modelId,
-                )
-              }
-              onInstallCliTool={(toolId) => void handleInstallCliTool(toolId)}
-              onOpenCliDetail={(toolId) => navigate(`cli:${toolId}`)}
-              onClose={() => navigate("overview")}
-              onSaved={(savedAppId, nextState, restarted) => {
-                const wasRunning = Boolean(
-                  dashboard?.apps.find((a) => a.id === savedAppId)?.running,
-                );
-                setDashboard((prev) =>
-                  prev
-                    ? {
-                        ...prev,
-                        state: nextState,
-                        apps: restarted
-                          ? prev.apps.map((a) =>
-                              a.id === savedAppId ? { ...a, running: true } : a,
-                            )
-                          : prev.apps,
-                      }
-                    : prev,
-                );
-                if (restarted) {
-                  setNeedsRestart((prev) => ({ ...prev, [savedAppId]: false }));
-                  void loadDashboard(false);
-                  showTransientNote(
-                    `${APP_DISPLAY_NAMES[savedAppId]} 模型列表已保存并重启生效`,
-                  );
-                } else if (wasRunning) {
-                  setNeedsRestart((prev) => ({ ...prev, [savedAppId]: true }));
-                  showTransientNote(
-                    `${APP_DISPLAY_NAMES[savedAppId]} 模型设置已保存，重启应用后生效`,
-                  );
-                } else {
-                  showTransientNote(`${APP_DISPLAY_NAMES[savedAppId]} 模型设置已保存`);
+            <Suspense fallback={<RoutePanelFallback />}>
+              <ModelPickerModal
+                appId={
+                  modelSquareTarget.startsWith("cli:") || modelSquareTarget === "pareto"
+                    ? "dsh-tako"
+                    : (modelSquareTarget as AppId)
                 }
-              }}
-            />
+                target={modelSquareTarget}
+                presentation="page"
+                uiMode={uiMode}
+                onSwitchToDeveloperMode={() =>
+                  handleChangeUiMode(
+                    "developer",
+                    "已切换到开发者模式，已恢复完整模型目录与原自定义配置",
+                  )
+                }
+                appName={
+                  modelSquareTarget.startsWith("cli:") || modelSquareTarget === "pareto"
+                    ? ""
+                    : APP_DISPLAY_NAMES[modelSquareTarget as AppId]
+                }
+                appRunning={
+                  !modelSquareTarget.startsWith("cli:") &&
+                  modelSquareTarget !== "pareto" &&
+                  Boolean(
+                    dashboard?.apps.find((a) => a.id === modelSquareTarget)?.running,
+                  )
+                }
+                loggedIn={Boolean(dashboard?.account.loggedIn)}
+                apps={dashboard?.apps}
+                cliSnapshot={cliSnapshot}
+                busyCliKey={busyCliKey}
+                onSelectCliModel={(toolId, modelId) =>
+                  void handleUpdateCliToolConfig(toolId, { model: modelId })
+                }
+                onLaunchCliWithModel={(toolId, modelId) =>
+                  void handleLaunchCliInTerminal(
+                    toolId,
+                    dashboard?.state.preferredTerminal,
+                    dashboard?.state.cliWorkDir,
+                    modelId,
+                  )
+                }
+                onInstallCliTool={(toolId) => void handleInstallCliTool(toolId)}
+                onOpenCliDetail={(toolId) => navigate(`cli:${toolId}`)}
+                onClose={() => navigate("overview")}
+                onSaved={(savedAppId, nextState, restarted) => {
+                  const wasRunning = Boolean(
+                    dashboard?.apps.find((a) => a.id === savedAppId)?.running,
+                  );
+                  setDashboard((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          state: nextState,
+                          apps: restarted
+                            ? prev.apps.map((a) =>
+                                a.id === savedAppId ? { ...a, running: true } : a,
+                              )
+                            : prev.apps,
+                        }
+                      : prev,
+                  );
+                  if (restarted) {
+                    setNeedsRestart((prev) => ({ ...prev, [savedAppId]: false }));
+                    void loadDashboard(false);
+                    showTransientNote(
+                      `${APP_DISPLAY_NAMES[savedAppId]} 模型列表已保存并重启生效`,
+                    );
+                  } else if (wasRunning) {
+                    setNeedsRestart((prev) => ({ ...prev, [savedAppId]: true }));
+                    showTransientNote(
+                      `${APP_DISPLAY_NAMES[savedAppId]} 模型设置已保存，重启应用后生效`,
+                    );
+                  } else {
+                    showTransientNote(`${APP_DISPLAY_NAMES[savedAppId]} 模型设置已保存`);
+                  }
+                }}
+              />
+            </Suspense>
           </div>
         )}
 
         {selectedCliToolId && (
           <div className="w-full px-[var(--density-page-px)] py-4">
-            <CliToolDetailPanel
-              toolId={selectedCliToolId}
-              snapshot={cliSnapshot}
-              loading={cliLoading}
-              loggedIn={Boolean(dashboard?.account.loggedIn)}
-              busyCliKey={busyCliKey}
-              preferredTerminal={dashboard?.state.preferredTerminal}
-              cliWorkDir={dashboard?.state.cliWorkDir}
-              onSelectTool={(id) => navigate(`cli:${id}`)}
-              onSetMode={(toolId, mode) => void handleSetCliToolMode(toolId, mode)}
-              onUpdateConfig={(toolId, patch) =>
-                void handleUpdateCliToolConfig(toolId, patch)
-              }
-              onInstallTakoCli={() => void handleInstallTakoCli()}
-              onInstallCliTool={(toolId) => void handleInstallCliTool(toolId)}
-              onSyncTakoCliAuth={() => void handleSyncTakoCliAuth()}
-              cliUpdates={cliUpdates}
-              onLaunchInTerminal={(toolId, terminalId, workDir, overrideModel, useSecondary) =>
-                void handleLaunchCliInTerminal(
-                  toolId,
-                  terminalId,
-                  workDir,
-                  overrideModel,
-                  useSecondary,
-                )
-              }
-              onSelectTerminal={(terminalId) =>
-                handleSaveLayoutPatch(
-                  { preferredTerminal: terminalId },
-                  "已更新默认启动终端",
-                )
-              }
-              onChangeWorkDir={(workDir) =>
-                handleSaveLayoutPatch({ cliWorkDir: workDir }, "已更新默认工作目录")
-              }
-              onRefresh={() => void loadCliTools()}
-              onNotify={showTransientNote}
-            />
+            <Suspense fallback={<RoutePanelFallback />}>
+              <CliToolDetailPanel
+                toolId={selectedCliToolId}
+                snapshot={cliSnapshot}
+                loading={cliLoading}
+                loggedIn={Boolean(dashboard?.account.loggedIn)}
+                busyCliKey={busyCliKey}
+                preferredTerminal={dashboard?.state.preferredTerminal}
+                cliWorkDir={dashboard?.state.cliWorkDir}
+                onSelectTool={(id) => navigate(`cli:${id}`)}
+                onSetMode={(toolId, mode) => void handleSetCliToolMode(toolId, mode)}
+                onUpdateConfig={(toolId, patch) =>
+                  void handleUpdateCliToolConfig(toolId, patch)
+                }
+                onInstallTakoCli={() => void handleInstallTakoCli()}
+                onInstallCliTool={(toolId) => void handleInstallCliTool(toolId)}
+                onSyncTakoCliAuth={() => void handleSyncTakoCliAuth()}
+                cliUpdates={cliUpdates}
+                onLaunchInTerminal={(toolId, terminalId, workDir, overrideModel, useSecondary) =>
+                  void handleLaunchCliInTerminal(
+                    toolId,
+                    terminalId,
+                    workDir,
+                    overrideModel,
+                    useSecondary,
+                  )
+                }
+                onSelectTerminal={(terminalId) =>
+                  handleSaveLayoutPatch(
+                    { preferredTerminal: terminalId },
+                    "已更新默认启动终端",
+                  )
+                }
+                onChangeWorkDir={(workDir) =>
+                  handleSaveLayoutPatch({ cliWorkDir: workDir }, "已更新默认工作目录")
+                }
+                onRefresh={() => void loadCliTools()}
+                onNotify={showTransientNote}
+              />
+            </Suspense>
           </div>
         )}
 
@@ -4160,14 +4283,26 @@ export default function App() {
         </div>
       )}
 
-      <NetworkDiagnosticsModal
-        open={showNetworkDiagModal}
-        onClose={() => setShowNetworkDiagModal(false)}
-        proxyMode={dashboard?.state.proxyMode}
-        bypassSystemProxy={dashboard?.state.bypassSystemProxy}
-        savingSettings={savingSettings || !dashboard}
-        onSavePatch={handleSaveSettingsPatch}
-      />
+      {showNetworkDiagModal && (
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[var(--backdrop)]">
+              <div className="px-4 py-2.5 rounded-[10px] border border-[var(--border)] bg-[var(--bg-card)] text-[12px] text-[var(--text-muted)] shadow-[var(--shadow-modal)]">
+                正在加载网络诊断…
+              </div>
+            </div>
+          }
+        >
+          <NetworkDiagnosticsModal
+            open={showNetworkDiagModal}
+            onClose={() => setShowNetworkDiagModal(false)}
+            proxyMode={dashboard?.state.proxyMode}
+            bypassSystemProxy={dashboard?.state.bypassSystemProxy}
+            savingSettings={savingSettings || !dashboard}
+            onSavePatch={handleSaveSettingsPatch}
+          />
+        </Suspense>
+      )}
 
       {/* Register Tako account Modal */}
       {showRegisterModal && (
@@ -4635,54 +4770,64 @@ export default function App() {
       />
 
       {/* Model Picker & Plaza Modal */}
-      <ModelPickerModal
-        appId={modelModalApp}
-        uiMode={uiMode}
-        onSwitchToDeveloperMode={() =>
-          handleChangeUiMode(
-            "developer",
-            "已切换到开发者模式，已恢复完整模型目录与原自定义配置",
-          )
-        }
-        appName={modelModalApp ? APP_DISPLAY_NAMES[modelModalApp] : ""}
-        appRunning={
-          modelModalApp
-            ? Boolean(dashboard?.apps.find((a) => a.id === modelModalApp)?.running)
-            : false
-        }
-        loggedIn={Boolean(dashboard?.account.loggedIn)}
-        apps={dashboard?.apps}
-        onClose={() => setModelModalApp(null)}
-        onSaved={(savedAppId, nextState, restarted) => {
-          const wasRunning = Boolean(
-            dashboard?.apps.find((a) => a.id === savedAppId)?.running,
-          );
-          setDashboard((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  state: nextState,
-                  apps: restarted
-                    ? prev.apps.map((a) =>
-                        a.id === savedAppId ? { ...a, running: true } : a,
-                      )
-                    : prev.apps,
-                }
-              : prev,
-          );
-          setModelModalApp(null);
-          if (restarted) {
-            setNeedsRestart((prev) => ({ ...prev, [savedAppId]: false }));
-            void loadDashboard(false);
-            showTransientNote(`${APP_DISPLAY_NAMES[savedAppId]} 模型列表已保存并重启生效`);
-          } else if (wasRunning) {
-            setNeedsRestart((prev) => ({ ...prev, [savedAppId]: true }));
-            showTransientNote(`${APP_DISPLAY_NAMES[savedAppId]} 模型设置已保存，重启应用后生效`);
-          } else {
-            showTransientNote(`${APP_DISPLAY_NAMES[savedAppId]} 模型设置已保存`);
+      {modelModalApp !== null && (
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[var(--backdrop)]">
+              <div className="px-4 py-2.5 rounded-[10px] border border-[var(--border)] bg-[var(--bg-card)] text-[12px] text-[var(--text-muted)] shadow-[var(--shadow-modal)]">
+                正在加载模型目录…
+              </div>
+            </div>
           }
-        }}
-      />
+        >
+          <ModelPickerModal
+            appId={modelModalApp}
+            uiMode={uiMode}
+            onSwitchToDeveloperMode={() =>
+              handleChangeUiMode(
+                "developer",
+                "已切换到开发者模式，已恢复完整模型目录与原自定义配置",
+              )
+            }
+            appName={APP_DISPLAY_NAMES[modelModalApp]}
+            appRunning={Boolean(
+              dashboard?.apps.find((a) => a.id === modelModalApp)?.running,
+            )}
+            loggedIn={Boolean(dashboard?.account.loggedIn)}
+            apps={dashboard?.apps}
+            onClose={() => setModelModalApp(null)}
+            onSaved={(savedAppId, nextState, restarted) => {
+              const wasRunning = Boolean(
+                dashboard?.apps.find((a) => a.id === savedAppId)?.running,
+              );
+              setDashboard((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      state: nextState,
+                      apps: restarted
+                        ? prev.apps.map((a) =>
+                            a.id === savedAppId ? { ...a, running: true } : a,
+                          )
+                        : prev.apps,
+                    }
+                  : prev,
+              );
+              setModelModalApp(null);
+              if (restarted) {
+                setNeedsRestart((prev) => ({ ...prev, [savedAppId]: false }));
+                void loadDashboard(false);
+                showTransientNote(`${APP_DISPLAY_NAMES[savedAppId]} 模型列表已保存并重启生效`);
+              } else if (wasRunning) {
+                setNeedsRestart((prev) => ({ ...prev, [savedAppId]: true }));
+                showTransientNote(`${APP_DISPLAY_NAMES[savedAppId]} 模型设置已保存，重启应用后生效`);
+              } else {
+                showTransientNote(`${APP_DISPLAY_NAMES[savedAppId]} 模型设置已保存`);
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* Tako In-App Announcements (bell drawer + banner detail + important popup) */}
       {showAnnouncementDrawer && (

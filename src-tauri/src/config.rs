@@ -4537,4 +4537,60 @@ mod tests {
             "https://tako.shiroha.tech/hub"
         );
     }
+
+    #[test]
+    fn legacy_v24x_state_auth_and_gateway_endpoint_json_deserialize_losslessly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(paths.switch_dir()).unwrap();
+
+        // Real v2.4.x camelCase state.json missing optional fields
+        fs::write(
+            paths.state_path(),
+            r#"{
+                "baseUrl": "https://custom.tako.example",
+                "manifestUrl": "https://dl.lven.asia/tako-switch/manifest.json",
+                "fallbackManifestUrl": "https://raw.githubusercontent.com/tako-dev/tako-switch/main/manifest/manifest.json",
+                "autoCheckUpdates": false,
+                "preferChineseUi": false,
+                "bypassSystemProxy": false,
+                "mcp": {
+                    "image": true,
+                    "video": false,
+                    "audio": true,
+                    "search": true,
+                    "consult": true
+                }
+            }"#,
+        )
+        .unwrap();
+        let state = read_switch_state(&paths);
+        assert_eq!(state.normalized_base_url(), "https://custom.tako.example");
+        assert!(!state.auto_check_updates);
+        assert!(!state.prefer_chinese_ui);
+        assert!(!state.bypass_system_proxy);
+        assert!(state.mcp.image);
+        assert!(!state.mcp.video);
+
+        // Real v2.4.x camelCase auth.json
+        fs::write(
+            paths.auth_path(),
+            r#"{
+                "apiKey": "cr_legacy_v24_user_key",
+                "apiId": "1024",
+                "authSource": "oauth"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_main_api_key(&paths).as_deref(),
+            Some("cr_legacy_v24_user_key")
+        );
+        assert_eq!(read_main_api_id(&paths).as_deref(), Some("1024"));
+
+        // Minimal v2.4.x gateway-endpoint.json
+        let gw_ep = paths.switch_dir().join("gateway-endpoint.json");
+        fs::write(&gw_ep, r#"{"port":18422,"preferred":18419}"#).unwrap();
+        assert_eq!(crate::agy_proxy::sync_active_gateway_port(&paths), 18422);
+    }
 }

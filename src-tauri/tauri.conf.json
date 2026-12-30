@@ -44,6 +44,9 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
+    "resources": {
+      "resources/modules/cloud-seats/agy-seat-runtime.mjs": "modules/cloud-seats/agy-seat-runtime.mjs"
+    },
     "macOS": {
       "minimumSystemVersion": "13.0"
     },

@@ -1,23 +1,32 @@
-import { useId, useMemo } from "react";
+import { useMemo } from "react";
 import {
   ArrowRightLeft,
-  Clock,
-  ExternalLink,
+  CheckCircle2,
   Laptop,
   LogOut,
+  Plus,
   RefreshCw,
-  Server,
-  ShieldCheck,
+  Sparkles,
   Terminal,
-  Wallet,
 } from "lucide-react";
-import { VehicleCard } from "./CloudSeatCards";
-import { clampPct, formatResetShort } from "./cloud-seat-format";
+import { CloudSeatBrandMark } from "./CloudSeatBrandMark";
+import {
+  AssignedNodesCard,
+  BoundDevicesCard,
+  DualTrackQuotaGrid,
+} from "./CloudSeatSections";
+import {
+  formatExpiryDate,
+  resolveActiveSeatTag,
+  resolvePurchasedSeats,
+} from "./cloud-seat-format";
 import type {
   CloudSeatActionKind,
   CloudSeatLaunchTarget,
   CloudSeatsSnapshot,
 } from "../lib/api";
+
+export { CloudSeatBrandMark };
 
 interface CloudSeatsPanelProps {
   snapshot: CloudSeatsSnapshot;
@@ -27,83 +36,7 @@ interface CloudSeatsPanelProps {
   onLaunch: (target: CloudSeatLaunchTarget, accountCode?: string | null) => void;
   onAction: (action: CloudSeatActionKind, accountCode?: string | null) => void;
   onOpenWebSeats: (url: string) => void;
-  onGoCliSetup: () => void;
-}
-
-export function CloudSeatBrandMark({ className = "h-5 w-5" }: { className?: string }) {
-  const uid = useId().replace(/:/g, "");
-  const gradId = `tako-seat-grad-${uid}`;
-  return (
-    <svg viewBox="0 0 28 28" fill="none" className={className} aria-hidden="true">
-      <defs>
-        <linearGradient id={gradId} x1="2" y1="2" x2="26" y2="26" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#6366F1" />
-          <stop offset="55%" stopColor="#8B5CF6" />
-          <stop offset="100%" stopColor="#0EA5E9" />
-        </linearGradient>
-      </defs>
-      <rect x="2" y="2" width="24" height="24" rx="7" fill={`url(#${gradId})`} />
-      <path
-        d="M9.4 17.8h8.9a3.1 3.1 0 0 0 .5-6.16A4.7 4.7 0 0 0 9.6 10.6a3.5 3.5 0 0 0-.2 7.2Z"
-        fill="white"
-        fillOpacity="0.95"
-      />
-      <path
-        d="M14 9.5l.85 2.05L16.9 12.4l-2.05.85L14 15.3l-.85-2.05-2.05-.85 2.05-.85L14 9.5Z"
-        fill={`url(#${gradId})`}
-      />
-    </svg>
-  );
-}
-
-export function ProviderBadgeMark({ provider, className = "h-7 w-7" }: { provider: string; className?: string }) {
-  const uid = useId().replace(/:/g, "");
-  const gradId = `seat-provider-${uid}`;
-  const isGpt = provider.toLowerCase().includes("gpt") || provider.toLowerCase().includes("codex");
-  if (isGpt) {
-    return (
-      <svg viewBox="0 0 28 28" fill="none" className={className} aria-hidden="true">
-        <defs>
-          <linearGradient id={gradId} x1="3" y1="3" x2="25" y2="25" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="#10B981" />
-            <stop offset="100%" stopColor="#059669" />
-          </linearGradient>
-        </defs>
-        <rect x="2" y="2" width="24" height="24" rx="8" fill={`url(#${gradId})`} fillOpacity="0.14" />
-        <rect x="2.5" y="2.5" width="23" height="23" rx="7.5" stroke={`url(#${gradId})`} strokeOpacity="0.38" />
-        <circle cx="14" cy="14" r="5.5" stroke={`url(#${gradId})`} strokeWidth="2.1" />
-        <circle cx="14" cy="14" r="2" fill={`url(#${gradId})`} />
-      </svg>
-    );
-  }
-  return (
-    <svg viewBox="0 0 28 28" fill="none" className={className} aria-hidden="true">
-      <defs>
-        <linearGradient id={gradId} x1="3" y1="3" x2="25" y2="25" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#4F46E5" />
-          <stop offset="55%" stopColor="#7C3AED" />
-          <stop offset="100%" stopColor="#06B6D4" />
-        </linearGradient>
-      </defs>
-      <rect x="2" y="2" width="24" height="24" rx="8" fill={`url(#${gradId})`} fillOpacity="0.14" />
-      <rect x="2.5" y="2.5" width="23" height="23" rx="7.5" stroke={`url(#${gradId})`} strokeOpacity="0.38" />
-      <path
-        d="M14 6.6c.48 3.65 2.75 5.92 6.4 6.4-3.65.48-5.92 2.75-6.4 6.4-.48-3.65-2.75-5.92-6.4-6.4 3.65-.48 5.92-2.75 6.4-6.4Z"
-        fill={`url(#${gradId})`}
-      />
-    </svg>
-  );
-}
-
-function formatExpiryDate(iso: string | null | undefined): string {
-  if (!iso) return "长期有效";
-  const ts = Date.parse(iso);
-  if (Number.isNaN(ts)) return iso;
-  const d = new Date(ts);
-  const yyyy = d.getFullYear();
-  const mm = String(d.getMonth() + 1).padStart(2, "0");
-  const dd = String(d.getDate()).padStart(2, "0");
-  return `${yyyy}-${mm}-${dd}`;
+  onGoCliSetup?: () => void;
 }
 
 export function CloudSeatsPanel({
@@ -114,381 +47,320 @@ export function CloudSeatsPanel({
   onLaunch,
   onAction,
   onOpenWebSeats,
-  onGoCliSetup,
 }: CloudSeatsPanelProps) {
   const activeLease = snapshot.activeLeases[0] ?? null;
   const mySummary = snapshot.mySummary ?? null;
   const usageTelemetry = snapshot.usageTelemetry ?? null;
-  const totalPurchasedSeats = useMemo(() => {
-    if (mySummary && mySummary.totalSeats > 0) return mySummary.totalSeats;
-    return snapshot.activeSubscriptions.reduce((acc, s) => acc + s.seatsPurchased, 0);
-  }, [mySummary, snapshot.activeSubscriptions]);
+  const poolSummary = snapshot.poolSummary ?? null;
+  const seatReady = snapshot.seatRuntimeReady ?? true;
 
-  const equivalentPro = mySummary?.equivalentProCount && mySummary.equivalentProCount > 0
-    ? mySummary.equivalentProCount
-    : totalPurchasedSeats;
-  const cycleUsedCny = mySummary?.cycleUsedCny ?? usageTelemetry?.cycleCostCny ?? usageTelemetry?.last7dCostCny ?? 0;
-  const devicesLimit = mySummary?.activeDevicesLimit && mySummary.activeDevicesLimit > 0 ? mySummary.activeDevicesLimit : 2;
-  const devicesUsedActive = mySummary?.activeDevicesUsed ?? mySummary?.boundDevices?.length ?? 0;
-  const unbindsRemaining = totalPurchasedSeats > 0 ? Math.max(0, mySummary?.unbindsRemaining ?? 1) : 0;
+  const totalPurchasedSeats = useMemo(
+    () => resolvePurchasedSeats(snapshot),
+    [snapshot],
+  );
+  const minPurchaseSeats =
+    poolSummary?.minPurchaseSeats && poolSummary.minPurchaseSeats > 0
+      ? poolSummary.minPurchaseSeats
+      : 5;
+  const unitPriceCny =
+    poolSummary?.unitPriceCny && poolSummary.unitPriceCny > 0
+      ? poolSummary.unitPriceCny
+      : 75;
+  const packPriceCny = Math.round(unitPriceCny * minPurchaseSeats);
+  const packCount = Math.max(1, Math.round(totalPurchasedSeats / minPurchaseSeats));
+
+  const cycleUsedCny =
+    mySummary?.cycleUsedCny ??
+    usageTelemetry?.cycleCostCny ??
+    usageTelemetry?.last7dCostCny ??
+    0;
+  const devicesLimit =
+    mySummary?.activeDevicesLimit && mySummary.activeDevicesLimit > 0
+      ? mySummary.activeDevicesLimit
+      : 2;
+  const devicesUsedActive =
+    mySummary?.activeDevicesUsed ?? mySummary?.boundDevices?.length ?? 0;
+  const unbindsRemaining =
+    totalPurchasedSeats > 0 ? Math.max(0, mySummary?.unbindsRemaining ?? 1) : 0;
   const canUnbind = totalPurchasedSeats > 0 && unbindsRemaining > 0;
   const assignedAccounts = mySummary?.assignedAccounts ?? [];
   const boundDevices = mySummary?.boundDevices ?? [];
   const combinedQuota = mySummary?.combinedQuota ?? null;
 
-  const sortedVehicles = useMemo(() => {
-    return [...snapshot.vehicles].sort((a, b) => {
-      if (a.isCurrentLease !== b.isCurrentLease) return a.isCurrentLease ? -1 : 1;
-      return b.window5hPct - a.window5hPct;
-    });
-  }, [snapshot.vehicles]);
-
+  const activeSeatTag = useMemo(() => resolveActiveSeatTag(snapshot), [snapshot]);
+  const hasActiveSession = Boolean(activeLease || mySummary?.hasActiveLease);
   const isBusy = busyKey !== null;
-  const reset5h = formatResetShort(combinedQuota?.next5hResetAt);
-  const reset7d = formatResetShort(combinedQuota?.next7dResetAt);
+  const cycleExpiresAt =
+    mySummary?.cycleExpiresAt ?? snapshot.activeSubscriptions[0]?.expiresAt;
 
   return (
     <div
       data-testid="cloud-seats-panel"
-      className="w-full max-w-[var(--density-page-max-w)] mx-auto px-[var(--density-page-px)] py-[var(--density-subpage-py)] flex flex-col gap-3.5"
+      className="w-full max-w-[var(--density-page-max-w)] mx-auto px-[var(--density-page-px)] py-[var(--density-subpage-py)] flex flex-col gap-3"
     >
-      {/* Top Header Strip */}
-      <section className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <CloudSeatBrandMark className="h-8 w-8 shrink-0" />
-          <div className="min-w-0">
+      {totalPurchasedSeats > 0 ? (
+        <>
+          {/* Unified Hero Summary Card */}
+          <section
+            data-testid="cloud-seats-hero-active"
+            className="tako-card-surface border border-[var(--success-border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] px-[var(--density-card-px)] py-3.5 flex flex-col gap-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex items-center gap-2 flex-wrap min-w-0">
+                <CloudSeatBrandMark className="h-6 w-6 shrink-0" />
+                <h1 className="text-[14.5px] font-semibold text-[var(--text-primary)] tracking-tight">
+                  Antigravity 云端坐席
+                </h1>
+                <span className="text-[10.5px] font-semibold px-2 py-0.5 rounded-full border border-[var(--success-border)] bg-[var(--success-soft)] text-[var(--success)]">
+                  生效中
+                </span>
+                <span className="text-[10.5px] font-medium px-2 py-0.5 rounded-full bg-[var(--bg-pill)] text-[var(--text-secondary)]">
+                  月费包干 · 不扣钱包
+                </span>
+                {hasActiveSession && (
+                  <span className="text-[10.5px] font-semibold px-2 py-0.5 rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)] font-mono">
+                    本机在线{activeSeatTag ? ` · ${activeSeatTag}` : ""}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  data-testid="cloud-seats-open-web"
+                  onClick={() => onOpenWebSeats(snapshot.seatsWebUrl)}
+                  className="tako-btn-press h-[30px] px-3 rounded-[8px] border border-[var(--accent-border)] bg-[var(--accent-soft)] hover:brightness-95 text-[12px] font-semibold text-[var(--accent)] inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
+                >
+                  <Plus className="h-3.5 w-3.5 shrink-0" />
+                  <span>加购 / 续费席位</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="cloud-seats-refresh"
+                  disabled={loading}
+                  onClick={onRefresh}
+                  className="tako-btn-press h-[30px] px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+                  <span>刷新</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-end justify-between gap-3 pt-2.5 border-t border-[var(--border)]">
+              <div>
+                <div className="flex flex-wrap items-baseline gap-2.5 tabular-nums">
+                  <span className="text-[40px] font-extrabold leading-none tracking-tight text-[var(--text-primary)]">
+                    {totalPurchasedSeats}x
+                  </span>
+                  <span className="text-[13.5px] font-semibold text-[var(--success)]">
+                    {packCount} 份 · Gemini + Claude 双轨独立额度
+                  </span>
+                </div>
+                {cycleExpiresAt && (
+                  <div className="mt-1.5 text-[11.5px] text-[var(--text-muted)] tabular-nums">
+                    30 天循环回满
+                    {typeof mySummary?.cycleDaysLeft === "number"
+                      ? ` · 剩余 ${mySummary.cycleDaysLeft} 天`
+                      : ""}
+                    {" · "}
+                    {formatExpiryDate(cycleExpiresAt)} 到期
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-4 sm:gap-5 tabular-nums">
+                <div data-testid="cloud-seats-kpi-usage" className="min-w-[110px]">
+                  <div className="text-[11px] text-[var(--text-muted)]">本周期折算参考</div>
+                  <div className="text-[16px] font-bold text-[var(--text-primary)] mt-0.5">
+                    ¥{cycleUsedCny.toFixed(2)}
+                  </div>
+                </div>
+                <div
+                  data-testid="cloud-seats-kpi-devices"
+                  className="pl-4 sm:pl-5 border-l border-[var(--border)] min-w-[110px]"
+                >
+                  <div className="text-[11px] text-[var(--text-muted)]">并发设备</div>
+                  <div className="text-[16px] font-bold text-[var(--text-primary)] mt-0.5">
+                    {devicesUsedActive}
+                    <span className="text-[12px] font-normal text-[var(--text-muted)] ml-1">
+                      / {devicesLimit} 台
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <DualTrackQuotaGrid
+            combinedQuota={combinedQuota}
+            fallback5hPct={mySummary?.usable5hPct ?? 0}
+            fallback7dPct={mySummary?.usable7dPct ?? 0}
+          />
+        </>
+      ) : (
+        /* Crisp 0-Seat Commercial Onboarding Card */
+        <section
+          data-testid="cloud-seats-hero-onboarding"
+          className="tako-card-surface border border-[var(--accent-border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] px-[var(--density-card-px)] py-3.5 flex flex-col gap-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 flex-wrap">
-              <h1 className="text-[16px] font-semibold text-[var(--text-primary)] tracking-tight">
+              <CloudSeatBrandMark className="h-6 w-6 shrink-0" />
+              <h1 className="text-[14.5px] font-semibold text-[var(--text-primary)] tracking-tight">
                 Antigravity 云端坐席
               </h1>
               <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--accent-border)]">
-                <ShieldCheck className="h-3 w-3" />
-                <span>白名单内测</span>
+                <Sparkles className="h-3 w-3" />
+                <span>双轨独立额度</span>
               </span>
             </div>
-            <p className="text-[12px] text-[var(--text-secondary)] mt-0.5">
-              自动高额度：当前节点耗尽或冷却时自动无感切高额度节点，无需手动换号，退出自动还原个人账号。
-            </p>
-          </div>
-        </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          {snapshot.user && (
-            <span className="hidden sm:inline-flex items-center gap-1.5 h-[32px] px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] text-[12px] font-medium text-[var(--text-secondary)] tabular-nums">
-              <Wallet className="h-3.5 w-3.5 text-[var(--success)]" />
-              <span>钱包 ¥{snapshot.user.remainCny.toFixed(2)}</span>
-            </span>
-          )}
-          <button
-            type="button"
-            data-testid="cloud-seats-open-web"
-            onClick={() => onOpenWebSeats(snapshot.seatsWebUrl)}
-            className="tako-btn-press h-[32px] px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
-          >
-            <ExternalLink className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
-            <span>前往主站管理</span>
-          </button>
-          <button
-            type="button"
-            data-testid="cloud-seats-refresh"
-            disabled={loading}
-            onClick={onRefresh}
-            className="tako-btn-press h-[32px] px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-            <span>刷新</span>
-          </button>
-        </div>
-      </section>
-
-      {/* v3 Hero Summary Card: Seat Protagonist + Cycle CNY + Reserved 5h/7d Bars */}
-      <section className="tako-card-surface border border-[var(--success-border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] overflow-hidden grid grid-cols-1 lg:grid-cols-2">
-        {/* Left: Seat Protagonist + Cycle Usage CNY + Device Quota */}
-        <div className="px-[var(--density-card-px)] py-4 flex flex-col justify-between gap-3">
-          <div>
-            <div className="flex items-center gap-2 text-[12px] font-semibold text-[var(--success)]">
-              <ShieldCheck className="h-3.5 w-3.5" />
-              <span>我的坐席</span>
-              <span className="text-[10.5px] px-2 py-0.5 rounded-full border border-[var(--success-border)] bg-[var(--success-soft)]">
-                {totalPurchasedSeats > 0 ? "生效中" : "未开通"}
-              </span>
-              {activeLease && (
-                <span className="text-[10.5px] px-2 py-0.5 rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]">
-                  本机在线
-                </span>
-              )}
-            </div>
-            <div className="mt-2 flex items-baseline gap-2 tabular-nums">
-              <span className="text-[48px] font-extrabold leading-none tracking-tight text-[var(--text-primary)]">
-                {totalPurchasedSeats}
-              </span>
-              <span className="text-[20px] font-bold text-[var(--text-secondary)]">席</span>
-              {totalPurchasedSeats > 0 && (
-                <span className="ml-1 text-[13px] font-semibold text-[var(--success)]">
-                  ≈ {equivalentPro} 个 Google Pro 账号
-                </span>
-              )}
-            </div>
-            {mySummary?.cycleExpiresAt && (
-              <div className="mt-1 text-[11.5px] text-[var(--text-muted)] tabular-nums">
-                固定 1 个月周期 · 剩余 {mySummary.cycleDaysLeft} 天（{formatExpiryDate(mySummary.cycleExpiresAt)} 到期）
-              </div>
-            )}
-          </div>
-
-          <div className="grid grid-cols-2 gap-3 pt-3 border-t border-[var(--border)]">
-            <div data-testid="cloud-seats-kpi-usage">
-              <div className="text-[11px] text-[var(--text-secondary)]">本周期已用参考</div>
-              <div className="text-[18px] font-bold text-[var(--text-primary)] tabular-nums mt-0.5">
-                ¥{cycleUsedCny.toFixed(2)}
-              </div>
-              <div className="text-[10.5px] text-[var(--text-muted)] mt-0.5">
-                按 Tako 按量价折算参考 · 含在月费内，不扣钱包
-              </div>
-            </div>
-            <div className="pl-3 border-l border-[var(--border)]" data-testid="cloud-seats-kpi-devices">
-              <div className="text-[11px] text-[var(--text-secondary)]">已绑定设备</div>
-              <div className="text-[18px] font-bold text-[var(--text-primary)] tabular-nums mt-0.5">
-                {devicesUsedActive}
-                <span className="text-[12px] font-normal text-[var(--text-muted)] ml-1">/ {devicesLimit} 台</span>
-              </div>
-              <div className="text-[10.5px] text-[var(--text-muted)] mt-0.5">
-                同时最多 {devicesLimit} 台 · {totalPurchasedSeats > 0 ? `本月剩余 ${unbindsRemaining}/1 次换绑` : "每月可换绑 1 次"} · 同机多开算 1 台
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {/* Right: Personal Usable Quota normalized to 100% */}
-        <div className="px-[var(--density-card-px)] py-4 border-t lg:border-t-0 lg:border-l border-[var(--border)] bg-[var(--bg-subtle)]/40 flex flex-col justify-between gap-3">
-          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--border)]">
-            <span className="text-[12.5px] font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5">
-              <Clock className="h-3.5 w-3.5 text-[var(--success)]" />
-              <span>我的可用额度</span>
-            </span>
-            <span className="text-[11px] text-[var(--text-muted)]">
-              按所购席位折算 100%
-            </span>
-          </div>
-
-          {combinedQuota && combinedQuota.quotaKnown ? (
-            <div className="flex flex-col gap-3.5">
-              {[
-                {
-                  label: "5 小时可用",
-                  usable: combinedQuota.myUsable5hPct,
-                  reset: reset5h,
-                },
-                {
-                  label: "本周可用",
-                  usable: combinedQuota.myUsable7dPct,
-                  reset: reset7d,
-                },
-              ].map((row) => (
-                <div key={row.label} className="flex flex-col gap-1.5">
-                  <div className="flex items-center justify-between text-[11.5px]">
-                    <span className="font-semibold text-[var(--text-primary)]">{row.label}</span>
-                    <span className="text-[11px] text-[var(--success)] font-medium">{row.reset || "实时监测中"}</span>
-                  </div>
-                  <div className="flex items-baseline gap-2 tabular-nums">
-                    <span className="text-[26px] font-bold leading-none text-[var(--text-primary)]">
-                      {Math.round(row.usable)}%
-                    </span>
-                    <span className="text-[11px] text-[var(--text-muted)]">我的可用</span>
-                  </div>
-                  <div className="h-2.5 w-full rounded-md bg-[var(--bg-pill)] overflow-hidden">
-                    <span className="block h-full bg-[var(--success)]" style={{ width: `${clampPct(row.usable)}%` }} />
-                  </div>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div className="py-4 text-center text-[12px] text-[var(--text-muted)]">
-              {totalPurchasedSeats > 0 ? "正在同步所分配云端账号的实时余量…" : "开通坐席后自动分配云端账号并锁定绿色专属份额"}
-            </div>
-          )}
-        </div>
-      </section>
-
-      {/* Quick Action Bar */}
-      <section className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] px-[var(--density-card-px)] py-3 flex flex-col gap-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              data-testid="cloud-seats-launch-hub"
-              disabled={isBusy || !snapshot.takoCliInstalled}
-              onClick={() => onLaunch("hub")}
-              className="tako-btn-press h-[32px] px-3.5 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
+              data-testid="cloud-seats-refresh"
+              disabled={loading}
+              onClick={onRefresh}
+              className="tako-btn-press h-[30px] px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
             >
-              <Laptop className="h-3.5 w-3.5 shrink-0" />
-              <span>{busyKey === "hub:auto" ? "正在启动桌面版..." : "启动桌面版（自动高额度）"}</span>
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+              <span>刷新</span>
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-2.5 border-t border-[var(--border)]">
+            <div className="flex flex-col gap-2 max-w-[580px]">
+              <div className="flex flex-wrap items-baseline gap-2 tabular-nums">
+                <h2 className="text-[20px] font-extrabold text-[var(--text-primary)] tracking-tight">
+                  {minPurchaseSeats}x 起购 · ¥{packPriceCny} / 份
+                </h2>
+                <span className="text-[11.5px] font-semibold text-[var(--accent)]">
+                  30 天包月循环回满
+                </span>
+              </div>
+
+              <div className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                <div className="inline-flex items-center gap-1.5">
+                  <CheckCircle2 className="h-3.5 w-3.5 text-[var(--success)] shrink-0" />
+                  <span>
+                    <strong className="text-[var(--text-primary)]">Gemini + Claude 双轨独立额度</strong>
+                    ，互不挤占，耗尽自动无感热切
+                  </span>
+                </div>
+                <div
+                  data-testid="cloud-seats-kpi-usage"
+                  className="inline-flex items-center gap-1.5"
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5 text-[var(--success)] shrink-0" />
+                  <span>
+                    <strong className="text-[var(--text-primary)]">月费包干 · 不扣钱包</strong>
+                    ，5 小时与周窗口持续循环回满
+                  </span>
+                </div>
+                <div
+                  data-testid="cloud-seats-kpi-devices"
+                  className="inline-flex items-center gap-1.5"
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5 text-[var(--success)] shrink-0" />
+                  <span>
+                    <strong className="text-[var(--text-primary)]">最多 {devicesLimit} 台设备同时在线</strong>
+                    ，同机多开算 1 台，每月可换绑 1 次
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              data-testid="cloud-seats-open-web"
+              onClick={() => onOpenWebSeats(snapshot.seatsWebUrl)}
+              className="tako-btn-press h-[36px] px-4 rounded-[9px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12.5px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <span>前往开通云端坐席 →</span>
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Native Desktop & CLI Launch Bar */}
+      <section className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] px-[var(--density-card-px)] py-2.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            data-testid="cloud-seats-launch-hub"
+            disabled={isBusy || !seatReady}
+            onClick={() => onLaunch("hub")}
+            className="tako-btn-press h-[32px] px-3.5 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
+          >
+            <Laptop className="h-3.5 w-3.5 shrink-0" />
+            <span>{busyKey === "hub:auto" ? "正在启动桌面版..." : "启动桌面版"}</span>
+          </button>
+
+          <div className="inline-flex items-center rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] overflow-hidden divide-x divide-[var(--border)]">
+            <button
+              type="button"
+              data-testid="cloud-seats-launch-cli"
+              disabled={isBusy || !seatReady}
+              onClick={() => onLaunch("cli")}
+              className="tako-btn-press h-[32px] px-3 bg-transparent hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
+            >
+              <Terminal className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
+              <span>{busyKey === "cli:auto" ? "正在启动 CLI..." : "CLI 坐席启动"}</span>
             </button>
 
             <button
               type="button"
               data-testid="cloud-seats-launch-tui"
-              disabled={isBusy || !snapshot.takoCliInstalled}
+              disabled={isBusy || !seatReady}
               onClick={() => onLaunch("tui")}
-              className="tako-btn-press h-[32px] px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
+              title="打开终端坐席交互面板 (TUI)"
+              className="tako-btn-press h-[32px] px-2.5 bg-[var(--bg-subtle)]/55 hover:bg-[var(--bg-subtle)] text-[11px] font-mono font-semibold text-[var(--text-secondary)] hover:text-[var(--accent)] inline-flex items-center transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
             >
-              <Terminal className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
-              <span>{busyKey === "tui:auto" ? "正在打开终端..." : "打开终端选车 TUI"}</span>
+              <span>{busyKey === "tui:auto" ? "..." : "TUI"}</span>
             </button>
-
-            <button
-              type="button"
-              data-testid="cloud-seats-launch-cli"
-              disabled={isBusy || !snapshot.takoCliInstalled}
-              onClick={() => onLaunch("cli")}
-              className="tako-btn-press h-[32px] px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
-            >
-              <Terminal className="h-3.5 w-3.5 text-[var(--text-secondary)] shrink-0" />
-              <span>CLI 坐席启动</span>
-            </button>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              data-testid="cloud-seats-hot-switch"
-              disabled={isBusy || !snapshot.takoCliInstalled}
-              onClick={() => onAction("switch")}
-              className="tako-btn-press h-[32px] px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
-            >
-              <ArrowRightLeft className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
-              <span>{busyKey === "switch:auto" ? "热切中..." : "零重启热切高额度"}</span>
-            </button>
-
-            {activeLease && (
-              <button
-                type="button"
-                data-testid="cloud-seats-release"
-                disabled={isBusy || !snapshot.takoCliInstalled}
-                onClick={() => onAction("release")}
-                className="tako-btn-press h-[32px] px-3 rounded-[8px] border border-[var(--danger-border)] bg-[var(--danger-soft)] hover:brightness-95 text-[12px] font-medium text-[var(--danger)] inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
-              >
-                <LogOut className="h-3.5 w-3.5 shrink-0" />
-                <span>{busyKey === "release:auto" ? "归还中..." : "归还并还原个人号"}</span>
-              </button>
-            )}
           </div>
         </div>
 
-        {!snapshot.takoCliInstalled && (
-          <div className="rounded-[8px] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--warning)]">
-            <span>尚未检测到 Tako CLI（云端坐席启动依赖 Tako CLI v0.3.84+），请先一键安装后再启动。</span>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            data-testid="cloud-seats-hot-switch"
+            disabled={isBusy || !seatReady}
+            onClick={() => onAction("switch")}
+            className="tako-btn-press h-[32px] px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
+          >
+            <ArrowRightLeft className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
+            <span>{busyKey === "switch:auto" ? "热切中..." : "零重启热切高额度"}</span>
+          </button>
+
+          {hasActiveSession && (
             <button
               type="button"
-              onClick={onGoCliSetup}
-              className="h-6 px-2.5 rounded-[6px] bg-[var(--bg-card)] border border-[var(--warning-border)] text-[11.5px] font-medium text-[var(--warning)] cursor-pointer whitespace-nowrap"
+              data-testid="cloud-seats-release"
+              disabled={isBusy || !seatReady}
+              onClick={() => onAction("release")}
+              className="tako-btn-press h-[32px] px-3 rounded-[8px] border border-[var(--danger-border)] bg-[var(--danger-soft)] hover:brightness-95 text-[12px] font-medium text-[var(--danger)] inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
             >
-              去安装 Tako CLI →
+              <LogOut className="h-3.5 w-3.5 shrink-0" />
+              <span>{busyKey === "release:auto" ? "归还中..." : "归还并还原个人号"}</span>
             </button>
-          </div>
-        )}
-      </section>
-
-      {/* Compact Assigned Cloud Accounts List */}
-      {assignedAccounts.length > 0 && (
-        <section className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] overflow-hidden">
-          <div className="px-[var(--density-card-px)] py-2.5 flex flex-wrap items-baseline justify-between gap-2 border-b border-[var(--border)]">
-            <h2 className="text-[13px] font-semibold text-[var(--text-primary)]">
-              已分配云端账号 ({assignedAccounts.length})
-            </h2>
-            <span className="text-[11px] text-[var(--text-muted)]">
-              系统自动分配 · 耗尽自动无缝切高额度节点
-            </span>
-          </div>
-          <div className="divide-y divide-[var(--border)]">
-            {assignedAccounts.map((acc) => (
-              <div
-                key={`${acc.index}-${acc.accountTag}`}
-                className="px-[var(--density-card-px)] py-2.5 flex flex-wrap items-center justify-between gap-3 text-[12px]"
-              >
-                <div className="flex items-center gap-2 min-w-0">
-                  <Server className="h-3.5 w-3.5 text-[var(--text-secondary)] shrink-0" />
-                  <strong className="text-[var(--text-primary)]">账号 #{acc.index}</strong>
-                  <code className="text-[11px] text-[var(--text-muted)] font-mono">· {acc.accountTag}</code>
-                  <span className="px-1.5 py-0.5 rounded text-[10.5px] font-semibold bg-[var(--success-soft)] text-[var(--success)] border border-[var(--success-border)]">
-                    {acc.assignedSeats}/{acc.totalSeats} 席 · {acc.exclusive ? "100% 独享" : `${Math.round(acc.reservedPct)}% 绿色保底`}
-                  </span>
-                </div>
-                <div className="flex items-center gap-3 text-[11.5px] tabular-nums text-[var(--text-secondary)]">
-                  <span>5h: <strong className="text-[var(--text-primary)]">{acc.quotaKnown ? `${Math.round(acc.myUsable5hPct)}%` : "--"}</strong></span>
-                  <span>周: <strong className="text-[var(--text-primary)]">{acc.quotaKnown ? `${Math.round(acc.myUsable7dPct)}%` : "--"}</strong></span>
-                </div>
-              </div>
-            ))}
-          </div>
-        </section>
-      )}
-
-      {/* Compact Bound Devices List (active X/2 + 1 monthly swap) */}
-      <section className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] overflow-hidden">
-        <div className="px-[var(--density-card-px)] py-2.5 flex flex-wrap items-baseline justify-between gap-2 border-b border-[var(--border)]">
-          <h2 className="text-[13px] font-semibold text-[var(--text-primary)]">
-            已绑定设备 ({devicesUsedActive}/{devicesLimit} 台)
-          </h2>
-          <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
-            同时最多 {devicesLimit} 台 · {totalPurchasedSeats > 0 ? `本月剩余 ${unbindsRemaining}/1 次换绑` : "每月可换绑 1 次"} · 同机多开算 1 台
-          </span>
+          )}
         </div>
-        {boundDevices.length === 0 ? (
-          <div className="px-[var(--density-card-px)] py-3 text-[11.5px] text-[var(--text-muted)]">
-            暂未绑定设备 · 启动云端坐席后自动按本机硬件指纹绑定（CLI / Tako Switch / 多窗口共用 1 个名额）。
-          </div>
-        ) : (
-          <div className="divide-y divide-[var(--border)]">
-            {boundDevices.map((dev) => (
-              <div
-                key={dev.deviceTag}
-                className="px-[var(--density-card-px)] py-2.5 flex flex-wrap items-center justify-between gap-2 text-[12px]"
-              >
-                <div className="flex items-center gap-2 min-w-0">
-                  <Laptop className="h-3.5 w-3.5 text-[var(--text-secondary)] shrink-0" />
-                  <span className="font-semibold text-[var(--text-primary)] truncate">{dev.deviceName || "云端坐席终端"}</span>
-                  <code className="text-[11px] text-[var(--text-muted)] font-mono">· {dev.deviceTag}</code>
-                  <span className="text-[11px] text-[var(--text-muted)]">{dev.deviceOsVersion || dev.deviceOs}</span>
-                </div>
-                <div className="flex items-center gap-2 text-[11px] tabular-nums">
-                  {dev.isOnline ? (
-                    <span className="text-[var(--success)] font-semibold">● 在线</span>
-                  ) : canUnbind ? (
-                    <span className="text-[var(--text-muted)]">已绑定 · 支持主站换绑</span>
-                  ) : (
-                    <span className="text-[var(--text-muted)]">
-                      已绑定 · {formatExpiryDate(dev.lockedUntil || mySummary?.deviceCycleUnlockAt)} 后开放换绑
-                    </span>
-                  )}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
       </section>
 
-      {/* Legacy Vehicle Grid fallback only when vehicles array is explicitly populated */}
-      {assignedAccounts.length === 0 && sortedVehicles.length > 0 && (
-        <section className="flex flex-col gap-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="text-[13px] font-semibold text-[var(--text-primary)]">
-              可用车舱池 ({sortedVehicles.length})
-            </h2>
-          </div>
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-            {sortedVehicles.map((vehicle) => (
-              <VehicleCard
-                key={vehicle.accountCode}
-                vehicle={vehicle}
-                busyKey={busyKey}
-                takoCliInstalled={snapshot.takoCliInstalled}
-                onLaunch={onLaunch}
-                onAction={onAction}
-              />
-            ))}
-          </div>
-        </section>
+      <AssignedNodesCard assignedAccounts={assignedAccounts} />
+
+      {(totalPurchasedSeats > 0 || boundDevices.length > 0) && (
+        <BoundDevicesCard
+          boundDevices={boundDevices}
+          devicesUsedActive={devicesUsedActive}
+          devicesLimit={devicesLimit}
+          totalPurchasedSeats={totalPurchasedSeats}
+          unbindsRemaining={unbindsRemaining}
+          canUnbind={canUnbind}
+          deviceCycleUnlockAt={mySummary?.deviceCycleUnlockAt}
+          onOpenWeb={() => onOpenWebSeats(snapshot.seatsWebUrl)}
+        />
       )}
     </div>
   );

@@ -40,6 +40,13 @@ pub const AGY_PROXY_PORT: u16 = 18419;
 pub const DEFAULT_GATEWAY_PORT: u16 = AGY_PROXY_PORT;
 pub const AGY_PROXY_URL: &str = "http://127.0.0.1:18419";
 pub const AGY_PROXY_HEALTH_PATH: &str = "/__tako_proxy_health";
+pub const AGY_PROXY_SHUTDOWN_PATH: &str = "/__tako_proxy_shutdown";
+
+static GATEWAY_SHUTDOWN_NOTIFY: OnceLock<Notify> = OnceLock::new();
+
+fn gateway_shutdown_notify() -> &'static Notify {
+    GATEWAY_SHUTDOWN_NOTIFY.get_or_init(Notify::new)
+}
 /// Bump whenever the local gateway adds wire-level behavior (e.g. model alias decoding,
 /// live model picker pricing descriptions) that older running daemon processes cannot serve safely.
 pub const GATEWAY_PROTOCOL_REV: u32 = 9;
@@ -10198,6 +10205,18 @@ async fn handle_request(
             }));
     }
 
+    if path == AGY_PROXY_SHUTDOWN_PATH && *req.method() == hyper::Method::POST {
+        gateway_shutdown_notify().notify_waiters();
+        let bytes = br#"{"ok":true,"shutting_down":true}"#.to_vec();
+        return Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .body(full_body(bytes))
+            .unwrap_or_else(|_| {
+                json_error_response(StatusCode::INTERNAL_SERVER_ERROR, "shutdown error")
+            }));
+    }
+
     if (*req.method() == hyper::Method::GET || *req.method() == hyper::Method::HEAD)
         && path.starts_with(CLAUDE_CODE_RELEASES_PREFIX)
     {
@@ -10939,10 +10958,15 @@ async fn serve_proxy_on_listener_with_client(
     });
 
     loop {
-        let (stream, _) = listener
-            .accept()
-            .await
-            .map_err(|e| format!("接受代理连接失败: {e}"))?;
+        let stream = tokio::select! {
+            res = listener.accept() => {
+                let (s, _) = res.map_err(|e| format!("接受代理连接失败: {e}"))?;
+                s
+            }
+            _ = gateway_shutdown_notify().notified() => {
+                return Ok(());
+            }
+        };
         let state_clone = state.clone();
         tokio::spawn(async move {
             let shared_tcp = Arc::new(std::sync::Mutex::new(stream));
@@ -12025,6 +12049,38 @@ pub fn stop_gateway_service_if_unused(paths: &AppPaths) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         Ok(())
+    }
+}
+
+/// Gracefully stops any in-process or local loopback Tako gateway listener without spawning
+/// external PowerShell / WMI processes (used before Windows NSIS self-update installation).
+pub fn shutdown_local_gateway_for_exit(paths: Option<&AppPaths>) {
+    if let Some(p) = paths {
+        let _ = stop_gateway_service_if_unused(p);
+    }
+    gateway_shutdown_notify().notify_waiters();
+    IN_PROCESS_PROXY_STARTED.store(0, Ordering::SeqCst);
+
+    let active = active_gateway_port();
+    let mut ports = vec![active];
+    if active != DEFAULT_GATEWAY_PORT {
+        ports.push(DEFAULT_GATEWAY_PORT);
+    }
+    for port in ports {
+        if !is_proxy_healthy(port) {
+            continue;
+        }
+        let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+            let req = format!(
+                "POST {AGY_PROXY_SHUTDOWN_PATH} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(req.as_bytes());
+            let mut buf = [0u8; 128];
+            let _ = stream.read(&mut buf);
+        }
     }
 }
 

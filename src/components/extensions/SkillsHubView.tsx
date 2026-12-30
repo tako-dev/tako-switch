@@ -609,24 +609,24 @@ export function SkillsHubView({
             <ExtSearchInput
               value={search}
               onChange={setSearch}
-              placeholder="搜索中文备注、英文名、描述或分类..."
+              placeholder="搜索技能名、备注或分类..."
               testId="ext-skills-search"
             />
             <AiOrganizeButton disabled={busy || loading} onClick={() => setOrganizeOpen(true)} />
             <span className="ml-auto shrink-0 text-[11px] text-[var(--text-muted)] tabular-nums">
               {tab === "installed"
                 ? query
-                  ? `命中 ${installed.length + visibleShared.length + visibleSystem.length} 项（我安装的 ${installed.length + visibleShared.length} · 系统内置 ${visibleSystem.length}）`
+                  ? `命中 ${installed.length + visibleShared.length + visibleSystem.length} 项`
                   : `${installed.length + visibleShared.length} 项`
                 : `${available.length} 项可发现`}
             </span>
             <ExtHelpPopover label="主副本与同步策略">
               <p>
-                主副本保存在 {snapshot?.masterDir || "~/.tako/switch/skills"}
-                。关闭全部平台仍会保留主副本；只有彻底卸载会删除它。
+                主副本位于 {snapshot?.masterDir || "~/.tako/switch/skills"}
+                ，关闭全部平台仍保留主副本，仅彻底卸载会删除。
               </p>
               <p className="mt-2">
-                自动模式优先使用目录软链，无权限时回退为复制。平台开关下方显示实际方式；有差异时可从主副本重新对齐。
+                自动模式优先软链，无权限时回退为复制。
               </p>
             </ExtHelpPopover>
           </div>
@@ -683,14 +683,7 @@ export function SkillsHubView({
           </div>
         ) : tab === "installed" ? (
           <>
-            <SkillStats
-              userCount={userSkills.length + sharedSkills.length}
-              systemSkills={systemSkills}
-              notedCount={[...userSkills, ...sharedSkills, ...systemSkills].filter((item) => noteOf("skill", item.skill.id)?.note).length}
-              total={userSkills.length + sharedSkills.length + systemSkills.length}
-              onOrganize={() => setOrganizeOpen(true)}
-            />
-            <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
               {([
                 ["all", `全部 ${userSkills.length + sharedSkills.length + systemSkills.length}`],
                 ["user", `我安装的 ${userSkills.length + sharedSkills.length}`],
@@ -701,7 +694,7 @@ export function SkillsHubView({
                   key={id}
                   type="button"
                   onClick={() => setOriginFilter(id)}
-                  className={`cursor-pointer rounded-md px-2 py-1 text-[11.5px] ${originFilter === id ? "bg-[var(--bg-card)] font-semibold shadow-[var(--shadow-segment)]" : "text-[var(--text-secondary)]"} ${id === "system" ? "text-[var(--system)]" : ""}`}
+                  className={`cursor-pointer rounded-md px-2 py-1 text-[11.5px] ${originFilter === id ? "bg-[var(--bg-card)] font-semibold shadow-[var(--shadow-segment)]" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"} ${id === "system" ? "text-[var(--system)]" : ""}`}
                 >
                   {id === "system" ? `🔒 ${label}` : label}
                 </button>
@@ -772,7 +765,7 @@ export function SkillsHubView({
                           }
                         />
                         <span
-                          className={`whitespace-nowrap text-[10.5px] leading-tight ${
+                          className={`whitespace-nowrap text-[10px] leading-tight ${
                             status.hasDiff
                               ? "font-medium text-[var(--warning)]"
                               : status.actualMethod
@@ -786,7 +779,7 @@ export function SkillsHubView({
                               ? "软链"
                               : status.actualMethod === "copy"
                                 ? "复制"
-                                : "未启用"}
+                                : "—"}
                         </span>
                       </div>
                     );
@@ -904,8 +897,8 @@ export function SkillsHubView({
             </div>
             )}
             {showEmptyState && (
-              <div className="flex flex-col items-center gap-2 py-12 text-center">
-                <FolderInput className="h-7 w-7 text-[var(--text-muted)]" />
+              <div className="flex flex-col items-center gap-2 py-10 text-center">
+                <FolderInput className="h-6 w-6 text-[var(--text-muted)]" />
                 <h3 className="text-[13px] font-medium">
                   {searching
                     ? "没有匹配的技能"
@@ -913,22 +906,17 @@ export function SkillsHubView({
                       ? "尚未安装自定义技能"
                       : "暂无已安装技能"}
                 </h3>
-                {ownEmpty && (
-                  <p className="max-w-[420px] text-[12px] text-[var(--text-secondary)]">
-                    上方展示系统内置与公共目录技能。导入自己的技能后会出现在这里。
-                  </p>
-                )}
                 {!searching && (
                   <button
                     type="button"
                     onClick={openImport}
-                    className="cursor-pointer text-[12px] text-[var(--accent)]"
+                    className="cursor-pointer text-[12px] text-[var(--accent)] hover:underline"
                   >
                     导入技能
                   </button>
                 )}
                 {searching && (
-                  <button type="button" onClick={() => setOrganizeOpen(true)} className="cursor-pointer text-[12px] text-[var(--ai-fg)]">
+                  <button type="button" onClick={() => setOrganizeOpen(true)} className="cursor-pointer text-[12px] text-[var(--ai-fg)] hover:underline">
                     AI 补全备注后再搜
                   </button>
                 )}
@@ -1348,65 +1336,6 @@ export function SkillsHubView({
   );
 }
 
-function SkillStats({
-  userCount,
-  systemSkills,
-  notedCount,
-  total,
-  onOrganize,
-}: {
-  userCount: number;
-  systemSkills: ReadonlySkill[];
-  notedCount: number;
-  total: number;
-  onOrganize: () => void;
-}) {
-  const byClient = EXT_PLATFORMS.map((platform) => ({
-    ...platform,
-    count: systemSkills.filter((item) => item.skill.client === platform.id).length,
-  }));
-  const missing = Math.max(total - notedCount, 0);
-  return (
-    <div className={`grid min-w-0 grid-cols-2 gap-2 ${systemSkills.length > 0 ? "min-[900px]:grid-cols-4" : "min-[900px]:grid-cols-3"}`}>
-      <Stat label="已安装合计" value={`${total}`} detail={`自装 ${userCount} + 内置 ${systemSkills.length}`} />
-      <Stat label="我安装的" value={`${userCount}`} detail="可同步、可卸载" accent />
-      {systemSkills.length > 0 && (
-        <div className="rounded-[10px] border border-dashed border-[var(--system-border)] bg-[var(--system-surface)] px-3 py-2">
-          <div className="text-[11px] text-[var(--text-muted)]">系统内置</div>
-          <div className="text-[19px] font-semibold text-[var(--system)]">{systemSkills.length}</div>
-          <div className="mt-1 flex flex-wrap gap-1">
-            {byClient.map((platform) => (
-              <span key={platform.id} className={`rounded bg-[var(--bg-subtle)] px-1 text-[10px] ${platform.count === 0 ? "opacity-45" : ""}`}>
-                {platform.label} {platform.count}
-              </span>
-            ))}
-          </div>
-        </div>
-      )}
-      <div className="rounded-[10px] border border-[var(--border)] bg-[var(--bg-card)] px-3 py-2">
-        <div className="text-[11px] text-[var(--text-muted)]">中文备注</div>
-        <div className="text-[19px] font-semibold">{total === 0 ? "0%" : `${Math.round((notedCount / total) * 100)}%`}</div>
-        {missing > 0 && (
-          <button type="button" onClick={onOrganize} className="mt-1 inline-flex cursor-pointer items-center gap-1 text-[11px] text-[var(--ai-fg)]">
-            <Sparkles className="h-3 w-3" />
-            AI 补全 {missing} 项
-          </button>
-        )}
-      </div>
-    </div>
-  );
-}
-
-function Stat({ label, value, detail, accent = false }: { label: string; value: string; detail: string; accent?: boolean }) {
-  return (
-    <div className={`rounded-[10px] border px-3 py-2 ${accent ? "border-[var(--accent-border)] bg-[var(--accent-soft)]/40" : "border-[var(--border)] bg-[var(--bg-card)]"}`}>
-      <div className="text-[11px] text-[var(--text-muted)]">{label}</div>
-      <div className="text-[19px] font-semibold">{value}</div>
-      <div className="text-[10.5px] text-[var(--text-muted)]">{detail}</div>
-    </div>
-  );
-}
-
 function SystemSkillBlock({
   open,
   onToggle,
@@ -1428,10 +1357,10 @@ function SystemSkillBlock({
 }) {
   const sourceDirs = [...new Set(skills.map((item) => item.sourceDir).filter(Boolean))];
   return (
-    <section data-testid="ext-system-skill-block" className="overflow-hidden rounded-[12px] border border-dashed border-[var(--system-border)] bg-[var(--system-surface)] [background-image:repeating-linear-gradient(135deg,rgba(142,166,204,.04)_0_8px,transparent_8px_16px)]">
-      <button type="button" data-testid="ext-system-skill-toggle" onClick={onToggle} className="flex w-full cursor-pointer items-center gap-2 px-3 py-2.5 text-left">
-        <span className="text-[12.5px] font-semibold text-[var(--system)]">系统内置只读 · {skills.length}</span>
-        <span className="min-w-0 truncate text-[11px] text-[var(--text-muted)]">由客户端随版本自带 · 不可删除、不可覆盖、不参与三端同步 · 可添加中文备注</span>
+    <section data-testid="ext-system-skill-block" className="overflow-hidden rounded-[12px] border border-dashed border-[var(--system-border)] bg-[var(--system-surface)]">
+      <button type="button" data-testid="ext-system-skill-toggle" onClick={onToggle} className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left">
+        <span className="text-[12px] font-semibold text-[var(--system)]">系统内置只读 · {skills.length}</span>
+        <span className="min-w-0 truncate text-[11px] text-[var(--text-muted)]">客户端自带，不参与三端同步</span>
         <span className="ml-auto shrink-0 text-[11px] text-[var(--system)]">{open ? "收起" : "展开"}</span>
       </button>
       {open && (
@@ -1457,12 +1386,11 @@ function SystemSkillBlock({
                   <NoteTitle subject={subject} record={notes?.entries[subject.key]} query={query} onEdit={() => onEdit(subject.key)} />
                   {EXT_PLATFORMS.map((platform) => (
                     <div key={platform.id} className="text-center text-[10.5px] text-[var(--text-muted)]">
-                      {item.skill.client === platform.id ? <span className="rounded border border-[var(--system-border)] bg-[var(--system-soft)] px-1 text-[var(--system)]">🔒自带</span> : "—"}
+                      {item.skill.client === platform.id ? <span className="rounded border border-[var(--system-border)] bg-[var(--system-soft)] px-1 text-[var(--system)]">自带</span> : "—"}
                     </div>
                   ))}
                   <div className="flex items-center justify-end gap-1 whitespace-nowrap text-[11px] text-[var(--system)]">
-                    <span>只读</span>
-                    <button type="button" aria-label={`编辑 ${item.skill.name} 的备注`} onClick={() => onEdit(subject.key)} className="grid h-6 w-6 place-items-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)]">
+                    <button type="button" aria-label={`编辑 ${item.skill.name} 的备注`} onClick={() => onEdit(subject.key)} className="grid h-6 w-6 place-items-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] cursor-pointer">
                       <Sparkles className="h-3 w-3" />
                     </button>
                     <ReadonlyPathMenu path={item.path} label={item.skill.name} />

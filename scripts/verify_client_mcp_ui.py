@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 from typing import Dict, List, Tuple
 
-PREF_CHINESE_SUBTITLE = "Codex / Claude 界面与中文回复 · 反重力系统菜单与中文交互"
+PREF_CHINESE_SUBTITLE = "Codex / Claude / 反重力界面与中文交互偏好。"
 
 REQUIRED_MCP_TOOL_SPECS = [
     ("tako_generate_image", "生图"),
@@ -67,7 +67,7 @@ REQUIRED_TESTIDS = [
     "plaza-unit-m",
     "plaza-unit-k",
     "plaza-quick-all",
-    "plaza-quick-promo",
+    "plaza-open-web-board",
     "plaza-quick-cheap",
     "plaza-quick-code",
     "plaza-quick-long",

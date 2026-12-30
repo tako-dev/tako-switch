@@ -10,7 +10,6 @@ import {
   Copy,
   Download,
   ExternalLink,
-  Flame,
   GitFork,
   Globe,
   Image as ImageIcon,
@@ -30,7 +29,6 @@ import {
   SlidersHorizontal,
   Sparkles,
   Terminal,
-  TrendingUp,
   Video as VideoIcon,
   Volume2,
   X,
@@ -51,13 +49,11 @@ import {
 } from "../lib/api";
 import { AppBrandIcon, CliToolIcon } from "./BrandIcons";
 import { ModelFamilyIcon } from "./ModelIcons";
-import { ParetoBoardView } from "./ParetoBoardView";
 import { CLI_TOOL_SHORT_NAMES, type CliDetailRoute } from "./UiPrimitives";
-import { buildModelPareto } from "../lib/pareto";
+import { DEFAULT_TAKO_ORIGIN } from "../lib/growth";
 import {
   formatOfficialDiscountBadge,
   formatPlazaMoney,
-  formatPromoBadge,
   matchesPlazaQuickFilter,
   readStoredPlazaCurrency,
   readStoredPlazaPriceMode,
@@ -80,6 +76,9 @@ import {
 } from "../lib/simple-roster";
 
 export type ModelSquareTarget = AppId | CliDetailRoute | "pareto";
+type ActiveSquareTarget = Exclude<ModelSquareTarget, "pareto">;
+
+const TAKO_WEB_PRICING_URL = `${DEFAULT_TAKO_ORIGIN}/pricing`;
 
 interface ModelPickerModalProps {
   appId: AppId | null;
@@ -102,8 +101,8 @@ interface ModelPickerModalProps {
 }
 
 type CategoryFilter = "__all__" | "__selected__" | string;
-type ModelSortBy = "default" | "rank" | "price" | "speed";
-type TargetBucket = "plaza" | "pareto" | "desktop" | "cli";
+type ModelSortBy = "default" | "price" | "speed";
+type TargetBucket = "plaza" | "desktop" | "cli";
 
 const DESKTOP_TABS: { id: AppId; label: string; shortLabel: string }[] = [
   { id: "claude", label: "Claude", shortLabel: "Claude" },
@@ -113,20 +112,16 @@ const DESKTOP_TABS: { id: AppId; label: string; shortLabel: string }[] = [
 ];
 
 const SIDEBAR_QUICK_FILTERS: {
-  id: Extract<PlazaQuickFilterId, "all" | "pareto" | "promo" | "cheap" | "long">;
+  id: Extract<PlazaQuickFilterId, "all" | "cheap" | "long">;
   label: string;
 }[] = [
   { id: "all", label: "全部" },
-  { id: "pareto", label: "帕累托前沿" },
-  { id: "promo", label: "限时特惠" },
   { id: "cheap", label: "≤9折" },
   { id: "long", label: "1M+ 上下文" },
 ];
 
-const ALL_QUICK_FILTER_IDS: PlazaQuickFilterId[] = [
+const ACTIVE_QUICK_FILTER_IDS: PlazaQuickFilterId[] = [
   "all",
-  "pareto",
-  "promo",
   "cheap",
   "code",
   "long",
@@ -190,36 +185,12 @@ const NON_TEXT_CONTEXT_CAPABILITIES = new Set([
   "search",
 ]);
 
-const SUB_CAPABILITY_TAG_LABELS: Record<string, string> = {
-  "video.first_last_frame": "首尾帧",
-  "video.audio_sync": "音画同步",
-  "video.multi_reference": "多参考图",
-  "video.edit": "视频编辑",
-  "video.extend": "视频续写",
-  "video.camera_control": "运镜控制",
-  "video.auto_duration": "智能时长",
-  "video.4k": "4K 超清",
-  "image.reference": "参考图",
-  "image.multi_reference": "多参考图",
-  "image.edit": "图像编辑",
-  "image.inpaint": "局部重绘",
-  "image.inpaint_mask": "局部重绘",
-  "image.4k": "4K 画质",
-  "music.vocal": "人声演唱",
-  "music.instrumental": "纯音乐",
-  "music.split_stems": "分轨提取",
-  "music.extend": "音乐续写",
-  "music.cover": "翻唱改编",
-  "tts.voice_clone": "声音克隆",
-  "tts.voice_design": "音色设计",
-  "tts.multi_speaker": "多角色对话",
-  "asr.diarize": "说话人分离",
-  "asr.diarization": "说话人分离",
-  "asr.timestamps": "词级时间戳",
-  reasoning: "深度推理",
-  code: "编程专长",
-  tool_use: "工具调用",
-};
+function normalizeSquareTarget(
+  t: ModelSquareTarget | null | undefined,
+): ActiveSquareTarget | null {
+  if (!t) return null;
+  return t === "pareto" ? "dsh-tako" : t;
+}
 
 function resolvePrimaryCapabilityOf(m: ClientModelOption): string {
   if (m.primaryCapability && m.primaryCapability.trim()) {
@@ -247,57 +218,15 @@ function isChatOrRouterModel(m: ClientModelOption): boolean {
   return resolvePrimaryCapabilityOf(m) === "chat";
 }
 
-function deriveModelSubCapabilityTags(m: ClientModelOption): string[] {
-  const out = new Set<string>(m.capabilityTags ?? []);
-  const v = m.mediaSpec?.video;
-  if (v) {
-    const modes = v.modes ?? [];
-    if (modes.includes("first_last_frame")) out.add("video.first_last_frame");
-    if (modes.includes("multi_reference") || (v.max_reference_images ?? 0) > 1) {
-      out.add("video.multi_reference");
-    }
-    if (modes.includes("video_edit")) out.add("video.edit");
-    if (modes.includes("video_extend")) out.add("video.extend");
-    if (v.audio?.native_audio_sync || v.audio?.toggleable_audio) {
-      out.add("video.audio_sync");
-    }
-    if ((v.camera_control ?? []).length > 0) out.add("video.camera_control");
-    if (v.durations?.supports_auto_duration) out.add("video.auto_duration");
-    if ((v.resolutions ?? []).some((r) => r.toLowerCase() === "4k")) out.add("video.4k");
-  }
-  const img = m.mediaSpec?.image;
-  if (img) {
-    const modes = img.modes ?? [];
-    if (modes.includes("reference")) out.add("image.reference");
-    if (modes.includes("multi_reference") || (img.max_reference_images ?? 0) > 1) {
-      out.add("image.multi_reference");
-    }
-    if (modes.includes("edit")) out.add("image.edit");
-    if (modes.includes("inpaint_mask")) out.add("image.inpaint_mask");
-    if ((img.resolutions ?? []).some((r) => r.toLowerCase() === "4k")) out.add("image.4k");
-  }
-  const mus = m.mediaSpec?.music;
-  if (mus) {
-    const modes = mus.modes ?? [];
-    if (modes.includes("vocal")) out.add("music.vocal");
-    if (modes.includes("instrumental")) out.add("music.instrumental");
-    if (modes.includes("split_stems")) out.add("music.split_stems");
-    if (modes.includes("extend")) out.add("music.extend");
-    if (modes.includes("cover")) out.add("music.cover");
-  }
-  return Array.from(out);
-}
-
-function isCliTarget(t: ModelSquareTarget): t is CliDetailRoute {
+function isCliTarget(t: ActiveSquareTarget): t is CliDetailRoute {
   return t.startsWith("cli:");
 }
 
-function getCliIdFromTarget(t: ModelSquareTarget): CliToolId | null {
+function getCliIdFromTarget(t: ActiveSquareTarget): CliToolId | null {
   return isCliTarget(t) ? (t.slice(4) as CliToolId) : null;
 }
 
-function getBucketForTarget(t: ModelSquareTarget): TargetBucket {
-  if (t === "pareto") return "pareto";
+function getBucketForTarget(t: ActiveSquareTarget): TargetBucket {
   if (t === "dsh-tako") return "plaza";
   if (isCliTarget(t)) return "cli";
   return "desktop";
@@ -383,7 +312,6 @@ interface ModelRowProps {
   lockedLast: boolean;
   isPrimaryPick: boolean;
   newerSeriesAvailable?: boolean;
-  isParetoFrontier?: boolean;
   copied: boolean;
   expanded: boolean;
   saving: boolean;
@@ -409,7 +337,6 @@ const ModelRow = memo(function ModelRow({
   lockedLast,
   isPrimaryPick,
   newerSeriesAvailable = false,
-  isParetoFrontier = false,
   copied,
   expanded,
   saving,
@@ -436,10 +363,12 @@ const ModelRow = memo(function ModelRow({
         : `${model.avgTps.toFixed(1)} t/s`
       : null;
 
-  const discountBadge = formatOfficialDiscountBadge(model.officialMultiplier);
-  const promoBadge = formatPromoBadge(model.promoEndsOn);
   const isPerRequest =
     model.quotaType === 1 || (model.requestUsd != null && model.inputUsdPerM == null);
+  const discountBadge =
+    !model.isFree && !isPerRequest
+      ? formatOfficialDiscountBadge(model.officialMultiplier)
+      : null;
 
   const inPrice = formatPlazaMoney(model.inputUsdPerM, { currency, tokenUnit });
   const cachePrice = formatPlazaMoney(model.cacheUsdPerM, { currency, tokenUnit });
@@ -468,14 +397,12 @@ const ModelRow = memo(function ModelRow({
     perToken: false,
   });
 
-  // Strict single-badge priority per Opus spec (no emoji, linear icons only):
-  // 1. Promo -> 2. Discount (<=1x) -> 3. Dynamic pricing -> 4. Primary Pick ("推荐")
+  // Single concise utility badge: Discount (<=1x) -> Dynamic pricing -> Recommended
   const primaryBadge: {
-    kind: "promo" | "discount" | "dynamic" | "recommended";
+    kind: "discount" | "dynamic" | "recommended";
     label: string;
-  } | null = promoBadge
-    ? { kind: "promo", label: promoBadge.replace(/^🔥\s*/, "") }
-    : discountBadge && (model.officialMultiplier ?? 2) <= 1.005
+  } | null =
+    discountBadge && (model.officialMultiplier ?? 2) <= 1.005
       ? { kind: "discount", label: discountBadge }
       : model.isDynamicPricing
         ? { kind: "dynamic", label: "阶梯计费" }
@@ -488,6 +415,7 @@ const ModelRow = memo(function ModelRow({
 
   return (
     <div
+      data-testid={`model-row-${model.id}`}
       className={`group relative transition-colors ${
         isCliActiveDefault
           ? "bg-[var(--accent-soft)]/50"
@@ -496,7 +424,7 @@ const ModelRow = memo(function ModelRow({
             : "bg-[var(--bg-card)]"
       }`}
     >
-      {/* Main Compact 2-Line Row (~54px) */}
+      {/* Main Compact 2-Line Row (~52px) */}
       <div
         role="button"
         tabIndex={0}
@@ -518,11 +446,13 @@ const ModelRow = memo(function ModelRow({
         {modeKind === "desktop" && !readOnlyDesktop && (
           <span
             aria-hidden="true"
-            className={`h-4 w-4 rounded-[5px] flex items-center justify-center shrink-0 transition ${
+            data-testid={`model-check-${model.id}`}
+            data-checked={checked ? "true" : "false"}
+            className={`h-4 w-4 rounded-[5px] flex items-center justify-center shrink-0 ${
               checked
                 ? "bg-[var(--accent)] text-white"
                 : "border border-[var(--border-strong)] bg-[var(--bg-card)]"
-            } ${isPreviewCheckbox && checked ? "opacity-55" : ""}`}
+            } ${isPreviewCheckbox && checked ? "opacity-60" : ""}`}
           >
             {lockedLast ? (
               <Lock className="h-2.5 w-2.5" />
@@ -535,7 +465,9 @@ const ModelRow = memo(function ModelRow({
         {modeKind === "cli" && (
           <span
             aria-hidden="true"
-            className={`h-4 w-4 rounded-full border flex items-center justify-center shrink-0 transition ${
+            data-testid={`model-radio-${model.id}`}
+            data-selected={radioSelected ? "true" : "false"}
+            className={`h-4 w-4 rounded-full border flex items-center justify-center shrink-0 ${
               radioSelected
                 ? "border-[var(--accent)] bg-[var(--accent-soft)]"
                 : "border-[var(--border-strong)] bg-[var(--bg-card)]"
@@ -550,7 +482,7 @@ const ModelRow = memo(function ModelRow({
         {/* Vendor / Family Icon */}
         <ModelFamilyIcon family={model.family} size="sm" />
 
-        {/* Center Identity + Meta (Strictly 2 clean lines) */}
+        {/* Center Identity + Context Window / Speed Meta */}
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5 min-w-0">
             <span className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
@@ -566,36 +498,6 @@ const ModelRow = memo(function ModelRow({
               </span>
             )}
 
-            {model.aihotRank != null && model.aihotRank > 0 && (
-              <span
-                data-testid={`model-rank-chip-${model.id}`}
-                title={
-                  model.aihotScore != null
-                    ? `AIHOT 综合能力第 #${model.aihotRank} 名（${model.aihotScore.toFixed(1)} 分）`
-                    : `AIHOT 综合能力第 #${model.aihotRank} 名`
-                }
-                className={`h-[18px] px-1.5 rounded-[5px] border text-[10px] font-mono tabular-nums inline-flex items-center shrink-0 whitespace-nowrap ${
-                  model.aihotRank <= 3
-                    ? "bg-[var(--warning-soft)] text-[var(--warning)] border-[var(--warning)]/30 font-bold"
-                    : model.aihotRank <= 10
-                      ? "bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent-border)] font-semibold"
-                      : "bg-[var(--bg-subtle)] text-[var(--text-secondary)] border-[var(--border)] font-medium"
-                }`}
-              >
-                #{model.aihotRank}
-              </span>
-            )}
-
-            {isParetoFrontier && (
-              <span
-                title="位于帕累托最优前沿：同能力档位下实付最省"
-                className="h-[18px] px-1.5 rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--accent-border)] text-[10px] font-semibold inline-flex items-center gap-0.5 shrink-0 whitespace-nowrap"
-              >
-                <TrendingUp className="h-2.5 w-2.5 shrink-0" />
-                <span>前沿</span>
-              </span>
-            )}
-
             {isCliActiveDefault && (
               <span className="h-[18px] px-1.5 rounded-[5px] bg-[var(--accent)] text-white text-[10px] font-semibold inline-flex items-center shrink-0 whitespace-nowrap">
                 默认
@@ -604,7 +506,7 @@ const ModelRow = memo(function ModelRow({
 
             {primaryBadge && (
               <span
-                className={`h-[18px] px-1.5 rounded-[5px] text-[10px] font-medium inline-flex items-center gap-0.5 shrink-0 whitespace-nowrap tabular-nums ${
+                className={`h-[18px] px-1.5 rounded-[5px] text-[10px] font-medium inline-flex items-center shrink-0 whitespace-nowrap tabular-nums ${
                   primaryBadge.kind === "dynamic"
                     ? "border border-[var(--border)] text-[var(--text-secondary)]"
                     : primaryBadge.kind === "recommended"
@@ -612,22 +514,14 @@ const ModelRow = memo(function ModelRow({
                       : ""
                 }`}
                 style={
-                  primaryBadge.kind === "promo"
+                  primaryBadge.kind === "discount"
                     ? {
-                        backgroundColor: "var(--warning-soft)",
-                        color: "var(--warning)",
+                        backgroundColor: "var(--success-soft)",
+                        color: "var(--success)",
                       }
-                    : primaryBadge.kind === "discount"
-                      ? {
-                          backgroundColor: "var(--success-soft)",
-                          color: "var(--success)",
-                        }
-                      : undefined
+                    : undefined
                 }
               >
-                {primaryBadge.kind === "promo" && (
-                  <Flame className="h-2.5 w-2.5 shrink-0" />
-                )}
                 <span>{primaryBadge.label}</span>
               </span>
             )}
@@ -638,7 +532,12 @@ const ModelRow = memo(function ModelRow({
             {ctxLabel && (
               <>
                 <span className="opacity-50 shrink-0">·</span>
-                <span className="shrink-0">{ctxLabel}</span>
+                <span
+                  data-testid={`model-ctx-${model.id}`}
+                  className="shrink-0 font-medium text-[var(--text-secondary)]"
+                >
+                  {ctxLabel}
+                </span>
               </>
             )}
             {speedText && (
@@ -651,7 +550,10 @@ const ModelRow = memo(function ModelRow({
         </div>
 
         {/* Right Vertically-Aligned Price Column */}
-        <div className="w-[104px] min-[820px]:w-[116px] text-right tabular-nums shrink-0 leading-tight">
+        <div
+          data-testid={`model-price-${model.id}`}
+          className="w-[104px] min-[820px]:w-[116px] text-right tabular-nums shrink-0 leading-tight"
+        >
           {model.isFree ? (
             <>
               <div className="text-[14px] font-semibold text-[var(--success)]">
@@ -744,6 +646,7 @@ const ModelRow = memo(function ModelRow({
                 <div className="relative">
                   <button
                     type="button"
+                    data-testid={`model-quick-cli-${model.id}`}
                     onClick={() => setApplyMenuOpen((prev) => !prev)}
                     title="快速应用到终端 CLI"
                     className="h-6 px-2 rounded-[6px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--accent-soft)] hover:border-[var(--accent-border)] text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--accent)] inline-flex items-center gap-0.5 transition cursor-pointer whitespace-nowrap"
@@ -805,7 +708,7 @@ const ModelRow = memo(function ModelRow({
           <button
             type="button"
             onClick={() => onToggleExpand(model.id)}
-            title={expanded ? "收起详情" : "展开价格明细与渠道"}
+            title={expanded ? "收起详情" : "展开价格与规格明细"}
             aria-label={expanded ? "收起详情" : "展开详情"}
             aria-expanded={expanded}
             className={`h-6 w-6 rounded-[6px] inline-flex items-center justify-center transition cursor-pointer ${
@@ -823,10 +726,10 @@ const ModelRow = memo(function ModelRow({
         </div>
       </div>
 
-      {/* Accordion Expanded Detail Section */}
+      {/* Accordion Expanded Detail Section (2-Column Focused Pricing & Specs) */}
       {expanded && (
         <div
-          className="border-t border-[var(--border)]/70 bg-[var(--bg-subtle)]/55 px-4 py-3 pl-[42px] min-[820px]:pl-[48px] text-[11px] flex flex-col gap-2.5"
+          className="border-t border-[var(--border)]/70 bg-[var(--bg-subtle)]/55 px-4 py-2.5 pl-[42px] min-[820px]:pl-[48px] text-[11px] flex flex-col gap-2"
           onClick={(e) => e.stopPropagation()}
         >
           {model.description && (
@@ -835,7 +738,7 @@ const ModelRow = memo(function ModelRow({
             </p>
           )}
 
-          <div className="grid grid-cols-1 min-[600px]:grid-cols-3 gap-3.5">
+          <div className="grid grid-cols-1 min-[560px]:grid-cols-2 gap-3.5">
             {/* Col 1: Detailed Pricing Breakdown */}
             <div className="flex flex-col gap-1">
               <div className="text-[10.5px] font-semibold text-[var(--text-muted)] mb-0.5">
@@ -880,22 +783,33 @@ const ModelRow = memo(function ModelRow({
                       </span>
                     </div>
                   )}
-                  {model.cacheHitRate != null && (
-                    <div className="flex items-center justify-between gap-2 tabular-nums">
-                      <span className="text-[var(--text-secondary)]">缓存命中率</span>
-                      <span className="font-medium text-[var(--text-primary)]">
-                        {(model.cacheHitRate * 100).toFixed(1)}%
-                      </span>
-                    </div>
-                  )}
                 </>
               )}
             </div>
 
             {/* Col 2: Specs & Capabilities */}
             <div className="flex flex-col gap-1.5">
-              <div className="text-[10.5px] font-semibold text-[var(--text-muted)]">
-                能力与规格
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10.5px] font-semibold text-[var(--text-muted)]">
+                  能力与规格
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onCopyId(model.id)}
+                  className="h-5 px-1.5 rounded-[5px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer transition"
+                >
+                  {copied ? (
+                    <>
+                      <Check className="h-2.5 w-2.5 text-[var(--success)]" />
+                      <span className="text-[var(--success)]">已复制</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-2.5 w-2.5" />
+                      <span>复制 ID</span>
+                    </>
+                  )}
+                </button>
               </div>
               <div className="flex flex-wrap gap-1">
                 {(model.capabilities ?? []).length > 0 ? (
@@ -912,16 +826,11 @@ const ModelRow = memo(function ModelRow({
                 )}
               </div>
               <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[10.5px] text-[var(--text-secondary)] tabular-nums">
-                {model.aihotRank != null && model.aihotRank > 0 && (
-                  <span className="font-medium text-[var(--text-primary)]">
-                    AIHOT #{model.aihotRank}
-                    {model.aihotScore != null ? ` (${model.aihotScore.toFixed(1)}分)` : ""}
-                    {isParetoFrontier ? " · 帕累托前沿" : ""}
-                  </span>
-                )}
                 {ctxLabel && <span>上下文 {ctxLabel}</span>}
                 {model.effortLevels.length > 0 && (
-                  <span>推理 {model.effortLevels.length} 档 · {model.effortLevels.join(" / ")}</span>
+                  <span>
+                    推理 {model.effortLevels.length} 档 · {model.effortLevels.join(" / ")}
+                  </span>
                 )}
                 {model.avgLatencyMs != null && model.avgLatencyMs > 0 && (
                   <span>耗时 {(model.avgLatencyMs / 1000).toFixed(1)}s</span>
@@ -931,75 +840,6 @@ const ModelRow = memo(function ModelRow({
                 )}
               </div>
             </div>
-
-            {/* Col 3: Channels & Official Ratio */}
-            <div className="flex flex-col gap-1">
-              <div className="text-[10.5px] font-semibold text-[var(--text-muted)] mb-0.5">
-                渠道与官方价
-              </div>
-              {model.channels.length > 0 ? (
-                <div className="flex flex-col gap-1 tabular-nums">
-                  {model.channels.slice(0, 4).map((c, idx) => {
-                    const diffPct = Math.round((c.ratio - 1) * 100);
-                    return (
-                      <div
-                        key={idx}
-                        className="flex items-center justify-between gap-2 text-[10.5px]"
-                      >
-                        <span className="text-[var(--text-secondary)] truncate">
-                          {c.name}
-                        </span>
-                        <span className="inline-flex items-center gap-1.5 shrink-0">
-                          <span className="font-mono text-[var(--text-primary)]">
-                            {c.ratio}x
-                          </span>
-                          {diffPct < 0 && (
-                            <span className="text-[var(--success)] font-medium">
-                              {diffPct}%
-                            </span>
-                          )}
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              ) : (
-                <div className="text-[10.5px] text-[var(--text-secondary)] tabular-nums">
-                  {model.vendorName ? `${model.vendorName} · ` : ""}
-                  {discountBadge ?? "按实时网关折率计费"}
-                </div>
-              )}
-            </div>
-          </div>
-
-          <div className="flex items-center justify-end gap-2 pt-0.5">
-            {model.aihotUrl && (
-              <button
-                type="button"
-                onClick={() => void api.openUrl(model.aihotUrl!)}
-                className="h-6 px-2 rounded-[6px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer transition"
-              >
-                <ExternalLink className="h-3 w-3" />
-                <span>AIHOT 评测</span>
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => onCopyId(model.id)}
-              className="h-6 px-2 rounded-[6px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer transition"
-            >
-              {copied ? (
-                <>
-                  <Check className="h-3 w-3 text-[var(--success)]" />
-                  <span className="text-[var(--success)]">已复制 ID</span>
-                </>
-              ) : (
-                <>
-                  <Copy className="h-3 w-3" />
-                  <span>复制 ID</span>
-                </>
-              )}
-            </button>
           </div>
         </div>
       )}
@@ -1026,11 +866,13 @@ export function ModelPickerModal({
   onClose,
   onSaved,
 }: ModelPickerModalProps) {
-  const effectiveInitial: ModelSquareTarget | null = target ?? appId;
+  const rawInitial: ModelSquareTarget | null = target ?? appId;
+  const effectiveInitial: ActiveSquareTarget | null =
+    normalizeSquareTarget(rawInitial);
   const isPage = presentation === "page";
   const isSimpleMode = uiMode === "simple";
 
-  const [activeTarget, setActiveTarget] = useState<ModelSquareTarget>(
+  const [activeTarget, setActiveTarget] = useState<ActiveSquareTarget>(
     effectiveInitial ?? "dsh-tako",
   );
   const [loading, setLoading] = useState(false);
@@ -1047,7 +889,6 @@ export function ModelPickerModal({
   const [quickFilter, setQuickFilter] = useState<PlazaQuickFilterId>("all");
   const [capabilityFilter, setCapabilityFilter] = useState<ModelCapability | null>(null);
   const [primaryCapTab, setPrimaryCapTab] = useState<string>("chat");
-  const [subCapTagFilter, setSubCapTagFilter] = useState<string | null>(null);
   const [simpleShowAll, setSimpleShowAll] = useState<boolean>(false);
   const [showOlderCodex, setShowOlderCodex] = useState(false);
   const [sortBy, setSortBy] = useState<ModelSortBy>("default");
@@ -1075,12 +916,10 @@ export function ModelPickerModal({
 
   const activeBucket = getBucketForTarget(activeTarget);
   const activeCliId = getCliIdFromTarget(activeTarget);
-  const activeFetchAppId: AppId =
-    isCliTarget(activeTarget) || activeTarget === "pareto"
-      ? "dsh-tako"
-      : activeTarget;
+  const activeFetchAppId: AppId = isCliTarget(activeTarget)
+    ? "dsh-tako"
+    : activeTarget;
   const isPlazaOverview = activeTarget === "dsh-tako";
-  const isParetoView = activeTarget === "pareto";
   const isDesktopTarget = activeBucket === "desktop";
   const isCliMode = activeBucket === "cli";
 
@@ -1090,7 +929,6 @@ export function ModelPickerModal({
     [activeCliId, cliTools],
   );
 
-  // Reset pending CLI candidate when switching CLI tool or when its saved model updates
   useEffect(() => {
     setPendingCliModel(null);
     setShowOlderCodex(false);
@@ -1203,7 +1041,6 @@ export function ModelPickerModal({
       setQuickFilter("all");
       setCapabilityFilter(null);
       setPrimaryCapTab("chat");
-      setSubCapTagFilter(null);
       setSimpleShowAll(false);
       setSortBy("default");
       setExpandedId(null);
@@ -1224,8 +1061,12 @@ export function ModelPickerModal({
     cacheRef.current = {};
     setActiveCategory("__all__");
     setExpandedId(null);
+    if (activeTarget !== "dsh-tako") {
+      setQuickFilter((prev) => (prev === "image" ? "all" : prev));
+      setCapabilityFilter((prev) => (prev === "image" ? null : prev));
+    }
     void loadModels(activeFetchAppId);
-  }, [effectiveInitial, activeFetchAppId, uiMode, loadModels]);
+  }, [activeFetchAppId, activeTarget, effectiveInitial, uiMode, loadModels]);
 
   const recommendedSet = useMemo(() => {
     if (!data) return new Set<string>();
@@ -1267,7 +1108,6 @@ export function ModelPickerModal({
     recommendedSet,
   ]);
 
-  // Track unsaved changes for desktop save indicator dot
   const isDesktopDirty = useMemo(() => {
     if (!isDesktopTarget || !data) return false;
     if (mode !== data.filter.mode) return true;
@@ -1298,7 +1138,6 @@ export function ModelPickerModal({
 
   const baseScopedModels = useMemo(() => {
     if (!data) return [];
-    // CLI model pickers strictly keep only chat / router models (never video/music/image/TTS)
     const pool = isCliMode ? data.models.filter(isChatOrRouterModel) : data.models;
     if (!isSimpleMode || simpleShowAll || deferredSearch.trim().length > 0) {
       return pool;
@@ -1306,8 +1145,6 @@ export function ModelPickerModal({
 
     const activePresetMap = serverSimpleIdsByApp ?? SIMPLE_MODE_MODELS_BY_APP;
     if (isDesktopTarget) {
-      // Prefer the backend's authoritative Simple Mode filter when populated
-      // (already resolved from server recommended_models + noise filtering + Codex series folding).
       const backendSimpleIds =
         data.filter.mode === "custom" && data.filter.enabledIds.length > 0
           ? data.filter.enabledIds
@@ -1325,9 +1162,11 @@ export function ModelPickerModal({
         const exact = pool.filter((m) => allow.has(m.id.toLowerCase()));
         if (exact.length > 0) return exact;
       }
-      // Codex simple mode never falls back to every GPT row: an unmatched
-      // allowlist still shows only the latest of each series.
-      if (activeFetchAppId === "codex" && codexSeriesFold && codexSeriesFold.latestIds.length > 0) {
+      if (
+        activeFetchAppId === "codex" &&
+        codexSeriesFold &&
+        codexSeriesFold.latestIds.length > 0
+      ) {
         const allow = new Set(codexSeriesFold.latestIds.map((id) => id.toLowerCase()));
         if (showOlderCodex) {
           for (const id of codexSeriesFold.foldedIds) allow.add(id.toLowerCase());
@@ -1390,8 +1229,16 @@ export function ModelPickerModal({
     const seen = new Set<string>();
     const tabs: { id: string; label: string; count: number }[] = [];
 
-    // Always lead with Chat (default clean entry) + server-registered open capabilities + any discovered open capabilities
-    const defaultOrder = ["chat", "image", "video", "music", "tts", "asr", "search", "systemone"];
+    const defaultOrder = [
+      "chat",
+      "image",
+      "video",
+      "music",
+      "tts",
+      "asr",
+      "search",
+      "systemone",
+    ];
     for (const def of registry) {
       const id = def.id === "router" ? "chat" : def.id;
       if (seen.has(id)) continue;
@@ -1429,40 +1276,6 @@ export function ModelPickerModal({
     });
   }, [baseScopedModels, isPlazaOverview, primaryCapTab]);
 
-  const activeSubCapabilityChips = useMemo(() => {
-    if (!isPlazaOverview || primaryCapTab === "__all__") return [];
-    const tagLabelMap = new Map<string, string>();
-    for (const td of data?.capabilityTagRegistry ?? []) {
-      tagLabelMap.set(td.id, td.labelZh);
-    }
-    const counts = new Map<string, number>();
-    for (const m of scopedModels) {
-      for (const tag of deriveModelSubCapabilityTags(m)) {
-        if (primaryCapTab === "chat" && tag.includes(".")) continue;
-        if (
-          primaryCapTab !== "chat" &&
-          !tag.startsWith(`${primaryCapTab}.`) &&
-          !(primaryCapTab === "audio" && (tag.startsWith("tts.") || tag.startsWith("asr.")))
-        ) {
-          continue;
-        }
-        counts.set(tag, (counts.get(tag) ?? 0) + 1);
-      }
-    }
-    return Array.from(counts.entries())
-      .map(([id, count]) => ({
-        id,
-        label: tagLabelMap.get(id) ?? SUB_CAPABILITY_TAG_LABELS[id] ?? id.split(".").pop() ?? id,
-        count,
-      }))
-      .sort((a, b) => b.count - a.count || a.id.localeCompare(b.id));
-  }, [data?.capabilityTagRegistry, isPlazaOverview, primaryCapTab, scopedModels]);
-
-  const paretoData = useMemo(
-    () => buildModelPareto(data?.models ?? []),
-    [data],
-  );
-
   const quickFilterCounts = useMemo(() => {
     const counts: Record<PlazaQuickFilterId, number> = {
       all: 0,
@@ -1475,18 +1288,14 @@ export function ModelPickerModal({
     };
     if (!data) return counts;
     for (const m of scopedModels) {
-      for (const qId of ALL_QUICK_FILTER_IDS) {
-        if (qId === "pareto") {
-          if (paretoData.frontierIds.has(m.id.toLowerCase())) {
-            counts.pareto += 1;
-          }
-        } else if (matchesPlazaQuickFilter(m, qId)) {
+      for (const qId of ACTIVE_QUICK_FILTER_IDS) {
+        if (matchesPlazaQuickFilter(m, qId)) {
           counts[qId] += 1;
         }
       }
     }
     return counts;
-  }, [data, paretoData.frontierIds, scopedModels]);
+  }, [data, scopedModels]);
 
   const familyStats = useMemo(() => {
     if (!data) return [];
@@ -1504,15 +1313,10 @@ export function ModelPickerModal({
     if (!data) return [];
     const q = deferredSearch.trim().toLowerCase();
     const matched = scopedModels.filter((m) => {
-      if (quickFilter === "pareto") {
-        if (!paretoData.frontierIds.has(m.id.toLowerCase())) return false;
-      } else if (!matchesPlazaQuickFilter(m, quickFilter)) {
+      if (!matchesPlazaQuickFilter(m, quickFilter)) {
         return false;
       }
       if (capabilityFilter && !(m.capabilities ?? []).includes(capabilityFilter)) {
-        return false;
-      }
-      if (subCapTagFilter && !deriveModelSubCapabilityTags(m).includes(subCapTagFilter)) {
         return false;
       }
       if (activeCategory === "__selected__") {
@@ -1527,8 +1331,7 @@ export function ModelPickerModal({
         m.family.toLowerCase().includes(q) ||
         (m.vendorName ?? "").toLowerCase().includes(q) ||
         m.description.toLowerCase().includes(q) ||
-        (m.tags ?? []).some((t) => t.toLowerCase().includes(q)) ||
-        deriveModelSubCapabilityTags(m).some((t) => t.toLowerCase().includes(q))
+        (m.tags ?? []).some((t) => t.toLowerCase().includes(q))
       );
     });
 
@@ -1539,8 +1342,6 @@ export function ModelPickerModal({
       if (activeFetchAppId !== "codex" || foldedKeys.size === 0) return true;
       const key = m.id.toLowerCase();
       if (!foldedKeys.has(key)) return true;
-      // Search, an explicit expand, or an already-selected older model keeps
-      // the row visible. Nothing here rewrites the saved selection.
       if (q || showOlderCodex || checkedIds.has(key)) return true;
       return false;
     });
@@ -1548,22 +1349,7 @@ export function ModelPickerModal({
     if (sortBy === "default") return visible;
 
     const indexed = visible.map((item, idx) => ({ item, idx }));
-    if (sortBy === "rank") {
-      indexed.sort((a, b) => {
-        const ra =
-          a.item.aihotRank != null && a.item.aihotRank > 0
-            ? a.item.aihotRank
-            : null;
-        const rb =
-          b.item.aihotRank != null && b.item.aihotRank > 0
-            ? b.item.aihotRank
-            : null;
-        if (ra == null && rb == null) return a.idx - b.idx;
-        if (ra == null) return 1;
-        if (rb == null) return -1;
-        return ra !== rb ? ra - rb : a.idx - b.idx;
-      });
-    } else if (sortBy === "price") {
+    if (sortBy === "price") {
       indexed.sort((a, b) => {
         const pa = getEffectiveSortPrice(a.item, priceMode);
         const pb = getEffectiveSortPrice(b.item, priceMode);
@@ -1591,35 +1377,24 @@ export function ModelPickerModal({
     codexSeriesFold,
     data,
     deferredSearch,
-    paretoData.frontierIds,
     priceMode,
     quickFilter,
     scopedModels,
     showOlderCodex,
     sortBy,
-    subCapTagFilter,
   ]);
 
-  // Semantic grouping in default browsing view (Opus spec: 日常首选 / 难题进阶 / 更多模型 + CLI active default pinned)
+  // Unified flat list (only CLI active default is pinned to top in CLI mode)
   const displayGroups = useMemo(() => {
     const activeDefaultKey =
       isCliMode && activeCliTool ? activeCliTool.model.toLowerCase() : null;
 
-    const pinnedModel =
-      activeDefaultKey
-        ? filteredModels.find((m) => m.id.toLowerCase() === activeDefaultKey) ?? null
-        : null;
+    const pinnedModel = activeDefaultKey
+      ? filteredModels.find((m) => m.id.toLowerCase() === activeDefaultKey) ?? null
+      : null;
     const rest = pinnedModel
       ? filteredModels.filter((m) => m.id.toLowerCase() !== activeDefaultKey)
       : filteredModels;
-
-    const shouldSemanticGroup =
-      sortBy === "default" &&
-      quickFilter === "all" &&
-      !capabilityFilter &&
-      activeCategory === "__all__" &&
-      !deferredSearch.trim() &&
-      rest.length > 0;
 
     const groups: {
       id: string;
@@ -1632,73 +1407,22 @@ export function ModelPickerModal({
       groups.push({
         id: "cli-default",
         title: "当前默认",
-        subtitle: activeCliTool ? `${CLI_TOOL_SHORT_NAMES[activeCliTool.id]} 正在使用` : undefined,
+        subtitle: activeCliTool
+          ? `${CLI_TOOL_SHORT_NAMES[activeCliTool.id]} 正在使用`
+          : undefined,
         models: [pinnedModel],
       });
     }
 
-    if (!shouldSemanticGroup) {
-      if (rest.length > 0) {
-        groups.push({
-          id: "flat",
-          models: rest,
-        });
-      }
-      return groups;
-    }
-
-    const daily: ClientModelOption[] = [];
-    const advanced: ClientModelOption[] = [];
-    const others: ClientModelOption[] = [];
-
-    for (const m of rest) {
-      if (isGeminiModel(m)) {
-        daily.push(m);
-      } else if (isClaudeModel(m)) {
-        advanced.push(m);
-      } else {
-        others.push(m);
-      }
-    }
-
-    if (daily.length > 0) {
+    if (rest.length > 0) {
       groups.push({
-        id: "daily",
-        title: "日常首选",
-        subtitle: "高性价比，覆盖大多数日常任务",
-        models: daily,
-      });
-    }
-    if (advanced.length > 0) {
-      groups.push({
-        id: "advanced",
-        title: "难题进阶",
-        subtitle: "复杂推理与长链路编程",
-        models: advanced,
-      });
-    }
-    if (others.length > 0) {
-      groups.push({
-        id: "others",
-        title: daily.length > 0 || advanced.length > 0 ? "更多模型" : undefined,
-        subtitle:
-          daily.length > 0 || advanced.length > 0
-            ? "其他主流厂商与专长模型"
-            : undefined,
-        models: others,
+        id: "models",
+        title: pinnedModel ? "可选模型" : undefined,
+        models: rest,
       });
     }
     return groups;
-  }, [
-    activeCategory,
-    activeCliTool,
-    capabilityFilter,
-    deferredSearch,
-    filteredModels,
-    isCliMode,
-    quickFilter,
-    sortBy,
-  ]);
+  }, [activeCliTool, filteredModels, isCliMode]);
 
   const handleSelectMode = (nextMode: ModelFilterMode) => {
     if (!data || !isDesktopTarget) return;
@@ -1800,12 +1524,11 @@ export function ModelPickerModal({
   );
 
   const handleSelectQuickFilter = (
-    id: Extract<PlazaQuickFilterId, "all" | "pareto" | "promo" | "cheap" | "long">,
+    id: Extract<PlazaQuickFilterId, "all" | "cheap" | "long">,
   ) => {
     if (id === "all") {
       setQuickFilter("all");
       setCapabilityFilter(null);
-      setSubCapTagFilter(null);
       if (isPlazaOverview) setPrimaryCapTab("__all__");
       if (activeCategory === "__selected__") setActiveCategory("__all__");
       return;
@@ -1814,7 +1537,6 @@ export function ModelPickerModal({
   };
 
   const handleSelectCapability = (cap: (typeof CAPABILITY_FILTERS)[number]) => {
-    setSubCapTagFilter(null);
     if (isPlazaOverview && ["chat", "image", "video", "audio"].includes(cap.id)) {
       setPrimaryCapTab(cap.id);
     }
@@ -1942,7 +1664,17 @@ export function ModelPickerModal({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [checkedIds.size, data, effectiveInitial, expandedId, handleSave, isDesktopTarget, isPage, onClose, saving]);
+  }, [
+    checkedIds.size,
+    data,
+    effectiveInitial,
+    expandedId,
+    handleSave,
+    isDesktopTarget,
+    isPage,
+    onClose,
+    saving,
+  ]);
 
   if (!effectiveInitial) return null;
 
@@ -1952,8 +1684,7 @@ export function ModelPickerModal({
       error!.includes("未配置 API Key") ||
       error!.includes("API Key"));
 
-  const showBucketSwitcher =
-    isPage || effectiveInitial === "dsh-tako" || effectiveInitial === "pareto";
+  const showBucketSwitcher = isPage || effectiveInitial === "dsh-tako";
   const effectiveCliTargetModel =
     pendingCliModel ?? activeCliTool?.model ?? "";
   const hasCliCandidateChange = Boolean(
@@ -1961,10 +1692,16 @@ export function ModelPickerModal({
       pendingCliModel &&
       pendingCliModel.toLowerCase() !== activeCliTool.model.toLowerCase(),
   );
-  const agySlots = activeFetchAppId === "antigravity" && data
-    ? data.models.reduce((total, model) =>
-        checkedIds.has(model.id.toLowerCase()) ? total + (model.antigravityCustomSlots ?? 1) : total, 0)
-    : 0;
+  const agySlots =
+    activeFetchAppId === "antigravity" && data
+      ? data.models.reduce(
+          (total, model) =>
+            checkedIds.has(model.id.toLowerCase())
+              ? total + (model.antigravityCustomSlots ?? 1)
+              : total,
+          0,
+        )
+      : 0;
   const agySlotExceeded = agySlots > 32;
   const activeDesktopLabel =
     DESKTOP_TABS.find((t) => t.id === activeFetchAppId)?.shortLabel ??
@@ -1981,7 +1718,7 @@ export function ModelPickerModal({
           : "w-full max-w-[820px] h-[min(620px,90vh)] rounded-[14px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-modal)] flex flex-col overflow-hidden"
       }
     >
-      {/* Top Bar (~44px): Scope / Target / Search / Refresh */}
+      {/* Top Bar (~44px): Client Scope / Target Switcher / Search / Web Plaza Link / Refresh */}
       <div className="min-h-[44px] px-3.5 py-1.5 border-b border-[var(--border)] bg-[var(--bg-card)] flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div className="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
           {showBucketSwitcher ? (
@@ -2003,19 +1740,6 @@ export function ModelPickerModal({
                 >
                   <Sparkles className="h-3 w-3" />
                   <span>总览</span>
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  data-testid="plaza-bucket-pareto"
-                  data-active={activeBucket === "pareto" ? "true" : "false"}
-                  data-tone="accent"
-                  disabled={saving}
-                  onClick={() => setActiveTarget("pareto")}
-                  className="tako-tab-seg-btn"
-                >
-                  <TrendingUp className="h-3 w-3" />
-                  <span>帕累托榜</span>
                 </button>
                 <button
                   type="button"
@@ -2052,7 +1776,7 @@ export function ModelPickerModal({
                 )}
               </div>
 
-              {/* Sub-target chips (compact, zero horizontal scrollbar clipping) */}
+              {/* Sub-target chips */}
               {activeBucket === "desktop" && (
                 <div className="tako-tab-seg tako-tab-seg-sm flex-wrap">
                   {DESKTOP_TABS.map((tab) => (
@@ -2106,7 +1830,10 @@ export function ModelPickerModal({
               )}
             </>
           ) : (
-            <div className="flex items-center gap-2 min-w-0">
+            <div
+              data-testid="model-picker-modal-title"
+              className="flex items-center gap-2 min-w-0"
+            >
               {isCliMode && activeCliTool ? (
                 <CliToolIcon toolId={activeCliTool.id} className="h-5 w-5" />
               ) : (
@@ -2123,13 +1850,14 @@ export function ModelPickerModal({
           )}
         </div>
 
-        {/* Right: Compact Search + Refresh + Modal Close */}
+        {/* Right: Search + Clean Web Board External Link + Refresh + Modal Close */}
         <div className="flex items-center gap-1.5 shrink-0 ml-auto">
-          <div className="relative w-[132px] min-[880px]:w-[164px]">
+          <div className="relative w-[136px] min-[880px]:w-[172px]">
             <Search className="h-3.5 w-3.5 text-[var(--text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               ref={searchInputRef}
               type="text"
+              data-testid="model-square-search-input"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="搜索模型 ⌘F"
@@ -2138,6 +1866,7 @@ export function ModelPickerModal({
             {search && (
               <button
                 type="button"
+                data-testid="model-square-search-clear"
                 onClick={() => setSearch("")}
                 aria-label="清空搜索"
                 className="absolute right-1.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
@@ -2147,8 +1876,22 @@ export function ModelPickerModal({
             )}
           </div>
 
+          {showBucketSwitcher && (
+            <button
+              type="button"
+              data-testid="plaza-open-web-board"
+              onClick={() => void api.openUrl(TAKO_WEB_PRICING_URL)}
+              title="在浏览器打开主站模型广场查看完整评测榜单"
+              className="h-7 px-2 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 transition cursor-pointer shrink-0 whitespace-nowrap"
+            >
+              <span>主站榜单</span>
+              <ExternalLink className="h-3 w-3 opacity-75" />
+            </button>
+          )}
+
           <button
             type="button"
+            data-testid="model-square-refresh-btn"
             disabled={loading || saving}
             onClick={() => void loadModels(activeFetchAppId, true)}
             title="重新同步网关最新模型与实付价格"
@@ -2160,6 +1903,7 @@ export function ModelPickerModal({
           {!isPage && (
             <button
               type="button"
+              data-testid="model-picker-close-btn"
               disabled={saving}
               onClick={onClose}
               aria-label="关闭"
@@ -2171,38 +1915,20 @@ export function ModelPickerModal({
         </div>
       </div>
 
-      {/* Main Split Workspace: Pareto Board OR Unified Left Filter Rail + Model List */}
-      {isParetoView ? (
-        <ParetoBoardView
-          models={data?.models ?? []}
-          loading={loading}
-          searchQuery={deferredSearch}
-          currency={currency}
-          tokenUnit={tokenUnit}
-          isSimpleMode={isSimpleMode}
-          simpleDefaultIds={simpleUnionIds}
-          cliTools={isSimpleMode ? [] : cliTools}
-          copiedId={copiedId}
-          onChangeCurrency={handleSelectCurrency}
-          onChangeTokenUnit={handleSelectUnit}
-          onCopyId={handleCopyId}
-          onQuickApplyCli={handleQuickApplyCli}
-          onRefresh={() => void loadModels("dsh-tako", true)}
-        />
-      ) : (
+      {/* Main Split Workspace: Unified Left Filter Rail + Focused Model List */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* Left Unified Filter Sidebar (Shortcuts · Capabilities · Vendors) */}
         <aside className="hidden min-[600px]:flex w-[142px] min-[860px]:w-[152px] shrink-0 border-r border-[var(--border)] bg-[var(--bg-canvas)]/60 p-2 overflow-y-auto subtle-scroll flex-col gap-0.5">
-          {/* Group 1: Shortcuts (context-aware on non-chat media tabs) */}
+          {/* Group 1: Shortcuts */}
           <div className="px-2 pb-1 pt-0.5 text-[10.5px] font-semibold text-[var(--text-muted)]">
-            快捷
+            筛选
           </div>
           {SIDEBAR_QUICK_FILTERS.filter((qf) => {
             const isNonChatMediaTab =
               isPlazaOverview &&
               primaryCapTab !== "chat" &&
               primaryCapTab !== "__all__";
-            if (isNonChatMediaTab && (qf.id === "pareto" || qf.id === "long")) {
+            if (isNonChatMediaTab && qf.id === "long") {
               return false;
             }
             return true;
@@ -2232,10 +1958,6 @@ export function ModelPickerModal({
                 <span className="inline-flex items-center gap-1.5 min-w-0">
                   {qf.id === "all" ? (
                     <LayoutGrid className="h-3.5 w-3.5 text-[var(--text-muted)] shrink-0" />
-                  ) : qf.id === "pareto" ? (
-                    <TrendingUp className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
-                  ) : qf.id === "promo" ? (
-                    <Flame className="h-3.5 w-3.5 text-[var(--warning)] shrink-0" />
                   ) : qf.id === "cheap" ? (
                     <Percent className="h-3.5 w-3.5 text-[var(--success)] shrink-0" />
                   ) : (
@@ -2255,6 +1977,7 @@ export function ModelPickerModal({
           {isDesktopTarget && !isSimpleMode && (
             <button
               type="button"
+              data-testid="plaza-filter-selected"
               onClick={() =>
                 setActiveCategory((prev) =>
                   prev === "__selected__" ? "__all__" : "__selected__",
@@ -2278,7 +2001,7 @@ export function ModelPickerModal({
             </button>
           )}
 
-          {/* Group 2: Capabilities (hidden on scoped non-chat media tabs where top dock + sub-capability bar own filtering) */}
+          {/* Group 2: Capabilities */}
           {(!isPlazaOverview ||
             primaryCapTab === "chat" ||
             primaryCapTab === "__all__") && (
@@ -2292,6 +2015,7 @@ export function ModelPickerModal({
                   quickFilter === "image") && (
                   <button
                     type="button"
+                    data-testid="plaza-cap-clear"
                     onClick={() => {
                       setCapabilityFilter(null);
                       if (quickFilter === "code" || quickFilter === "image") {
@@ -2316,7 +2040,7 @@ export function ModelPickerModal({
                       data-testid={
                         cap.quickTestId
                           ? `plaza-quick-${cap.quickTestId}`
-                          : undefined
+                          : `plaza-cap-pill-${cap.id}`
                       }
                       onClick={() => handleSelectCapability(cap)}
                       className={`h-6 rounded-[6px] text-[11px] transition cursor-pointer border ${
@@ -2357,6 +2081,7 @@ export function ModelPickerModal({
                   <button
                     key={stat.family}
                     type="button"
+                    data-testid={`plaza-vendor-${stat.family}`}
                     onClick={() =>
                       setActiveCategory(active ? "__all__" : stat.family)
                     }
@@ -2388,11 +2113,11 @@ export function ModelPickerModal({
           )}
         </aside>
 
-        {/* Right List Column: Sticky List Header (~34px) + Single-Column Grouped Rows */}
+        {/* Right List Column: Sticky List Header + Unified Model List */}
         <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden bg-[var(--bg-canvas)]/35">
-          {/* Open Capability Registry Dock + Attached Sub-Capability Tag Chips (aligned with Web Model Square) */}
+          {/* Primary Modality Tabs in Plaza Overview (only when >1 primary modality exists) */}
           {isPlazaOverview && plazaCapabilityTabs.length > 1 && (
-            <div className="px-3.5 py-2 border-b border-[var(--border)] bg-[var(--bg-card)]/95 backdrop-blur-sm flex flex-col gap-1.5 shrink-0">
+            <div className="px-3.5 py-1.5 border-b border-[var(--border)] bg-[var(--bg-card)]/95 flex items-center shrink-0">
               <div className="flex items-center gap-0.5 p-0.5 rounded-[10px] border border-[var(--border)] bg-[var(--bg-canvas)]/75 overflow-x-auto subtle-scroll">
                 {plazaCapabilityTabs.map((tab) => {
                   const active = primaryCapTab === tab.id;
@@ -2404,15 +2129,17 @@ export function ModelPickerModal({
                       data-testid={`plaza-cap-tab-${tab.id}`}
                       onClick={() => {
                         setPrimaryCapTab(tab.id);
-                        setSubCapTagFilter(null);
                         setCapabilityFilter(null);
                         if (
+                          tab.id !== "image" &&
+                          tab.id !== "__all__" &&
+                          quickFilter === "image"
+                        ) {
+                          setQuickFilter("all");
+                        } else if (
                           tab.id !== "chat" &&
                           tab.id !== "__all__" &&
-                          (quickFilter === "pareto" ||
-                            quickFilter === "long" ||
-                            quickFilter === "code" ||
-                            (quickFilter === "image" && tab.id !== "image"))
+                          (quickFilter === "long" || quickFilter === "code")
                         ) {
                           setQuickFilter("all");
                         }
@@ -2438,39 +2165,16 @@ export function ModelPickerModal({
                   );
                 })}
               </div>
-              {activeSubCapabilityChips.length > 0 && (
-                <div className="flex items-center gap-1 overflow-x-auto subtle-scroll px-0.5">
-                  <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-[var(--text-muted)] mr-0.5 shrink-0">
-                    <Sparkles className="h-3 w-3 opacity-75" />
-                    <span>细分能力</span>
-                  </span>
-                  {activeSubCapabilityChips.map((chip) => {
-                    const active = subCapTagFilter === chip.id;
-                    return (
-                      <button
-                        key={chip.id}
-                        type="button"
-                        onClick={() => setSubCapTagFilter(active ? null : chip.id)}
-                        className={`h-5 px-2 rounded-full text-[10.5px] whitespace-nowrap inline-flex items-center gap-1 transition cursor-pointer border ${
-                          active
-                            ? "bg-[var(--accent)] border-[var(--accent)] text-white font-medium"
-                            : "bg-[var(--bg-canvas)]/80 border-[var(--border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                        }`}
-                      >
-                        <span>{chip.label}</span>
-                        <span className="opacity-75 tabular-nums">{chip.count}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
             </div>
           )}
 
-          {/* Sticky List Control Header (Sort on left, Price Column Controls on right) */}
+          {/* Sticky List Control Header (Count + Sort on left, Price Controls on right) */}
           <div className="min-h-[36px] px-3.5 py-1.5 border-b border-[var(--border)] bg-[var(--bg-card)] flex flex-wrap items-center justify-between gap-2 shrink-0">
             <div className="flex items-center gap-2 shrink-0">
-              <span className="text-[11.5px] font-medium text-[var(--text-muted)] tabular-nums whitespace-nowrap">
+              <span
+                data-testid="model-square-count"
+                className="text-[11.5px] font-medium text-[var(--text-muted)] tabular-nums whitespace-nowrap"
+              >
                 {data ? `${filteredModels.length} 个模型` : "加载中..."}
               </span>
               {isSimpleMode && !deferredSearch.trim() && (
@@ -2479,7 +2183,17 @@ export function ModelPickerModal({
                   onClick={() => setSimpleShowAll((prev) => !prev)}
                   className="h-6 px-2 rounded-[6px] border border-[var(--border)] bg-[var(--bg-canvas)]/70 hover:bg-[var(--bg-subtle)] text-[10.5px] text-[var(--accent)] font-medium transition cursor-pointer whitespace-nowrap"
                 >
-                  {simpleShowAll ? "返回精选推荐" : "展开全部模型"}
+                  {simpleShowAll ? "仅看精选" : "展开全部"}
+                </button>
+              )}
+              {isSimpleMode && onSwitchToDeveloperMode && (
+                <button
+                  type="button"
+                  data-testid="plaza-switch-to-dev-btn"
+                  onClick={onSwitchToDeveloperMode}
+                  className="text-[11px] font-medium text-[var(--accent)] hover:underline shrink-0 whitespace-nowrap cursor-pointer"
+                >
+                  开发者模式 →
                 </button>
               )}
               {activeFetchAppId === "codex" &&
@@ -2501,7 +2215,6 @@ export function ModelPickerModal({
                 {(
                   [
                     { id: "default", label: "推荐" },
-                    { id: "rank", label: "能力榜" },
                     { id: "price", label: "价格" },
                     { id: "speed", label: "速度" },
                   ] as const
@@ -2509,6 +2222,7 @@ export function ModelPickerModal({
                   <button
                     key={item.id}
                     type="button"
+                    data-testid={`plaza-sort-${item.id}`}
                     data-active={sortBy === item.id ? "true" : "false"}
                     data-tone="accent"
                     onClick={() => setSortBy(item.id)}
@@ -2565,7 +2279,7 @@ export function ModelPickerModal({
                   data-active={currency === "internal-usd" ? "true" : "false"}
                   data-tone="accent"
                   onClick={() => handleSelectCurrency("internal-usd")}
-                  title="站内美元口径：充值 ¥1 = $3 折算"
+                  title="站内内部额度美元：按充值 ¥1 = $3 折算"
                   className="tako-tab-seg-btn"
                 >
                   $
@@ -2597,31 +2311,7 @@ export function ModelPickerModal({
             </div>
           </div>
 
-          {/* Simple Mode Curated Default Models Banner */}
-          {isSimpleMode && (
-            <div
-              data-testid="plaza-simple-mode-banner"
-              className="mx-3.5 mt-2 px-3 py-1.5 rounded-[8px] border border-[var(--accent-border)] bg-[var(--accent-soft)]/55 text-[11.5px] flex items-center justify-between gap-2 shrink-0"
-            >
-              <span className="text-[var(--text-primary)] truncate">
-                {isDesktopTarget
-                  ? `简洁模式已为 ${activeDesktopLabel} 自动精选旗舰与高性价比主力模型，打开客户端即可直接使用`
-                  : "简洁模式仅展示各客户端默认旗舰与高性价比主力模型（自动精简客户端下拉列表）"}
-              </span>
-              {onSwitchToDeveloperMode && (
-                <button
-                  type="button"
-                  data-testid="plaza-switch-to-dev-btn"
-                  onClick={onSwitchToDeveloperMode}
-                  className="text-[11.5px] font-medium text-[var(--accent)] hover:underline shrink-0 whitespace-nowrap cursor-pointer"
-                >
-                  切到开发者模式看全部 →
-                </button>
-              )}
-            </div>
-          )}
-
-          {/* Internal USD Conversion Hint */}
+          {/* Required Internal Quota USD Clarification */}
           {currency === "internal-usd" && (
             <div
               className="mx-3.5 mt-2 px-2.5 py-1 rounded-[8px] text-[11px] flex items-center gap-1.5 shrink-0"
@@ -2632,7 +2322,7 @@ export function ModelPickerModal({
             >
               <Info className="h-3.5 w-3.5 shrink-0" />
               <span className="truncate">
-                按充值 ¥1 = $3 折算，非美元现金（默认推荐使用 ¥ 人民币实付价）
+                内部额度美元（按充值 ¥1 = $3 折算，默认推荐使用 ¥ 人民币实付价）
               </span>
             </div>
           )}
@@ -2678,9 +2368,6 @@ export function ModelPickerModal({
                 <div className="text-[13px] font-medium text-[var(--text-primary)]">
                   登录 Tako 账号后即可为 {activeDesktopLabel} 勾选并下发专属模型
                 </div>
-                <div className="text-[12px] text-[var(--text-secondary)] max-w-[380px]">
-                  无需登录也可切换到「总览」或「CLI」，实时查看全量模型的人民币实付单价与吞吐速度。
-                </div>
                 <button
                   type="button"
                   onClick={() => setActiveTarget("dsh-tako")}
@@ -2698,6 +2385,7 @@ export function ModelPickerModal({
                   activeCategory !== "__all__") && (
                   <button
                     type="button"
+                    data-testid="model-square-reset-filters"
                     onClick={() => {
                       setQuickFilter("all");
                       setCapabilityFilter(null);
@@ -2730,8 +2418,8 @@ export function ModelPickerModal({
                     </div>
                   )}
 
-                  <div className="rounded-[10px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] divide-y divide-[var(--border)] tako-stagger-list">
-                    {group.models.map((model, idx) => {
+                  <div className="rounded-[10px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] divide-y divide-[var(--border)]">
+                    {group.models.map((model) => {
                       const key = model.id.toLowerCase();
                       const checked = checkedIds.has(key);
                       const isCliActiveDefault = Boolean(
@@ -2747,9 +2435,7 @@ export function ModelPickerModal({
                       const lockedLast =
                         isDesktopTarget && checked && checkedIds.size <= 1;
                       const isPrimaryPick =
-                        (group.id === "daily" && idx === 0) ||
-                        recommendedSet.has(key) ||
-                        model.recommended;
+                        recommendedSet.has(key) || model.recommended;
                       const newerSeriesAvailable = Boolean(
                         codexSeriesFold?.foldedIds.some(
                           (id) => id.toLowerCase() === key,
@@ -2760,7 +2446,7 @@ export function ModelPickerModal({
                         <ModelRow
                           key={model.id}
                           model={model}
-                          modeKind={activeBucket === "pareto" ? "plaza" : activeBucket}
+                          modeKind={activeBucket}
                           readOnlyDesktop={isSimpleMode}
                           desktopFilterMode={mode}
                           checked={checked}
@@ -2769,7 +2455,6 @@ export function ModelPickerModal({
                           lockedLast={lockedLast}
                           isPrimaryPick={isPrimaryPick}
                           newerSeriesAvailable={newerSeriesAvailable}
-                          isParetoFrontier={paretoData.frontierIds.has(key)}
                           copied={copiedId === model.id}
                           expanded={expandedId === model.id}
                           saving={saving || Boolean(busyCliKey)}
@@ -2792,13 +2477,12 @@ export function ModelPickerModal({
           </div>
         </div>
       </div>
-      )}
 
-      {/* Perspective-Specific Commit Footer Bar (Hidden in Plaza Page Mode to maximize list space) */}
+      {/* Perspective-Specific Commit Footer Bar */}
       {isDesktopTarget && isSimpleMode ? (
-        <div className="min-h-[46px] px-4 py-2 border-t border-[var(--border)] bg-[var(--bg-card)] flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div className="min-h-[44px] px-4 py-2 border-t border-[var(--border)] bg-[var(--bg-card)] flex flex-wrap items-center justify-between gap-2 shrink-0">
           <span className="text-[11.5px] text-[var(--text-secondary)] truncate">
-            简洁模式下 {activeDesktopLabel} 自动下发以上 {filteredModels.length} 款默认主力模型；切回开发者模式自动恢复原有配置。
+            {activeDesktopLabel} 已自动配置 {filteredModels.length} 款主力模型
           </span>
           <div className="flex items-center gap-1.5 shrink-0 ml-auto">
             {onSwitchToDeveloperMode && (
@@ -2807,7 +2491,7 @@ export function ModelPickerModal({
                 onClick={onSwitchToDeveloperMode}
                 className="h-8 px-3 rounded-[8px] border border-[var(--accent-border)] bg-[var(--accent-soft)]/70 hover:bg-[var(--accent-soft)] text-[var(--accent)] text-[12px] font-medium cursor-pointer transition whitespace-nowrap"
               >
-                切到开发者模式自定义
+                开发者模式自定义
               </button>
             )}
             {!isPage && (
@@ -2835,6 +2519,7 @@ export function ModelPickerModal({
                 <button
                   key={opt.id}
                   type="button"
+                  data-testid={`desktop-filter-mode-${opt.id}`}
                   data-active={mode === opt.id ? "true" : "false"}
                   data-tone="accent"
                   disabled={!data || loading || saving}
@@ -2848,6 +2533,7 @@ export function ModelPickerModal({
 
             {data && (
               <span
+                data-testid="desktop-selected-summary"
                 className={`text-[11.5px] tabular-nums whitespace-nowrap ${
                   agySlotExceeded
                     ? "text-[var(--warning)] font-medium"
@@ -2868,6 +2554,7 @@ export function ModelPickerModal({
             {filteredModels.length > 0 && (
               <button
                 type="button"
+                data-testid="desktop-batch-toggle-btn"
                 disabled={saving}
                 onClick={handleBatchToggleFiltered}
                 className="text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 whitespace-nowrap"
@@ -2879,6 +2566,7 @@ export function ModelPickerModal({
 
             <button
               type="button"
+              data-testid="desktop-reset-default-btn"
               disabled={!data || saving}
               onClick={handleResetDefault}
               className="text-[11.5px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 whitespace-nowrap"
@@ -2892,6 +2580,7 @@ export function ModelPickerModal({
             {!isPage && (
               <button
                 type="button"
+                data-testid="desktop-cancel-btn"
                 disabled={saving}
                 onClick={onClose}
                 className="h-8 px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-secondary)] cursor-pointer disabled:opacity-50"
@@ -2901,6 +2590,7 @@ export function ModelPickerModal({
             )}
             <button
               type="button"
+              data-testid="desktop-save-btn"
               disabled={!data || saving || checkedIds.size === 0}
               onClick={() => void handleSave(false)}
               className={`relative h-8 px-3.5 rounded-[8px] text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition ${
@@ -2917,6 +2607,7 @@ export function ModelPickerModal({
             {activeClientRunning && (
               <button
                 type="button"
+                data-testid="desktop-save-restart-btn"
                 disabled={!data || saving || checkedIds.size === 0}
                 onClick={() => void handleSave(true)}
                 className="h-8 px-3 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition"
@@ -2938,11 +2629,17 @@ export function ModelPickerModal({
             <span className="text-[12px] font-semibold text-[var(--text-primary)] shrink-0">
               {CLI_TOOL_SHORT_NAMES[activeCliTool.id]}
             </span>
-            <span className="text-[11.5px] font-mono text-[var(--text-secondary)] truncate">
+            <span
+              data-testid="cli-current-model-label"
+              className="text-[11.5px] font-mono text-[var(--text-secondary)] truncate"
+            >
               当前 {activeCliTool.model}
             </span>
             {hasCliCandidateChange && pendingCliModel && (
-              <span className="inline-flex items-center gap-1 text-[11.5px] font-mono font-medium text-[var(--accent)] truncate">
+              <span
+                data-testid="cli-pending-model-label"
+                className="inline-flex items-center gap-1 text-[11.5px] font-mono font-medium text-[var(--accent)] truncate"
+              >
                 <ArrowRight className="h-3 w-3 shrink-0" />
                 <span className="truncate">{pendingCliModel}</span>
               </span>
@@ -2965,6 +2662,7 @@ export function ModelPickerModal({
               <>
                 <button
                   type="button"
+                  data-testid="cli-set-default-btn"
                   disabled={Boolean(busyCliKey) || !hasCliCandidateChange}
                   onClick={() => {
                     if (!effectiveCliTargetModel) return;
@@ -2977,6 +2675,7 @@ export function ModelPickerModal({
                 </button>
                 <button
                   type="button"
+                  data-testid="cli-launch-now-btn"
                   disabled={Boolean(busyCliKey) || !effectiveCliTargetModel}
                   onClick={() => {
                     if (!effectiveCliTargetModel) return;
@@ -3022,7 +2721,8 @@ export function ModelPickerModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 modal-backdrop flex items-center justify-center p-3"
+      data-testid="model-picker-modal-backdrop"
+      className="fixed inset-0 z-[65] modal-backdrop flex items-center justify-center p-3"
       onClick={() => {
         if (!saving) onClose();
       }}

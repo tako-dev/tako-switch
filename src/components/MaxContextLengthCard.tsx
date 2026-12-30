@@ -384,7 +384,7 @@ export function MaxContextLengthCard({
           <AlertTriangle className="h-[14px] w-[14px] text-[var(--warning)] shrink-0" />
           <span>
             <span className="text-[var(--warning)] font-semibold">高消耗提醒：</span>
-            超过 400K 将显著增加 Token 消耗与响应耗时，部分模型在超长区间存在阶梯计费，建议按需开启。
+            超过 400K 会增加 Token 消耗与耗时（部分模型阶梯计费），建议按需开启。
           </span>
         </div>
       )}
@@ -401,8 +401,8 @@ export function MaxContextLengthCard({
       )}
       {codexUpdated && <p role="status" className="mt-2 text-xs text-[var(--text-secondary)]">Codex 目录已更新，重启 Codex 后生效。</p>}
       <CompactFloorHint tokens={activeTokens} />
-      <p className="mt-[9px] text-[11.5px] text-[var(--text-muted)] leading-[1.45]">
-        实际按模型与平台支持上限自动适配，同步至 Claude、Codex、WorkBuddy
+      <p className="mt-[8px] text-[11.5px] text-[var(--text-muted)] leading-[1.45]">
+        按模型物理上限自动适配，统一同步至本地网关与各客户端。
       </p>
       <ContextOverrides
         globalWindow={savedMaxContextWindow}

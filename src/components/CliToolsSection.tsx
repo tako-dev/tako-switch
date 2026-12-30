@@ -343,56 +343,46 @@ export function CliToolsSection({
         </div>
       </div>
 
-      {/* Tako CLI Engine Status Strip */}
+      {/* Tako CLI On-Demand Status Strip (zero warning wall, zero background overhead when disabled) */}
       {takoCli && (
         <div
           data-testid="tako-cli-engine-banner"
-          className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5"
+          className="rounded-[10px] border border-[var(--border)]/85 bg-[var(--bg-subtle)]/65 px-3 py-2 flex flex-wrap items-center justify-between gap-2 min-w-0"
         >
-          <div className="flex items-center gap-2.5 min-w-0 flex-1">
-            <span
-              className={`h-7 w-7 rounded-[8px] inline-flex items-center justify-center shrink-0 ${
-                takoCli.installed
-                  ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                  : "bg-[var(--warning-soft)] text-[var(--warning)]"
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            <Sparkles
+              className={`h-3.5 w-3.5 shrink-0 ${
+                takoCli.installed ? "text-[var(--accent)]" : "text-[var(--text-muted)]"
               }`}
-            >
-              <Sparkles className="h-3.5 w-3.5" />
+            />
+            <span className="text-[12px] font-semibold text-[var(--text-primary)] shrink-0">
+              Tako CLI
             </span>
-            <div className="min-w-0">
-              <div className="flex items-center flex-wrap gap-1.5">
-                <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
-                  Tako CLI 驱动引擎
-                </span>
-                {takoCli.installed ? (
-                  <span className="text-[10.5px] font-medium px-1.5 py-0.5 rounded-full bg-[var(--success-soft)] text-[var(--success)] tabular-nums">
-                    已就绪{takoCli.version ? ` ${formatVersion(takoCli.version)}` : ""}
-                  </span>
-                ) : (
-                  <span className="text-[10.5px] font-medium px-1.5 py-0.5 rounded-full bg-[var(--warning-soft)] text-[var(--warning)]">
-                    未安装
-                  </span>
-                )}
-                {takoCli.installed && cliUpdates?.["tako-cli"]?.hasUpdate && cliUpdates["tako-cli"].latestVersion && (
-                  <span
-                    title={`Tako CLI 有新版本 ${formatVersion(cliUpdates["tako-cli"].latestVersion!)}，点击右侧「更新 Tako CLI」升级`}
-                    className="text-[10.5px] font-semibold px-1.5 py-0.5 rounded-full bg-[var(--warning-soft)] text-[var(--warning)] tabular-nums"
-                  >
-                    新版 {formatVersion(cliUpdates["tako-cli"].latestVersion!)}
-                  </span>
-                )}
-                {takoCli.installed && loggedIn && takoCli.keySynced && (
-                  <span className="text-[10.5px] font-medium px-1.5 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
-                    密钥已同步
-                  </span>
-                )}
-              </div>
-              <p className="text-[11px] text-[var(--text-secondary)] truncate mt-0.5">
-                {takoCli.installed
-                  ? "支持一键隔离安装、更新与免污染透传模型启动 Claude / Codex / Agy / Pi / Grok CLI"
-                  : "安装 Tako CLI 后可一键帮用户安装并按模型拉起全部主流终端编程工具"}
-              </p>
-            </div>
+            {takoCli.installed ? (
+              <span className="text-[10.5px] font-medium px-1.5 py-0.5 rounded-full bg-[var(--success-soft)] text-[var(--success)] tabular-nums shrink-0">
+                已启用{takoCli.version ? ` ${formatVersion(takoCli.version)}` : ""}
+              </span>
+            ) : (
+              <span className="text-[10.5px] font-medium px-1.5 py-0.5 rounded-full bg-[var(--bg-card)] border border-[var(--border)] text-[var(--text-muted)] shrink-0">
+                待启用
+              </span>
+            )}
+            {takoCli.installed && cliUpdates?.["tako-cli"]?.hasUpdate && cliUpdates["tako-cli"].latestVersion && (
+              <span
+                title={`Tako CLI 有新版本 ${formatVersion(cliUpdates["tako-cli"].latestVersion!)}，点击右侧「更新 Tako CLI」升级`}
+                className="text-[10.5px] font-semibold px-1.5 py-0.5 rounded-full bg-[var(--warning-soft)] text-[var(--warning)] tabular-nums shrink-0"
+              >
+                新版 {formatVersion(cliUpdates["tako-cli"].latestVersion!)}
+              </span>
+            )}
+            {takoCli.installed && loggedIn && takoCli.keySynced && (
+              <span className="text-[10.5px] font-medium px-1.5 py-0.5 rounded-full bg-[var(--bg-card)] text-[var(--text-secondary)] shrink-0">
+                密钥已同步
+              </span>
+            )}
+            <span className="hidden sm:inline text-[11px] text-[var(--text-secondary)] truncate">
+              · {takoCli.installed ? "按需启用 · 隔离托管与会话级模型透传" : "按需启用 · 未启用零后台占用"}
+            </span>
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
@@ -402,7 +392,7 @@ export function CliToolsSection({
                 data-testid="tako-cli-sync-auth-btn"
                 disabled={syncAuthBusy || takoEngineBusy}
                 onClick={onSyncTakoCliAuth}
-                className="h-7 px-2.5 rounded-[8px] border border-[var(--accent-border)] bg-[var(--accent-soft)] hover:bg-[var(--accent)] hover:text-white text-[var(--accent)] text-[11.5px] font-medium inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
+                className="h-6 px-2.5 rounded-[7px] border border-[var(--accent-border)] bg-[var(--accent-soft)] hover:bg-[var(--accent)] hover:text-white text-[var(--accent)] text-[11px] font-medium inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
               >
                 {syncAuthBusy ? (
                   <Loader2 className="h-3 w-3 animate-spin" />
@@ -418,25 +408,21 @@ export function CliToolsSection({
               data-testid="tako-cli-install-btn"
               disabled={takoEngineBusy || syncAuthBusy}
               onClick={onInstallTakoCli}
-              className={`h-7 px-2.5 rounded-[8px] text-[11.5px] font-medium inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-50 ${
-                takoCli.installed
-                  ? "border border-[var(--border)] bg-[var(--bg-subtle)]/70 hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                  : "bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white"
-              }`}
+              className="h-6 px-2.5 rounded-[7px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[11px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
             >
               {takoEngineBusy ? (
                 <Loader2 className="h-3 w-3 animate-spin" />
               ) : (
-                <Download className="h-3 w-3" />
+                <Download className="h-3 w-3 text-[var(--accent)]" />
               )}
               <span>
                 {takoEngineBusy
                   ? takoCli.installed
                     ? "更新中..."
-                    : "安装中..."
+                    : "初始化中..."
                   : takoCli.installed
                     ? "更新 Tako CLI"
-                    : "一键安装 Tako CLI"}
+                    : "按需启用"}
               </span>
             </button>
           </div>
@@ -584,14 +570,12 @@ export function CliToolsSection({
                         </span>
                       )}
                       <span
-                        title={tool.installed ? tool.launchCommand : tool.subtitle}
+                        title={tool.installed ? tool.launchCommand : tool.installCommand}
                         className="text-[11px] text-[var(--text-muted)] truncate min-w-0 flex-1"
                       >
-                        {tool.installed ? (
-                          <span className="font-mono">$ {tool.launchCommand}</span>
-                        ) : (
-                          tool.subtitle
-                        )}
+                        <span className="font-mono">
+                          $ {tool.installed ? tool.launchCommand : tool.installCommand}
+                        </span>
                       </span>
                     </div>
                   </div>

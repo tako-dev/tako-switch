@@ -1665,11 +1665,18 @@ export interface CloudSeatAssignedAccount {
   reservedPct: number;
   exclusive: boolean;
   status: string;
+  inUse?: boolean;
   quotaKnown: boolean;
   myUsable5hPct: number;
   myUsable7dPct: number;
   window5hResetAt?: string;
   window7dResetAt?: string;
+  geminiUsable5hPct?: number;
+  geminiUsable7dPct?: number;
+  claudeUsable5hPct?: number | null;
+  claudeUsable7dPct?: number | null;
+  claude5hResetAt?: string;
+  claude7dResetAt?: string;
 }
 
 export interface CloudSeatCombinedQuota {
@@ -1679,6 +1686,23 @@ export interface CloudSeatCombinedQuota {
   myUsable7dPct: number;
   next5hResetAt?: string;
   next7dResetAt?: string;
+  geminiUsable5hPct?: number;
+  geminiUsable7dPct?: number;
+  claudeUsable5hPct?: number | null;
+  claudeUsable7dPct?: number | null;
+  claude5hResetAt?: string;
+  claude7dResetAt?: string;
+  activeSeats?: number;
+  totalAssignedSeats?: number;
+}
+
+export interface CloudSeatPoolSummary {
+  unitPriceCny?: number;
+  minPurchaseSeats?: number;
+  seatStep?: number;
+  seatsPerAccount?: number;
+  purchasable?: boolean;
+  maxPurchasableSeats?: number;
 }
 
 export interface CloudSeatBoundDevice {
@@ -1729,6 +1753,8 @@ export interface CloudSeatsSnapshot {
   seatsWebUrl: string;
   takoCliInstalled: boolean;
   takoCliVersion: string | null;
+  seatRuntimeReady?: boolean;
+  poolSummary?: CloudSeatPoolSummary | null;
   user: CloudSeatUser | null;
   activeLeases: CloudSeatLease[];
   vehicles: CloudSeatVehicle[];

@@ -206,6 +206,7 @@ export function RemoteSyncPanel({
   const [cancellingTaskId, setCancellingTaskId] = useState<string | null>(null);
   const [showResumableSessions, setShowResumableSessions] = useState(false);
   const [showQr, setShowQr] = useState(false);
+  const [showDevMeta, setShowDevMeta] = useState(false);
   const [copiedHubUrl, setCopiedHubUrl] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -330,6 +331,10 @@ export function RemoteSyncPanel({
     requireConfirm: boolean,
   ) => {
     if (savingPrefs || !state) return;
+    if (!remoteEnabled) {
+      setShowQr(false);
+      setShowDevMeta(false);
+    }
     await runWrite(
       () => setRemotePrefs(remoteEnabled, requireConfirm),
       setSavingPrefs,
@@ -570,11 +575,11 @@ export function RemoteSyncPanel({
             </div>
 
             <p className="mt-2.5 text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
-              用手机或浏览器打开 Tako Hub，出门也能随时看进度、审批改代码或继续对话
+              用手机或浏览器打开 Tako Hub，出门随时看进度、审批改动或继续对话
             </p>
 
-            {/* 直接行动按钮组（企业阻断态隐藏） */}
-            {!enterpriseBlocked && (
+            {/* 直接行动按钮组（仅开启远程连接且非企业阻断态时展示） */}
+            {!enterpriseBlocked && !remoteDisabled && (
               <div className="mt-3.5 flex flex-wrap items-center gap-2">
                 <button
                   type="button"
@@ -625,7 +630,7 @@ export function RemoteSyncPanel({
             )}
 
             {/* 可折叠手机扫码卡片（纯本地零依赖 ISO/IEC 18004 QR Code SVG） */}
-            {showQr && !enterpriseBlocked && (
+            {showQr && !enterpriseBlocked && !remoteDisabled && (
               <div
                 id="remote-qr-panel"
                 data-testid="remote-qr-panel"
@@ -646,7 +651,7 @@ export function RemoteSyncPanel({
                     用手机扫一扫，随时接管本机任务
                   </div>
                   <p className="mt-1 text-[12px] leading-relaxed text-[var(--text-secondary)]">
-                    微信 / 相机扫码打开，添加到主屏幕可收锁屏推送
+                    微信或相机扫码打开，添加到主屏幕可收锁屏推送
                   </p>
                   <div className="mt-2.5 flex items-center gap-2">
                     <span
@@ -716,7 +721,7 @@ export function RemoteSyncPanel({
             </div>
           )}
 
-          {/* 内置两行白话开关 */}
+          {/* 主开关与按需展开的审批策略 */}
           <div className="divide-y divide-[var(--border)] border-t border-[var(--border)]">
             <div className="flex items-center justify-between gap-4 px-5 py-3.5">
               <div className="min-w-0">
@@ -724,7 +729,13 @@ export function RemoteSyncPanel({
                   开启手机远程连接
                 </div>
                 <div className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
-                  同账号自动加密直连，代码与文件只在你这台电脑本地运行
+                  {remoteDisabled ? (
+                    <span data-testid="remote-zero-overhead-hint">
+                      关闭时零后台连接、零内存占用
+                    </span>
+                  ) : (
+                    "同账号加密直连，代码与私密文件仅在本机运行"
+                  )}
                 </div>
               </div>
               <ToggleSwitch
@@ -738,49 +749,47 @@ export function RemoteSyncPanel({
               />
             </div>
 
-            <div
-              className={`flex items-center justify-between gap-4 px-5 py-3.5 transition-opacity ${
-                remoteDisabled && !enterpriseBlocked ? "opacity-60" : ""
-              }`}
-            >
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-[13px] font-medium text-[var(--text-primary)]">
+            {!remoteDisabled && !enterpriseBlocked && (
+              <div className="flex items-center justify-between gap-4 px-5 py-3.5">
+                <div className="min-w-0">
+                  <div className="text-[13px] font-medium text-[var(--text-primary)]">
                     修改代码 / 执行命令前需手机确认
-                  </span>
-                  {remoteDisabled && !enterpriseBlocked && (
-                    <span className="rounded-full bg-[var(--bg-subtle)] px-2 py-0.5 text-[10.5px] text-[var(--text-muted)]">
-                      开启远程连接后生效
-                    </span>
-                  )}
+                  </div>
+                  <div className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+                    只读操作直接放行，改文件或跑终端命令前发审批卡
+                  </div>
                 </div>
-                <div className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
-                  看对话和查文档直接放行；真正改文件或跑终端命令前发审批卡，防止误操作
-                </div>
+                <ToggleSwitch
+                  checked={Boolean(state?.requireConfirm)}
+                  disabled={savingPrefs || !state || enterpriseBlocked}
+                  onChange={(next) =>
+                    state && void handlePrefsChange(state.remoteEnabled, next)
+                  }
+                  ariaLabel="修改代码或执行命令前需手机确认"
+                  data-testid="remote-confirm-toggle"
+                />
               </div>
-              <ToggleSwitch
-                checked={Boolean(state?.requireConfirm)}
-                disabled={savingPrefs || !state || enterpriseBlocked}
-                onChange={(next) =>
-                  state && void handlePrefsChange(state.remoteEnabled, next)
-                }
-                ariaLabel="修改代码或执行命令前需手机确认"
-                data-testid="remote-confirm-toggle"
-              />
-            </div>
+            )}
+
+            {remoteDisabled && !enterpriseBlocked && (
+              <div className="flex items-center gap-1.5 bg-[var(--bg-subtle)]/40 px-5 py-2.5 text-[11.5px] text-[var(--text-muted)]">
+                <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[var(--success)]" />
+                <span>端到端签名校验，所有代码与文档仅在本机运行，不托管源码</span>
+              </div>
+            )}
           </div>
         </div>
       </section>
 
-      {!enterpriseBlocked && (
-        <RemoteControlCard
-          remoteEnabled={Boolean(state?.remoteEnabled)}
-          online={Boolean(state?.online)}
-        />
-      )}
+      {!enterpriseBlocked && !remoteDisabled && (
+        <>
+          <RemoteControlCard
+            remoteEnabled={Boolean(state?.remoteEnabled)}
+            online={Boolean(state?.online)}
+          />
 
-      {/* 板块 2：当前可供手机接管的会话（含条件置顶的运行中远程任务刹车卡） */}
-      <section className="flex flex-col gap-3" aria-label="可供手机接管的会话">
+          {/* 板块 2：当前可供手机接管的会话（含条件置顶的运行中远程任务刹车卡） */}
+          <section className="flex flex-col gap-3" aria-label="可供手机接管的会话">
         {/* 置顶「正在执行的远程任务」（仅 activeTasks.length > 0 时渲染，0 条彻底隐藏） */}
         {sortedTasks.length > 0 && (
           <div
@@ -1122,7 +1131,7 @@ export function RemoteSyncPanel({
                 共享给手机的本地文档
               </h2>
               <p className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
-                选定笔记或项目文件夹，仅索引 .md / .txt，原文件始终留在你电脑上
+                仅索引 .md / .txt 供手机检索，原文件留在本机
               </p>
             </div>
 
@@ -1159,28 +1168,12 @@ export function RemoteSyncPanel({
           {syncDirs.length === 0 ? (
             <div
               data-testid="remote-sync-dirs-empty"
-              className="flex flex-col items-center justify-center gap-2 px-6 py-5 text-center"
+              className="flex items-center gap-2.5 px-5 py-4 text-[12px] leading-relaxed text-[var(--text-muted)]"
             >
-              <div className="inline-flex h-10 w-10 items-center justify-center rounded-[11px] border border-[var(--border)] bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
-                <FolderOpen className="h-5 w-5" />
-              </div>
-              <div className="max-w-[400px]">
-                <div className="text-[13px] font-semibold text-[var(--text-primary)]">
-                  暂未共享本地目录
-                </div>
-                <p className="mt-1 text-[12px] leading-relaxed text-[var(--text-muted)]">
-                  例如添加你的笔记库或项目 docs，在手机问 Tako 时可直接检索
-                </p>
-              </div>
-              <button
-                type="button"
-                disabled={managingDir || !state || enterpriseBlocked}
-                onClick={() => void handleAddDir()}
-                className="tako-btn-press mt-0.5 inline-flex h-[30px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[8px] border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 text-[12px] font-medium text-[var(--accent)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--on-accent)] disabled:opacity-50"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                <span>选择本地文件夹</span>
-              </button>
+              <FolderOpen className="h-4 w-4 shrink-0 opacity-65" />
+              <span>
+                暂未共享本地目录，点击右上角「添加文件夹」即可让手机检索本机笔记或 docs
+              </span>
             </div>
           ) : (
             <>
@@ -1264,14 +1257,32 @@ export function RemoteSyncPanel({
           )}
         </div>
 
-        {/* 底部隐私声明 + 开发者模式底层元信息 */}
+        {/* 底部简洁隐私摘要 + 开发者模式按需折叠元信息 */}
         <div className="flex flex-col gap-2 px-1">
-          <div className="flex items-center gap-1.5 text-[11.5px] text-[var(--text-muted)]">
-            <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[var(--success)]" />
-            <span>所有代码与私密文件仅在本机处理，不会托管源码仓库</span>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[var(--text-muted)]">
+            <div className="flex items-center gap-1.5">
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[var(--success)]" />
+              <span>端到端签名校验，所有代码与私密文件仅在本机运行，不托管源码</span>
+            </div>
+            {isDev && state && (
+              <button
+                type="button"
+                data-testid="remote-dev-meta-toggle"
+                aria-expanded={showDevMeta}
+                onClick={() => setShowDevMeta((prev) => !prev)}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-secondary)]"
+              >
+                <span>调试信息</span>
+                <ChevronDown
+                  className={`h-3 w-3 transition-transform duration-150 ${
+                    showDevMeta ? "rotate-180" : ""
+                  }`}
+                />
+              </button>
+            )}
           </div>
 
-          {isDev && state && (
+          {isDev && state && showDevMeta && (
             <div
               data-testid="remote-dev-meta"
               className="grid grid-cols-1 gap-x-4 gap-y-1.5 rounded-[10px] border border-[var(--border)] bg-[var(--bg-subtle)]/55 px-3.5 py-2.5 text-[11px] text-[var(--text-secondary)] sm:grid-cols-2"
@@ -1311,6 +1322,8 @@ export function RemoteSyncPanel({
           )}
         </div>
       </section>
+        </>
+      )}
     </div>
   );
 }

@@ -44,7 +44,6 @@ import { AnnouncementBell } from "./AnnouncementCenter";
 import {
   APP_DISPLAY_NAMES,
   CLI_TOOL_DISPLAY_NAMES,
-  calcPercent,
   extractCliToolId,
   isCliDetailRoute,
   type NavRoute,
@@ -104,7 +103,7 @@ function subpageTitle(route: NavRoute, isEnterprise = false): string {
   if (route === "general") return "通用设置";
   if (route === "remote") return "手机远程协同";
   if (route === "mcp") return "MCP 能力中心";
-  if (route === "webpage") return "网站托管 · Tako Web Page";
+  if (route === "webpage") return "网站托管";
   if (route === "extensions") return "通用扩展中心";
   if (route === "growth") return isEnterprise ? "当前密钥用量" : "用量与邀请";
   if (route === "ide-plugins") return "IDE 插件管理";
@@ -133,15 +132,15 @@ export function TopHeaderBar({
   scrolled,
   windowFocused = true,
   isMaximized = false,
-  appVersion,
+  appVersion: _appVersion,
   activeRoute,
   uiMode,
   onChangeUiMode,
-  onReopenModeGuide,
+  onReopenModeGuide: _onReopenModeGuide,
   account,
   growthSummary,
   isDark,
-  hasPendingUpdates,
+  hasPendingUpdates: _hasPendingUpdates,
   refreshing,
   checkingUpdates,
   loggingIn,
@@ -203,12 +202,9 @@ export function TopHeaderBar({
         growthSummary?.usage?.token?.expiredTime ?? account?.tokenQuota?.expiredTime,
       )
     : null;
-  const pct5h = calcPercent(account?.quota?.windowUsed, account?.quota?.windowCostLimit);
-  const pct7d = calcPercent(account?.quota?.weeklyUsed, account?.quota?.weeklyCostLimit);
-  const hasSubQuota = Boolean(
-    !isEnterprise &&
-      account?.quota &&
-      (account.quota.windowCostLimit > 0 || account.quota.weeklyCostLimit > 0),
+  const showDistinctAliasChip = Boolean(
+    account?.activeKeyAlias &&
+      !primaryKeyLabel.includes(account.activeKeyAlias),
   );
   const avatarChar = (account?.userName?.trim()?.[0] ?? "T").toUpperCase();
   const balanceColor =
@@ -268,7 +264,10 @@ export function TopHeaderBar({
                 <span>返回首页</span>
               </button>
               <span className="text-[var(--border-strong)] shrink-0">/</span>
-              <span className="text-[13.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] truncate">
+              <span
+                data-testid="topbar-subpage-title"
+                className="text-[13.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] truncate"
+              >
                 {subpageTitle(activeRoute, isEnterprise)}
               </span>
             </>
@@ -282,9 +281,6 @@ export function TopHeaderBar({
                 className="text-[13.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] whitespace-nowrap shrink-0"
               >
                 Tako Switch
-              </span>
-              <span className="hidden min-[940px]:inline-flex tabular-nums text-[11px] font-medium text-[var(--text-muted)] bg-[var(--bg-subtle)] border border-[var(--border)] rounded-full px-2 py-0.5 shrink-0">
-                v{appVersion}
               </span>
             </>
           )}
@@ -308,7 +304,7 @@ export function TopHeaderBar({
               data-testid="topbar-mode-simple"
               data-active={uiMode === "simple" ? "true" : "false"}
               onClick={() => onChangeUiMode("simple")}
-              title="简洁模式 · 聚焦日常最常用的客户端与精选主力模型"
+              title="简洁模式"
               className="tako-mode-btn"
             >
               <Sparkles
@@ -324,7 +320,7 @@ export function TopHeaderBar({
               data-testid="topbar-mode-developer"
               data-active={uiMode === "developer" ? "true" : "false"}
               onClick={() => onChangeUiMode("developer")}
-              title="开发者模式 · 完整桌面端、终端 CLI、IDE 插件与全量模型广场"
+              title="开发者模式"
               className="tako-mode-btn"
             >
               <Terminal
@@ -368,7 +364,7 @@ export function TopHeaderBar({
                   type="button"
                   data-testid="topbar-key-switcher"
                   onClick={() => setAccountOpen((prev) => !prev)}
-                  title={`${primaryKeyLabel}${account.activeKeyAlias ? ` [${account.activeKeyAlias}]` : ""}${account.maskedKey ? ` · ${account.maskedKey}` : ""}${isEnterprise ? "（企业模式 · 点击切换密钥或查看当前密钥额度）" : "（点击切换密钥或查看余额）"}`}
+                  title={`${primaryKeyLabel}${account.maskedKey ? ` · ${account.maskedKey}` : ""}`}
                   className="h-8 w-full px-2 min-[800px]:px-2.5 rounded-[9px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] shadow-[var(--shadow-card)] inline-flex items-center gap-1.5 transition cursor-pointer"
                 >
                   {isEnterprise && (
@@ -380,11 +376,6 @@ export function TopHeaderBar({
                       <span>企业</span>
                     </span>
                   )}
-                  {account.activeKeyAlias && (
-                    <span className="hidden min-[840px]:inline-flex text-[10.5px] font-semibold px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] shrink-0 max-w-[54px] truncate">
-                      {account.activeKeyAlias}
-                    </span>
-                  )}
                   <span
                     className={`text-[12px] font-medium text-[var(--text-primary)] truncate ${
                       isWindows
@@ -394,11 +385,6 @@ export function TopHeaderBar({
                   >
                     {primaryKeyLabel}
                   </span>
-                  {!isEnterprise && account.planName && (
-                    <span className="hidden min-[900px]:inline max-w-[120px] truncate text-[11px] font-medium text-[var(--accent)]">
-                      {account.planName}
-                    </span>
-                  )}
                   {tokenUnlimited ? (
                     <>
                       <span className="h-3.5 w-px bg-[var(--border)] shrink-0" />
@@ -450,7 +436,7 @@ export function TopHeaderBar({
                               <span>企业模式</span>
                             </span>
                           )}
-                          {account.activeKeyAlias && (
+                          {showDistinctAliasChip && (
                             <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] shrink-0">
                               {account.activeKeyAlias}
                             </span>
@@ -475,14 +461,9 @@ export function TopHeaderBar({
                         className="rounded-[9px] bg-[var(--system-surface)] border border-[var(--system-border)]/60 px-3 py-2 flex flex-col gap-1.5"
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <div className="flex flex-col">
-                            <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">
-                              当前密钥额度
-                            </span>
-                            <span className="text-[10px] text-[var(--text-muted)]">
-                              单 Key 独立隔离统计
-                            </span>
-                          </div>
+                          <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">
+                            当前密钥额度
+                          </span>
                           <div className="text-right tabular-nums">
                             <div
                               className="text-[13.5px] font-semibold"
@@ -500,7 +481,7 @@ export function TopHeaderBar({
                             </div>
                             {usedUsd !== null && usedUsd !== undefined && (
                               <div className="text-[10.5px] text-[var(--text-muted)]">
-                                本 Key 已用 ${usedUsd.toFixed(2)}
+                                已用 ${usedUsd.toFixed(2)}
                               </div>
                             )}
                           </div>
@@ -562,8 +543,8 @@ export function TopHeaderBar({
                             </div>
                             <div className="text-[10.5px] text-[var(--text-secondary)] truncate mt-0.5 tabular-nums">
                               {growthSummary?.usage
-                                ? `近 7 天消耗 ${formatUsd(growthSummary.usage.summary.totalConsumeUsd)} · 查看趋势与 Top 模型`
-                                : "查看本密钥消耗趋势与 Top 模型"}
+                                ? `近 7 天消耗 ${formatUsd(growthSummary.usage.summary.totalConsumeUsd)}`
+                                : "查看本密钥消耗明细"}
                             </div>
                           </div>
                         </div>
@@ -626,35 +607,6 @@ export function TopHeaderBar({
                           </button>
                         );
                       })()
-                    )}
-
-                    {hasSubQuota && (
-                      <div className="flex flex-col gap-1.5 px-0.5 text-[11px] text-[var(--text-secondary)]">
-                        <div className="flex items-center justify-between tabular-nums">
-                          <span>5 小时窗口已用</span>
-                          <span className="font-medium text-[var(--text-primary)]">
-                            {pct5h}%
-                          </span>
-                        </div>
-                        <div className="h-1.5 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
-                          <div
-                            className="h-full rounded-full bg-[var(--accent)]"
-                            style={{ width: `${Math.max(2, pct5h)}%` }}
-                          />
-                        </div>
-                        <div className="flex items-center justify-between tabular-nums mt-1">
-                          <span>7 天周期已用</span>
-                          <span className="font-medium text-[var(--text-primary)]">
-                            {pct7d}%
-                          </span>
-                        </div>
-                        <div className="h-1.5 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
-                          <div
-                            className="h-full rounded-full bg-[var(--accent)]"
-                            style={{ width: `${Math.max(2, pct7d)}%` }}
-                          />
-                        </div>
-                      </div>
                     )}
 
                     {/* Local Saved Keys Switcher */}
@@ -725,11 +677,12 @@ export function TopHeaderBar({
                                     >
                                       {item.displayLabel}
                                     </span>
-                                    {item.alias && (
-                                      <span className="text-[10px] px-1.5 py-0 rounded bg-[var(--bg-card)] border border-[var(--border)] text-[var(--text-secondary)] shrink-0">
-                                        {item.alias}
-                                      </span>
-                                    )}
+                                    {item.alias &&
+                                      !item.displayLabel.includes(item.alias) && (
+                                        <span className="text-[10px] px-1.5 py-0 rounded bg-[var(--bg-card)] border border-[var(--border)] text-[var(--text-secondary)] shrink-0">
+                                          {item.alias}
+                                        </span>
+                                      )}
                                   </div>
                                   <div className="text-[10.5px] font-mono text-[var(--text-muted)] truncate flex items-center gap-1.5">
                                     <span>{item.maskedKey}</span>
@@ -788,22 +741,10 @@ export function TopHeaderBar({
                           <Settings className="h-3 w-3" />
                           <span>设置</span>
                         </button>
-                        {onReopenModeGuide && (
-                          <button
-                            type="button"
-                            data-testid="popover-reopen-mode-guide"
-                            onClick={() => {
-                              setAccountOpen(false);
-                              onReopenModeGuide();
-                            }}
-                            className="inline-flex items-center gap-1 text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--accent)] cursor-pointer"
-                          >
-                            <span>模式引导</span>
-                          </button>
-                        )}
                       </div>
                       <button
                         type="button"
+                        data-testid="popover-logout"
                         onClick={() => {
                           setAccountOpen(false);
                           onLogout();
@@ -869,11 +810,12 @@ export function TopHeaderBar({
                                 <span className="text-[12px] font-medium text-[var(--text-primary)] truncate">
                                   {item.displayLabel}
                                 </span>
-                                {item.alias && (
-                                  <span className="text-[10px] px-1.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] shrink-0">
-                                    {item.alias}
-                                  </span>
-                                )}
+                                {item.alias &&
+                                  !item.displayLabel.includes(item.alias) && (
+                                    <span className="text-[10px] px-1.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] shrink-0">
+                                      {item.alias}
+                                    </span>
+                                  )}
                               </div>
                               <div className="text-[10.5px] font-mono text-[var(--text-muted)] truncate">
                                 {item.maskedKey}
@@ -901,8 +843,9 @@ export function TopHeaderBar({
               )}
               <button
                 type="button"
+                data-testid="topbar-key-login"
                 onClick={onOpenKeyModal}
-                title="手动输入 API Key 登录"
+                title="使用 API Key 登录"
                 className="h-8 px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer"
               >
                 <KeyRound className="h-3.5 w-3.5" />
@@ -920,6 +863,7 @@ export function TopHeaderBar({
               )}
               <button
                 type="button"
+                data-testid="topbar-oauth-login"
                 onClick={onOAuthLogin}
                 disabled={loggingIn}
                 className="h-8 px-3 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium transition cursor-pointer disabled:opacity-60"
@@ -938,10 +882,11 @@ export function TopHeaderBar({
 
           <button
             type="button"
+            data-testid="topbar-refresh"
             onClick={onRefresh}
             disabled={refreshing || checkingUpdates}
-            title="刷新状态与版本"
-            aria-label="刷新状态与版本"
+            title="刷新状态"
+            aria-label="刷新状态"
             className="tako-btn-press h-8 w-8 shrink-0 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center transition cursor-pointer disabled:opacity-50"
           >
             <RefreshCw
@@ -953,6 +898,7 @@ export function TopHeaderBar({
 
           <button
             type="button"
+            data-testid="topbar-theme-toggle"
             onClick={onToggleTheme}
             title={isDark ? "切换浅色模式" : "切换深色模式"}
             aria-label={isDark ? "切换浅色模式" : "切换深色模式"}
@@ -971,8 +917,8 @@ export function TopHeaderBar({
             onClick={() =>
               activeRoute === "general" ? onGoHome() : onOpenGeneralSettings()
             }
-            title={activeRoute === "general" ? "返回首页" : "通用设置与更新"}
-            aria-label="通用设置与更新"
+            title={activeRoute === "general" ? "返回首页" : "通用设置"}
+            aria-label="通用设置"
             className={`group tako-btn-press relative h-8 w-8 shrink-0 rounded-[8px] border inline-flex items-center justify-center cursor-pointer ${
               activeRoute === "general"
                 ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]"
@@ -980,9 +926,6 @@ export function TopHeaderBar({
             }`}
           >
             <Settings className="h-3.5 w-3.5 transition-transform duration-300 group-hover:rotate-45" />
-            {hasPendingUpdates && (
-              <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-[var(--accent)] ring-2 ring-[var(--bg-canvas)] animate-pulse" />
-            )}
           </button>
         </div>
 

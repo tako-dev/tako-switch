@@ -264,19 +264,19 @@ export function McpHubView({
     >
       <div
         data-testid="ext-mcp-tako-notice"
-        className="flex min-w-0 items-center justify-between gap-2 rounded-[9px] bg-[var(--bg-subtle)]/80 px-3 py-2 text-[11.5px] text-[var(--text-secondary)]"
+        className="flex min-w-0 items-center justify-between gap-2 rounded-[8px] bg-[var(--bg-subtle)]/65 px-2.5 py-1.5 text-[11px] text-[var(--text-secondary)]"
       >
         <span
           className="min-w-0 truncate"
-          title="Tako 超级 MCP（图像 / 视频 / 语音 / 搜索 / 会诊）与网站托管已独立托管，不在此列表显示"
+          title="Tako 超级 MCP 与网站托管已独立管理，此处仅展示三端自定义 MCP 服务"
         >
-          Tako 超级 MCP 与网站托管能力已独立管理，此处仅展示三端自定义 MCP 服务
+          仅展示三端自定义 MCP（超级 MCP 与网站托管独立管理）
         </span>
         <button
           type="button"
           data-testid="ext-mcp-goto-super"
           onClick={onGoSuperMcp}
-          className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap text-[var(--accent)] hover:underline cursor-pointer"
+          className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap font-medium text-[var(--accent)] hover:underline cursor-pointer"
         >
           前往 Tako 超级 MCP <ArrowRight className="h-3 w-3" />
         </button>
@@ -286,7 +286,7 @@ export function McpHubView({
         <ExtSearchInput
           value={query}
           onChange={setQuery}
-          placeholder="搜索中文备注、名称、命令或地址..."
+          placeholder="搜索名称、备注或命令..."
           testId="ext-mcp-search"
         />
         <AiOrganizeButton disabled={busy} onClick={() => setOrganizeOpen(true)} />
@@ -371,21 +371,23 @@ export function McpHubView({
               </div>
             ))}
             <div className="flex shrink-0 items-center justify-end whitespace-nowrap">
-              <button
-                type="button"
-                className={EXT_ICON_BUTTON}
-                disabled={busy || !entry.hasDiff}
-                onClick={() => {
-                  void run(
-                    () => api.alignMcpEntry(entry.id),
-                    "已按中心配置对齐",
-                  );
-                }}
-                title="按中心配置对齐已开启平台"
-                aria-label={`对齐 ${entry.name}`}
-              >
-                <ArrowRightLeft className="h-3.5 w-3.5" />
-              </button>
+              {entry.hasDiff && (
+                <button
+                  type="button"
+                  className={EXT_ICON_BUTTON}
+                  disabled={busy}
+                  onClick={() => {
+                    void run(
+                      () => api.alignMcpEntry(entry.id),
+                      "已按中心配置对齐",
+                    );
+                  }}
+                  title="按中心配置对齐已开启平台"
+                  aria-label={`对齐 ${entry.name}`}
+                >
+                  <ArrowRightLeft className="h-3.5 w-3.5" />
+                </button>
+              )}
               <button
                 type="button"
                 className={EXT_ICON_BUTTON}
@@ -482,7 +484,7 @@ export function McpHubView({
           }
         >
           <p className="text-[12px] leading-relaxed text-[var(--text-secondary)]">
-            删除后会从三端配置和中心库中移除此服务。仅需停用时，可关闭列表中的平台开关。
+            将从三端配置与中心库中移除此服务；仅需停用时请直接关闭平台开关。
           </p>
           <ExtError message={error} />
         </ExtSlideDrawer>
