@@ -2784,7 +2784,7 @@ pub fn apply_settings_patch_for_paths(
         let adapter = get_adapter(app_id);
         if adapter.read_mode(paths) == AppMode::Tako
             && !(app_id == AppId::Codex
-                && adapters::codex::CodexAdapter::has_external_provider_or_auth(paths))
+                && adapters::codex::CodexAdapter::live_auth_is_external_credential(paths))
         {
             if let Err(err) = adapter.apply_mode(paths, AppMode::Tako) {
                 report.failures.insert(app_id.as_str().into(), err);
@@ -4043,7 +4043,7 @@ where
             let adapter = get_adapter(app_id);
             if adapter.read_mode(paths) == AppMode::Tako
                 && !(app_id == AppId::Codex
-                    && adapters::codex::CodexAdapter::has_external_provider_or_auth(paths))
+                    && adapters::codex::CodexAdapter::live_auth_is_external_credential(paths))
             {
                 let _ = adapter.apply_mode(paths, AppMode::Tako);
             }
@@ -5383,6 +5383,7 @@ pub fn resync_gateway_client_configs_to_active_port(paths: &AppPaths) {
         };
         if needs_sync
             && !(app_id == AppId::Codex
+                && mode == AppMode::Tako
                 && adapters::codex::CodexAdapter::live_auth_is_external_credential(paths))
         {
             if let Err(err) = adapter.apply_mode(paths, mode) {
@@ -8286,5 +8287,81 @@ mod tests {
         assert!(std::fs::read_to_string(paths.codex_dir.join("auth.json"))
             .unwrap()
             .contains("official_tok"));
+    }
+
+    #[test]
+    fn resync_updates_codex_fusion_with_official_oauth_after_port_fallback() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        config::save_switch_auth(&paths, Some("cr_fusion_key"), Some("1"), Some("oauth")).unwrap();
+        let mut state = read_switch_state(&paths);
+        state.gateway_port = Some(18519);
+        save_switch_state(&paths, &state).unwrap();
+        agy_proxy::ensure_gateway_service(&paths).unwrap();
+
+        std::fs::create_dir_all(&paths.codex_dir).unwrap();
+        std::fs::write(
+            paths.codex_dir.join("config.toml"),
+            "model_provider = \"openai\"\nopenai_base_url = \"http://127.0.0.1:18419/codex/v1\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            paths.codex_dir.join("auth.json"),
+            r#"{"auth_mode":"chatgpt","tokens":{"access_token":"official_tok"}}"#,
+        )
+        .unwrap();
+
+        resync_gateway_client_configs_to_active_port(&paths);
+        let doc = adapters::codex::CodexAdapter::read_doc(&paths).unwrap();
+        assert_eq!(
+            doc.get("openai_base_url").and_then(|v| v.as_str()),
+            Some("http://127.0.0.1:18519/codex/v1"),
+            "Fusion with official OAuth must still resync to the fallback port"
+        );
+        assert!(std::fs::read_to_string(paths.codex_dir.join("auth.json"))
+            .unwrap()
+            .contains("official_tok"));
+        agy_proxy::set_active_gateway_port(18419);
+    }
+
+    #[test]
+    fn chinese_ui_sync_not_skipped_for_tako_codex_with_leftover_provider_table() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        config::save_switch_auth(&paths, Some("cr_tako_key"), Some("1"), Some("oauth")).unwrap();
+        let codex = adapters::codex::CodexAdapter;
+        codex.apply_mode(&paths, AppMode::Tako).unwrap();
+
+        // CC Switch left an inactive provider table while the user is now fully on Tako.
+        let mut doc = adapters::codex::CodexAdapter::read_doc(&paths).unwrap();
+        doc["model_providers"] = toml_edit::Item::Table({
+            let mut t = toml_edit::Table::new();
+            let mut packy = toml_edit::Table::new();
+            packy["name"] = toml_edit::value("Packy");
+            packy["base_url"] = toml_edit::value("https://cc-switch.example/v1");
+            t.insert("packy", toml_edit::Item::Table(packy));
+            t
+        });
+        std::fs::write(
+            paths.codex_dir.join("config.toml"),
+            doc.to_string(),
+        )
+        .unwrap();
+
+        apply_prefer_chinese_ui_for_paths(&paths, true, false, false).unwrap();
+        let after = adapters::codex::CodexAdapter::read_doc(&paths).unwrap();
+        assert_eq!(
+            after
+                .get("desktop")
+                .and_then(|i| i.as_table_like())
+                .and_then(|t| t.get("localeOverride"))
+                .and_then(|v| v.as_str()),
+            Some("zh-CN"),
+            "Tako-managed Codex with leftover provider tables must still receive settings/i18n sync"
+        );
+        assert!(after
+            .get("openai_base_url")
+            .and_then(|v| v.as_str())
+            .is_some_and(|u| u.contains("/codex-managed/v1")));
     }
 }

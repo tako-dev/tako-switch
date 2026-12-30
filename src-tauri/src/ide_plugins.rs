@@ -738,14 +738,36 @@ fn capture_ide_claude_code_env_snapshot(
     written: &Map<String, Value>,
 ) -> Result<(), String> {
     let mut snapshot = read_ide_claude_code_env_snapshot(paths, editor).unwrap_or_default();
+    let base = read_claude_code_env_var(root, "ANTHROPIC_BASE_URL")
+        .map(str::trim)
+        .unwrap_or("");
+    let token = read_claude_code_env_var(root, "ANTHROPIC_AUTH_TOKEN")
+        .map(str::trim)
+        .unwrap_or("");
+    let api_key = read_claude_code_env_var(root, "ANTHROPIC_API_KEY")
+        .map(str::trim)
+        .unwrap_or("");
+    let base_is_tako = is_tako_owned_ide_env("ANTHROPIC_BASE_URL", Some(base), Some(&snapshot));
+    let token_is_tako = is_tako_owned_ide_env("ANTHROPIC_AUTH_TOKEN", Some(token), Some(&snapshot));
+    let external_base = !base.is_empty() && !base_is_tako;
+    let external_token = !token.is_empty() && !token_is_tako;
+    let external_api_key = !api_key.is_empty();
+    // Only a genuine repeat Tako takeover keeps the previously stashed
+    // ANTHROPIC_API_KEY; an external provider switch resets the whole snapshot.
+    let repeat_tako = !external_base
+        && !external_token
+        && !external_api_key
+        && (base_is_tako || token_is_tako);
+
     for name in IDE_CLAUDE_CODE_MANAGED_ENV {
         let current = read_claude_code_env_var(root, name);
         if is_tako_owned_ide_env(name, current, Some(&snapshot)) {
             continue;
         }
         // ANTHROPIC_API_KEY is removed by Tako (mutual exclusion with
-        // ANTHROPIC_AUTH_TOKEN); keep the original capture when it is still absent.
+        // ANTHROPIC_AUTH_TOKEN); keep the original capture only on repeat takeover.
         if name == "ANTHROPIC_API_KEY"
+            && repeat_tako
             && current.is_none()
             && (snapshot.original.contains_key(name) || snapshot.absent.iter().any(|k| k == name))
         {
@@ -913,6 +935,9 @@ fn restore_ide_claude_code_env_snapshot(
     let external_base = base
         .as_deref()
         .is_some_and(|b| !b.is_empty() && !base_is_tako);
+    let external_token = token
+        .as_deref()
+        .is_some_and(|t| !t.is_empty() && !token_is_tako);
     let api_key = current_of("ANTHROPIC_API_KEY");
     let external_api_key = api_key.as_ref().is_some_and(|current| {
         snapshot
@@ -923,6 +948,7 @@ fn restore_ide_claude_code_env_snapshot(
     });
     let base_absent_or_empty = base.as_deref().map(str::is_empty).unwrap_or(true);
     let tako_still_owns = !external_base
+        && !external_token
         && !external_api_key
         && (base_is_tako || (base_absent_or_empty && token_is_tako));
 
@@ -2337,5 +2363,132 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read_to_string(&vscode_settings).unwrap(), original);
+    }
+
+    #[test]
+    fn ide_claude_code_retakeover_after_direct_switch_resets_stashed_api_key() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_main_api_key(&paths, "cr_super_secret_key_12345").unwrap();
+
+        let vscode_settings = editor_settings_path(&paths, IdeEditorId::Vscode);
+        fs::create_dir_all(vscode_settings.parent().unwrap()).unwrap();
+        fs::write(
+            &vscode_settings,
+            r#"{
+                "claudeCode.environmentVariables": [
+                    { "name": "ANTHROPIC_BASE_URL", "value": "https://provider-a.example" },
+                    { "name": "ANTHROPIC_API_KEY", "value": "sk-a-key" },
+                    { "name": "ANTHROPIC_MODEL", "value": "claude-a" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        set_ide_plugin_mode_for_paths(
+            &paths,
+            IdeEditorId::Vscode,
+            IdePluginId::ClaudeCode,
+            AppMode::Tako,
+        )
+        .unwrap();
+
+        // CC Switch switches directly to provider B without going through Official.
+        fs::write(
+            &vscode_settings,
+            r#"{
+                "claudeCode.environmentVariables": [
+                    { "name": "ANTHROPIC_BASE_URL", "value": "https://provider-b.example" },
+                    { "name": "ANTHROPIC_AUTH_TOKEN", "value": "sk-b" },
+                    { "name": "ANTHROPIC_MODEL", "value": "claude-b" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        set_ide_plugin_mode_for_paths(
+            &paths,
+            IdeEditorId::Vscode,
+            IdePluginId::ClaudeCode,
+            AppMode::Tako,
+        )
+        .unwrap();
+        set_ide_plugin_mode_for_paths(
+            &paths,
+            IdeEditorId::Vscode,
+            IdePluginId::ClaudeCode,
+            AppMode::Official,
+        )
+        .unwrap();
+
+        let after = read_ide_env_map(&vscode_settings);
+        assert_eq!(
+            after.get("ANTHROPIC_BASE_URL").and_then(Value::as_str),
+            Some("https://provider-b.example")
+        );
+        assert_eq!(
+            after.get("ANTHROPIC_AUTH_TOKEN").and_then(Value::as_str),
+            Some("sk-b")
+        );
+        assert_eq!(
+            after.get("ANTHROPIC_MODEL").and_then(Value::as_str),
+            Some("claude-b")
+        );
+        assert!(
+            !after.contains_key("ANTHROPIC_API_KEY"),
+            "provider A's stashed API key must not be resurrected into provider B"
+        );
+        assert!(!fs::read_to_string(&vscode_settings).unwrap().contains("sk-a-key"));
+    }
+
+    #[test]
+    fn ide_claude_code_external_token_rewrite_is_preserved_on_official() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_main_api_key(&paths, "cr_super_secret_key_12345").unwrap();
+
+        let vscode_settings = editor_settings_path(&paths, IdeEditorId::Vscode);
+        fs::create_dir_all(vscode_settings.parent().unwrap()).unwrap();
+        fs::write(
+            &vscode_settings,
+            r#"{
+                "claudeCode.environmentVariables": [
+                    { "name": "ANTHROPIC_BASE_URL", "value": "https://provider-a.example" },
+                    { "name": "ANTHROPIC_AUTH_TOKEN", "value": "sk-a" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        set_ide_plugin_mode_for_paths(
+            &paths,
+            IdeEditorId::Vscode,
+            IdePluginId::ClaudeCode,
+            AppMode::Tako,
+        )
+        .unwrap();
+
+        let mut json: Value =
+            serde_json::from_str(&fs::read_to_string(&vscode_settings).unwrap()).unwrap();
+        for item in json["claudeCode.environmentVariables"]
+            .as_array_mut()
+            .unwrap()
+        {
+            if item["name"].as_str() == Some("ANTHROPIC_AUTH_TOKEN") {
+                item["value"] = Value::String("sk-b".to_string());
+            }
+        }
+        fs::write(&vscode_settings, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+
+        set_ide_plugin_mode_for_paths(
+            &paths,
+            IdeEditorId::Vscode,
+            IdePluginId::ClaudeCode,
+            AppMode::Official,
+        )
+        .unwrap();
+        let after = read_ide_env_map(&vscode_settings);
+        assert_eq!(
+            after.get("ANTHROPIC_AUTH_TOKEN").and_then(Value::as_str),
+            Some("sk-b")
+        );
+        assert!(!after.contains_key("ANTHROPIC_BASE_URL"));
     }
 }

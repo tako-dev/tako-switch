@@ -438,14 +438,39 @@ fn capture_claude_cli_env_snapshot(
     written: &Map<String, Value>,
 ) -> Result<(), String> {
     let mut snapshot = read_claude_cli_env_snapshot(paths).unwrap_or_default();
+    let base_current = env.and_then(|e| e.get("ANTHROPIC_BASE_URL"));
+    let token_current = env.and_then(|e| e.get("ANTHROPIC_AUTH_TOKEN"));
+    let api_key_current = env.and_then(|e| e.get("ANTHROPIC_API_KEY"));
+    let base_is_tako =
+        is_tako_owned_claude_cli_env("ANTHROPIC_BASE_URL", base_current, Some(&snapshot));
+    let token_is_tako =
+        is_tako_owned_claude_cli_env("ANTHROPIC_AUTH_TOKEN", token_current, Some(&snapshot));
+    let base = base_current.and_then(Value::as_str).map(str::trim).unwrap_or("");
+    let token = token_current.and_then(Value::as_str).map(str::trim).unwrap_or("");
+    let external_base = !base.is_empty() && !base_is_tako;
+    let external_token = !token.is_empty() && !token_is_tako;
+    let external_api_key = api_key_current
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|k| !k.is_empty());
+    // Only a genuine repeat Tako takeover (no external provider intervened)
+    // keeps a previously stashed ANTHROPIC_API_KEY. Once CC Switch switched to
+    // another provider, the whole snapshot is reset so the old provider's key
+    // can never be resurrected.
+    let repeat_tako = !external_base
+        && !external_token
+        && !external_api_key
+        && (base_is_tako || token_is_tako);
+
     for key in CLAUDE_CLI_MANAGED_ENV_KEYS {
         let current = env.and_then(|e| e.get(key));
         if is_tako_owned_claude_cli_env(key, current, Some(&snapshot)) {
             continue;
         }
         // ANTHROPIC_API_KEY is removed by Tako (mutual exclusion with
-        // ANTHROPIC_AUTH_TOKEN); keep the original capture when it is still absent.
+        // ANTHROPIC_AUTH_TOKEN); keep the original capture only on repeat takeover.
         if key == "ANTHROPIC_API_KEY"
+            && repeat_tako
             && current.is_none()
             && (snapshot.original.contains_key(key) || snapshot.absent.iter().any(|k| k == key))
         {
@@ -514,13 +539,17 @@ fn restore_claude_cli_env_snapshot(
                 Some(snapshot),
             );
             let base = env_str(&env, "ANTHROPIC_BASE_URL");
+            let token = env_str(&env, "ANTHROPIC_AUTH_TOKEN");
             let external_base = base.is_some_and(|b| !b.is_empty() && !base_is_tako);
+            let external_token = token.is_some_and(|t| !t.is_empty() && !token_is_tako);
             let external_api_key = env.get("ANTHROPIC_API_KEY").is_some_and(|current| {
                 snapshot.original.get("ANTHROPIC_API_KEY") != Some(current)
             });
             let base_absent_or_empty = base.map(str::is_empty).unwrap_or(true);
-            let tako_still_owns =
-                !external_base && !external_api_key && (base_is_tako || (base_absent_or_empty && token_is_tako));
+            let tako_still_owns = !external_base
+                && !external_token
+                && !external_api_key
+                && (base_is_tako || (base_absent_or_empty && token_is_tako));
 
             if tako_still_owns {
                 for key in CLAUDE_CLI_MANAGED_ENV_KEYS {
@@ -3461,5 +3490,77 @@ trust_level = "trusted"
                 .mode,
             AppMode::Official
         );
+    }
+
+    #[test]
+    fn claude_cli_retakeover_after_direct_switch_resets_stashed_api_key() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_tako_test"), Some("tester"), None).unwrap();
+
+        let settings_path = claude_cli_settings_path(&paths);
+        write_atomic(
+            &settings_path,
+            br#"{"env":{"ANTHROPIC_BASE_URL":"https://provider-a.example","ANTHROPIC_API_KEY":"sk-a-key","ANTHROPIC_MODEL":"claude-a"}}"#,
+            false,
+        )
+        .unwrap();
+        set_cli_tool_mode_for_paths(&paths, CliToolId::ClaudeCli, AppMode::Tako).unwrap();
+
+        // CC Switch switches directly to provider B without going through Official.
+        write_atomic(
+            &settings_path,
+            br#"{"env":{"ANTHROPIC_BASE_URL":"https://provider-b.example","ANTHROPIC_AUTH_TOKEN":"sk-b","ANTHROPIC_MODEL":"claude-b"}}"#,
+            false,
+        )
+        .unwrap();
+        set_cli_tool_mode_for_paths(&paths, CliToolId::ClaudeCli, AppMode::Tako).unwrap();
+
+        set_cli_tool_mode_for_paths(&paths, CliToolId::ClaudeCli, AppMode::Official).unwrap();
+        let after = read_json_object_or_empty(&settings_path).unwrap();
+        assert_eq!(
+            after["env"]["ANTHROPIC_BASE_URL"].as_str(),
+            Some("https://provider-b.example")
+        );
+        assert_eq!(after["env"]["ANTHROPIC_AUTH_TOKEN"].as_str(), Some("sk-b"));
+        assert_eq!(after["env"]["ANTHROPIC_MODEL"].as_str(), Some("claude-b"));
+        assert!(
+            after["env"].get("ANTHROPIC_API_KEY").is_none(),
+            "provider A's stashed API key must not be resurrected into provider B"
+        );
+        assert!(!fs::read_to_string(&settings_path).unwrap().contains("sk-a-key"));
+    }
+
+    #[test]
+    fn claude_cli_external_token_rewrite_is_preserved_on_official() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_tako_test"), Some("tester"), None).unwrap();
+
+        let settings_path = claude_cli_settings_path(&paths);
+        write_atomic(
+            &settings_path,
+            br#"{"env":{"ANTHROPIC_BASE_URL":"https://provider-a.example","ANTHROPIC_AUTH_TOKEN":"sk-a","ANTHROPIC_MODEL":"claude-a"}}"#,
+            false,
+        )
+        .unwrap();
+        set_cli_tool_mode_for_paths(&paths, CliToolId::ClaudeCli, AppMode::Tako).unwrap();
+
+        // External tool rewrites only the auth token, leaving Tako's base URL.
+        let mut root = read_json_object_or_empty(&settings_path).unwrap();
+        root["env"]
+            .as_object_mut()
+            .unwrap()
+            .insert("ANTHROPIC_AUTH_TOKEN".to_string(), Value::String("sk-b".to_string()));
+        fs::write(
+            &settings_path,
+            serde_json::to_vec_pretty(&Value::Object(root)).unwrap(),
+        )
+        .unwrap();
+
+        set_cli_tool_mode_for_paths(&paths, CliToolId::ClaudeCli, AppMode::Official).unwrap();
+        let after = read_json_object_or_empty(&settings_path).unwrap();
+        assert_eq!(after["env"]["ANTHROPIC_AUTH_TOKEN"].as_str(), Some("sk-b"));
+        assert!(after["env"].get("ANTHROPIC_BASE_URL").is_none());
     }
 }
