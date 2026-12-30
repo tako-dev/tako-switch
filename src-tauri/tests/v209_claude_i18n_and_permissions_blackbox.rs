@@ -2016,3 +2016,106 @@ fn tc_209_08_config_vs_asar_decoupling_under_permission_denied() {
         UiPatchStatus::Unpatched
     );
 }
+
+#[test]
+fn tc_209_07_windows_partial_patch_self_heals_asar_integrity_mismatch() {
+    let (tmp, mut paths) = setup_sandbox();
+
+    let squirrel_root = tmp.path().join("AnthropicClaude");
+    fs::create_dir_all(&squirrel_root).unwrap();
+    let root_stub_exe = squirrel_root.join("Claude.exe");
+    fs::write(&root_stub_exe, b"MZ-squirrel-launcher-stub").unwrap();
+
+    let app_dir = squirrel_root.join("app-20.3155.2");
+    let res_dir = app_dir.join("resources");
+    fs::create_dir_all(&res_dir).unwrap();
+    let (app_bytes, app_hdr_sha) = build_clean_claude_app_asar("20.3155.2");
+    let (ion_bytes, ion_hdr_sha) = build_clean_claude_ion_asar("20.3155.2", false);
+    let (clean_exe, _, _) = build_synthetic_pe32_plus_exe(
+        Some(true),
+        &app_hdr_sha,
+        &ion_hdr_sha,
+        false,
+    );
+    let exe_path = app_dir.join("claude.exe");
+    let app_path = res_dir.join("app.asar");
+    let ion_path = res_dir.join("ion-dist.asar");
+    fs::write(&exe_path, &clean_exe).unwrap();
+    fs::write(&app_path, &app_bytes).unwrap();
+    fs::write(&ion_path, &ion_bytes).unwrap();
+
+    paths.claude_app_override_dir = Some(root_stub_exe.clone());
+
+    // 1) Clean patch updates both ASARs and claude.exe.
+    let patched = patch_claude_ui_for_paths(&paths).expect("patch 20.3155.2 Squirrel");
+    assert_eq!(patched.status, UiPatchStatus::Patched);
+    let patched_exe_disk = fs::read(&exe_path).unwrap();
+    assert_ne!(patched_exe_disk, clean_exe);
+    assert_eq!(
+        inspect_claude_ui_patch(&paths).status,
+        UiPatchStatus::Patched
+    );
+
+    // 2) Simulate the customer's broken state: patched ASARs + unpatched claude.exe
+    //    (e.g. the exe write was locked/blocked after the ASARs were already replaced).
+    fs::write(&exe_path, &clean_exe).unwrap();
+    let broken_info = inspect_claude_ui_patch(&paths);
+    assert_eq!(
+        broken_info.status,
+        UiPatchStatus::OutdatedAfterUpgrade,
+        "patched ASARs + unpatched claude.exe must not be reported as Patched"
+    );
+    assert!(broken_info.update_available);
+    assert!(
+        broken_info
+            .note
+            .as_deref()
+            .is_some_and(|n| contains_cjk(n) && n.contains("完整性")),
+        "repair note should explain the ASAR integrity mismatch, got: {:?}",
+        broken_info.note
+    );
+
+    // 3) Re-patching repairs claude.exe.
+    let repaired = patch_claude_ui_for_paths(&paths).expect("repair partial patch");
+    assert_eq!(repaired.status, UiPatchStatus::Patched);
+    let repaired_exe_disk = fs::read(&exe_path).unwrap();
+    let parsed_app = parse_and_verify_asar_pickle(&fs::read(&app_path).unwrap());
+    let parsed_ion = parse_and_verify_asar_pickle(&fs::read(&ion_path).unwrap());
+    let repaired_str = String::from_utf8_lossy(&repaired_exe_disk);
+    assert!(repaired_str.contains(&parsed_app.header_sha256));
+    assert!(repaired_str.contains(&parsed_ion.header_sha256));
+    assert_eq!(
+        inspect_claude_ui_patch(&paths).status,
+        UiPatchStatus::Patched
+    );
+
+    // 4) Even without a Claude.exe.orig backup, re-patching repairs the exe from disk bytes.
+    let orig_backup = paths
+        .backups_dir("claude")
+        .join("ui_patch")
+        .join("Claude.exe.orig");
+    fs::write(&exe_path, &clean_exe).unwrap();
+    let _ = fs::remove_file(&orig_backup);
+    assert_eq!(
+        inspect_claude_ui_patch(&paths).status,
+        UiPatchStatus::OutdatedAfterUpgrade
+    );
+    let repaired_no_backup =
+        patch_claude_ui_for_paths(&paths).expect("repair partial patch without .orig backup");
+    assert_eq!(repaired_no_backup.status, UiPatchStatus::Patched);
+    let repaired_no_backup_disk = fs::read(&exe_path).unwrap();
+    let repaired_no_backup_str = String::from_utf8_lossy(&repaired_no_backup_disk);
+    assert!(repaired_no_backup_str.contains(&parsed_app.header_sha256));
+    assert!(repaired_no_backup_str.contains(&parsed_ion.header_sha256));
+    assert!(
+        orig_backup.is_file(),
+        "repair must recreate Claude.exe.orig from the clean on-disk exe"
+    );
+
+    // 5) Lossless restore recovers all three files byte-for-byte.
+    let restored = restore_claude_ui_for_paths(&paths).expect("restore after repair");
+    assert_eq!(restored.status, UiPatchStatus::Unpatched);
+    assert_eq!(fs::read(&exe_path).unwrap(), clean_exe);
+    assert_eq!(fs::read(&app_path).unwrap(), app_bytes);
+    assert_eq!(fs::read(&ion_path).unwrap(), ion_bytes);
+}

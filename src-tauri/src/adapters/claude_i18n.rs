@@ -14,9 +14,12 @@ use crate::adapters::asar_patch::{
 };
 use crate::adapters::asar_patch::{
     cleanup_stale_ui_patch_temp_files, cleanup_stale_ui_patch_temp_siblings,
-    format_ui_patch_block_error, inspect_electron_asar_integrity_fuse, make_msix_readonly_prompt,
+    commit_staged_bundle_writes_checked, format_ui_patch_block_error,
+    inspect_electron_asar_integrity_fuse, make_msix_readonly_prompt,
     patch_windows_pe_asar_integrity, probe_bundle_write_access, read_bundle_file_checked,
-    update_info_plist_asar_key_hash, write_bundle_file_checked,
+    rollback_committed_bundle_writes, stage_bundle_file_checked, update_info_plist_asar_key_hash,
+    windows_pe_asar_integrity_matches, windows_pe_asar_integrity_matches_file,
+    write_bundle_file_checked, StagedBundleWrite,
 };
 #[cfg(target_os = "macos")]
 use crate::adapters::asar_patch::run_command_with_timeout;
@@ -671,6 +674,173 @@ fn extract_asar_header_sha256(bytes: &[u8]) -> Result<String, String> {
         return Err("ASAR 头部 JSON 越界".to_string());
     }
     Ok(sha256_hex(&bytes[16..json_end]))
+}
+
+/// Read only the ASAR header JSON from disk and hash it (matches Electron's ASAR integrity value).
+fn read_asar_header_sha256(path: &Path) -> Result<String, String> {
+    use std::io::Read as _;
+    let mut file = fs::File::open(path)
+        .map_err(|e| format!("打开 ASAR 文件 {} 失败: {e}", path.display()))?;
+    let mut prefix = [0u8; 16];
+    file.read_exact(&mut prefix)
+        .map_err(|e| format!("读取 ASAR 头部失败: {e}"))?;
+    let strlen = u32::from_le_bytes([prefix[12], prefix[13], prefix[14], prefix[15]]) as usize;
+    if strlen > 64 * 1024 * 1024 {
+        return Err("ASAR 头部 JSON 体积异常过大".to_string());
+    }
+    let mut header = vec![0u8; strlen];
+    file.read_exact(&mut header)
+        .map_err(|e| format!("读取 ASAR 头部 JSON 失败: {e}"))?;
+    Ok(sha256_hex(&header))
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct CachedWindowsExeIntegrity {
+    exe_path: PathBuf,
+    len: u64,
+    mtime: Option<SystemTime>,
+    app_header_sha: String,
+    ion_header_sha: String,
+    edge_hash: String,
+}
+
+fn windows_exe_integrity_cache(
+) -> &'static Mutex<Option<(CachedWindowsExeIntegrity, bool)>> {
+    static CACHE: OnceLock<Mutex<Option<(CachedWindowsExeIntegrity, bool)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn windows_exe_edge_fingerprint(path: &Path, len: u64) -> Option<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = fs::File::open(path).ok()?;
+    let head_len = len.min(4096) as usize;
+    let tail_len = len.min(64 * 1024) as usize;
+    let mut sample = Vec::with_capacity(head_len + tail_len);
+    let mut head = vec![0u8; head_len];
+    file.read_exact(&mut head).ok()?;
+    sample.extend_from_slice(&head);
+    if len > tail_len as u64 {
+        file.seek(SeekFrom::Start(len - tail_len as u64)).ok()?;
+    }
+    let mut tail = vec![0u8; tail_len];
+    file.read_exact(&mut tail).ok()?;
+    sample.extend_from_slice(&tail);
+    Some(sha256_hex(&sample))
+}
+
+/// Check that the on-disk Windows `claude.exe` embedded ASAR integrity hashes match the current
+/// ASAR header hashes (returns `true` when the executable is absent or the fuse is off).
+/// Results are cached by file length/mtime/edge fingerprint so dashboard refreshes do not
+/// re-scan the ~250 MB executable on every snapshot.
+fn windows_claude_exe_integrity_matches_headers(
+    target: &ResolvedClaudeTarget,
+    app_header_sha: &str,
+    ion_header_sha: &str,
+    allow_cache: bool,
+) -> bool {
+    let Some(ref exe_path) = target.win_exe_path else {
+        return true;
+    };
+    if !exe_path.is_file() {
+        return true;
+    }
+    let cache_key = if allow_cache {
+        fs::metadata(exe_path).ok().and_then(|meta| {
+            let len = meta.len();
+            let edge_hash = windows_exe_edge_fingerprint(exe_path, len)?;
+            Some(CachedWindowsExeIntegrity {
+                exe_path: exe_path.clone(),
+                len,
+                mtime: meta.modified().ok(),
+                app_header_sha: app_header_sha.to_string(),
+                ion_header_sha: ion_header_sha.to_string(),
+                edge_hash,
+            })
+        })
+    } else {
+        None
+    };
+    if let Some(ref key) = cache_key {
+        let guard = windows_exe_integrity_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_key, cached_ok)) = guard.as_ref() {
+            if cached_key == key {
+                return *cached_ok;
+            }
+        }
+    }
+    let ok = windows_pe_asar_integrity_matches_file(
+        exe_path,
+        &[
+            ("resources/app.asar", app_header_sha),
+            ("resources/ion-dist.asar", ion_header_sha),
+        ],
+    )
+    .unwrap_or(false);
+    if let Some(key) = cache_key {
+        let mut guard = windows_exe_integrity_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some((key, ok));
+    }
+    ok
+}
+
+fn windows_pe_bytes_match_headers(
+    exe_bytes: &[u8],
+    app_header_sha: &str,
+    ion_header_sha: &str,
+) -> bool {
+    windows_pe_asar_integrity_matches(
+        exe_bytes,
+        &[
+            ("resources/app.asar", app_header_sha),
+            ("resources/ion-dist.asar", ion_header_sha),
+        ],
+    )
+}
+
+/// Pick the executable bytes that carry the clean ASAR header hashes so re-patching is
+/// deterministic even if the on-disk exe is already patched or the `.orig` backup is stale.
+fn select_clean_windows_exe_bytes(
+    exe_path: &Path,
+    backup_dir: &Path,
+    app_header_sha: &str,
+    ion_header_sha: &str,
+    pre_op_bytes: Option<&[u8]>,
+) -> Result<Option<Vec<u8>>, String> {
+    let orig_exe_path = backup_dir.join("Claude.exe.orig");
+    let orig_bytes = if orig_exe_path.is_file() {
+        Some(
+            fs::read(&orig_exe_path)
+                .map_err(|e| format!("读取 {} 失败: {e}", orig_exe_path.display()))?,
+        )
+    } else {
+        None
+    };
+    let current_bytes = if exe_path.is_file() {
+        match pre_op_bytes {
+            Some(bytes) => Some(bytes.to_vec()),
+            None => Some(read_bundle_file_checked(AppId::Claude, "patch", exe_path)?),
+        }
+    } else {
+        None
+    };
+    match (current_bytes, orig_bytes) {
+        (Some(cur), Some(orig)) => {
+            if windows_pe_bytes_match_headers(&cur, app_header_sha, ion_header_sha) {
+                Ok(Some(cur))
+            } else if windows_pe_bytes_match_headers(&orig, app_header_sha, ion_header_sha) {
+                Ok(Some(orig))
+            } else {
+                Ok(Some(cur))
+            }
+        }
+        (Some(cur), None) => Ok(Some(cur)),
+        (None, Some(orig)) => Ok(Some(orig)),
+        (None, None) => Ok(None),
+    }
 }
 
 fn read_archive_app_version(archive: &AsarArchive) -> Option<String> {
@@ -2187,6 +2357,29 @@ pub fn inspect_claude_ui_patch(paths: &AppPaths) -> UiPatchInfo {
             patch_version.as_deref(),
             &target_patch_version,
         );
+        let win_exe_integrity_ok = match (
+            read_asar_header_sha256(&target.app_asar_path),
+            read_asar_header_sha256(&target.ion_asar_path),
+        ) {
+            (Ok(app_hdr), Ok(ion_hdr)) => {
+                windows_claude_exe_integrity_matches_headers(&target, &app_hdr, &ion_hdr, !paths.is_test)
+            }
+            _ => true,
+        };
+        if !win_exe_integrity_ok {
+            return UiPatchInfo {
+                status: UiPatchStatus::OutdatedAfterUpgrade,
+                patch_version,
+                target_patch_version: Some(target_patch_version),
+                update_available: true,
+                has_valid_backup,
+                target_asar_path: Some(target_asar_str),
+                note: Some(
+                    "检测到 Claude Desktop 程序与汉化资源包不同步（ASAR 完整性校验未同步），关闭客户端时将自动修复，也可立即重新应用"
+                        .to_string(),
+                ),
+            };
+        }
         let note = if update_available {
             format!(
                 "检测到新版简体中文词典（v{target_patch_version}），Claude 关闭时将自动同步，也可立即一键更新"
@@ -2331,7 +2524,17 @@ fn patch_claude_ui_for_paths_for_port(
             #[cfg(not(target_os = "macos"))]
             let framework_ok = true;
 
-            if framework_ok {
+            let win_exe_ok = match (
+                read_asar_header_sha256(&target.app_asar_path),
+                read_asar_header_sha256(&target.ion_asar_path),
+            ) {
+                (Ok(app_hdr), Ok(ion_hdr)) => {
+                    windows_claude_exe_integrity_matches_headers(&target, &app_hdr, &ion_hdr, !paths.is_test)
+                }
+                _ => false,
+            };
+
+            if framework_ok && win_exe_ok {
                 return Ok(inspect_claude_ui_patch(paths));
             }
         }
@@ -2345,12 +2548,14 @@ fn patch_claude_ui_for_paths_for_port(
             probe_bundle_write_access(AppId::Claude, "patch", plist_path)?;
         }
     }
+    let mut pre_op_win_exe_bytes: Option<Vec<u8>> = None;
     if let Some(ref exe_path) = target.win_exe_path {
         if exe_path.is_file() {
             let exe_bytes = read_bundle_file_checked(AppId::Claude, "patch", exe_path)?;
             if inspect_electron_asar_integrity_fuse(&exe_bytes) == Some(true) {
                 probe_bundle_write_access(AppId::Claude, "patch", exe_path)?;
             }
+            pre_op_win_exe_bytes = Some(exe_bytes);
         }
     }
 
@@ -2391,17 +2596,13 @@ fn patch_claude_ui_for_paths_for_port(
         let ion_hdr_sha = extract_asar_header_sha256(&clean_ion_bytes)?;
 
         let clean_exe = if let Some(ref exe_path) = target.win_exe_path {
-            let orig_exe_path = backup_dir.join("Claude.exe.orig");
-            if orig_exe_path.is_file() {
-                Some(
-                    fs::read(&orig_exe_path)
-                        .map_err(|e| format!("读取 {} 失败: {e}", orig_exe_path.display()))?,
-                )
-            } else if exe_path.is_file() {
-                Some(read_bundle_file_checked(AppId::Claude, "patch", exe_path)?)
-            } else {
-                None
-            }
+            select_clean_windows_exe_bytes(
+                exe_path,
+                &backup_dir,
+                &app_hdr_sha,
+                &ion_hdr_sha,
+                pre_op_win_exe_bytes.as_deref(),
+            )?
         } else {
             None
         };
@@ -2455,11 +2656,13 @@ fn patch_claude_ui_for_paths_for_port(
         let ion_hdr_sha = extract_asar_header_sha256(&clean_ion_bytes)?;
 
         let clean_exe = if let Some(ref exe_path) = target.win_exe_path {
-            if exe_path.is_file() {
-                Some(read_bundle_file_checked(AppId::Claude, "patch", exe_path)?)
-            } else {
-                None
-            }
+            select_clean_windows_exe_bytes(
+                exe_path,
+                &backup_dir,
+                &app_hdr_sha,
+                &ion_hdr_sha,
+                pre_op_win_exe_bytes.as_deref(),
+            )?
         } else {
             None
         };
@@ -2564,37 +2767,126 @@ fn patch_claude_ui_for_paths_for_port(
         }
     }
 
-    // Write patched ASARs, Info.plist, and Windows PE (all permission-checked!)
-    write_bundle_file_checked(
-        AppId::Claude,
-        "patch",
-        &target.app_asar_path,
-        &patched_app_bytes,
-        false,
-    )?;
-    write_bundle_file_checked(
-        AppId::Claude,
-        "patch",
-        &target.ion_asar_path,
-        &patched_ion_bytes,
-        false,
-    )?;
+    // Stage every patched bundle file first so a lock/permission failure on one file can never
+    // leave a half-patched bundle. On Windows the executable is committed first: a running or
+    // locked client is the most likely failure point and failing there leaves ASARs untouched.
+    let mut staged_writes: Vec<StagedBundleWrite<'_>> = Vec::new();
+    let stage_result: Result<(), String> = (|| {
+        if let (Some(ref exe_path), Some((ref patched_exe, _, _))) =
+            (&target.win_exe_path, &patched_win_exe_opt)
+        {
+            let pre_op = pre_op_win_exe_bytes.as_deref().ok_or_else(|| {
+                "缺少 Windows 可执行文件原始字节，无法安全写入补丁".to_string()
+            })?;
+            let tmp = stage_bundle_file_checked(
+                AppId::Claude,
+                "patch",
+                exe_path,
+                patched_exe,
+                false,
+            )?;
+            staged_writes.push(StagedBundleWrite {
+                tmp_path: tmp,
+                target_path: exe_path.clone(),
+                pre_op_bytes: pre_op,
+            });
+        }
+        let app_tmp = stage_bundle_file_checked(
+            AppId::Claude,
+            "patch",
+            &target.app_asar_path,
+            &patched_app_bytes,
+            false,
+        )?;
+        staged_writes.push(StagedBundleWrite {
+            tmp_path: app_tmp,
+            target_path: target.app_asar_path.clone(),
+            pre_op_bytes: &current_app_bytes,
+        });
+        let ion_tmp = stage_bundle_file_checked(
+            AppId::Claude,
+            "patch",
+            &target.ion_asar_path,
+            &patched_ion_bytes,
+            false,
+        )?;
+        staged_writes.push(StagedBundleWrite {
+            tmp_path: ion_tmp,
+            target_path: target.ion_asar_path.clone(),
+            pre_op_bytes: &current_ion_bytes,
+        });
+        Ok(())
+    })();
+    if let Err(err) = stage_result {
+        for write in &staged_writes {
+            let _ = fs::remove_file(&write.tmp_path);
+        }
+        return Err(err);
+    }
+    commit_staged_bundle_writes_checked(AppId::Claude, "patch", &staged_writes)?;
 
+    let mut pre_op_plist: Option<(PathBuf, Vec<u8>)> = None;
     if let Some(ref plist_path) = target.info_plist_path {
-        update_claude_info_plist_integrity(
+        if plist_path.is_file() {
+            pre_op_plist = read_bundle_file_checked(AppId::Claude, "patch", plist_path)
+                .ok()
+                .map(|bytes| (plist_path.clone(), bytes));
+        }
+    }
+    if let Some(ref plist_path) = target.info_plist_path {
+        if let Err(err) = update_claude_info_plist_integrity(
             plist_path,
             &new_app_header_sha,
             &new_ion_header_sha,
             paths.is_test,
-        )?;
+        ) {
+            let mut rollback_errors =
+                rollback_committed_bundle_writes(AppId::Claude, "patch", &staged_writes);
+            if let Some((ref p, ref bytes)) = pre_op_plist {
+                if let Err(e) = write_bundle_file_checked(AppId::Claude, "patch", p, bytes, false) {
+                    rollback_errors.push(e);
+                }
+            }
+            return if rollback_errors.is_empty() {
+                Err(err)
+            } else {
+                Err(format!(
+                    "{err}；回滚已写入文件失败: {}",
+                    rollback_errors.join("; ")
+                ))
+            };
+        }
     }
 
     let (orig_win_exe_sha, patched_win_exe_sha) =
-        if let (Some(ref exe_path), Some((patched_exe, orig_sha, patched_sha))) =
-            (&target.win_exe_path, patched_win_exe_opt)
+        if let (Some(ref exe_path), Some((_, ref orig_sha, ref patched_sha))) =
+            (&target.win_exe_path, &patched_win_exe_opt)
         {
-            write_bundle_file_checked(AppId::Claude, "patch", exe_path, &patched_exe, false)?;
-            (Some(orig_sha), Some(patched_sha))
+            let disk_ok = windows_pe_asar_integrity_matches_file(
+                exe_path,
+                &[
+                    ("resources/app.asar", &new_app_header_sha),
+                    ("resources/ion-dist.asar", &new_ion_header_sha),
+                ],
+            )
+            .unwrap_or(false);
+            if !disk_ok {
+                let rollback_errors =
+                    rollback_committed_bundle_writes(AppId::Claude, "patch", &staged_writes);
+                let msg = format!(
+                    "Windows 可执行文件 ASAR 完整性哈希写入后校验失败（{}）",
+                    exe_path.display()
+                );
+                return if rollback_errors.is_empty() {
+                    Err(msg)
+                } else {
+                    Err(format!(
+                        "{msg}；回滚已写入文件失败: {}",
+                        rollback_errors.join("; ")
+                    ))
+                };
+            }
+            (Some(orig_sha.clone()), Some(patched_sha.clone()))
         } else {
             (None, None)
         };
@@ -2722,20 +3014,90 @@ pub fn restore_claude_ui_for_paths(paths: &AppPaths) -> Result<UiPatchInfo, Stri
         }
     }
 
-    write_bundle_file_checked(
-        AppId::Claude,
-        "restore",
-        &target.app_asar_path,
-        &clean_app_bytes,
-        false,
-    )?;
-    write_bundle_file_checked(
-        AppId::Claude,
-        "restore",
-        &target.ion_asar_path,
-        &clean_ion_bytes,
-        false,
-    )?;
+    let restore_exe_bytes: Option<Vec<u8>> = if target.win_exe_path.is_some() {
+        let orig_exe = backup_dir.join("Claude.exe.orig");
+        if orig_exe.is_file() {
+            let bytes = fs::read(&orig_exe)
+                .map_err(|e| format!("读取 {} 失败: {e}", orig_exe.display()))?;
+            if let Some(expected_exe_sha) = meta
+                .as_ref()
+                .and_then(|m| m.original_win_exe_sha256.as_deref())
+            {
+                let actual_exe_sha = sha256_hex(&bytes);
+                if !actual_exe_sha.eq_ignore_ascii_case(expected_exe_sha) {
+                    return Err(format!(
+                        "Claude.exe.orig SHA-256 校验不一致（期望 {expected_exe_sha}，实际 {actual_exe_sha}）"
+                    ));
+                }
+            }
+            Some(bytes)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let pre_op_exe_bytes: Option<Vec<u8>> = if restore_exe_bytes.is_some() {
+        match target.win_exe_path {
+            Some(ref exe_path) if exe_path.is_file() => Some(read_bundle_file_checked(
+                AppId::Claude,
+                "restore",
+                exe_path,
+            )?),
+            // Missing executable: restore recreates it; nothing to roll back to.
+            Some(_) => Some(Vec::new()),
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    let mut staged_writes: Vec<StagedBundleWrite<'_>> = Vec::new();
+    let stage_result: Result<(), String> = (|| {
+        let app_tmp = stage_bundle_file_checked(
+            AppId::Claude,
+            "restore",
+            &target.app_asar_path,
+            &clean_app_bytes,
+            false,
+        )?;
+        staged_writes.push(StagedBundleWrite {
+            tmp_path: app_tmp,
+            target_path: target.app_asar_path.clone(),
+            pre_op_bytes: &current_app_bytes,
+        });
+        let ion_tmp = stage_bundle_file_checked(
+            AppId::Claude,
+            "restore",
+            &target.ion_asar_path,
+            &clean_ion_bytes,
+            false,
+        )?;
+        staged_writes.push(StagedBundleWrite {
+            tmp_path: ion_tmp,
+            target_path: target.ion_asar_path.clone(),
+            pre_op_bytes: &current_ion_bytes,
+        });
+        if let (Some(ref exe_path), Some(ref bytes), Some(ref pre_op)) =
+            (&target.win_exe_path, &restore_exe_bytes, &pre_op_exe_bytes)
+        {
+            let exe_tmp =
+                stage_bundle_file_checked(AppId::Claude, "restore", exe_path, bytes, false)?;
+            staged_writes.push(StagedBundleWrite {
+                tmp_path: exe_tmp,
+                target_path: exe_path.clone(),
+                pre_op_bytes: pre_op,
+            });
+        }
+        Ok(())
+    })();
+    if let Err(err) = stage_result {
+        for write in &staged_writes {
+            let _ = fs::remove_file(&write.tmp_path);
+        }
+        return Err(err);
+    }
+    commit_staged_bundle_writes_checked(AppId::Claude, "restore", &staged_writes)?;
 
     let mut restored_full_signature = false;
     if target.bundle_root.is_some() {
@@ -2779,26 +3141,6 @@ pub fn restore_claude_ui_for_paths(paths: &AppPaths) -> Result<UiPatchInfo, Stri
         }
 
         restored_full_signature = orig_plist.is_file() && restored_bin && restored_cr;
-    }
-
-    if let Some(ref exe_path) = target.win_exe_path {
-        let orig_exe = backup_dir.join("Claude.exe.orig");
-        if orig_exe.is_file() {
-            let bytes = fs::read(&orig_exe)
-                .map_err(|e| format!("读取 {} 失败: {e}", orig_exe.display()))?;
-            if let Some(expected_exe_sha) = meta
-                .as_ref()
-                .and_then(|m| m.original_win_exe_sha256.as_deref())
-            {
-                let actual_exe_sha = sha256_hex(&bytes);
-                if !actual_exe_sha.eq_ignore_ascii_case(expected_exe_sha) {
-                    return Err(format!(
-                        "Claude.exe.orig SHA-256 校验不一致（期望 {expected_exe_sha}，实际 {actual_exe_sha}）"
-                    ));
-                }
-            }
-            write_bundle_file_checked(AppId::Claude, "restore", exe_path, &bytes, false)?;
-        }
     }
 
     if meta_path.exists() {

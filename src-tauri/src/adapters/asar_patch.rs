@@ -278,15 +278,16 @@ pub(crate) fn probe_bundle_write_access(
     Ok(())
 }
 
-/// Atomically write `data` to `target_path` while classifying OS permission / sharing-violation errors
-/// into structured `UI_PATCH_BLOCK_PREFIX` prompts.
-pub(crate) fn write_bundle_file_checked(
+/// Write `data` to a hidden temp sibling of `target_path` without touching the target yet.
+/// Callers can stage every file of a multi-file bundle first and then commit them together so a
+/// lock / permission failure on any one file can never leave a half-patched (unbootable) bundle.
+pub(crate) fn stage_bundle_file_checked(
     app_id: AppId,
     action: &str,
     target_path: &Path,
     data: &[u8],
     preserve_exec: bool,
-) -> Result<(), String> {
+) -> Result<std::path::PathBuf, String> {
     if target_path.exists() {
         let file = fs::OpenOptions::new()
             .write(true)
@@ -338,12 +339,22 @@ pub(crate) fn write_bundle_file_checked(
         let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(exec_mode));
     }
 
-    if let Err(err) = fs::rename(&tmp_path, target_path) {
+    Ok(tmp_path)
+}
+
+/// Rename a previously staged temp file onto `target_path`, classifying OS errors.
+pub(crate) fn commit_staged_bundle_file_checked(
+    app_id: AppId,
+    action: &str,
+    tmp_path: &Path,
+    target_path: &Path,
+) -> Result<(), String> {
+    if let Err(err) = fs::rename(tmp_path, target_path) {
         #[cfg(windows)]
         {
             if target_path.exists() {
                 if let Err(rm_err) = fs::remove_file(target_path) {
-                    let _ = fs::remove_file(&tmp_path);
+                    let _ = fs::remove_file(tmp_path);
                     return Err(map_bundle_io_err(
                         app_id,
                         action,
@@ -352,12 +363,12 @@ pub(crate) fn write_bundle_file_checked(
                         rm_err,
                     ));
                 }
-                if fs::rename(&tmp_path, target_path).is_ok() {
+                if fs::rename(tmp_path, target_path).is_ok() {
                     return Ok(());
                 }
             }
         }
-        let _ = fs::remove_file(&tmp_path);
+        let _ = fs::remove_file(tmp_path);
         return Err(map_bundle_io_err(
             app_id,
             action,
@@ -366,8 +377,93 @@ pub(crate) fn write_bundle_file_checked(
             err,
         ));
     }
-
     Ok(())
+}
+
+/// A staged target file plus the bytes currently on disk, used to roll back a partial commit.
+pub(crate) struct StagedBundleWrite<'a> {
+    pub tmp_path: std::path::PathBuf,
+    pub target_path: std::path::PathBuf,
+    pub pre_op_bytes: &'a [u8],
+}
+
+/// Restore every committed target back to its pre-operation bytes (reverse order). Returns any
+/// rollback errors instead of aborting so callers can report all failures together.
+pub(crate) fn rollback_committed_bundle_writes(
+    app_id: AppId,
+    action: &str,
+    writes: &[StagedBundleWrite<'_>],
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    for write in writes.iter().rev() {
+        if let Err(err) = write_bundle_file_checked(
+            app_id,
+            action,
+            &write.target_path,
+            write.pre_op_bytes,
+            false,
+        ) {
+            errors.push(err);
+        }
+    }
+    errors
+}
+
+/// Commit staged files in order. If any commit fails, every already-committed target is restored
+/// to its pre-operation bytes and remaining temp files are removed, so the bundle never stays in
+/// a mixed state (e.g. patched ASARs + unpatched Windows `claude.exe` = guaranteed boot crash).
+pub(crate) fn commit_staged_bundle_writes_checked(
+    app_id: AppId,
+    action: &str,
+    writes: &[StagedBundleWrite<'_>],
+) -> Result<(), String> {
+    let mut committed: Vec<&StagedBundleWrite<'_>> = Vec::with_capacity(writes.len());
+    for write in writes {
+        match commit_staged_bundle_file_checked(app_id, action, &write.tmp_path, &write.target_path)
+        {
+            Ok(()) => committed.push(write),
+            Err(err) => {
+                for rest in &writes[committed.len()..] {
+                    let _ = fs::remove_file(&rest.tmp_path);
+                }
+                let rollback_errors: Vec<String> = committed
+                    .iter()
+                    .rev()
+                    .filter_map(|done| {
+                        write_bundle_file_checked(
+                            app_id,
+                            action,
+                            &done.target_path,
+                            done.pre_op_bytes,
+                            false,
+                        )
+                        .err()
+                    })
+                    .collect();
+                if rollback_errors.is_empty() {
+                    return Err(err);
+                }
+                return Err(format!(
+                    "{err}；回滚已写入文件失败: {}",
+                    rollback_errors.join("; ")
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Atomically write `data` to `target_path` while classifying OS permission / sharing-violation errors
+/// into structured `UI_PATCH_BLOCK_PREFIX` prompts.
+pub(crate) fn write_bundle_file_checked(
+    app_id: AppId,
+    action: &str,
+    target_path: &Path,
+    data: &[u8],
+    preserve_exec: bool,
+) -> Result<(), String> {
+    let tmp_path = stage_bundle_file_checked(app_id, action, target_path, data, preserve_exec)?;
+    commit_staged_bundle_file_checked(app_id, action, &tmp_path, target_path)
 }
 
 /// Run a child process with a hard timeout, capturing stdout/stderr on helper threads so a
@@ -627,7 +723,271 @@ pub fn patch_windows_pe_asar_integrity(
         }
     }
 
+    // Post-condition: every replacement hash must be present and the old hash must be gone,
+    // otherwise we must not hand back a PE that would still fail Electron's integrity check.
+    for &(old_hash, new_hash) in hash_replacements {
+        let new_lower = new_hash.to_ascii_lowercase();
+        let has_new = out
+            .windows(new_lower.len())
+            .any(|w| w.eq_ignore_ascii_case(new_lower.as_bytes()));
+        let old_lower = old_hash.to_ascii_lowercase();
+        let has_old = out
+            .windows(old_lower.len())
+            .any(|w| w.eq_ignore_ascii_case(old_lower.as_bytes()));
+        if !has_new || has_old {
+            return Err(format!(
+                "Windows PE ASAR 完整性哈希替换校验失败（新哈希存在={has_new}，旧哈希残留={has_old}）"
+            ));
+        }
+    }
+
     Ok(Some(out))
+}
+
+const WINDOWS_PE_ASAR_INTEGRITY_NEEDLE: &[u8] = b"[{\"file\":";
+const WINDOWS_PE_ASAR_INTEGRITY_MAX_JSON: usize = 64 * 1024;
+
+fn normalize_pe_integrity_file_key(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/").to_ascii_lowercase();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    while let Some(rest) = s.strip_prefix('/') {
+        s = rest.to_string();
+    }
+    s
+}
+
+fn expected_integrity_file_matches(entry_file: &str, expected_key: &str) -> bool {
+    let entry = normalize_pe_integrity_file_key(entry_file);
+    let expected = normalize_pe_integrity_file_key(expected_key);
+    if entry == expected || entry.ends_with(&format!("/{expected}")) {
+        return true;
+    }
+    entry.rsplit('/').next() == expected.rsplit('/').next()
+}
+
+fn parse_windows_pe_asar_integrity_json_at(
+    bytes: &[u8],
+    start: usize,
+) -> Option<Vec<(String, String)>> {
+    if start >= bytes.len() {
+        return None;
+    }
+    let limit = start
+        .saturating_add(WINDOWS_PE_ASAR_INTEGRITY_MAX_JSON)
+        .min(bytes.len());
+    let slice = &bytes[start..limit];
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut end = None;
+    for (i, &b) in slice.iter().enumerate() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(i + 1);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let end = end?;
+    let value: serde_json::Value = serde_json::from_slice(&slice[..end]).ok()?;
+    let arr = value.as_array()?;
+    let mut entries = Vec::new();
+    for item in arr {
+        let Some(file) = item.get("file").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(hash) = item.get("value").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if let Some(alg) = item.get("alg").and_then(|v| v.as_str()) {
+            if !alg.eq_ignore_ascii_case("sha256") {
+                continue;
+            }
+        }
+        if !is_valid_sha256_hex(hash) {
+            continue;
+        }
+        entries.push((file.to_string(), hash.to_ascii_lowercase()));
+    }
+    if entries.is_empty() {
+        None
+    } else {
+        Some(entries)
+    }
+}
+
+/// Extract the Electron `ELECTRONASARINTEGRITY` JSON resource entries (`(file, sha256)`) from a
+/// Windows PE executable.
+pub fn extract_windows_pe_asar_integrity_entries(
+    exe_bytes: &[u8],
+) -> Option<Vec<(String, String)>> {
+    let needle = WINDOWS_PE_ASAR_INTEGRITY_NEEDLE;
+    let mut search_from = 0usize;
+    while search_from + needle.len() <= exe_bytes.len() {
+        let rel = exe_bytes[search_from..]
+            .windows(needle.len())
+            .position(|w| w == needle)?;
+        let start = search_from + rel;
+        if let Some(entries) = parse_windows_pe_asar_integrity_json_at(exe_bytes, start) {
+            return Some(entries);
+        }
+        search_from = start + 1;
+    }
+    None
+}
+
+/// Verify that a Windows PE executable's embedded ASAR integrity payload matches the expected
+/// ASAR header SHA-256 hashes. Returns `true` when the integrity fuse is disabled/absent
+/// (Electron will not validate ASAR headers) or when every expected entry matches.
+pub fn windows_pe_asar_integrity_matches(exe_bytes: &[u8], expected: &[(&str, &str)]) -> bool {
+    if inspect_electron_asar_integrity_fuse(exe_bytes) != Some(true) {
+        return true;
+    }
+    if let Some(entries) = extract_windows_pe_asar_integrity_entries(exe_bytes) {
+        for &(file_key, expected_hash) in expected {
+            let Some((_, actual)) = entries
+                .iter()
+                .find(|(file, _)| expected_integrity_file_matches(file, file_key))
+            else {
+                return false;
+            };
+            if !actual.eq_ignore_ascii_case(expected_hash) {
+                return false;
+            }
+        }
+        return true;
+    }
+    // Fallback for non-standard resources that do not expose the JSON array: the embedded hash
+    // strings are still required to be present verbatim.
+    expected.iter().all(|(_, hash)| {
+        !hash.is_empty()
+            && exe_bytes
+                .windows(hash.len())
+                .any(|w| w.eq_ignore_ascii_case(hash.as_bytes()))
+    })
+}
+
+/// Stream-scan an executable on disk (e.g. 250 MB `claude.exe`) to verify its embedded ASAR
+/// integrity payload against `expected` without loading the whole file into memory.
+pub fn windows_pe_asar_integrity_matches_file(
+    exe_path: &Path,
+    expected: &[(&str, &str)],
+) -> std::io::Result<bool> {
+    let mut file = fs::File::open(exe_path)?;
+    const CHUNK: usize = 4 * 1024 * 1024;
+    const CARRY: usize = 8192;
+    let sentinel = ELECTRON_FUSE_V1_SENTINEL;
+    let needle = WINDOWS_PE_ASAR_INTEGRITY_NEEDLE;
+    let mut fuse: Option<bool> = None;
+    let mut entries: Option<Vec<(String, String)>> = None;
+    let mut found_hashes = vec![false; expected.len()];
+    let mut buf = vec![0u8; CHUNK + CARRY];
+    let mut filled = 0usize;
+    let mut base_offset: u64 = 0;
+
+    loop {
+        let read = file.read(&mut buf[filled..])?;
+        if read == 0 {
+            break;
+        }
+        let valid = filled + read;
+        let window = &buf[..valid];
+
+        if fuse.is_none() {
+            if let Some(idx) = window.windows(sentinel.len()).position(|w| w == sentinel) {
+                let start = idx + sentinel.len();
+                if start + 2 <= valid {
+                    let ver = window[start];
+                    let len = window[start + 1] as usize;
+                    if ver == 1 && len > 4 && start + 2 + len <= valid {
+                        fuse = match window[start + 2 + 4] {
+                            b'1' => Some(true),
+                            b'0' => Some(false),
+                            _ => None,
+                        };
+                    }
+                }
+            }
+        }
+        if entries.is_none() {
+            if let Some(idx) = window.windows(needle.len()).position(|w| w == needle) {
+                let abs = base_offset + idx as u64;
+                let mut json_buf = vec![0u8; WINDOWS_PE_ASAR_INTEGRITY_MAX_JSON];
+                file.seek(SeekFrom::Start(abs))?;
+                let mut json_len = 0usize;
+                while json_len < json_buf.len() {
+                    let r = file.read(&mut json_buf[json_len..])?;
+                    if r == 0 {
+                        break;
+                    }
+                    json_len += r;
+                }
+                entries = parse_windows_pe_asar_integrity_json_at(&json_buf[..json_len], 0);
+                file.seek(SeekFrom::Start(base_offset + valid as u64))?;
+            }
+        }
+        for (i, &(_, hash)) in expected.iter().enumerate() {
+            if !found_hashes[i]
+                && !hash.is_empty()
+                && window
+                    .windows(hash.len())
+                    .any(|w| w.eq_ignore_ascii_case(hash.as_bytes()))
+            {
+                found_hashes[i] = true;
+            }
+        }
+        if fuse.is_some() && entries.is_some() {
+            break;
+        }
+
+        if valid <= CARRY {
+            filled = valid;
+        } else {
+            buf.copy_within(valid - CARRY..valid, 0);
+            filled = CARRY;
+            base_offset += (valid - CARRY) as u64;
+        }
+    }
+
+    if fuse != Some(true) {
+        return Ok(true);
+    }
+    if let Some(entries) = entries {
+        for &(file_key, expected_hash) in expected {
+            let Some((_, actual)) = entries
+                .iter()
+                .find(|(file, _)| expected_integrity_file_matches(file, file_key))
+            else {
+                return Ok(false);
+            };
+            if !actual.eq_ignore_ascii_case(expected_hash) {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    Ok(expected
+        .iter()
+        .enumerate()
+        .all(|(i, (_, hash))| hash.is_empty() || found_hashes[i]))
 }
 
 pub fn update_info_plist_asar_key_hash(
@@ -945,6 +1305,51 @@ mod tests {
         buf
     }
 
+    /// Build a PE32+ executable carrying Electron's real `ELECTRONASARINTEGRITY` JSON resource.
+    fn build_realistic_windows_pe(
+        fuse_char: Option<u8>,
+        app_hash: &str,
+        ion_hash: &str,
+        pad_len: usize,
+        cert: &[u8],
+    ) -> Vec<u8> {
+        let e_lfanew = 0x80usize;
+        let size_of_opt = 240usize;
+        let mut buf = vec![0u8; e_lfanew + 24 + size_of_opt + 64];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[0x3c..0x40].copy_from_slice(&(e_lfanew as u32).to_le_bytes());
+        buf[e_lfanew..e_lfanew + 4].copy_from_slice(b"PE\0\0");
+        let coff = e_lfanew + 4;
+        buf[coff + 16..coff + 18].copy_from_slice(&(size_of_opt as u16).to_le_bytes());
+        let opt = e_lfanew + 24;
+        buf[opt..opt + 2].copy_from_slice(&0x020bu16.to_le_bytes());
+        buf[opt + 64..opt + 68].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        buf[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+        let sec_off = opt + 144;
+
+        if let Some(fc) = fuse_char {
+            buf.extend_from_slice(ELECTRON_FUSE_V1_SENTINEL);
+            buf.push(1);
+            buf.push(9);
+            buf.extend_from_slice(&[b'0', b'1', b'0', b'0', fc, b'1', b'0', b'0', b'1']);
+        }
+        if pad_len > 0 {
+            buf.resize(buf.len() + pad_len, 0u8);
+        }
+        let integrity = format!(
+            r#"[{{"file":"resources\\app.asar","alg":"SHA256","value":"{app_hash}"}},{{"file":"resources\\ion-dist.asar","alg":"SHA256","value":"{ion_hash}"}}]"#
+        );
+        buf.extend_from_slice(integrity.as_bytes());
+        if !cert.is_empty() {
+            let cert_off = buf.len() as u32;
+            let cert_len = cert.len() as u32;
+            buf[sec_off..sec_off + 4].copy_from_slice(&cert_off.to_le_bytes());
+            buf[sec_off + 4..sec_off + 8].copy_from_slice(&cert_len.to_le_bytes());
+            buf.extend_from_slice(cert);
+        }
+        buf
+    }
+
     #[test]
     fn block_error_roundtrip_and_os_classification() {
         let p = PathBuf::from("/Applications/Claude.app/Contents/Resources/app.asar");
@@ -1021,6 +1426,145 @@ mod tests {
             assert!(patched_str.contains(h_new_2));
             assert!(!patched_str.contains(h_old_1));
         }
+    }
+
+    #[test]
+    fn windows_pe_integrity_payload_matches_and_stream_scans_large_exe() {
+        let clean_app = "4".repeat(64);
+        let clean_ion = "5".repeat(64);
+        let patched_app = "6".repeat(64);
+        let patched_ion = "7".repeat(64);
+        let fake_cert = vec![0x30u8; 64];
+
+        let exe_clean = build_realistic_windows_pe(
+            Some(b'1'),
+            &clean_app,
+            &clean_ion,
+            5 * 1024 * 1024, // cross the 4 MiB streaming chunk boundary
+            &fake_cert,
+        );
+        assert!(windows_pe_asar_integrity_matches(
+            &exe_clean,
+            &[
+                ("resources/app.asar", &clean_app),
+                ("resources/ion-dist.asar", &clean_ion),
+            ]
+        ));
+        assert!(!windows_pe_asar_integrity_matches(
+            &exe_clean,
+            &[
+                ("resources/app.asar", &patched_app),
+                ("resources/ion-dist.asar", &patched_ion),
+            ]
+        ));
+
+        // Fuse off -> no integrity validation -> always considered consistent.
+        let exe_fuse_off =
+            build_realistic_windows_pe(Some(b'0'), &clean_app, &clean_ion, 0, &fake_cert);
+        assert!(windows_pe_asar_integrity_matches(
+            &exe_fuse_off,
+            &[("resources/app.asar", &patched_app)]
+        ));
+
+        let patched = patch_windows_pe_asar_integrity(
+            &exe_clean,
+            &[
+                (&clean_app, &patched_app),
+                (&clean_ion, &patched_ion),
+            ],
+        )
+        .unwrap()
+        .expect("fuse=1 must return patched bytes");
+        assert!(windows_pe_asar_integrity_matches(
+            &patched,
+            &[
+                ("resources/app.asar", &patched_app),
+                ("resources/ion-dist.asar", &patched_ion),
+            ]
+        ));
+        assert!(!windows_pe_asar_integrity_matches(
+            &patched,
+            &[("resources/app.asar", &clean_app)]
+        ));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "tako_test_pe_integrity_{}_{:08x}.exe",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        fs::write(&tmp, &exe_clean).unwrap();
+        assert!(windows_pe_asar_integrity_matches_file(
+            &tmp,
+            &[("resources/app.asar", &clean_app)]
+        )
+        .unwrap());
+        assert!(!windows_pe_asar_integrity_matches_file(
+            &tmp,
+            &[("resources/app.asar", &patched_app)]
+        )
+        .unwrap());
+        fs::write(&tmp, &patched).unwrap();
+        assert!(windows_pe_asar_integrity_matches_file(
+            &tmp,
+            &[
+                ("resources/app.asar", &patched_app),
+                ("resources/ion-dist.asar", &patched_ion),
+            ]
+        )
+        .unwrap());
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_bundle_commit_rolls_back_committed_files_on_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!(
+            "tako_test_staged_commit_{}_{:08x}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let dir1 = tmp.join("d1");
+        let dir2 = tmp.join("d2");
+        fs::create_dir_all(&dir1).unwrap();
+        fs::create_dir_all(&dir2).unwrap();
+        let target1 = dir1.join("app.asar");
+        let target2 = dir2.join("ion-dist.asar");
+        fs::write(&target1, b"old-app").unwrap();
+        fs::write(&target2, b"old-ion").unwrap();
+
+        let tmp1 =
+            stage_bundle_file_checked(AppId::Claude, "patch", &target1, b"new-app", false).unwrap();
+        let tmp2 =
+            stage_bundle_file_checked(AppId::Claude, "patch", &target2, b"new-ion", false).unwrap();
+
+        // Make the second target directory read-only so its rename fails at commit time.
+        fs::set_permissions(&dir2, fs::Permissions::from_mode(0o555)).unwrap();
+        let writes = [
+            StagedBundleWrite {
+                tmp_path: tmp1.clone(),
+                target_path: target1.clone(),
+                pre_op_bytes: b"old-app",
+            },
+            StagedBundleWrite {
+                tmp_path: tmp2.clone(),
+                target_path: target2.clone(),
+                pre_op_bytes: b"old-ion",
+            },
+        ];
+        let err = commit_staged_bundle_writes_checked(AppId::Claude, "patch", &writes)
+            .expect_err("commit into read-only dir must fail");
+        assert!(!err.is_empty());
+
+        // First target must be rolled back to its pre-op bytes; second stays untouched.
+        assert_eq!(fs::read(&target1).unwrap(), b"old-app");
+        assert_eq!(fs::read(&target2).unwrap(), b"old-ion");
+        assert!(!tmp1.exists(), "staged temp must be removed after rollback");
+
+        let _ = fs::set_permissions(&dir2, fs::Permissions::from_mode(0o755));
+        // The read-only directory prevented best-effort temp cleanup for the failed target.
+        let _ = fs::remove_file(&tmp2);
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
