@@ -923,15 +923,19 @@ try {
   const searchInput = page.getByTestId("model-square-search-input");
 
   await searchInput.fill("gemini-4-neon");
+  await page.getByTestId("model-row-claude-opus-5-5").waitFor({ state: "detached" });
+  await page.getByTestId("model-row-deepseek-v4.1-flash").waitFor({ state: "detached" });
   await page.getByTestId("model-row-gemini-4-neon").waitFor({ state: "visible" });
   assert.equal(await page.getByTestId("model-row-claude-opus-5-5").count(), 0);
   assert.equal(await page.getByTestId("model-row-deepseek-v4.1-flash").count(), 0);
 
   await searchInput.fill("claude-opus");
+  await page.getByTestId("model-row-gemini-4-neon").waitFor({ state: "detached" });
   await page.getByTestId("model-row-claude-opus-5-5").waitFor({ state: "visible" });
   assert.equal(await page.getByTestId("model-row-gemini-4-neon").count(), 0);
 
   await searchInput.fill("deepseek");
+  await page.getByTestId("model-row-claude-opus-5-5").waitFor({ state: "detached" });
   await page.getByTestId("model-row-deepseek-v4.1-flash").waitFor({ state: "visible" });
   assert.equal(await page.getByTestId("model-row-claude-opus-5-5").count(), 0);
 
@@ -941,9 +945,11 @@ try {
 
   await page.getByTestId("model-square-search-clear").click();
   await page.getByTestId("model-row-gemini-4-neon").waitFor({ state: "visible" });
+  await page.getByTestId("model-row-claude-opus-5-5").waitFor({ state: "visible" });
 
   // Capability & quick filter pills
   await page.getByTestId("plaza-quick-long").click();
+  await page.getByTestId("model-row-deepseek-v4.1-flash").waitFor({ state: "detached" });
   await page.getByTestId("model-row-gemini-4-neon").waitFor({ state: "visible" });
   await page.getByTestId("model-row-claude-opus-5-5").waitFor({ state: "visible" });
   assert.equal(
@@ -952,8 +958,10 @@ try {
     "128K model should be filtered out under 1M+ context quick filter",
   );
   await page.getByTestId("plaza-quick-all").click();
+  await page.getByTestId("model-row-deepseek-v4.1-flash").waitFor({ state: "visible" });
 
   await page.getByTestId("plaza-cap-pill-vision").click();
+  await page.getByTestId("model-row-deepseek-v4.1-flash").waitFor({ state: "detached" });
   await page.getByTestId("model-row-claude-opus-5-5").waitFor({ state: "visible" });
   assert.equal(
     await page.getByTestId("model-row-deepseek-v4.1-flash").count(),

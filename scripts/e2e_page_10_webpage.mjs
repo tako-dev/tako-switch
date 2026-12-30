@@ -428,7 +428,7 @@ async function assertNoHorizontalOverflow(page, label) {
 
 const server = await createServer({
   root,
-  server: { port: 0, strictPort: false, hmr: false },
+  server: { host: "127.0.0.1", port: 0, strictPort: false, hmr: false },
   logLevel: "error",
 });
 
@@ -555,16 +555,21 @@ try {
     await page.getByTestId("webpage-batch-health-btn").click();
     await page.getByText("200 · 64ms").waitFor();
 
-    // Search & env filter
+    // Search & env filter (wait for React useDeferredValue flush before synchronous count assertions)
     await page.getByTestId("webpage-sites-search").fill("campaign");
+    await page.getByTestId("webpage-site-row-portfolio").waitFor({ state: "detached" });
+    await page.getByTestId("webpage-site-row-campaign-preview").waitFor({ state: "visible" });
     assert.equal(await page.getByTestId("webpage-site-row-campaign-preview").count(), 1);
     assert.equal(await page.getByTestId("webpage-site-row-portfolio").count(), 0);
     await page.getByTestId("webpage-sites-search").fill("");
+    await page.getByTestId("webpage-site-row-portfolio").waitFor({ state: "visible" });
 
     await page.getByTestId("webpage-sites-section").getByRole("button", { name: "正式", exact: true }).click();
+    await page.getByTestId("webpage-site-row-campaign-preview").waitFor({ state: "detached" });
     assert.equal(await page.getByTestId("webpage-site-row-portfolio").count(), 1);
     assert.equal(await page.getByTestId("webpage-site-row-campaign-preview").count(), 0);
     await page.getByTestId("webpage-sites-section").getByRole("button", { name: "全部", exact: true }).click();
+    await page.getByTestId("webpage-site-row-campaign-preview").waitFor({ state: "visible" });
 
     await assertNoHorizontalOverflow(page, `auth-${theme}`);
     const mainShot = path.join(SCREENSHOT_DIR, `auth-${theme}.png`);

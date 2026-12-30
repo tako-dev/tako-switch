@@ -42,7 +42,8 @@ def run_step(name: str, cmd: list[str], cwd: Path, env: dict[str, str], timeout:
         print(tail_err, file=sys.stderr, flush=True)
     detail = f"{dt}s"
     if not ok:
-        snippet = (tail_err or tail_out or f"rc={proc.returncode}").splitlines()[-3:]
+        raw_err = [ln.strip() for ln in (tail_err or tail_out or f"rc={proc.returncode}").splitlines() if ln.strip()]
+        snippet = raw_err[:4] + (raw_err[-2:] if len(raw_err) > 4 else [])
         detail = f"{dt}s | " + " / ".join(snippet)
     return {"name": name, "ok": ok, "detail": detail[:500]}
 
