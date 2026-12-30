@@ -121,6 +121,8 @@ function installMock({ theme, density, native = false, emptyInstalled = false })
   const state = {
     uiDensity: density,
     themePref: theme,
+    uiMode: "developer",
+    uiModeSelected: true,
     autoCheckUpdates: false,
     preferChineseUi: true,
     explicitOfficialApps: [],
@@ -436,7 +438,28 @@ if (preview) {
     await server.listen();
     const address = server.httpServer.address();
     assert.ok(address && typeof address !== "string");
-    browser = await chromium.launch({ headless: true });
+    const candidates = [
+      ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
+        ? [{ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH }]
+        : []),
+      { headless: true },
+      { headless: true, channel: "chrome" },
+      {
+        headless: true,
+        executablePath:
+          "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      },
+    ];
+    let lastErr;
+    for (const opts of candidates) {
+      try {
+        browser = await chromium.launch(opts);
+        break;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    if (!browser) throw lastErr;
     let checks = 0;
     for (const [width, height] of [
       [720, 560],

@@ -1,3 +1,5 @@
+import type { CloudSeatsSnapshot } from "../lib/api";
+
 export function clampPct(value: number | null | undefined): number {
   if (value == null || Number.isNaN(value)) return 0;
   return Math.max(0, Math.min(100, value));
@@ -24,3 +26,69 @@ export function formatResetShort(iso: string | null | undefined): string | null 
   return remH > 0 ? `${days}d${remH}h 后刷新` : `${days}d 后刷新`;
 }
 
+export function formatExpiryDate(iso: string | null | undefined): string {
+  if (!iso) return "长期有效";
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return iso;
+  const d = new Date(ts);
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+export function maskAccountCode(raw: string | null | undefined): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return "U20-••AUTO";
+  if (/^U\d+-••/i.test(trimmed)) {
+    return trimmed.toUpperCase();
+  }
+  if (/^U20-/i.test(trimmed)) {
+    const tail = trimmed
+      .slice(4)
+      .replace(/[^A-Za-z0-9]/g, "")
+      .slice(-4)
+      .toUpperCase()
+      .padStart(4, "0");
+    return `U20-••${tail}`;
+  }
+  // Deterministic 16-bit FNV-1a hex suffix so internal slugs (e.g. ultra-own-s2) never leak.
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    hash ^= trimmed.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  const suffix = ((hash >>> 0) & 0xffff).toString(16).toUpperCase().padStart(4, "0");
+  return `U20-••${suffix}`;
+}
+
+export function resolveActiveSeatTag(snapshot: CloudSeatsSnapshot): string | null {
+  const assigned = snapshot.mySummary?.assignedAccounts ?? [];
+  const inUseAcc = assigned.find((a) => a.inUse && a.accountTag);
+  if (inUseAcc) return maskAccountCode(inUseAcc.accountTag);
+  const activeLease = snapshot.activeLeases[0] ?? null;
+  if (!activeLease) return null;
+  if (assigned.length === 1 && assigned[0]?.accountTag) {
+    return maskAccountCode(assigned[0].accountTag);
+  }
+  return maskAccountCode(activeLease.accountCode);
+}
+
+export function resolvePurchasedSeats(snapshot: CloudSeatsSnapshot): number {
+  if (snapshot.mySummary && snapshot.mySummary.totalSeats > 0) {
+    return snapshot.mySummary.totalSeats;
+  }
+  return snapshot.activeSubscriptions.reduce((acc, s) => acc + s.seatsPurchased, 0);
+}
+
+/**
+ * Defensive commercial scrubber for backend messages/diagnostics:
+ * ensures internal codenames, raw account slugs, or legacy jargon never leak into UI.
+ */
+export function scrubCloudSeatText(text: string): string {
+  if (!text) return text;
+  return text
+    .replace(/车舱/g, "云端节点")
+    .replace(/3p\s*白名单/gi, "模型允许列表")
+    .replace(/\bultra-own-[a-z0-9_-]+\b/gi, (match) => maskAccountCode(match));
+}

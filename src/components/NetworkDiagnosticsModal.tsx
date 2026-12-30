@@ -46,6 +46,9 @@ export function NetworkDiagnosticsModal({
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="一键网络诊断与代理择优"
       data-testid="network-diag-modal"
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[var(--backdrop)] backdrop-blur-[2px]"
       onMouseDown={(e) => {

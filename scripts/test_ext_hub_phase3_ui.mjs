@@ -3,10 +3,10 @@ import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
+import { createServer } from "vite";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const output = path.join(root, "src-tauri", "target", "ext-hub-phase3-ui");
-const baseUrl = process.env.EXT_HUB_PREVIEW_URL ?? "http://127.0.0.1:1433/";
 await mkdir(output, { recursive: true });
 
 function mockDesktop({ theme, density }) {
@@ -18,6 +18,8 @@ function mockDesktop({ theme, density }) {
     preferChineseUi: true,
     uiDensity: density,
     themePref: theme,
+    uiMode: "developer",
+    uiModeSelected: true,
     mcp: {
       image: true,
       video: true,
@@ -336,15 +338,42 @@ async function assertLayout(page, label) {
   assert.equal(layout.overlap, false, `${label}: actions overlap tabs`);
 }
 
-const executablePath = process.env.EXT_HUB_CHROME;
-const browser = await chromium.launch({
-  headless: true,
-  ...(executablePath
-    ? { executablePath }
-    : process.platform === "win32"
-      ? { channel: "chrome" }
-      : {}),
-});
+let server;
+let baseUrl = process.env.EXT_HUB_PREVIEW_URL;
+if (!baseUrl) {
+  server = await createServer({
+    root,
+    server: { host: "127.0.0.1", port: 0, strictPort: false, hmr: false },
+  });
+  await server.listen();
+  const address = server.httpServer.address();
+  const port = typeof address === "object" && address ? address.port : 1433;
+  baseUrl = `http://127.0.0.1:${port}/`;
+}
+
+const executablePath =
+  process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || process.env.EXT_HUB_CHROME;
+const launchCandidates = [
+  ...(executablePath ? [{ headless: true, executablePath }] : []),
+  { headless: true },
+  { headless: true, channel: "chrome" },
+  {
+    headless: true,
+    executablePath:
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  },
+];
+let browser;
+let lastErr;
+for (const opts of launchCandidates) {
+  try {
+    browser = await chromium.launch(opts);
+    break;
+  } catch (err) {
+    lastErr = err;
+  }
+}
+if (!browser) throw lastErr;
 let scenarios = 0;
 try {
   for (const [width, height] of [
@@ -571,4 +600,5 @@ try {
   );
 } finally {
   await browser.close();
+  await server?.close();
 }

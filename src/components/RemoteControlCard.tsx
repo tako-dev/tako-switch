@@ -95,6 +95,7 @@ export function RemoteControlCard({ remoteEnabled, online }: RemoteControlCardPr
   }, []);
 
   useEffect(() => {
+    if (!remoteEnabled) return;
     void fetchStatus(false);
     const timer = window.setInterval(() => void fetchStatus(true), 10_000);
     return () => window.clearInterval(timer);
@@ -165,6 +166,10 @@ export function RemoteControlCard({ remoteEnabled, online }: RemoteControlCardPr
     }
   };
 
+  if (!remoteEnabled) {
+    return null;
+  }
+
   const awakePill = keepAwakePillMeta(status, remoteEnabled);
   const busy = saving || disconnecting;
   const auditEntries = [...status.auditLog].sort((a, b) => b.tsMs - a.tsMs);
@@ -192,7 +197,7 @@ export function RemoteControlCard({ remoteEnabled, online }: RemoteControlCardPr
               </StatusPill>
             </div>
             <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
-              开启手机协作时自动阻止电脑休眠断网（屏幕可正常息屏省电），外出也能随时连上
+              协作期间防止电脑休眠断网，屏幕可正常息屏省电
             </p>
           </div>
           <div className="pt-0.5"><ToggleSwitch checked={status.keepAwake} disabled={busy} ariaLabel="防休眠持续在线" data-testid="remote-keep-awake-toggle" onChange={(keepAwake) => void applyPrefs({ keepAwake })} /></div>
@@ -210,12 +215,12 @@ export function RemoteControlCard({ remoteEnabled, online }: RemoteControlCardPr
                 </StatusPill>
                 {status.remoteControlEnabled && !online && (
                   <span className="text-[11px] text-[var(--text-muted)]">
-                    {remoteEnabled ? "当前离线，连线后生效" : "开启手机远程连接后生效"}
+                    当前离线，连线后生效
                   </span>
                 )}
               </div>
               <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
-                开启后，你可以用手机/网页或 Super Agent 查看电脑卡顿诊断、轻量截屏、一键修复 Switch 或执行受控命令；所有指令均经 HMAC-SHA256 加密签名与防重放校验
+                允许手机或 Super Agent 诊断本机、截屏或执行受控命令（端到端签名校验）
               </p>
             </div>
             <div className="pt-0.5"><ToggleSwitch checked={status.remoteControlEnabled} disabled={busy} ariaLabel="允许远程接入与 AI 操控" data-testid="remote-control-enabled-toggle" onChange={(remoteControlEnabled) => void applyPrefs({ remoteControlEnabled })} /></div>
@@ -226,7 +231,7 @@ export function RemoteControlCard({ remoteEnabled, online }: RemoteControlCardPr
               <div className="flex items-center justify-between gap-3">
                 <div className="min-w-0">
                   <div className="text-[12.5px] font-medium text-[var(--text-primary)]">执行修改类命令前需二次确认</div>
-                  <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">只读诊断直接放行；改文件或执行修改类高危命令前必须先显式确认</div>
+                  <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">只读诊断直接放行，修改或高危命令需显式确认</div>
                 </div>
                 <ToggleSwitch checked={status.remoteControlRequireConfirm} disabled={busy} ariaLabel="执行修改类命令前需二次确认" data-testid="remote-control-confirm-toggle" onChange={(remoteControlRequireConfirm) => void applyPrefs({ remoteControlRequireConfirm })} />
               </div>
@@ -257,7 +262,7 @@ export function RemoteControlCard({ remoteEnabled, online }: RemoteControlCardPr
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-[var(--border)] pt-3">
-                <span className="text-[11.5px] text-[var(--text-secondary)]">遇异常可一键关闭远控开关并打断当前在途操作</span>
+                <span className="text-[11.5px] text-[var(--text-secondary)]">异常时一键关闭远控并中止在途操作</span>
                 <button type="button" data-testid="remote-control-emergency-btn" disabled={busy} onClick={() => void handleEmergencyDisconnect()} className="tako-btn-press inline-flex h-[32px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[8px] border border-[var(--danger)] bg-[var(--danger)] px-3.5 text-[12px] font-semibold text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-55">
                   {disconnecting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <OctagonX className="h-3.5 w-3.5" />}
                   <span>立即紧急断开远控</span>

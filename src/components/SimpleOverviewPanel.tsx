@@ -42,7 +42,8 @@ import {
   resolveEnterpriseRemainUsd,
 } from "../lib/growth";
 import { AppBrandIcon } from "./BrandIcons";
-import { CloudSeatBrandMark } from "./CloudSeatsPanel";
+import { CloudSeatBrandMark } from "./CloudSeatBrandMark";
+import { resolveActiveSeatTag, resolvePurchasedSeats } from "./cloud-seat-format";
 import { RemoteSyncStrip } from "./RemoteSyncStrip";
 import type { McpToolKey } from "./McpInlineTheater";
 import {
@@ -113,7 +114,6 @@ interface SimpleOverviewPanelProps {
   onOpenGrowth: (openPoster?: boolean) => void;
   onHideGrowthCard: () => void;
   onOpenModelSquare: () => void;
-  onOpenParetoBoard?: () => void;
   onOAuthLogin: () => void;
   onNotify: (message: string) => void;
   cloudSeats?: CloudSeatsSnapshot | null;
@@ -136,8 +136,8 @@ interface SimpleClientRowMeta {
 const SIMPLE_CLIENT_ROWS: SimpleClientRowMeta[] = [
   {
     appId: "antigravity",
-    badge: { text: "主力推荐", tone: "accent" },
-    subtitle: "日常聊天、读长文档与写代码首选 · 内置 Gemini / Claude 最新主力",
+    badge: { text: "推荐", tone: "accent" },
+    subtitle: "内置 Gemini / Claude 主力模型",
     tier: "gemini",
     cardTestId: "simple-hero-gemini",
     launchTestId: "simple-launch-gemini",
@@ -146,21 +146,19 @@ const SIMPLE_CLIENT_ROWS: SimpleClientRowMeta[] = [
   },
   {
     appId: "workbuddy",
-    badge: { text: "全能办公", tone: "muted" },
-    subtitle: "旗舰与高性价比一站切换 · 默认 Gemini / Claude / GPT 与 DeepSeek 主力",
+    subtitle: "默认 Gemini / Claude / GPT 与 DeepSeek 模型",
     cardTestId: "simple-workbuddy-bar",
     launchTestId: "simple-launch-workbuddy",
   },
   {
     appId: "dsh-tako",
-    badge: { text: "轻量原生", tone: "muted" },
-    subtitle: "国产轻量对话客户端 · 内置联网与 DeepSeek 全系模型",
+    subtitle: "内置联网与 DeepSeek 全系模型",
     cardTestId: "simple-client-card-dsh-tako",
     launchTestId: "simple-launch-dsh-tako",
   },
   {
     appId: "claude",
-    subtitle: "Anthropic 原生桌面端 · 细腻写作与长文分析 · 默认 Claude 最新主力",
+    subtitle: "默认 Claude 主力模型",
     tier: "claude",
     cardTestId: "simple-secondary-claude",
     launchTestId: "simple-launch-claude",
@@ -168,14 +166,20 @@ const SIMPLE_CLIENT_ROWS: SimpleClientRowMeta[] = [
   },
   {
     appId: "codex",
-    badge: { text: "仅科研", tone: "muted" },
-    subtitle: "硬核数学推导与论文复现 · 默认 GPT 最新主力",
+    subtitle: "默认 GPT 主力模型",
     tier: "gpt",
     cardTestId: "simple-tertiary-gpt",
     launchTestId: "simple-launch-gpt",
     shortcut: "3",
   },
 ];
+
+function conciseSimpleSubtitle(dynamic: string | undefined, fallback: string): string {
+  if (!dynamic) return fallback;
+  const tail = dynamic.split(" · ").at(-1)?.trim();
+  if (!tail) return fallback;
+  return tail.replace(/等高性价比档$/, "").trim() || fallback;
+}
 
 const PREVIEW_MODEL_LABELS: SimpleModelLabelMap = {
   antigravity: [
@@ -270,7 +274,6 @@ export function SimpleOverviewPanel({
   onOpenGrowth,
   onHideGrowthCard,
   onOpenModelSquare,
-  onOpenParetoBoard,
   onOAuthLogin,
   onNotify,
   cloudSeats = null,
@@ -453,11 +456,9 @@ export function SimpleOverviewPanel({
       ].filter((label): label is string => Boolean(label))
     : [];
   const mcpSummaryText =
-    mcpEnabledCount === 0
-      ? "画图 · 视频 · 语音音乐 · 联网搜索 · 多模型会诊（开启即自动同步）"
-      : mcpEnabledCount >= 5
-        ? "画图 · 视频 · 语音音乐 · 联网搜索 · 多模型会诊 · 已同步至客户端"
-        : `已开启 ${activeMcpLabels.join(" · ")} · 点右侧查看全部 5 项能力`;
+    activeMcpLabels.length > 0 && mcpEnabledCount < 5
+      ? `已启用 ${activeMcpLabels.join(" · ")}`
+      : "画图 · 视频 · 语音音乐 · 联网搜索 · 多模型会诊";
   const showGrowthStrip = Boolean(
     loggedIn &&
       !(isEnterprise && growthUnsupported) &&
@@ -561,7 +562,7 @@ export function SimpleOverviewPanel({
           className="rounded-[12px] border border-[var(--accent-border)] bg-[var(--accent-soft)]/65 px-3.5 py-2.5 flex items-center justify-between gap-3"
         >
           <span className="text-[12.5px] text-[var(--text-primary)] truncate">
-            登录 Tako 账号后，点右侧「打开」即可自动完成配置并开始使用
+            登录账号后点击「打开」即可自动完成客户端配置
           </span>
           <button
             type="button"
@@ -795,7 +796,7 @@ export function SimpleOverviewPanel({
                         )}
                       </div>
                       <p className="text-[11.5px] text-[var(--text-secondary)] truncate mt-0.5">
-                        {dynamicSubtitles[app.id] ?? meta.subtitle}
+                        {conciseSimpleSubtitle(dynamicSubtitles[app.id], meta.subtitle)}
                       </p>
                     </div>
                   </div>
@@ -1049,9 +1050,16 @@ export function SimpleOverviewPanel({
         </div>
       </section>
 
-      {/* Whitelist-Only Cloud Seats Strip (ZERO DOM for non-whitelisted users) */}
+      {/* Cloud Seats Strip (ZERO DOM when not allowed) */}
       {cloudSeats?.allowed === true && (() => {
         const activeLease = cloudSeats.activeLeases[0] ?? null;
+        const activeSeatTag = resolveActiveSeatTag(cloudSeats);
+        const purchasedSeats = resolvePurchasedSeats(cloudSeats);
+        const hasSeatAccess =
+          purchasedSeats > 0 ||
+          Boolean(activeLease) ||
+          Boolean(cloudSeats.mySummary?.hasActiveLease);
+        const seatReady = cloudSeats.seatRuntimeReady ?? true;
         return (
           <section
             data-testid="simple-cloud-seats-card"
@@ -1066,23 +1074,27 @@ export function SimpleOverviewPanel({
               <span
                 className={`text-[10.5px] font-semibold px-1.5 py-0.5 rounded tabular-nums shrink-0 ${
                   activeLease
-                    ? "bg-[var(--success-soft)] text-[var(--success)]"
+                    ? "bg-[var(--success-soft)] text-[var(--success)] font-mono"
                     : "bg-[var(--accent-soft)] text-[var(--accent)]"
                 }`}
               >
-                {activeLease ? `在线 · ${activeLease.accountCode}` : `${cloudSeats.vehicles.length} 辆可用`}
+                {activeLease && activeSeatTag
+                  ? `在线 · ${activeSeatTag}`
+                  : purchasedSeats > 0
+                    ? `${purchasedSeats}x 生效中`
+                    : "5x 起购"}
               </span>
               <span className="hidden min-[560px]:inline text-[11.5px] text-[var(--text-muted)] truncate">
-                · 白名单内测 · 自动优选高额度 Ultra 车舱
+                · Gemini + Claude 双轨独立额度
               </span>
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
-              {onLaunchCloudSeat && (
+              {hasSeatAccess && onLaunchCloudSeat && (
                 <button
                   type="button"
                   data-testid="simple-cloud-seats-launch"
-                  disabled={busyCloudSeatKey !== null || !cloudSeats.takoCliInstalled}
+                  disabled={busyCloudSeatKey !== null || !seatReady}
                   onClick={() => onLaunchCloudSeat("hub")}
                   className="tako-btn-press h-6 px-2 rounded-[6px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11px] font-medium inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
                 >
@@ -1097,7 +1109,7 @@ export function SimpleOverviewPanel({
                   onClick={onOpenCloudSeats}
                   className="tako-btn-press h-6 px-2 rounded-[6px] text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-card)] inline-flex items-center gap-0.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
                 >
-                  <span>进入面板</span>
+                  <span>{hasSeatAccess ? "进入面板" : "前往开通"}</span>
                   <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                 </button>
               )}
@@ -1156,7 +1168,7 @@ export function SimpleOverviewPanel({
                   {usage ? formatUsd(usage.todayConsumeUsd) : "$0.00"}
                 </strong>
                 <span className="text-[12px] text-[var(--text-secondary)] truncate">
-                  · 邀好友注册，被邀请人充值永久返利{" "}
+                  · 好友充值享永久返利{" "}
                   <strong className="font-semibold text-[var(--accent)]">
                     {rebateRateText}
                   </strong>
@@ -1297,21 +1309,8 @@ export function SimpleOverviewPanel({
                 ))}
 
                 <div className="pt-1 flex items-center justify-between gap-2 text-[11.5px] text-[var(--text-muted)]">
-                  <span>需管理 CLI、IDE 插件或自定义全量模型？切顶部「开发者」</span>
+                  <span>CLI、IDE 插件与全量模型请切顶部「开发者」</span>
                   <div className="flex items-center gap-3 shrink-0 ml-auto">
-                    {onOpenParetoBoard && (
-                      <button
-                        type="button"
-                        data-testid="simple-guide-open-pareto"
-                        onClick={() => {
-                          setShowGuide(false);
-                          onOpenParetoBoard();
-                        }}
-                        className="text-[var(--accent)] font-semibold hover:underline cursor-pointer shrink-0"
-                      >
-                        帕累托能力榜 →
-                      </button>
-                    )}
                     <button
                       type="button"
                       onClick={() => {

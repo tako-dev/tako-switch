@@ -54,7 +54,28 @@ const server = await createServer({
 let browser;
 try {
   await server.listen();
-  browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
+  const candidates = [
+    ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
+      ? [{ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH }]
+      : []),
+    { headless: true },
+    { headless: true, channel: "chrome" },
+    {
+      headless: true,
+      executablePath:
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    },
+  ];
+  let lastErr;
+  for (const opts of candidates) {
+    try {
+      browser = await chromium.launch(opts);
+      break;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  if (!browser) throw lastErr;
   for (const [width, height] of [[820, 650], [720, 560]]) {
     for (const theme of ["light", "dark"]) {
       const page = await browser.newPage({ viewport: { width, height }, colorScheme: theme });

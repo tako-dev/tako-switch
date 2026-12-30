@@ -34,7 +34,13 @@ import {
 } from "../lib/api";
 import { formatUnsupportedPlatformMessage } from "../lib/install-progress";
 import { AppBrandIcon } from "./BrandIcons";
-import { CloudSeatBrandMark } from "./CloudSeatsPanel";
+import { CloudSeatBrandMark } from "./CloudSeatBrandMark";
+import {
+  resolveActiveSeatTag,
+  resolvePurchasedSeats,
+  scrubCloudSeatText,
+} from "./cloud-seat-format";
+import { MaxContextLengthCard } from "./MaxContextLengthCard";
 import {
   APP_DISPLAY_NAMES,
   APP_SUBTITLES,
@@ -91,20 +97,18 @@ function getUiPatchPresentation(app: AppSnapshot): {
 } {
   const isClaude = app.id === "claude";
   const scopeDesc = isClaude
-    ? "Chat、Cowork 与 Claude Code 界面均已汉化"
+    ? "Chat、Cowork 与 Code 界面均已汉化"
     : "系统菜单、托盘与工作台界面均已汉化";
   const unpatchedDesc = isClaude
-    ? "一键注入 Claude Desktop 全量简体中文界面词典，支持字节级无损还原"
-    : "一键注入 Antigravity 全量简体中文界面词典，支持字节级无损还原";
+    ? "一键注入简体中文界面词典，支持无损还原"
+    : "一键注入简体中文界面词典，支持无损还原";
 
   switch (app.uiPatch.status) {
     case "patched":
       if (app.uiPatch.updateAvailable) {
         return {
-          title: "有新版简体中文词典可更新",
-          desc:
-            app.uiPatch.note ??
-            "检测到新版简体中文词典，客户端关闭时会自动静默同步，也可点击立即更新",
+          title: "简体中文词典可更新",
+          desc: app.uiPatch.note ?? "检测到新版词典，关闭客户端自动同步或点击立即更新",
           pillText: "可更新",
           pillTone: "warn",
           actionLabel: "更新汉化",
@@ -112,7 +116,7 @@ function getUiPatchPresentation(app: AppSnapshot): {
         };
       }
       return {
-        title: "完整简体中文已开启",
+        title: "界面简体中文",
         desc: app.uiPatch.note ?? scopeDesc,
         pillText: "已生效",
         pillTone: "ok",
@@ -121,8 +125,8 @@ function getUiPatchPresentation(app: AppSnapshot): {
       };
     case "outdated_after_upgrade":
       return {
-        title: "客户端升级后需重新应用汉化",
-        desc: app.uiPatch.note ?? "检测到客户端版本更新，点击重新应用以恢复完整简体中文界面",
+        title: "升级后需重打汉化",
+        desc: app.uiPatch.note ?? "客户端已升级，点击重新应用恢复简体中文界面",
         pillText: "需重打",
         pillTone: "warn",
         actionLabel: "重新应用",
@@ -130,8 +134,8 @@ function getUiPatchPresentation(app: AppSnapshot): {
       };
     case "unsupported":
       return {
-        title: "暂不支持当前安装包汉化",
-        desc: app.uiPatch.note ?? "当前客户端安装结构受限，配置文件级中文回复仍可正常使用",
+        title: "界面简体中文",
+        desc: app.uiPatch.note ?? "当前安装包结构受限，配置级中文回复仍正常生效",
         pillText: "暂不支持",
         pillTone: "neutral",
         actionLabel: "尝试应用",
@@ -147,6 +151,18 @@ function getUiPatchPresentation(app: AppSnapshot): {
         canRestore: app.uiPatch.hasValidBackup,
       };
   }
+}
+
+function sanitizeDiagnosticNote(note: string): string {
+  return scrubCloudSeatText(
+    note
+      .replace(/127\.0\.0\.1:\d+/g, "本地网关")
+      .replace(/localhost:\d+/g, "本地网关")
+      .replace(
+        /\b(?:tako-managed-[a-z0-9-]+|sk-[a-z0-9_-]*placeholder[a-z0-9_-]*|placeholder[_-]?token[a-z0-9_-]*)\b/gi,
+        "本地托管凭据",
+      ),
+  );
 }
 
 export function ClientSettingsPanel({
@@ -186,6 +202,9 @@ export function ClientSettingsPanel({
   const [officialOpen, setOfficialOpen] = useState(false);
   const [emptyHintDismissed, setEmptyHintDismissed] = useState(false);
   const [claudeAdvancedOpen, setClaudeAdvancedOpen] = useState(false);
+  const [agyKeyOpen, setAgyKeyOpen] = useState(() =>
+    Boolean((dashboard.state.agyApiKey ?? "").trim()),
+  );
   const [agyKeyDraft, setAgyKeyDraft] = useState(dashboard.state.agyApiKey ?? "");
   const [claudeSubtitleDraft, setClaudeSubtitleDraft] = useState(
     dashboard.state.gatewayDisplaySubtitle ?? "Tako AI Gateway",
@@ -196,6 +215,7 @@ export function ClientSettingsPanel({
   useEffect(() => {
     setDiagOpen(false);
     setClaudeAdvancedOpen(false);
+    setAgyKeyOpen(Boolean((dashboard.state.agyApiKey ?? "").trim()));
     setRecoverDismissed(false);
     setRecoverOpen(false);
     setOfficialOpen(false);
@@ -236,6 +256,7 @@ export function ClientSettingsPanel({
   }, [dashboard.state.gatewayDisplaySubtitle]);
 
   const isDsh = app.id === "dsh-tako";
+  const isCodex = app.id === "codex";
   const unsupportedPlatform = Boolean(update && !update.platformSupported);
   const unsupportedReason = unsupportedPlatform
     ? formatUnsupportedPlatformMessage(
@@ -245,7 +266,7 @@ export function ClientSettingsPanel({
         dashboard.arch,
       )
     : "";
-  const isCodex = app.id === "codex";
+
   const pendingAutoTako =
     Boolean(dashboard.account.loggedIn) &&
     app.mode === "official" &&
@@ -262,6 +283,7 @@ export function ClientSettingsPanel({
       : null;
   const displayMode: AppMode = pendingAutoTako ? "tako" : app.mode;
   const codexDisplayMode: AppMode = codexPendingAutoMode ?? app.mode;
+
   const modelFilter =
     app.id === "claude"
       ? dashboard.state.modelFilters?.claude
@@ -299,36 +321,36 @@ export function ClientSettingsPanel({
   const modeHelp = pendingAutoTako
     ? isDsh
       ? app.running
-        ? "默认已设为同步 Tako 账号；当前独立会话不中断，下次重启或重新启动时自动同步。"
-        : "默认已设为同步 Tako 账号，点击启动时自动写入密钥。"
+        ? "默认同步 Tako 密钥；当前会话不中断，下次重启后生效。"
+        : "默认同步 Tako 密钥，启动时自动写入。"
       : app.running
-        ? "默认已设为 Tako 模式；当前官方会话保持不中断，下次重启或重新启动时自动切换。"
-        : "默认已设为 Tako 模式，点击启动时自动切换并连接本地 Tako 网关。"
+        ? "默认启用 Tako 模式；当前会话不中断，下次重启后自动切换。"
+        : "默认启用 Tako 模式，启动时自动连接本地网关。"
     : app.id === "claude"
-      ? "Tako 接管时免 Claude 官方登录，官方对话与个人数据保持隔离。"
-      : app.id === "codex"
-        ? codexDisplayMode === "fusion"
-          ? "保留官方账号，官方模型与 [Tako] 模型在 Codex 列表同屏可用（如需在 Work 中使用 Tako 模型，可随时切至「Tako 全托管」）。"
-          : codexDisplayMode === "tako"
-            ? "无需官方账号，所有模型与本机 Work 全部走 Tako；原官方登录自动备份收起，切回融合无损还原。"
-            : "已切回官方。只用 ChatGPT 账号，Codex 里不再出现 Tako 模型。"
-        : app.id === "antigravity"
-          ? "模型按你的选择过滤后映射到 32 个自定义槽位，自动同步本地网关。"
-          : app.id === "workbuddy"
-            ? "自动将 Tako 网关模型写入 ~/.workbuddy/models.json（保留原有自定义模型与官方连接器），并在 WorkBuddy 新建对话时自动默认选中 Tako 模型。"
-            : "同步模式自动写入当前 Tako 账号密钥；独立模式保留应用内独立登录。";
+      ? "Tako 模式免官方登录，与官方个人会话数据隔离。"
+      : app.id === "antigravity"
+        ? "已选模型自动映射至 32 个槽位并连接本地网关。"
+        : app.id === "workbuddy"
+          ? "自动写入 Tako 模型并保留原有连接器，新建对话默认选中。"
+          : "同步模式自动写入当前 Tako 密钥；独立模式保留应用内登录。";
 
   const patchInfo = getUiPatchPresentation(app);
   const artifactSize = formatBytes(update?.artifact?.size);
   const issueCount = app.diagnostic.issues.length;
+  const sanitizedNotes = app.diagnostic.notes.map(sanitizeDiagnosticNote);
   const agyKeyDirty = agyKeyDraft.trim() !== (dashboard.state.agyApiKey ?? "").trim();
   const claudeSubtitleDirty =
     claudeSubtitleDraft.trim() !==
     (dashboard.state.gatewayDisplaySubtitle ?? "Tako AI Gateway").trim();
+  const hasHarnessCard =
+    app.id === "claude" || app.id === "antigravity" || app.id === "codex";
 
   return (
-    <div className="tako-page-sub flex flex-col">
-      {/* Page Header */}
+    <div
+      data-testid={`client-settings-panel-${app.id}`}
+      className="tako-page-sub flex flex-col"
+    >
+      {/* Page Header & Primary Action */}
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0 flex-1">
           <div className="text-[11px] font-bold tracking-[0.08em] uppercase text-[var(--accent)] mb-1">
@@ -345,7 +367,6 @@ export function ClientSettingsPanel({
           </p>
         </div>
 
-        {/* Primary 1-2 Actions */}
         <div className="flex items-center gap-2 shrink-0 pt-1">
           {!app.install.installed ? (
             unsupportedPlatform ? (
@@ -359,6 +380,7 @@ export function ClientSettingsPanel({
             ) : (
               <button
                 type="button"
+                data-testid="client-primary-install-btn"
                 disabled={isBusy}
                 onClick={() => onInstallOrUpgrade(app.id)}
                 className="h-[34px] px-3.5 rounded-[9px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12.5px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-60"
@@ -371,6 +393,7 @@ export function ClientSettingsPanel({
             <>
               <button
                 type="button"
+                data-testid="client-primary-restart-btn"
                 disabled={isBusy}
                 onClick={() => onRestartApp(app.id)}
                 className={`h-[34px] px-3.5 rounded-[9px] text-[12.5px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-60 ${
@@ -384,6 +407,7 @@ export function ClientSettingsPanel({
               </button>
               <button
                 type="button"
+                data-testid="client-primary-launch-btn"
                 disabled={isBusy}
                 onClick={() => onLaunchApp(app.id)}
                 className="h-[34px] px-3 rounded-[9px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-60"
@@ -395,6 +419,7 @@ export function ClientSettingsPanel({
           ) : (
             <button
               type="button"
+              data-testid="client-primary-launch-btn"
               disabled={isBusy}
               onClick={() => onLaunchApp(app.id)}
               className="h-[34px] px-3.5 rounded-[9px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12.5px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-60"
@@ -406,15 +431,18 @@ export function ClientSettingsPanel({
         </div>
       </div>
 
+      {/* State & Recovery Banners */}
       {isCodex && codexAuthLoading && (
         <CodexNotice
+          testId="codex-auth-loading-banner"
           tone="info"
           title="正在只读检查 Codex 登录状态"
-          body="不写任何文件。检查完成前不能切换使用方式。"
+          body="不修改本地文件，检查完成后即可切换模式。"
         />
       )}
       {isCodex && codexSwitchError && (
         <CodexNotice
+          testId="codex-switch-error-banner"
           tone="danger"
           title={`切换没有完成，仍是「${clientModeLabel(app)}」`}
           body={codexSwitchError}
@@ -439,28 +467,45 @@ export function ClientSettingsPanel({
           }
         />
       )}
-      {isCodex && needsRestart && !codexSwitchError && (
+      {needsRestart && !(isCodex && codexSwitchError) && (
         <CodexNotice
+          testId="client-restart-banner"
           tone="warn"
-          title={`已切到${clientModeLabel(app)}，重开 Codex 后生效`}
-          body="Codex 只在启动时读取模型列表。请彻底退出再打开：桌面版按 ⌘Q（Windows 在托盘图标右键「退出」），只关窗口不算。"
+          title={
+            isCodex
+              ? `已切到${clientModeLabel(app)}，重开 Codex 后生效`
+              : `${APP_DISPLAY_NAMES[app.id]} 配置已更新，重启后生效`
+          }
+          body={
+            isCodex
+              ? "Codex 仅在启动时读取模型目录，请彻底退出后重开（⌘Q / 托盘退出）。"
+              : "当前客户端正在运行，点击右侧按钮即可安全重启并加载新配置。"
+          }
           actions={
             <button
               type="button"
+              data-testid="client-restart-banner-action"
               disabled={isBusy}
               onClick={() => (app.running ? onRestartApp(app.id) : onLaunchApp(app.id))}
-              className="h-7 px-2.5 rounded-[7px] bg-[var(--text-primary)] text-white text-[12px] font-semibold cursor-pointer disabled:opacity-50"
+              className="h-7 px-2.5 rounded-[7px] bg-[var(--text-primary)] text-[var(--bg-card)] text-[12px] font-semibold cursor-pointer disabled:opacity-50"
             >
-              {app.running ? "退出并重开 Codex" : "打开 Codex"}
+              {isCodex
+                ? app.running
+                  ? "退出并重开 Codex"
+                  : "打开 Codex"
+                : app.running
+                  ? "立即重启"
+                  : "打开应用"}
             </button>
           }
         />
       )}
       {isCodex && codexRecoverable && (
         <CodexNotice
+          testId="codex-recoverable-banner"
           tone="info"
           title="你的官方 ChatGPT 账号可以找回"
-          body="旧版 Tako Switch 曾把 Codex 登录换成 Tako。原来的官方登录还完整保存在备份里，找回后官方账号和官方历史会重新出现，Tako 模型照常可用。"
+          body="检测到完整的官方登录备份，一键找回后即可进入融合模式，官方历史与 Tako 模型同屏可用。"
           actions={
             <>
               <button
@@ -472,6 +517,7 @@ export function ClientSettingsPanel({
               </button>
               <button
                 type="button"
+                data-testid="codex-recover-open-btn"
                 onClick={() => setRecoverOpen(true)}
                 className="h-7 px-2.5 rounded-[7px] bg-[var(--accent)] text-white text-[12px] font-semibold cursor-pointer"
               >
@@ -483,9 +529,10 @@ export function ClientSettingsPanel({
       )}
       {isCodex && codexNoBackup && (
         <CodexNotice
+          testId="codex-no-backup-banner"
           tone="warn"
           title="备份里没有可用的官方登录"
-          body="旧版接管 Codex 时官方登录已不在本机，所以这次没法自动找回。可以在高级诊断里切回官方后，在 Codex 里重新登录。官方历史会话文件都还在。"
+          body="切回官方模式后在 Codex 内重新登录即可，原有本地会话历史均完整保留。"
           actions={
             <>
               <button
@@ -534,6 +581,7 @@ export function ClientSettingsPanel({
         <div className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] tako-panel-head">
           <div className="text-[11px] text-[var(--text-muted)]">运行模式</div>
           <div
+            data-testid="client-status-mode"
             className={`mt-1.5 text-[14px] font-semibold truncate ${
               app.mode === "official" ? "text-[var(--text-primary)]" : "text-[var(--success)]"
             }`}
@@ -568,155 +616,18 @@ export function ClientSettingsPanel({
         </div>
       </div>
 
-      {/* Dedicated Full Simplified Chinese UI Banner (Claude Desktop & Antigravity) */}
-      {(app.id === "claude" || app.id === "antigravity") && (
-        <div
-          className="tako-card-surface border border-[var(--accent-border)] tako-panel-pad flex flex-col gap-3"
-          style={{ background: "var(--language-grad)" }}
-        >
-          <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0 flex-1">
-            <div className="h-[34px] w-[34px] rounded-[10px] bg-[var(--bg-card)] text-[var(--accent)] font-bold text-[14px] inline-flex items-center justify-center shrink-0 shadow-[var(--shadow-nav)]">
-              中
-            </div>
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-                  {patchInfo.title}
-                </span>
-                <StatusPill tone={patchInfo.pillTone}>{patchInfo.pillText}</StatusPill>
-              </div>
-              <p className="text-[11.5px] text-[var(--text-secondary)] mt-0.5 leading-snug">
-                {patchInfo.desc}
-              </p>
-            </div>
-          </div>
-
-          {/* Explicit literal data-testid attributes for static verifier compatibility */}
-          {app.id === "claude" ? (
-            <div className="flex items-center gap-2.5 shrink-0">
-              <button
-                type="button"
-                data-testid="claude-ui-patch-btn"
-                disabled={isBusy || !app.install.installed}
-                onClick={() => onPatchAppUi(app)}
-                className={`h-8 px-3 rounded-[8px] text-[12px] font-semibold transition cursor-pointer disabled:opacity-50 ${
-                  app.uiPatch.status === "patched"
-                    ? "border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)]"
-                    : "bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white"
-                }`}
-              >
-                {isBusy
-                  ? uiPatchProgress
-                    ? `处理中 ${Math.round(uiPatchProgress.percent)}%`
-                    : "处理中..."
-                  : patchInfo.actionLabel}
-              </button>
-              {patchInfo.canRestore && (
-                <button
-                  type="button"
-                  data-testid="claude-ui-restore-btn"
-                  disabled={isBusy}
-                  onClick={() => onRestoreAppUi(app)}
-                  className="text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:underline cursor-pointer disabled:opacity-50"
-                >
-                  还原原版
-                </button>
-              )}
-            </div>
-          ) : (
-            <div className="flex items-center gap-2.5 shrink-0">
-              <button
-                type="button"
-                data-testid="agy-ui-patch-btn"
-                disabled={isBusy || !app.install.installed}
-                onClick={() => onPatchAppUi(app)}
-                className={`h-8 px-3 rounded-[8px] text-[12px] font-semibold transition cursor-pointer disabled:opacity-50 ${
-                  app.uiPatch.status === "patched"
-                    ? "border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)]"
-                    : "bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white"
-                }`}
-              >
-                {isBusy
-                  ? uiPatchProgress
-                    ? `处理中 ${Math.round(uiPatchProgress.percent)}%`
-                    : "处理中..."
-                  : patchInfo.actionLabel}
-              </button>
-              {patchInfo.canRestore && (
-                <button
-                  type="button"
-                  data-testid="agy-ui-restore-btn"
-                  disabled={isBusy}
-                  onClick={() => onRestoreAppUi(app)}
-                  className="text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:underline cursor-pointer disabled:opacity-50"
-                >
-                  还原原版
-                </button>
-              )}
-            </div>
-          )}
-          </div>
-
-          {uiPatchProgress && (
-            <div className="pt-2 border-t border-[var(--accent-border)]/70 flex flex-col gap-1.5">
-              <div className="flex items-center justify-between gap-2 text-[11.5px]">
-                <span className="inline-flex items-center gap-1.5 text-[var(--text-primary)] font-medium truncate">
-                  {uiPatchProgress.stage === "done" ? (
-                    <CheckCircle2 className="h-3.5 w-3.5 text-[var(--success)] shrink-0" />
-                  ) : (
-                    <Loader2 className="h-3.5 w-3.5 text-[var(--accent)] animate-spin shrink-0" />
-                  )}
-                  <span className="truncate">{uiPatchProgress.message}</span>
-                </span>
-                <span
-                  className="tabular-nums font-semibold shrink-0"
-                  style={{
-                    color:
-                      uiPatchProgress.stage === "done"
-                        ? "var(--success)"
-                        : uiPatchProgress.stage === "error"
-                          ? "var(--danger)"
-                          : "var(--accent)",
-                  }}
-                >
-                  {Math.round(uiPatchProgress.percent)}%
-                </span>
-              </div>
-              <div className="h-1.5 w-full rounded-full bg-[var(--bg-card)]/80 overflow-hidden">
-                <div
-                  className="h-full rounded-full transition-all duration-300 ease-out"
-                  style={{
-                    width: `${Math.max(4, Math.min(100, uiPatchProgress.percent))}%`,
-                    backgroundColor:
-                      uiPatchProgress.stage === "done"
-                        ? "var(--success)"
-                        : uiPatchProgress.stage === "error"
-                          ? "var(--danger)"
-                          : "var(--accent)",
-                  }}
-                />
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Connection & Model Card */}
+      {/* Primary Card: Connection & Model (promoted to top for instant scan) */}
       <section className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] overflow-hidden">
         <div className="tako-panel-head border-b border-[var(--border)]">
           <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
             {isDsh ? "账号同步" : "连接与模型"}
           </h2>
-          <p className="text-[11px] text-[var(--text-muted)] mt-0.5">
-            以下设置仅作用于 {APP_DISPLAY_NAMES[app.id]}，不影响其他客户端。
-          </p>
         </div>
 
         <div className="divide-y divide-[var(--border)] tako-panel-body">
           {/* Mode Row */}
           {isCodex ? (
-            <CodexModeCards
+            <CodexModeSelector
               mode={codexDisplayMode}
               busy={isBusy}
               loading={codexAuthLoading}
@@ -734,41 +645,12 @@ export function ClientSettingsPanel({
                 </p>
               </div>
               <SegmentedControl
+                testId="client-mode-segment"
                 options={modeOptions}
                 value={displayMode === "fusion" ? "fusion-pending-ui" : displayMode}
                 disabled={isBusy}
                 onChange={(next) => {
                   if (next === "official" || next === "tako") onSetMode(app, next);
-                }}
-              />
-            </div>
-          )}
-
-          {/* Codex-only: Default Pure Codex View Toggle */}
-          {isCodex && (
-            <div className="tako-setting-row flex items-center justify-between gap-4">
-              <div className="min-w-0 flex-1">
-                <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                  默认打开纯 Codex 视图
-                </div>
-                <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5 leading-snug">
-                  启动桌面端时默认进入 Codex 首页（保留左上角切换入口）
-                </p>
-              </div>
-              <ToggleSwitch
-                checked={Boolean(dashboard.state.codexDefaultPureView)}
-                disabled={savingInlineSetting}
-                ariaLabel="默认打开纯 Codex 视图"
-                testId="codex-default-pure-view-toggle"
-                onChange={(next) => {
-                  const msg = next
-                    ? app.running
-                      ? "已开启默认打开纯 Codex 视图（重启桌面端后生效）"
-                      : "已开启默认打开纯 Codex 视图（下次启动生效）"
-                    : app.running
-                      ? "已恢复桌面端默认启动视图（重启桌面端后生效）"
-                      : "已恢复桌面端默认启动视图";
-                  void onSaveInlineSettings({ codexDefaultPureView: next }, msg);
                 }}
               />
             </div>
@@ -784,21 +666,24 @@ export function ClientSettingsPanel({
                 <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5 leading-snug">
                   {isCodex
                     ? codexDisplayMode === "tako"
-                      ? "当前仅展示 Tako 模型，Codex 与本机 Work 对话均使用 Tako 余额。"
-                      : codexCatalogEmpty
-                        ? "还没有选中任何 Tako 模型，Codex 里只会看到官方模型。"
-                        : "官方模型和 [Tako] 前缀模型会出现在同一个选择器。选官方模型走 ChatGPT 账号，选 [Tako] 模型走 Tako 余额。"
+                      ? "当前仅展示 Tako 模型，Codex 与 Work 均走 Tako 通道。"
+                      : codexDisplayMode === "official"
+                        ? "切至融合或 Tako 全托管后，所选模型目录将自动生效。"
+                        : codexCatalogEmpty
+                          ? "尚未勾选 Tako 模型，当前列表仅显示官方模型。"
+                          : "官方模型与 [Tako] 模型同屏展示，按所选模型自动分流。"
                     : app.mode === "tako"
-                    ? app.id === "antigravity"
-                      ? "从全量目录精简勾选，确保主力模型优先占满 32 个槽位。"
-                      : app.id === "workbuddy"
-                        ? "勾选的模型会自动写入 ~/.workbuddy/models.json 并实时热生效，无需重启。"
-                        : "自定义该客户端在 Tako 模式下展示的模型列表。"
-                    : "切至 Tako 模式后，此处选择的模型列表将自动生效。"}
+                      ? app.id === "antigravity"
+                        ? "精简勾选主力模型，优先填入 32 个自定义槽位。"
+                        : app.id === "workbuddy"
+                          ? "勾选后实时同步至 WorkBuddy 模型目录，无需重启。"
+                          : "自定义该客户端在 Tako 模式下展示的模型目录。"
+                      : "切至 Tako 模式后，此处选择的模型目录自动生效。"}
                 </p>
               </div>
               <button
                 type="button"
+                data-testid="client-open-model-picker"
                 onClick={() => onOpenModelPicker(app.id)}
                 className="h-[34px] px-3 rounded-[9px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-2 transition cursor-pointer shrink-0 tabular-nums"
               >
@@ -838,15 +723,14 @@ export function ClientSettingsPanel({
                     默认选中模型
                   </div>
                   <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5 leading-snug">
-                    {app.mode === "tako"
-                      ? app.running
-                        ? "新建对话时自动选中的 Tako 模型；修改后点击上方「重启」立即生效。"
-                        : "已自动写入 WorkBuddy 默认模型，下次打开新建对话即默认选中。"
-                      : "切至 Tako 模式后，将自动在 WorkBuddy 新建对话时默认选中该模型。"}
+                    {app.mode === "tako" && app.running
+                      ? "新建对话默认选中的模型，修改后重启生效。"
+                      : "新建对话时自动默认选中的 Tako 模型。"}
                   </p>
                 </div>
                 <select
                   aria-label="WorkBuddy 默认选中模型"
+                  data-testid="workbuddy-default-model-select"
                   value={currentPref}
                   disabled={savingInlineSetting || loadingWorkbuddyModels}
                   onChange={(e) => {
@@ -882,26 +766,16 @@ export function ClientSettingsPanel({
             );
           })()}
 
-          {/* Codex-only: Chinese Reply Status */}
-          {isCodex && (
-            <div className="tako-setting-row flex items-center justify-between gap-4">
-              <div className="min-w-0 flex-1">
-                <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                  简体中文回复规则
-                </div>
-                <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5 leading-snug">
-                  通过配置文件写入默认简体中文回复偏好，不修改 Codex 应用本体。
-                </p>
-              </div>
-              <StatusPill tone={app.chineseConfigured ? "ok" : "neutral"}>
-                {app.chineseConfigured ? "已配置" : "未配置"}
-              </StatusPill>
-            </div>
-          )}
-
-          {/* Antigravity-only Whitelist Cloud Seats Control (ZERO DOM for non-whitelisted users) */}
+          {/* Antigravity-only Cloud Seats Quick Card (ZERO DOM when not allowed) */}
           {app.id === "antigravity" && cloudSeats?.allowed === true && (() => {
             const activeLease = cloudSeats.activeLeases[0] ?? null;
+            const activeSeatTag = resolveActiveSeatTag(cloudSeats);
+            const purchasedSeats = resolvePurchasedSeats(cloudSeats);
+            const hasSeatAccess =
+              purchasedSeats > 0 ||
+              Boolean(activeLease) ||
+              Boolean(cloudSeats.mySummary?.hasActiveLease);
+            const seatReady = cloudSeats.seatRuntimeReady ?? true;
             return (
               <div
                 data-testid="agy-cloud-seats-card"
@@ -917,30 +791,32 @@ export function ClientSettingsPanel({
                         </span>
                         <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--accent-border)]">
                           <ShieldCheck className="h-2.5 w-2.5" />
-                          <span>白名单专享</span>
+                          <span>双轨独立额度</span>
                         </span>
-                        {activeLease && (
+                        {(activeLease || cloudSeats.mySummary?.hasActiveLease) && activeSeatTag && (
                           <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[var(--success-soft)] text-[var(--success)] font-mono">
-                            在线 · {activeLease.accountCode}
+                            在线 · {activeSeatTag}
                           </span>
                         )}
                       </div>
                       <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5">
-                        {activeLease
-                          ? `当前使用车舱 ${activeLease.accountCode}（槽位 #${activeLease.slotNo}），支持零重启热切或退出还原个人号。`
-                          : `共 ${cloudSeats.vehicles.length} 辆 Ultra 车舱就绪，一键启动桌面端或终端选车 TUI。`}
+                        {activeLease && activeSeatTag
+                          ? `当前在线节点 ${activeSeatTag}，支持零重启热切高额度节点，退出自动还原个人号。`
+                          : purchasedSeats > 0
+                            ? `已开通 ${purchasedSeats}x 云端坐席（Gemini + Claude 双轨独立额度），支持一键启动桌面端或终端坐席 TUI。`
+                            : "5x 起购 · Gemini + Claude 双轨独立额度，自动切高额度节点，退出自动还原个人账号。"}
                       </p>
                     </div>
                   </div>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
-                  {onLaunchCloudSeat && (
+                  {hasSeatAccess && onLaunchCloudSeat && (
                     <>
                       <button
                         type="button"
                         data-testid="agy-cloud-seats-launch-hub"
-                        disabled={busyCloudSeatKey !== null || !cloudSeats.takoCliInstalled}
+                        disabled={busyCloudSeatKey !== null || !seatReady}
                         onClick={() => onLaunchCloudSeat("hub")}
                         className="tako-btn-press h-[30px] px-3 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
                       >
@@ -950,12 +826,12 @@ export function ClientSettingsPanel({
                       <button
                         type="button"
                         data-testid="agy-cloud-seats-launch-tui"
-                        disabled={busyCloudSeatKey !== null || !cloudSeats.takoCliInstalled}
+                        disabled={busyCloudSeatKey !== null}
                         onClick={() => onLaunchCloudSeat("tui")}
                         className="tako-btn-press h-[30px] px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
                       >
                         <Terminal className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
-                        <span>终端选车 TUI</span>
+                        <span>终端坐席 TUI</span>
                       </button>
                     </>
                   )}
@@ -964,9 +840,13 @@ export function ClientSettingsPanel({
                       type="button"
                       data-testid="agy-open-cloud-seats-panel"
                       onClick={onOpenCloudSeats}
-                      className="tako-btn-press h-[30px] px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+                      className={
+                        hasSeatAccess
+                          ? "tako-btn-press h-[30px] px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+                          : "tako-btn-press h-[30px] px-3.5 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+                      }
                     >
-                      <span>打开云端坐席面板 →</span>
+                      <span>{hasSeatAccess ? "打开云端坐席面板 →" : "前往开通 →"}</span>
                     </button>
                   )}
                 </div>
@@ -974,182 +854,442 @@ export function ClientSettingsPanel({
             );
           })()}
 
-          {/* Antigravity-only: Dedicated Agy Key & 32-slot note */}
+          {/* Collapsible Low-Frequency Overrides */}
           {app.id === "antigravity" && (
-            <div className="tako-setting-row flex flex-col gap-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                    专用反重力 Key（可选）
-                  </div>
-                  <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5">
-                    留空默认复用主账号 Key；仅在需要为 Antigravity 单独计费或隔离额度时填写。
-                  </p>
-                </div>
-              </div>
-              <div className="flex items-center gap-2">
-                <input
-                  type="password"
-                  value={agyKeyDraft}
-                  onChange={(e) => setAgyKeyDraft(e.target.value)}
-                  placeholder="sk-...（留空则复用主账号 Key）"
-                  className="flex-1 h-[34px] px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-canvas)] text-[12px] font-mono text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
+            <div className="py-2.5">
+              <button
+                type="button"
+                data-testid="agy-dedicated-key-toggle"
+                onClick={() => setAgyKeyOpen((prev) => !prev)}
+                className="w-full flex items-center justify-between text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <span>
+                  高级：专用反重力 Key（可选）
+                  {(dashboard.state.agyApiKey ?? "").trim() ? " · 已配置" : ""}
+                </span>
+                <ChevronDown
+                  className={`h-3.5 w-3.5 transition-transform ${
+                    agyKeyOpen ? "rotate-180" : ""
+                  }`}
                 />
-                <button
-                  type="button"
-                  disabled={!agyKeyDirty || savingInlineSetting}
-                  onClick={() =>
-                    void onSaveInlineSettings(
-                      { agyApiKey: agyKeyDraft.trim() },
-                      "Antigravity 专用 Key 已保存",
-                    )
-                  }
-                  className="h-[34px] px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-primary)] cursor-pointer disabled:opacity-45 shrink-0"
-                >
-                  保存
-                </button>
-              </div>
+              </button>
+              {agyKeyOpen && (
+                <div className="mt-2 flex flex-col gap-1.5">
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    留空默认复用主账号密钥；仅在需单独隔离 Antigravity 计费时填写。
+                  </p>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="password"
+                      value={agyKeyDraft}
+                      onChange={(e) => setAgyKeyDraft(e.target.value)}
+                      placeholder="留空则默认复用主账号 Key"
+                      className="flex-1 h-[32px] px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-canvas)] text-[12px] font-mono text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
+                    />
+                    <button
+                      type="button"
+                      disabled={!agyKeyDirty || savingInlineSetting}
+                      onClick={() =>
+                        void onSaveInlineSettings(
+                          { agyApiKey: agyKeyDraft.trim() },
+                          "Antigravity 专用 Key 已保存",
+                        )
+                      }
+                      className="h-[32px] px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-primary)] cursor-pointer disabled:opacity-45 shrink-0"
+                    >
+                      保存
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
-          {/* Claude-only: Workspace Mode + Default Permission Mode + Collapsible Gateway Subtitle */}
-          {app.id === "claude" && (() => {
-            const workspaceMode = dashboard.state.claudeWorkspaceMode ?? "agent_only";
-            const permissionMode = dashboard.state.claudePermissionMode ?? "bypassPermissions";
-            const permissionModeLabels: Record<string, string> = {
-              bypassPermissions: "跳过全部确认（默认）",
-              acceptEdits: "自动放行编辑",
-              default: "逐项确认（官方默认）",
-              plan: "计划模式（先审后做）",
-              follow_local: "跟随本地配置",
-            };
-            return (
-              <>
-                <div className="tako-setting-row flex flex-wrap items-center justify-between gap-4">
-                  <div className="min-w-0 flex-1">
-                    <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                      工作区模式
-                    </div>
-                    <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5 leading-snug">
-                      {workspaceMode === "agent_only"
-                        ? app.mode === "tako" && app.running
-                          ? "默认直达纯 Agent（Code）模式，允许直接读取本机目录；切换后点击上方「重启」生效。"
-                          : "默认直达纯 Agent（Code）模式，免选文件夹即可读写本机目录，彻底避开受限 Chat 模式。"
-                        : app.mode === "tako" && app.running
-                          ? "完整模式同时显示 Chat / Cowork / Code 标签页（Chat 无法直接读取本机目录）；切换后点击上方「重启」生效。"
-                          : "完整模式同时显示 Chat、Cowork 与 Code 三个标签页（注：Chat 由官方限制无法直接读取本机目录）。"}
-                    </p>
-                  </div>
-                  <SegmentedControl
-                    options={[
-                      { id: "agent_only", label: "纯 Agent（推荐）" },
-                      { id: "full", label: "完整模式" },
-                    ]}
-                    value={workspaceMode}
-                    disabled={savingInlineSetting}
-                    onChange={(next) => {
-                      const label = next === "agent_only" ? "纯 Agent 模式" : "完整模式";
-                      const suffix =
-                        app.mode === "tako" && app.running
-                          ? "（重启 Claude Desktop 后生效）"
-                          : "（下次打开 Claude Desktop 生效）";
-                      void onSaveInlineSettings(
-                        { claudeWorkspaceMode: next },
-                        `Claude Desktop 已设为${label}${suffix}`,
-                      );
-                    }}
+          {app.id === "claude" && (
+            <div className="py-2.5">
+              <button
+                type="button"
+                data-testid="claude-subtitle-toggle"
+                onClick={() => setClaudeAdvancedOpen((prev) => !prev)}
+                className="w-full flex items-center justify-between text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <span>高级：Claude 网关副标题</span>
+                <ChevronDown
+                  className={`h-3.5 w-3.5 transition-transform ${
+                    claudeAdvancedOpen ? "rotate-180" : ""
+                  }`}
+                />
+              </button>
+              {claudeAdvancedOpen && (
+                <div className="mt-2 flex items-center gap-2">
+                  <input
+                    type="text"
+                    maxLength={80}
+                    value={claudeSubtitleDraft}
+                    onChange={(e) => setClaudeSubtitleDraft(e.target.value)}
+                    placeholder="Tako AI Gateway"
+                    className="flex-1 h-[32px] px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-canvas)] text-[12px] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
                   />
-                </div>
-
-                <div className="tako-setting-row flex flex-wrap items-center justify-between gap-4">
-                  <div className="min-w-0 flex-1">
-                    <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                      默认权限模式
-                    </div>
-                    <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5 leading-snug">
-                      {permissionMode === "follow_local"
-                        ? "跟随本地配置：Tako 完全不改写 ~/.claude/settings.json 里的 defaultMode，保留你自己手改的设置。"
-                        : permissionMode === "bypassPermissions"
-                          ? "跳过全部确认：所有操作（含命令执行与文件修改）都不再逐项确认，请仅在你信任的工作目录中使用。"
-                          : app.mode === "tako" && app.running
-                            ? "Code 会话与命令行启动时的默认权限模式；切换后点击上方「重启」生效，命令行下次启动生效。"
-                            : "Code 会话与命令行启动时的默认权限模式，下次打开 Claude Desktop 与命令行生效。"}
-                    </p>
-                  </div>
-                  <select
-                    aria-label="Claude 默认权限模式"
-                    data-testid="claude-permission-mode-select"
-                    value={permissionMode}
-                    disabled={savingInlineSetting}
-                    onChange={(e) => {
-                      const nextVal = e.target.value;
-                      const label = permissionModeLabels[nextVal] ?? nextVal;
-                      const suffix =
-                        app.mode === "tako" && app.running
-                          ? "（重启 Claude Desktop 后生效）"
-                          : "（下次打开 Claude Desktop 生效）";
-                      void onSaveInlineSettings(
-                        { claudePermissionMode: nextVal as ClaudePermissionMode },
-                        `Claude 默认权限模式已设为${label}${suffix}`,
-                      );
-                    }}
-                    className="h-[34px] max-w-[230px] px-2.5 rounded-[9px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)] cursor-pointer disabled:opacity-50 shrink-0"
-                  >
-                    <option value="bypassPermissions">跳过全部确认（默认）</option>
-                    <option value="acceptEdits">自动放行编辑</option>
-                    <option value="default">逐项确认（官方默认）</option>
-                    <option value="plan">计划模式（先审后做）</option>
-                    <option value="follow_local">跟随本地配置</option>
-                  </select>
-                </div>
-
-                <div className="py-3">
                   <button
                     type="button"
-                    onClick={() => setClaudeAdvancedOpen((prev) => !prev)}
-                    className="w-full flex items-center justify-between text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                    disabled={!claudeSubtitleDirty || savingInlineSetting}
+                    onClick={() =>
+                      void onSaveInlineSettings(
+                        {
+                          gatewayDisplaySubtitle:
+                            claudeSubtitleDraft.trim() || "Tako AI Gateway",
+                        },
+                        "Claude 网关副标题已保存",
+                      )
+                    }
+                    className="h-[32px] px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-primary)] cursor-pointer disabled:opacity-45 shrink-0"
                   >
-                    <span>高级：Claude 网关副标题</span>
-                    <ChevronDown
-                      className={`h-3.5 w-3.5 transition-transform ${
-                        claudeAdvancedOpen ? "rotate-180" : ""
-                      }`}
-                    />
+                    保存
                   </button>
-                  {claudeAdvancedOpen && (
-                    <div className="mt-2.5 flex items-center gap-2">
-                      <input
-                        type="text"
-                        maxLength={80}
-                        value={claudeSubtitleDraft}
-                        onChange={(e) => setClaudeSubtitleDraft(e.target.value)}
-                        placeholder="Tako AI Gateway"
-                        className="flex-1 h-[34px] px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-canvas)] text-[12px] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
-                      />
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* Optional Client Harness Enhancements Card (grouped cleanly) */}
+      {hasHarnessCard && (
+        <section
+          data-testid="client-harness-card"
+          className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] overflow-hidden"
+        >
+          <div className="tako-panel-head border-b border-[var(--border)] flex items-center justify-between gap-2">
+            <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+              客户端增强（可选）
+            </h2>
+          </div>
+
+          <div className="divide-y divide-[var(--border)] tako-panel-body">
+            {/* Simplified Chinese UI Patch (Claude & Antigravity) */}
+            {(app.id === "claude" || app.id === "antigravity") && (
+              <div className="tako-setting-row flex flex-col gap-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                    <div className="h-[30px] w-[30px] rounded-[8px] bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent)] font-bold text-[13px] inline-flex items-center justify-center shrink-0">
+                      中
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-[13px] font-medium text-[var(--text-primary)]">
+                          {patchInfo.title}
+                        </span>
+                        <StatusPill tone={patchInfo.pillTone}>{patchInfo.pillText}</StatusPill>
+                      </div>
+                      <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5 leading-snug">
+                        {patchInfo.desc}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Explicit literal data-testid attributes for static verifier compatibility */}
+                  {app.id === "claude" ? (
+                    <div className="flex items-center gap-2.5 shrink-0">
                       <button
                         type="button"
-                        disabled={!claudeSubtitleDirty || savingInlineSetting}
-                        onClick={() =>
-                          void onSaveInlineSettings(
-                            {
-                              gatewayDisplaySubtitle:
-                                claudeSubtitleDraft.trim() || "Tako AI Gateway",
-                            },
-                            "Claude 网关副标题已保存",
-                          )
-                        }
-                        className="h-[34px] px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-primary)] cursor-pointer disabled:opacity-45 shrink-0"
+                        data-testid="claude-ui-patch-btn"
+                        disabled={isBusy || !app.install.installed}
+                        onClick={() => onPatchAppUi(app)}
+                        className={`h-8 px-3 rounded-[8px] text-[12px] font-semibold transition cursor-pointer disabled:opacity-50 ${
+                          app.uiPatch.status === "patched"
+                            ? "border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)]"
+                            : "bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white"
+                        }`}
                       >
-                        保存
+                        {isBusy
+                          ? uiPatchProgress
+                            ? `处理中 ${Math.round(uiPatchProgress.percent)}%`
+                            : "处理中..."
+                          : patchInfo.actionLabel}
                       </button>
+                      {patchInfo.canRestore && (
+                        <button
+                          type="button"
+                          data-testid="claude-ui-restore-btn"
+                          disabled={isBusy}
+                          onClick={() => onRestoreAppUi(app)}
+                          className="text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:underline cursor-pointer disabled:opacity-50"
+                        >
+                          还原原版
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-2.5 shrink-0">
+                      <button
+                        type="button"
+                        data-testid="agy-ui-patch-btn"
+                        disabled={isBusy || !app.install.installed}
+                        onClick={() => onPatchAppUi(app)}
+                        className={`h-8 px-3 rounded-[8px] text-[12px] font-semibold transition cursor-pointer disabled:opacity-50 ${
+                          app.uiPatch.status === "patched"
+                            ? "border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)]"
+                            : "bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white"
+                        }`}
+                      >
+                        {isBusy
+                          ? uiPatchProgress
+                            ? `处理中 ${Math.round(uiPatchProgress.percent)}%`
+                            : "处理中..."
+                          : patchInfo.actionLabel}
+                      </button>
+                      {patchInfo.canRestore && (
+                        <button
+                          type="button"
+                          data-testid="agy-ui-restore-btn"
+                          disabled={isBusy}
+                          onClick={() => onRestoreAppUi(app)}
+                          className="text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:underline cursor-pointer disabled:opacity-50"
+                        >
+                          还原原版
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
+
+                {uiPatchProgress && (
+                  <div className="pt-2 border-t border-[var(--border)] flex flex-col gap-1.5">
+                    <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                      <span className="inline-flex items-center gap-1.5 text-[var(--text-primary)] font-medium truncate">
+                        {uiPatchProgress.stage === "done" ? (
+                          <CheckCircle2 className="h-3.5 w-3.5 text-[var(--success)] shrink-0" />
+                        ) : (
+                          <Loader2 className="h-3.5 w-3.5 text-[var(--accent)] animate-spin shrink-0" />
+                        )}
+                        <span className="truncate">{uiPatchProgress.message}</span>
+                      </span>
+                      <span
+                        className="tabular-nums font-semibold shrink-0"
+                        style={{
+                          color:
+                            uiPatchProgress.stage === "done"
+                              ? "var(--success)"
+                              : uiPatchProgress.stage === "error"
+                                ? "var(--danger)"
+                                : "var(--accent)",
+                        }}
+                      >
+                        {Math.round(uiPatchProgress.percent)}%
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+                      <div
+                        className="h-full rounded-full transition-all duration-300 ease-out"
+                        style={{
+                          width: `${Math.max(4, Math.min(100, uiPatchProgress.percent))}%`,
+                          backgroundColor:
+                            uiPatchProgress.stage === "done"
+                              ? "var(--success)"
+                              : uiPatchProgress.stage === "error"
+                                ? "var(--danger)"
+                                : "var(--accent)",
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Antigravity-only: One-Go Autonomy & Stop Guard Hook */}
+            {app.id === "antigravity" && (
+              <div className="tako-setting-row flex items-center justify-between gap-4">
+                <div className="min-w-0 flex-1">
+                  <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                    连续执行与防停顿守护（One-Go / Stop Guard）
+                  </div>
+                  <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5 leading-snug">
+                    注入关键节点进展反馈与 Stop Hook 守护，自动拦截提前停顿，不覆盖自有规则。
+                  </p>
+                </div>
+                <ToggleSwitch
+                  checked={dashboard.state.agyFeedbackPreset ?? true}
+                  disabled={savingInlineSetting}
+                  ariaLabel="连续执行与防停顿守护"
+                  testId="agy-feedback-preset-toggle"
+                  onChange={(next) =>
+                    void onSaveInlineSettings(
+                      { agyFeedbackPreset: next },
+                      next ? "已开启 One-Go 进展反馈与防停顿守护" : "已关闭 One-Go 进展反馈与防停顿守护",
+                    )
+                  }
+                />
+              </div>
+            )}
+
+            {/* Claude-only: Workspace Mode + Default Permission Mode */}
+            {app.id === "claude" && (() => {
+              const workspaceMode = dashboard.state.claudeWorkspaceMode ?? "agent_only";
+              const permissionMode = dashboard.state.claudePermissionMode ?? "bypassPermissions";
+              const permissionModeLabels: Record<string, string> = {
+                bypassPermissions: "跳过全部确认（默认）",
+                acceptEdits: "自动放行编辑",
+                default: "逐项确认（官方默认）",
+                plan: "计划模式（先审后做）",
+                follow_local: "跟随本地配置",
+              };
+              return (
+                <>
+                  <div className="tako-setting-row flex flex-wrap items-center justify-between gap-4">
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                        工作区模式
+                      </div>
+                      <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5 leading-snug">
+                        {workspaceMode === "agent_only"
+                          ? "默认直达纯 Agent（Code）模式，可直接读写本机目录。"
+                          : "同时展示 Chat / Cowork / Code 标签页（Chat 受官方限制不读本机目录）。"}
+                      </p>
+                    </div>
+                    <SegmentedControl
+                      options={[
+                        { id: "agent_only", label: "纯 Agent（推荐）" },
+                        { id: "full", label: "完整模式" },
+                      ]}
+                      value={workspaceMode}
+                      disabled={savingInlineSetting}
+                      onChange={(next) => {
+                        const label = next === "agent_only" ? "纯 Agent 模式" : "完整模式";
+                        const suffix =
+                          app.mode === "tako" && app.running
+                            ? "（重启 Claude Desktop 后生效）"
+                            : "（下次打开 Claude Desktop 生效）";
+                        void onSaveInlineSettings(
+                          { claudeWorkspaceMode: next },
+                          `Claude Desktop 已设为${label}${suffix}`,
+                        );
+                      }}
+                    />
+                  </div>
+
+                  <div className="tako-setting-row flex flex-wrap items-center justify-between gap-4">
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                        默认权限模式
+                      </div>
+                      <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5 leading-snug">
+                        {permissionMode === "follow_local"
+                          ? "跟随本地配置：保留本地 settings.json 原有 defaultMode，不作覆盖。"
+                          : permissionMode === "bypassPermissions"
+                            ? "跳过全部确认：命令执行与文件修改不再逐项询问，请仅在你信任的工作目录中使用。"
+                            : "Code 会话与命令行启动时的默认权限模式，重启或下次打开后生效。"}
+                      </p>
+                    </div>
+                    <select
+                      aria-label="Claude 默认权限模式"
+                      data-testid="claude-permission-mode-select"
+                      value={permissionMode}
+                      disabled={savingInlineSetting}
+                      onChange={(e) => {
+                        const nextVal = e.target.value;
+                        const label = permissionModeLabels[nextVal] ?? nextVal;
+                        const suffix =
+                          app.mode === "tako" && app.running
+                            ? "（重启 Claude Desktop 后生效）"
+                            : "（下次打开 Claude Desktop 生效）";
+                        void onSaveInlineSettings(
+                          { claudePermissionMode: nextVal as ClaudePermissionMode },
+                          `Claude 默认权限模式已设为${label}${suffix}`,
+                        );
+                      }}
+                      className="h-[34px] max-w-[230px] px-2.5 rounded-[9px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)] cursor-pointer disabled:opacity-50 shrink-0"
+                    >
+                      <option value="bypassPermissions">跳过全部确认（默认）</option>
+                      <option value="acceptEdits">自动放行编辑</option>
+                      <option value="default">逐项确认（官方默认）</option>
+                      <option value="plan">计划模式（先审后做）</option>
+                      <option value="follow_local">跟随本地配置</option>
+                    </select>
+                  </div>
+                </>
+              );
+            })()}
+
+            {/* Codex-only: Chinese Reply Rule + Default Pure Codex View */}
+            {isCodex && (
+              <>
+                <div className="tako-setting-row flex items-center justify-between gap-4">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-[13px] font-medium text-[var(--text-primary)]">
+                        简体中文回复规则
+                      </span>
+                      <StatusPill tone={app.chineseConfigured ? "ok" : "neutral"}>
+                        {app.chineseConfigured ? "已配置" : "未配置"}
+                      </StatusPill>
+                    </div>
+                    <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5 leading-snug">
+                      通过配置文件写入简体中文回复偏好，不修改 Codex 应用本体。
+                    </p>
+                  </div>
+                  <ToggleSwitch
+                    checked={dashboard.state.preferChineseUi ?? app.chineseConfigured}
+                    disabled={savingInlineSetting}
+                    ariaLabel="简体中文回复规则"
+                    testId="codex-chinese-ui-toggle"
+                    onChange={(next) =>
+                      void onSaveInlineSettings(
+                        { preferChineseUi: next },
+                        next ? "已开启简体中文回复偏好" : "已关闭简体中文回复偏好",
+                      )
+                    }
+                  />
+                </div>
+
+                <div className="tako-setting-row flex items-center justify-between gap-4">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                      默认打开纯 Codex 视图
+                    </div>
+                    <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5 leading-snug">
+                      启动桌面端时默认进入 Codex 首页（保留左上角切换入口）。
+                    </p>
+                  </div>
+                  <ToggleSwitch
+                    checked={Boolean(dashboard.state.codexDefaultPureView)}
+                    disabled={savingInlineSetting}
+                    ariaLabel="默认打开纯 Codex 视图"
+                    testId="codex-default-pure-view-toggle"
+                    onChange={(next) => {
+                      const msg = next
+                        ? app.running
+                          ? "已开启默认打开纯 Codex 视图（重启桌面端后生效）"
+                          : "已开启默认打开纯 Codex 视图（下次启动生效）"
+                        : app.running
+                          ? "已恢复桌面端默认启动视图（重启桌面端后生效）"
+                          : "已恢复桌面端默认启动视图";
+                      void onSaveInlineSettings({ codexDefaultPureView: next }, msg);
+                    }}
+                  />
+                </div>
               </>
-            );
-          })()}
-        </div>
-      </section>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* Max Context Length Card (non-DSH clients) */}
+      {!isDsh && (
+        <MaxContextLengthCard
+          savedMaxContextWindow={dashboard.state.maxContextWindow}
+          seriesOverrides={dashboard.state.seriesOverrides}
+          modelOverrides={dashboard.state.modelOverrides}
+          disabled={savingInlineSetting}
+          onSavePatch={async (patch, note) => {
+            await onSaveInlineSettings(patch, note ?? "已更新最大上下文长度");
+            return {
+              failures: {},
+              codexUpdated: app.id === "codex" && app.mode !== "official",
+            };
+          }}
+        />
+      )}
 
       {/* Install & Maintenance Card */}
       <section className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] overflow-hidden">
@@ -1160,7 +1300,7 @@ export function ClientSettingsPanel({
         </div>
 
         <div className="divide-y divide-[var(--border)] tako-panel-body">
-          {/* Install / Update Row */}
+          {/* Install / Update + Inline Close Running App */}
           <div className="tako-setting-row flex flex-col gap-2.5">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="min-w-0 flex-1">
@@ -1175,6 +1315,18 @@ export function ClientSettingsPanel({
               </div>
 
               <div className="flex items-center gap-2 shrink-0">
+                {app.running && (
+                  <button
+                    type="button"
+                    data-testid="client-close-app-btn"
+                    disabled={isBusy}
+                    onClick={() => onCloseApp(app.id)}
+                    className="h-8 px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--danger-soft)] text-[12px] font-medium text-[var(--danger)] inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+                  >
+                    <Power className="h-3.5 w-3.5" />
+                    <span>关闭应用</span>
+                  </button>
+                )}
                 {progress ? (
                   <button
                     type="button"
@@ -1231,34 +1383,13 @@ export function ClientSettingsPanel({
             )}
           </div>
 
-          {/* Close Running App */}
-          {app.running && (
-            <div className="tako-setting-row flex items-center justify-between gap-3">
-              <div className="min-w-0">
-                <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                  关闭正在运行的进程
-                </div>
-                <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5">
-                  安全退出 {APP_DISPLAY_NAMES[app.id]}，避免切换配置或升级时文件被占用。
-                </p>
-              </div>
-              <button
-                type="button"
-                disabled={isBusy}
-                onClick={() => onCloseApp(app.id)}
-                className="tako-ctrl-h px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--danger-soft)] text-[12px] font-medium text-[var(--danger)] inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 shrink-0"
-              >
-                <Power className="h-3.5 w-3.5" />
-                <span>关闭应用</span>
-              </button>
-            </div>
-          )}
-
-          {/* Diagnostics (on-demand collapsible) */}
+          {/* Diagnostics (collapsed by default; raw technical notes nested in disclosure) */}
           <div className="tako-setting-row flex flex-col gap-2.5">
             <div className="flex items-center justify-between gap-3">
               <button
                 type="button"
+                data-testid="client-diag-toggle"
+                aria-expanded={diagOpen}
                 onClick={() => setDiagOpen((prev) => !prev)}
                 className="flex items-center gap-2 text-left cursor-pointer min-w-0"
               >
@@ -1269,7 +1400,7 @@ export function ClientSettingsPanel({
                   {app.diagnostic.ok ? "配置正常" : `${issueCount} 项需检查`}
                 </StatusPill>
                 <ChevronDown
-                  className={`h-3.5 w-3.5 text-[var(--text-muted)] transition-transform ${
+                  className={`h-3.5 w-3.5 shrink-0 text-[var(--text-muted)] transition-transform ${
                     diagOpen ? "rotate-180" : ""
                   }`}
                 />
@@ -1277,6 +1408,7 @@ export function ClientSettingsPanel({
 
               <button
                 type="button"
+                data-testid="client-rediagnose-btn"
                 onClick={() => onRediagnose(app.id)}
                 className="h-7 px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer shrink-0"
               >
@@ -1286,7 +1418,10 @@ export function ClientSettingsPanel({
             </div>
 
             {diagOpen && (
-              <div className="rounded-[10px] bg-[var(--bg-subtle)]/75 border border-[var(--border)] px-3.5 py-2.5 text-[11.5px] flex flex-col gap-1.5 selectable">
+              <div
+                data-testid="client-diag-panel"
+                className="rounded-[10px] bg-[var(--bg-subtle)]/75 border border-[var(--border)] px-3.5 py-2.5 text-[11.5px] flex flex-col gap-2 selectable"
+              >
                 {isCodex && (
                   <button
                     type="button"
@@ -1296,23 +1431,33 @@ export function ClientSettingsPanel({
                     切回官方（无损回退）…
                   </button>
                 )}
-                {app.diagnostic.issues.length > 0 && (
+
+                {app.diagnostic.issues.length > 0 ? (
                   <ul className="space-y-1 text-[var(--warning)]">
                     {app.diagnostic.issues.map((issue, idx) => (
-                      <li key={`issue-${idx}`}>• {issue}</li>
-                    ))}
-                  </ul>
-                )}
-                {app.diagnostic.notes.length > 0 ? (
-                  <ul className="space-y-1 text-[var(--text-secondary)]">
-                    {app.diagnostic.notes.map((note, idx) => (
-                      <li key={`note-${idx}`}>• {note}</li>
+                      <li key={`issue-${idx}`}>• {sanitizeDiagnosticNote(issue)}</li>
                     ))}
                   </ul>
                 ) : (
-                  app.diagnostic.issues.length === 0 && (
-                    <div className="text-[var(--text-muted)]">暂无额外诊断说明。</div>
-                  )
+                  <div className="text-[var(--text-secondary)]">
+                    连接配置与本地环境校验正常。
+                  </div>
+                )}
+
+                {sanitizedNotes.length > 0 && (
+                  <details
+                    data-testid="client-diag-raw-notes"
+                    className="group pt-1 border-t border-[var(--border)]"
+                  >
+                    <summary className="cursor-pointer select-none text-[11px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)]">
+                      底层检测明细（{sanitizedNotes.length} 项）
+                    </summary>
+                    <ul className="mt-1.5 space-y-1 text-[var(--text-secondary)]">
+                      {sanitizedNotes.map((note, idx) => (
+                        <li key={`note-${idx}`}>• {note}</li>
+                      ))}
+                    </ul>
+                  </details>
                 )}
               </div>
             )}
@@ -1323,11 +1468,11 @@ export function ClientSettingsPanel({
       {isCodex && recoverOpen && (
         <ClientRestartConfirm
           title="找回官方 ChatGPT 账号"
-          body="会把备份里的官方登录写回 Codex，然后进入融合模式。当前文件会先另存一份。"
+          body="将备份的官方登录写回 Codex 并切换至融合模式，现有文件会先自动备份。"
           steps={[
-            "先退出 Codex。Codex 开着会改写配置。",
-            "写回 ~/.codex/auth.json，不覆盖一份已经是官方登录的文件。",
-            "切到融合：官方历史重新出现，Tako 模型同时可用。",
+            "先退出正在运行的 Codex。",
+            "恢复 ~/.codex/auth.json 官方登录凭据。",
+            "切至融合模式：官方历史与 Tako 模型同时可用。",
           ]}
           confirmLabel={app.running ? "退出 Codex 并找回" : "找回并进入融合"}
           busy={isBusy}
@@ -1341,8 +1486,8 @@ export function ClientSettingsPanel({
       {isCodex && officialOpen && (
         <ClientRestartConfirm
           title="切回官方 Codex？"
-          body="会把 Codex 的供应商恢复到 Tako 接管前，只用你的 ChatGPT 账号，Codex 里不再出现 [Tako] 前缀模型。现在的官方登录如果有效，不会被备份覆盖。"
-          steps={["需要先退出 Codex。", "随时可以再切回融合或 Tako 全托管。"]}
+          body="恢复为纯 ChatGPT 官方账号模式，列表中不再展示 [Tako] 模型；随时可切回融合或 Tako 全托管。"
+          steps={["需先退出 Codex。", "随时可再切回融合或 Tako 全托管。"]}
           confirmLabel={app.running ? "退出 Codex 并切回官方" : "切回官方"}
           busy={isBusy}
           onCancel={() => setOfficialOpen(false)}
@@ -1356,7 +1501,7 @@ export function ClientSettingsPanel({
   );
 }
 
-function CodexModeCards({
+function CodexModeSelector({
   mode,
   busy,
   loading,
@@ -1367,109 +1512,125 @@ function CodexModeCards({
   busy: boolean;
   loading: boolean;
   official: boolean;
-  onSelect: (mode: "fusion" | "tako") => void;
+  onSelect: (mode: AppMode) => void;
 }) {
-  const cards: {
-    id: "fusion" | "tako";
+  const options: {
+    id: AppMode;
     title: string;
-    body: string;
-    hint: string;
-    tooltip: string;
-    recommended: boolean;
+    shortTag?: string;
+    tooltip?: string;
+    recommended?: boolean;
   }[] = [
+    {
+      id: "official",
+      title: "官方",
+    },
     {
       id: "fusion",
       title: "融合",
-      body: "保留官方账号，官方模型与 [Tako] 模型在 Codex 列表同屏可用（如需在 Work 中使用 Tako 模型，可随时切至「Tako 全托管」）。",
-      hint: official
-        ? "官方 5 小时额度用完时，也可切至「Tako 全托管」继续使用。"
-        : "登录官方后，官方模型会自动出现在同一个列表中。",
       tooltip:
-        "保留 OpenAI 官方登录与原生模型，额外把 [Tako] 前缀模型挂到同一个 Codex 下拉菜单，按前缀自动分流：选官方模型扣官方额度，选 [Tako] 模型扣 Tako 余额。如需在 Work 中使用 Tako 模型或官方额度耗尽时，可随时切至「Tako 全托管」。",
+        "保留 OpenAI 官方登录与原生模型，将 [Tako] 模型挂到同一选择器：选官方模型扣官方额度，选 [Tako] 模型扣 Tako 余额。",
       recommended: official,
     },
     {
       id: "tako",
       title: "Tako 全托管",
-      body: "无需官方账号，所有模型与本机 Work 全部走 Tako；原官方登录自动备份收起，切回融合无损还原。",
-      hint: "不依赖官方账号与额度，官方额度用尽时仍可正常使用。",
       tooltip:
-        "无需官方账号，所有模型与本机 Work 全部走 Tako 通道，不依赖官方额度。原官方登录自动备份收起（不删除），切回融合无损还原。",
+        "无需官方账号，所有模型与本机 Work 均走 Tako 通道；原官方登录自动备份，切回融合无损还原。",
       recommended: !official,
     },
   ];
+
+  const activeSummary =
+    mode === "fusion"
+      ? "保留官方登录，官方模型与 [Tako] 模型同屏分流（本机 Work 需用 Tako 时可切全托管）。"
+      : mode === "tako"
+        ? "免官方登录，全部模型与本机 Work 走 Tako；原官方登录已自动备份，切回无损还原。"
+        : "仅使用 ChatGPT 官方账号与额度，列表中不注入 [Tako] 模型。";
+
   return (
-    <div className="tako-setting-row flex flex-col gap-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="text-[13px] font-medium text-[var(--text-primary)]">使用方式</div>
-        <span className="text-[11.5px] text-[var(--text-muted)]">
-          {loading
-            ? "正在检查登录…"
-            : official
-              ? "检测到官方 ChatGPT 登录"
-              : "未检测到官方登录"}
-        </span>
-      </div>
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-        {cards.map((card) => {
-          const active = mode === card.id;
-          return (
-            <button
-              key={card.id}
-              type="button"
-              disabled={busy || loading}
-              onClick={() => onSelect(card.id)}
-              className={`text-left rounded-[10px] border px-3.5 py-3 transition cursor-pointer disabled:cursor-not-allowed ${
-                loading ? "opacity-45" : "disabled:opacity-60"
-              } ${
-                active
-                  ? "border-[var(--accent)] bg-[var(--accent-soft)]/45"
-                  : "border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)]"
-              }`}
+    <div className="tako-setting-row flex flex-col gap-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-[13px] font-medium text-[var(--text-primary)]">
+              连接模式
+            </span>
+            <span
+              data-testid="codex-auth-probe-status"
+              className="text-[11px] text-[var(--text-muted)]"
             >
-              <div className="flex items-center gap-2">
-                <span
-                  className={`h-3.5 w-3.5 rounded-full border ${
-                    active
-                      ? "border-[var(--accent)] bg-[var(--accent)] shadow-[inset_0_0_0_3px_var(--bg-card)]"
-                      : "border-[var(--border-strong)]"
-                  }`}
-                />
-                <span className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-                  {card.title}
-                </span>
-                <span
-                  onClick={(event) => event.stopPropagation()}
-                  data-testid={`codex-mode-tooltip-${card.id}`}
-                >
-                  <InfoTooltip
-                    text={card.tooltip}
-                    align={card.id === "tako" ? "right" : "left"}
-                  />
-                </span>
-                {card.recommended && <StatusPill tone="accent">推荐</StatusPill>}
-              </div>
-              <p className="text-[12px] text-[var(--text-secondary)] mt-2 leading-snug">{card.body}</p>
-              <p className="text-[11.5px] text-[var(--text-muted)] mt-2 pt-2 border-t border-dashed border-[var(--border)]">
-                {card.hint}
-              </p>
-            </button>
-          );
-        })}
+              {loading
+                ? "正在检查登录…"
+                : official
+                  ? "· 已检测到官方登录"
+                  : "· 未检测到官方登录"}
+            </span>
+          </div>
+        </div>
+
+        <div
+          role="radiogroup"
+          aria-label="Codex 连接模式"
+          className="inline-flex items-center p-[3px] rounded-[9px] bg-[var(--bg-pill)] border border-[var(--border)] gap-[2px] flex-wrap max-w-full"
+        >
+          {options.map((opt) => {
+            const active = mode === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                data-testid={`codex-mode-${opt.id}`}
+                disabled={busy || loading}
+                onClick={() => onSelect(opt.id)}
+                className={`h-[30px] px-2.5 rounded-[7px] text-[12px] inline-flex items-center gap-1.5 transition cursor-pointer disabled:cursor-not-allowed ${
+                  loading ? "opacity-45" : "disabled:opacity-60"
+                } ${
+                  active
+                    ? "bg-[var(--bg-card)] text-[var(--text-primary)] font-semibold [box-shadow:var(--shadow-segment)]"
+                    : "bg-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] font-medium"
+                }`}
+              >
+                <span>{opt.title}</span>
+                {opt.recommended && (
+                  <span className="text-[10px] font-semibold px-1 py-0.2 rounded bg-[var(--accent-soft)] text-[var(--accent)]">
+                    推荐
+                  </span>
+                )}
+                {opt.tooltip && (
+                  <span
+                    onClick={(event) => event.stopPropagation()}
+                    data-testid={`codex-mode-tooltip-${opt.id}`}
+                  >
+                    <InfoTooltip
+                      text={opt.tooltip}
+                      align="right"
+                    />
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
       </div>
-      <p className="text-[11.5px] text-[var(--text-muted)]">
-        切换前需退出 Codex。只改 config.toml 的供应商指向本地网关，不改会话记录。
+
+      <p className="text-[11.5px] text-[var(--text-muted)] leading-snug">
+        {activeSummary}
       </p>
     </div>
   );
 }
 
 function CodexNotice({
+  testId,
   tone,
   title,
   body,
   actions,
 }: {
+  testId?: string;
   tone: "info" | "warn" | "danger";
   title: string;
   body: string;
@@ -1489,11 +1650,14 @@ function CodexNotice({
         ? "text-[var(--warning)]"
         : "text-[var(--accent)]";
   return (
-    <div className={`rounded-[12px] border px-3.5 py-3 flex flex-wrap items-start gap-3 ${toneClass}`}>
-      <Icon className={`h-4 w-4 mt-0.5 shrink-0 ${iconClass}`} />
+    <div
+      data-testid={testId}
+      className={`rounded-[12px] border px-3.5 py-2.5 flex flex-wrap items-center gap-3 ${toneClass}`}
+    >
+      <Icon className={`h-4 w-4 shrink-0 ${iconClass}`} />
       <div className="min-w-0 flex-1">
-        <div className="text-[13px] font-semibold text-[var(--text-primary)]">{title}</div>
-        <p className="text-[12px] text-[var(--text-secondary)] mt-0.5 leading-snug">{body}</p>
+        <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">{title}</div>
+        <p className="text-[11.5px] text-[var(--text-secondary)] mt-0.5 leading-snug">{body}</p>
       </div>
       {actions && <div className="flex items-center gap-1.5 shrink-0">{actions}</div>}
     </div>
@@ -1542,7 +1706,7 @@ export function ClientRestartConfirm({
             type="button"
             disabled={busy}
             onClick={onConfirm}
-            className="h-8 px-3 rounded-[8px] bg-[var(--text-primary)] text-white text-[12.5px] font-semibold cursor-pointer disabled:opacity-50"
+            className="h-8 px-3 rounded-[8px] bg-[var(--text-primary)] text-[var(--bg-card)] text-[12.5px] font-semibold cursor-pointer disabled:opacity-50"
           >
             {confirmLabel}
           </button>

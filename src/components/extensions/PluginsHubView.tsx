@@ -326,9 +326,6 @@ export function PluginsHubView({
             </button>
           ))}
         </div>
-        <span className="mb-1.5 shrink-0 whitespace-nowrap text-[11px] tabular-nums text-[var(--text-muted)]">
-          {selectedCount} {tab === "marketplaces" ? "个市场" : "个插件"}
-        </span>
       </div>
 
       <div className="flex min-w-0 items-center gap-2">
@@ -428,9 +425,6 @@ export function PluginsHubView({
           >
             未检测到对应 CLI，当前客户端暂不支持该功能
           </p>
-          <p className="max-w-[360px] text-[11.5px] text-[var(--text-muted)] leading-relaxed">
-            已自动探测 {EXT_PLATFORMS.find((item) => item.id === platform)?.label} 内置 CLI、用户安装目录及系统 PATH。安装对应客户端 CLI 后可点击重新探测。
-          </p>
           <button
             type="button"
             disabled={loading || busy !== null}
@@ -458,14 +452,14 @@ export function PluginsHubView({
                   >
                     {entry.displayName}
                   </h3>
-                  <p
-                    className="min-h-4 truncate text-[10.5px] tabular-nums text-[var(--text-muted)]"
-                    title={entry.version ?? undefined}
-                  >
-                    {entry.version
-                      ? `v${entry.version.replace(/^v/, "")}`
-                      : "版本未提供"}
-                  </p>
+                  {entry.version && (
+                    <p
+                      className="truncate text-[10.5px] tabular-nums text-[var(--text-muted)]"
+                      title={entry.version}
+                    >
+                      v{entry.version.replace(/^v/, "")}
+                    </p>
+                  )}
                 </div>
                 {tab === "installed" ? (
                   <ToggleSwitch
@@ -502,26 +496,28 @@ export function PluginsHubView({
                   </button>
                 )}
               </div>
-              <div className="flex min-h-5 min-w-0 flex-wrap gap-1">
-                {entry.category && (
-                  <span
-                    className="max-w-full truncate rounded-full bg-[var(--bg-subtle)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)]"
-                    title={entry.category}
-                  >
-                    {entry.category}
-                  </span>
-                )}
-                {!entry.manageable && (
-                  <span className="rounded-full bg-[var(--bg-subtle)] px-2 py-0.5 text-[10px] text-[var(--text-muted)]">
-                    {entry.scope === "project" ? "项目管理" : "只读"}
-                  </span>
-                )}
-                {entry.needsConfiguration && (
-                  <span className="rounded-full bg-[var(--warning-soft)] px-2 py-0.5 text-[10px] text-[var(--warning)]">
-                    需客户端授权
-                  </span>
-                )}
-              </div>
+              {(entry.category || !entry.manageable || entry.needsConfiguration) && (
+                <div className="flex min-w-0 flex-wrap gap-1">
+                  {entry.category && (
+                    <span
+                      className="max-w-full truncate rounded-full bg-[var(--bg-subtle)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)]"
+                      title={entry.category}
+                    >
+                      {entry.category}
+                    </span>
+                  )}
+                  {!entry.manageable && (
+                    <span className="rounded-full bg-[var(--bg-subtle)] px-2 py-0.5 text-[10px] text-[var(--text-muted)]">
+                      {entry.scope === "project" ? "项目管理" : "只读"}
+                    </span>
+                  )}
+                  {entry.needsConfiguration && (
+                    <span className="rounded-full bg-[var(--warning-soft)] px-2 py-0.5 text-[10px] text-[var(--warning)]">
+                      需客户端授权
+                    </span>
+                  )}
+                </div>
+              )}
               <p
                 className="min-h-9 min-w-0 line-clamp-2 break-words text-[11.5px] leading-[18px] text-[var(--text-secondary)]"
                 title={entry.description}

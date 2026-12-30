@@ -1,17 +1,44 @@
 import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { createServer } from "vite";
 
+const root = fileURLToPath(new URL("../", import.meta.url));
 const modulePath = process.env.PLAYWRIGHT_MODULE;
-if (!modulePath)
-  throw new Error(
-    "Set PLAYWRIGHT_MODULE to an installed playwright/index.mjs path.",
-  );
-const { chromium } = await import(pathToFileURL(path.resolve(modulePath)).href);
-const baseUrl = process.env.EXT_HUB_PREVIEW_URL ?? "http://127.0.0.1:1420";
-const output = path.resolve("src-tauri/target/ext-phase1-ui");
+const { chromium } = modulePath
+  ? await import(pathToFileURL(path.resolve(modulePath)).href)
+  : await import("playwright");
+const output = path.resolve(root, "src-tauri/target/ext-phase1-ui");
 await mkdir(output, { recursive: true });
+
+async function launchBrowser() {
+  const candidates = [
+    ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
+      ? [{ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH }]
+      : []),
+    ...(process.env.PLAYWRIGHT_CHANNEL
+      ? [{ headless: true, channel: process.env.PLAYWRIGHT_CHANNEL }]
+      : []),
+    { headless: true },
+    { headless: true, channel: "chrome" },
+    { headless: true, channel: "msedge" },
+    {
+      headless: true,
+      executablePath:
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    },
+  ];
+  let lastErr;
+  for (const opts of candidates) {
+    try {
+      return await chromium.launch(opts);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr;
+}
 
 function installMock({ theme, density }) {
   localStorage.setItem("tako-switch-theme", theme);
@@ -101,6 +128,8 @@ function installMock({ theme, density }) {
     bypassSystemProxy: true,
     themePref: theme,
     uiDensity: density,
+    uiMode: "developer",
+    uiModeSelected: true,
     mcp: {
       image: true,
       video: true,
@@ -294,10 +323,20 @@ function installMock({ theme, density }) {
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
 }
 
-const browser = await chromium.launch({
-  channel: process.env.PLAYWRIGHT_CHANNEL ?? "msedge",
-  headless: true,
-});
+let server;
+let baseUrl = process.env.EXT_HUB_PREVIEW_URL;
+if (!baseUrl) {
+  server = await createServer({
+    root,
+    server: { host: "127.0.0.1", port: 0, strictPort: false, hmr: false },
+  });
+  await server.listen();
+  const address = server.httpServer.address();
+  const port = typeof address === "object" && address ? address.port : 1420;
+  baseUrl = `http://127.0.0.1:${port}`;
+}
+
+const browser = await launchBrowser();
 const results = [];
 try {
   for (const viewport of [
@@ -511,4 +550,5 @@ try {
   console.log(`Passed ${results.length} layout checks. Artifacts: ${output}`);
 } finally {
   await browser.close();
+  await server?.close();
 }

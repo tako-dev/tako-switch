@@ -40,6 +40,49 @@ pub const AGY_PROXY_PORT: u16 = 18419;
 pub const DEFAULT_GATEWAY_PORT: u16 = AGY_PROXY_PORT;
 pub const AGY_PROXY_URL: &str = "http://127.0.0.1:18419";
 pub const AGY_PROXY_HEALTH_PATH: &str = "/__tako_proxy_health";
+pub const AGY_PROXY_SHUTDOWN_PATH: &str = "/__tako_proxy_shutdown";
+const AGY_PROXY_SHUTDOWN_TOKEN_HEADER: &str = "x-tako-shutdown-token";
+
+static GATEWAY_SHUTDOWN_NOTIFY: OnceLock<Notify> = OnceLock::new();
+static ACTIVE_GATEWAY_SHUTDOWN_TOKEN: OnceLock<std::sync::RwLock<String>> = OnceLock::new();
+
+fn gateway_shutdown_notify() -> &'static Notify {
+    GATEWAY_SHUTDOWN_NOTIFY.get_or_init(Notify::new)
+}
+
+fn active_gateway_shutdown_token_lock() -> &'static std::sync::RwLock<String> {
+    ACTIVE_GATEWAY_SHUTDOWN_TOKEN.get_or_init(|| std::sync::RwLock::new(String::new()))
+}
+
+fn generate_random_shutdown_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut bytes);
+    hex::encode(bytes)
+}
+
+fn get_active_gateway_shutdown_token() -> String {
+    active_gateway_shutdown_token_lock()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+fn set_active_gateway_shutdown_token(token: String) {
+    if let Ok(mut g) = active_gateway_shutdown_token_lock().write() {
+        *g = token;
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
 /// Bump whenever the local gateway adds wire-level behavior (e.g. model alias decoding,
 /// live model picker pricing descriptions) that older running daemon processes cannot serve safely.
 pub const GATEWAY_PROTOCOL_REV: u32 = 9;
@@ -62,6 +105,8 @@ struct GatewayEndpoint {
     port: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     preferred: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shutdown_token: Option<String>,
 }
 
 pub fn is_valid_gateway_port(port: u16) -> bool {
@@ -100,15 +145,37 @@ pub fn read_gateway_endpoint_port(paths: &AppPaths) -> Option<u16> {
     read_gateway_endpoint(paths).map(|endpoint| endpoint.port)
 }
 
+fn write_gateway_endpoint_with_token(
+    paths: &AppPaths,
+    port: u16,
+    preferred: Option<u16>,
+    shutdown_token: Option<String>,
+) -> Result<(), String> {
+    let endpoint = GatewayEndpoint {
+        port,
+        preferred,
+        shutdown_token: shutdown_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty()),
+    };
+    let bytes = serde_json::to_vec_pretty(&endpoint)
+        .map_err(|e| format!("序列化 gateway endpoint 失败: {e}"))?;
+    write_atomic(&gateway_endpoint_path(paths), &bytes, true)
+}
+
 fn write_gateway_endpoint(
     paths: &AppPaths,
     port: u16,
     preferred: Option<u16>,
 ) -> Result<(), String> {
-    let endpoint = GatewayEndpoint { port, preferred };
-    let bytes = serde_json::to_vec_pretty(&endpoint)
-        .map_err(|e| format!("序列化 gateway endpoint 失败: {e}"))?;
-    write_atomic(&gateway_endpoint_path(paths), &bytes, true)
+    let existing_token = read_gateway_endpoint(paths)
+        .filter(|e| e.port == port)
+        .and_then(|e| e.shutdown_token)
+        .or_else(|| {
+            let mem = get_active_gateway_shutdown_token();
+            (!mem.is_empty()).then_some(mem)
+        });
+    write_gateway_endpoint_with_token(paths, port, preferred, existing_token)
 }
 
 /// Loads the persisted active gateway port into the process-wide atomic.
@@ -1478,6 +1545,8 @@ struct ProxyState {
     system_proxy_client_cache: RwLock<HashMap<String, (String, Client)>>,
     synthetic_routes: RwLock<SyntheticRoutes>,
     codex_model_messages: RwLock<Option<Value>>,
+    shutdown_token: String,
+    shutdown_notify: Arc<Notify>,
 }
 
 impl ProxyState {
@@ -10198,6 +10267,42 @@ async fn handle_request(
             }));
     }
 
+    if path == AGY_PROXY_SHUTDOWN_PATH && *req.method() == hyper::Method::POST {
+        let has_browser_header = req.headers().contains_key(hyper::header::ORIGIN)
+            || req.headers().contains_key(hyper::header::REFERER)
+            || req.headers().contains_key("sec-fetch-site");
+        if has_browser_header {
+            return Ok(json_error_response(
+                StatusCode::FORBIDDEN,
+                "browser-originated shutdown request forbidden",
+            ));
+        }
+        let expected_token = state.shutdown_token.trim();
+        let provided_token = req
+            .headers()
+            .get(AGY_PROXY_SHUTDOWN_TOKEN_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .unwrap_or("");
+        if expected_token.is_empty()
+            || !constant_time_eq(provided_token.as_bytes(), expected_token.as_bytes())
+        {
+            return Ok(json_error_response(
+                StatusCode::FORBIDDEN,
+                "missing or invalid shutdown token",
+            ));
+        }
+        state.shutdown_notify.notify_waiters();
+        let bytes = br#"{"ok":true,"shutting_down":true}"#.to_vec();
+        return Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .body(full_body(bytes))
+            .unwrap_or_else(|_| {
+                json_error_response(StatusCode::INTERNAL_SERVER_ERROR, "shutdown error")
+            }));
+    }
+
     if (*req.method() == hyper::Method::GET || *req.method() == hyper::Method::HEAD)
         && path.starts_with(CLAUDE_CODE_RELEASES_PREFIX)
     {
@@ -10930,19 +11035,44 @@ async fn serve_proxy_on_listener_with_client(
     paths: AppPaths,
     direct_client: Client,
 ) -> Result<(), String> {
+    let shutdown_token = generate_random_shutdown_token();
+    set_active_gateway_shutdown_token(shutdown_token.clone());
+    if let Ok(addr) = listener.local_addr() {
+        let port = addr.port();
+        if is_valid_gateway_port(port) {
+            let existing_preferred = read_gateway_endpoint(&paths).and_then(|e| e.preferred);
+            let _ = write_gateway_endpoint_with_token(
+                &paths,
+                port,
+                existing_preferred,
+                Some(shutdown_token.clone()),
+            );
+        }
+    }
+    let shutdown_notify = Arc::new(Notify::new());
     let state = Arc::new(ProxyState {
         paths,
         direct_client,
         system_proxy_client_cache: RwLock::new(HashMap::new()),
         synthetic_routes: RwLock::default(),
         codex_model_messages: RwLock::new(None),
+        shutdown_token,
+        shutdown_notify: shutdown_notify.clone(),
     });
 
     loop {
-        let (stream, _) = listener
-            .accept()
-            .await
-            .map_err(|e| format!("接受代理连接失败: {e}"))?;
+        let stream = tokio::select! {
+            res = listener.accept() => {
+                let (s, _) = res.map_err(|e| format!("接受代理连接失败: {e}"))?;
+                s
+            }
+            _ = shutdown_notify.notified() => {
+                return Ok(());
+            }
+            _ = gateway_shutdown_notify().notified() => {
+                return Ok(());
+            }
+        };
         let state_clone = state.clone();
         tokio::spawn(async move {
             let shared_tcp = Arc::new(std::sync::Mutex::new(stream));
@@ -12028,6 +12158,62 @@ pub fn stop_gateway_service_if_unused(paths: &AppPaths) -> Result<(), String> {
     }
 }
 
+/// Gracefully stops any in-process or local loopback Tako gateway listener without spawning
+/// external PowerShell / WMI processes (used before Windows NSIS self-update installation).
+pub fn shutdown_local_gateway_for_exit(paths: Option<&AppPaths>) {
+    let detected = if paths.is_none() {
+        AppPaths::detect().ok()
+    } else {
+        None
+    };
+    let effective_paths = paths.or(detected.as_ref());
+    if let Some(p) = effective_paths {
+        let _ = stop_gateway_service_if_unused(p);
+    }
+    gateway_shutdown_notify().notify_waiters();
+    IN_PROCESS_PROXY_STARTED.store(0, Ordering::SeqCst);
+
+    let persisted = effective_paths.and_then(read_gateway_endpoint);
+    let shutdown_token = persisted
+        .as_ref()
+        .and_then(|e| e.shutdown_token.clone())
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(get_active_gateway_shutdown_token);
+
+    let mut ports = Vec::new();
+    if let Some(p) = persisted.as_ref().map(|e| e.port) {
+        ports.push(p);
+    }
+    let active = active_gateway_port();
+    if !ports.contains(&active) {
+        ports.push(active);
+    }
+    if !ports.contains(&DEFAULT_GATEWAY_PORT) {
+        ports.push(DEFAULT_GATEWAY_PORT);
+    }
+    for port in ports {
+        if !is_proxy_healthy(port) {
+            continue;
+        }
+        let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+            let token_hdr = if !shutdown_token.trim().is_empty() {
+                format!("X-Tako-Shutdown-Token: {}\r\n", shutdown_token.trim())
+            } else {
+                String::new()
+            };
+            let req = format!(
+                "POST {AGY_PROXY_SHUTDOWN_PATH} HTTP/1.1\r\nHost: 127.0.0.1\r\n{token_hdr}Content-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(req.as_bytes());
+            let mut buf = [0u8; 128];
+            let _ = stream.read(&mut buf);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -12560,6 +12746,94 @@ mod tests {
         fs::write(gateway_endpoint_path(&paths), r#"{"port":80}"#).unwrap();
         assert_eq!(read_gateway_endpoint_port(&paths), None);
         assert_eq!(initial_gateway_port(&paths, None), DEFAULT_GATEWAY_PORT);
+        // Legacy v2.4.x gateway-endpoint.json without shutdown_token deserializes cleanly.
+        fs::write(gateway_endpoint_path(&paths), r#"{"port":18530,"preferred":18419}"#).unwrap();
+        let legacy = read_gateway_endpoint(&paths).expect("legacy endpoint must deserialize");
+        assert_eq!(legacy.port, 18530);
+        assert_eq!(legacy.preferred, Some(18419));
+        assert!(legacy.shutdown_token.is_none());
+    }
+
+    #[tokio::test]
+    async fn proxy_shutdown_endpoint_blocks_csrf_and_requires_valid_token() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let direct = Client::builder().no_proxy().build().unwrap();
+        let paths_srv = paths.clone();
+        let srv = tokio::spawn(async move {
+            serve_proxy_on_listener_with_client(listener, paths_srv, direct).await
+        });
+
+        // Wait briefly for server to persist gateway-endpoint.json with 0600 permissions.
+        let mut endpoint = None;
+        for _ in 0..40 {
+            if let Some(ep) = read_gateway_endpoint(&paths) {
+                if ep.port == port && ep.shutdown_token.as_deref().is_some_and(|t| t.len() == 64) {
+                    endpoint = Some(ep);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let ep = endpoint.expect("server must persist 64-hex shutdown_token in gateway-endpoint.json");
+        let token = ep.shutdown_token.clone().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(gateway_endpoint_path(&paths)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://127.0.0.1:{port}{AGY_PROXY_SHUTDOWN_PATH}");
+
+        // 1. Missing token -> 403 and server stays alive.
+        let r1 = client.post(&url).send().await.unwrap();
+        assert_eq!(r1.status(), StatusCode::FORBIDDEN);
+        assert!(!srv.is_finished());
+
+        // 2. Wrong token -> 403 and server stays alive.
+        let r2 = client
+            .post(&url)
+            .header("X-Tako-Shutdown-Token", "0".repeat(64))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::FORBIDDEN);
+        assert!(!srv.is_finished());
+
+        // 3. Valid token BUT browser Origin / Referer / Sec-Fetch-Site header -> 403 and server stays alive!
+        for (hdr, val) in [
+            ("Origin", "https://evil.example"),
+            ("Referer", "https://evil.example/attack"),
+            ("Sec-Fetch-Site", "cross-site"),
+        ] {
+            let r = client
+                .post(&url)
+                .header("X-Tako-Shutdown-Token", &token)
+                .header(hdr, val)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "must reject browser header {hdr}");
+            assert!(!srv.is_finished());
+        }
+
+        // 4. Valid token with NO browser headers -> 200 and server shuts down cleanly!
+        let r_ok = client
+            .post(&url)
+            .header("X-Tako-Shutdown-Token", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), StatusCode::OK);
+        let joined = tokio::time::timeout(Duration::from_secs(2), srv)
+            .await
+            .expect("proxy server must terminate after authenticated shutdown")
+            .unwrap();
+        assert!(joined.is_ok());
     }
 
     #[test]
@@ -12741,6 +13015,8 @@ mod tests {
             system_proxy_client_cache: RwLock::new(HashMap::new()),
             synthetic_routes: RwLock::default(),
             codex_model_messages: RwLock::new(None),
+            shutdown_token: String::new(),
+            shutdown_notify: Arc::new(Notify::new()),
         });
         let headers = hyper::HeaderMap::new();
         let discover = async |proxy| handle_models_list(proxy, "/v1beta/models?pageSize=1000", &headers).await;
@@ -17847,6 +18123,8 @@ mod tests {
             system_proxy_client_cache: RwLock::new(HashMap::new()),
             synthetic_routes: RwLock::default(),
             codex_model_messages: RwLock::new(None),
+            shutdown_token: String::new(),
+            shutdown_notify: Arc::new(Notify::new()),
         });
 
         let resp = handle_models_list(state, "/v1beta/models", &hyper::HeaderMap::new()).await;
@@ -18602,6 +18880,8 @@ mod tests {
             system_proxy_client_cache: RwLock::new(HashMap::new()),
             synthetic_routes: RwLock::default(),
             codex_model_messages: RwLock::new(None),
+            shutdown_token: String::new(),
+            shutdown_notify: Arc::new(Notify::new()),
         });
         let headers = hyper::HeaderMap::new();
 

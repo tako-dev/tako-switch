@@ -2,7 +2,6 @@ import { useEffect, useMemo } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import {
   Bell,
-  CalendarDays,
   ChevronRight,
   Info,
   Megaphone,
@@ -382,20 +381,17 @@ export function AnnouncementBell({
       type="button"
       data-testid="topbar-announcements"
       onClick={onClick}
-      title={
-        unreadCount > 0 ? `${unreadCount} 条未读站内公告` : "站内公告"
-      }
-      aria-label={unreadCount > 0 ? `${unreadCount} 条未读站内公告` : "站内公告"}
+      title={unreadCount > 0 ? `${unreadCount} 条未读公告` : "站内公告"}
+      aria-label={unreadCount > 0 ? `${unreadCount} 条未读公告` : "站内公告"}
       className="tako-btn-press relative h-8 w-8 shrink-0 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center transition cursor-pointer"
     >
       <Bell className="h-3.5 w-3.5" />
       {unreadCount > 0 && (
         <span
           data-testid="topbar-announcements-dot"
-          className="absolute -top-1 -right-1 min-w-[14px] h-[14px] px-0.5 rounded-full bg-[var(--danger)] text-white text-[9px] font-bold leading-[14px] text-center ring-2 ring-[var(--bg-canvas)]"
-        >
-          {unreadCount > 9 ? "9+" : unreadCount}
-        </span>
+          data-unread-count={unreadCount}
+          className="absolute top-1 right-1 h-[7px] w-[7px] rounded-full bg-[var(--accent)] ring-2 ring-[var(--bg-card)]"
+        />
       )}
     </button>
   );
@@ -411,36 +407,30 @@ export function AnnouncementBanner({
   onDismiss: () => void;
 }) {
   const meta = announcementTypeMeta(announcement.type);
+  const normalizedType = (announcement.type ?? "default").toLowerCase();
+  const showTypeBadge = normalizedType !== "default";
   return (
     <div
       data-testid="announcement-banner"
-      className="rounded-[11px] border px-3 py-2 flex items-center gap-2.5 shadow-[var(--shadow-card)]"
-      style={{ borderColor: meta.border, background: meta.background }}
+      className="h-9 rounded-[9px] border border-[var(--border)] bg-[var(--bg-subtle)]/75 px-3 flex items-center gap-2"
     >
       <Megaphone
-        className="h-4 w-4 shrink-0"
-        style={{ color: meta.color }}
+        className="h-3.5 w-3.5 shrink-0"
+        style={{ color: showTypeBadge ? meta.color : "var(--accent)" }}
       />
       <button
         type="button"
+        data-testid="announcement-banner-open"
         onClick={onOpen}
-        className="flex-1 min-w-0 text-left cursor-pointer group"
-        title="查看公告全文"
+        className="flex-1 min-w-0 flex items-center gap-1.5 text-left cursor-pointer group"
+        title="查看公告详情"
       >
-        <div className="flex items-center gap-1.5 min-w-0">
-          <AnnouncementTypeBadge type={announcement.type} />
-          <span className="text-[12.5px] font-semibold text-[var(--text-primary)] truncate group-hover:text-[var(--accent)] transition">
-            {announcementTitle(announcement.content)}
-          </span>
-        </div>
-        {announcement.publishDate && (
-          <div className="mt-0.5 text-[10.5px] text-[var(--text-muted)] tabular-nums flex items-center gap-1">
-            <CalendarDays className="h-3 w-3" />
-            {formatAnnouncementDate(announcement.publishDate)}
-          </div>
-        )}
+        {showTypeBadge && <AnnouncementTypeBadge type={announcement.type} />}
+        <span className="text-[12px] font-medium text-[var(--text-primary)] truncate group-hover:text-[var(--accent)] transition">
+          {announcementTitle(announcement.content)}
+        </span>
       </button>
-      <ChevronRight className="h-4 w-4 text-[var(--text-muted)] shrink-0" />
+      <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)] shrink-0" />
       <button
         type="button"
         data-testid="announcement-banner-dismiss"
@@ -492,26 +482,24 @@ export function AnnouncementDrawer({
       onClick={onClose}
     >
       <div
-        className="tako-modal-enter h-full w-full max-w-[460px] bg-[var(--bg-card)] border-l border-[var(--border)] shadow-[var(--shadow-modal)] flex flex-col"
+        className="tako-modal-enter h-full w-full max-w-[420px] bg-[var(--bg-card)] border-l border-[var(--border)] shadow-[var(--shadow-modal)] flex flex-col"
         onClick={(event) => event.stopPropagation()}
       >
-        <div className="px-4 py-3.5 border-b border-[var(--border)] flex items-center justify-between gap-2 shrink-0">
-          <div className="flex items-center gap-2 min-w-0">
-            <span className="h-8 w-8 rounded-[8px] bg-[var(--accent-soft)] text-[var(--accent)] inline-flex items-center justify-center shrink-0">
-              <Bell className="h-4 w-4" />
+        <div className="px-4 py-3 border-b border-[var(--border)] flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-baseline gap-2 min-w-0">
+            <span className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+              站内公告
             </span>
-            <div className="min-w-0">
-              <div className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-                站内公告
-              </div>
-              <div className="text-[10.5px] text-[var(--text-muted)] tabular-nums">
-                共 {announcements.length} 条 · {unreadKeys.length} 条未读
-              </div>
-            </div>
+            <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
+              {unreadKeys.length > 0
+                ? `${unreadKeys.length} 条未读`
+                : `共 ${announcements.length} 条`}
+            </span>
           </div>
           <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
+              data-testid="announcement-refresh"
               onClick={onRefresh}
               disabled={loading}
               title="刷新公告"
@@ -533,6 +521,7 @@ export function AnnouncementDrawer({
             </button>
             <button
               type="button"
+              data-testid="announcement-drawer-close"
               onClick={onClose}
               aria-label="关闭"
               className="h-7 w-7 rounded-[7px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] inline-flex items-center justify-center cursor-pointer"
@@ -545,20 +534,22 @@ export function AnnouncementDrawer({
         <div className="flex-1 min-h-0 overflow-y-auto subtle-scroll p-3 flex flex-col gap-2">
           {announcements.length === 0 && (
             <div className="py-14 text-center text-[12.5px] text-[var(--text-muted)] flex flex-col items-center gap-2">
-              <Info className="h-6 w-6" />
-              {loading ? "正在拉取站内公告..." : "暂无站内公告"}
+              <Info className="h-5 w-5" />
+              {loading ? "正在拉取公告..." : "暂无站内公告"}
             </div>
           )}
           {announcements.map((item) => {
             const unread = !isAnnouncementRead(item, readIds);
-            const meta = announcementTypeMeta(item.type);
+            const normalizedType = (item.type ?? "default").toLowerCase();
+            const showTypeBadge = normalizedType !== "default";
             return (
               <div
                 key={item.id}
                 data-testid={`announcement-item-${item.id}`}
-                className={`rounded-[10px] border px-3 py-2.5 transition ${
+                data-unread={unread ? "true" : "false"}
+                className={`rounded-[9px] border px-3 py-2.5 transition ${
                   unread
-                    ? "border-[var(--accent-border)] bg-[var(--accent-soft)]/35"
+                    ? "border-[var(--accent-border)] bg-[var(--accent-soft)]/25"
                     : "border-[var(--border)] bg-[var(--bg-card)]"
                 }`}
               >
@@ -572,29 +563,33 @@ export function AnnouncementDrawer({
                 >
                   <div className="flex items-start gap-2 min-w-0">
                     <span
-                      className="mt-1.5 h-2 w-2 rounded-full shrink-0"
+                      className="mt-1.5 h-1.5 w-1.5 rounded-full shrink-0"
                       style={{
-                        background: unread ? meta.color : "var(--border-strong)",
+                        background: unread ? "var(--accent)" : "transparent",
                       }}
                     />
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        <AnnouncementTypeBadge type={item.type} />
-                        <span className="text-[12.5px] font-semibold text-[var(--text-primary)] truncate group-hover:text-[var(--accent)] transition">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {showTypeBadge && (
+                          <AnnouncementTypeBadge type={item.type} />
+                        )}
+                        <span
+                          className={`text-[12.5px] truncate group-hover:text-[var(--accent)] transition ${
+                            unread
+                              ? "font-semibold text-[var(--text-primary)]"
+                              : "font-medium text-[var(--text-secondary)]"
+                          }`}
+                        >
                           {announcementTitle(item.content)}
                         </span>
                       </div>
-                      <div className="mt-1 text-[10.5px] text-[var(--text-muted)] tabular-nums flex items-center gap-1">
-                        <CalendarDays className="h-3 w-3" />
-                        {formatAnnouncementDate(item.publishDate)}
-                        {unread && (
-                          <span className="ml-1 text-[var(--danger)] font-semibold">
-                            未读
-                          </span>
-                        )}
-                      </div>
+                      {item.publishDate && (
+                        <div className="mt-0.5 text-[10.5px] text-[var(--text-muted)] tabular-nums">
+                          {formatAnnouncementDate(item.publishDate)}
+                        </div>
+                      )}
                     </div>
-                    <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)] shrink-0 mt-1" />
+                    <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)] shrink-0 mt-0.5" />
                   </div>
                 </button>
               </div>
@@ -684,21 +679,25 @@ export function AnnouncementDetailModal({
         className="tako-modal-enter w-full max-w-[560px] max-h-[82vh] rounded-[14px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-modal)] overflow-hidden flex flex-col"
         onClick={(event) => event.stopPropagation()}
       >
-        <div className="px-5 py-4 border-b border-[var(--border)] flex items-start justify-between gap-3 shrink-0">
+        <div className="px-5 py-3.5 border-b border-[var(--border)] flex items-start justify-between gap-3 shrink-0">
           <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
-              <AnnouncementTypeBadge type={announcement.type} />
-              <span className="text-[10.5px] text-[var(--text-muted)] tabular-nums flex items-center gap-1">
-                <CalendarDays className="h-3 w-3" />
-                {formatAnnouncementDate(announcement.publishDate)}
-              </span>
+              {(announcement.type ?? "default").toLowerCase() !== "default" && (
+                <AnnouncementTypeBadge type={announcement.type} />
+              )}
+              {announcement.publishDate && (
+                <span className="text-[10.5px] text-[var(--text-muted)] tabular-nums">
+                  {formatAnnouncementDate(announcement.publishDate)}
+                </span>
+              )}
             </div>
-            <h2 className="mt-1.5 text-[14.5px] font-semibold text-[var(--text-primary)] leading-snug">
+            <h2 className="mt-1 text-[14.5px] font-semibold text-[var(--text-primary)] leading-snug">
               {announcementTitle(announcement.content)}
             </h2>
           </div>
           <button
             type="button"
+            data-testid="announcement-detail-close"
             onClick={onClose}
             aria-label="关闭"
             className="h-7 w-7 rounded-[7px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] inline-flex items-center justify-center cursor-pointer shrink-0"
@@ -726,6 +725,7 @@ export function AnnouncementDetailModal({
         <div className="px-5 py-3 border-t border-[var(--border)] flex justify-end shrink-0">
           <button
             type="button"
+            data-testid="announcement-detail-ack"
             onClick={() => {
               onMarkRead([announcementReadKey(announcement)]);
               onClose();
@@ -779,20 +779,21 @@ export function AnnouncementPopupModal({
         className="tako-modal-enter w-full max-w-[560px] max-h-[84vh] rounded-[14px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-modal)] overflow-hidden flex flex-col"
         onClick={(event) => event.stopPropagation()}
       >
-        <div className="px-5 py-4 border-b border-[var(--border)] flex items-start gap-3 shrink-0">
-          <span className="h-9 w-9 rounded-[10px] bg-[var(--accent-soft)] text-[var(--accent)] inline-flex items-center justify-center shrink-0">
-            <Megaphone className="h-[18px] w-[18px]" />
-          </span>
+        <div className="px-5 py-3.5 border-b border-[var(--border)] flex items-start justify-between gap-3 shrink-0">
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2 flex-wrap">
-              <span className="text-[11px] font-semibold text-[var(--accent)]">
-                重要公告
-              </span>
-              <AnnouncementTypeBadge type={announcement.type} />
-              <span className="text-[10.5px] text-[var(--text-muted)] tabular-nums flex items-center gap-1">
-                <CalendarDays className="h-3 w-3" />
-                {formatAnnouncementDate(announcement.publishDate)}
-              </span>
+              {(announcement.type ?? "default").toLowerCase() !== "default" ? (
+                <AnnouncementTypeBadge type={announcement.type} />
+              ) : (
+                <span className="text-[11px] font-semibold text-[var(--accent)]">
+                  重要公告
+                </span>
+              )}
+              {announcement.publishDate && (
+                <span className="text-[10.5px] text-[var(--text-muted)] tabular-nums">
+                  {formatAnnouncementDate(announcement.publishDate)}
+                </span>
+              )}
             </div>
             <h2 className="mt-1 text-[14.5px] font-semibold text-[var(--text-primary)] leading-snug">
               {announcementTitle(announcement.content)}
@@ -825,10 +826,7 @@ export function AnnouncementPopupModal({
             />
           )}
         </div>
-        <div className="px-5 py-3 border-t border-[var(--border)] flex items-center justify-between gap-3 shrink-0">
-          <span className="text-[10.5px] text-[var(--text-muted)]">
-            点击确认后不再重复弹出
-          </span>
+        <div className="px-5 py-3 border-t border-[var(--border)] flex justify-end shrink-0">
           <button
             type="button"
             data-testid="announcement-popup-ack"

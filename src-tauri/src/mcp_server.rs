@@ -814,17 +814,233 @@ pub async fn handle_jsonrpc_message(paths: &AppPaths, msg: Value) -> Option<Valu
     }
 }
 
+const DEFAULT_MCP_WATCHDOG_MS: u64 = 3_000;
+const MIN_MCP_WATCHDOG_MS: u64 = 20;
+
+fn parse_explicit_parent_pid_from_args<I, S>(args: I) -> Option<u32>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let collected: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
+    for pair in collected.windows(2) {
+        if pair[0] == "--parent-pid" {
+            if let Ok(pid) = pair[1].trim().parse::<u32>() {
+                if pid > 0 {
+                    return Some(pid);
+                }
+            }
+        }
+    }
+    for arg in &collected {
+        if let Some(val) = arg.strip_prefix("--parent-pid=") {
+            if let Ok(pid) = val.trim().parse::<u32>() {
+                if pid > 0 {
+                    return Some(pid);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_mcp_watchdog_interval() -> Duration {
+    let ms = std::env::var("TAKO_MCP_WATCHDOG_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.max(MIN_MCP_WATCHDOG_MS))
+        .unwrap_or(DEFAULT_MCP_WATCHDOG_MS);
+    Duration::from_millis(ms)
+}
+
+#[cfg(unix)]
+struct ParentWatchdog {
+    explicit_pid: Option<u32>,
+    boot_ppid: u32,
+}
+
+#[cfg(unix)]
+fn is_unix_pid_alive(pid: u32) -> bool {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return false;
+    }
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let rc = unsafe { kill(pid as i32, 0) };
+    if rc == 0 {
+        return true;
+    }
+    // EPERM (1 on macOS & Linux) means the process is alive under another uid/sandbox.
+    std::io::Error::last_os_error().raw_os_error() == Some(1)
+}
+
+#[cfg(unix)]
+impl ParentWatchdog {
+    fn from_explicit(explicit_pid: Option<u32>) -> Self {
+        Self {
+            explicit_pid,
+            boot_ppid: std::os::unix::process::parent_id(),
+        }
+    }
+
+    fn capture() -> Self {
+        Self::from_explicit(parse_explicit_parent_pid_from_args(std::env::args()))
+    }
+
+    fn is_parent_alive(&self) -> bool {
+        if let Some(pid) = self.explicit_pid {
+            return is_unix_pid_alive(pid);
+        }
+        !(self.boot_ppid > 1 && std::os::unix::process::parent_id() != self.boot_ppid)
+    }
+}
+
+#[cfg(windows)]
+struct ParentWatchdog {
+    parent_handle: Option<*mut std::ffi::c_void>,
+    parent_missing_at_boot: bool,
+}
+
+#[cfg(windows)]
+unsafe impl Send for ParentWatchdog {}
+
+#[cfg(windows)]
+impl ParentWatchdog {
+    fn capture() -> Self {
+        const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const ERROR_INVALID_PARAMETER: u32 = 87;
+        const MAX_PATH: usize = 260;
+        type Handle = *mut std::ffi::c_void;
+        const INVALID_HANDLE_VALUE: Handle = -1_isize as Handle;
+
+        #[repr(C)]
+        struct ProcessEntry32W {
+            size: u32,
+            usage: u32,
+            process_id: u32,
+            default_heap_id: usize,
+            module_id: u32,
+            threads: u32,
+            parent_process_id: u32,
+            priority_base: i32,
+            flags: u32,
+            exe_file: [u16; MAX_PATH],
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcessId() -> u32;
+            fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> Handle;
+            fn Process32FirstW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
+            fn Process32NextW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
+            fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> Handle;
+            fn CloseHandle(handle: Handle) -> i32;
+            fn GetLastError() -> u32;
+        }
+
+        let explicit = parse_explicit_parent_pid_from_args(std::env::args());
+        let ppid = explicit.or_else(|| unsafe {
+            let self_pid = GetCurrentProcessId();
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+                return None;
+            }
+            let mut entry: ProcessEntry32W = std::mem::zeroed();
+            entry.size = std::mem::size_of::<ProcessEntry32W>() as u32;
+            let mut found_ppid = None;
+            let mut ok = Process32FirstW(snap, &mut entry);
+            while ok != 0 {
+                if entry.process_id == self_pid {
+                    found_ppid = Some(entry.parent_process_id);
+                    break;
+                }
+                ok = Process32NextW(snap, &mut entry);
+            }
+            let _ = CloseHandle(snap);
+            found_ppid.filter(|&p| p > 0)
+        });
+
+        let Some(parent_pid) = ppid else {
+            return Self {
+                parent_handle: None,
+                parent_missing_at_boot: false,
+            };
+        };
+
+        let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, parent_pid) };
+        if handle.is_null() {
+            let err = unsafe { GetLastError() };
+            return Self {
+                parent_handle: None,
+                parent_missing_at_boot: err == ERROR_INVALID_PARAMETER,
+            };
+        }
+
+        Self {
+            parent_handle: Some(handle),
+            parent_missing_at_boot: false,
+        }
+    }
+
+    fn is_parent_alive(&self) -> bool {
+        const WAIT_TIMEOUT: u32 = 0x0000_0102;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn WaitForSingleObject(handle: *mut std::ffi::c_void, milliseconds: u32) -> u32;
+        }
+        if self.parent_missing_at_boot {
+            return false;
+        }
+        let Some(handle) = self.parent_handle else {
+            return true;
+        };
+        unsafe { WaitForSingleObject(handle, 0) == WAIT_TIMEOUT }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ParentWatchdog {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        }
+        if let Some(handle) = self.parent_handle.take() {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+}
+
 pub async fn run_stdio_server() -> Result<(), String> {
+    let parent_watchdog = ParentWatchdog::capture();
     let paths = AppPaths::detect()?;
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut lines = BufReader::new(stdin).lines();
+    let mut ticker = tokio::time::interval(resolve_mcp_watchdog_interval());
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
 
-    while let Some(line) = lines
-        .next_line()
-        .await
-        .map_err(|e| format!("读取 stdin 失败: {e}"))?
-    {
+    loop {
+        let line = tokio::select! {
+            res = lines.next_line() => {
+                match res {
+                    Ok(Some(line)) => line,
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            _ = ticker.tick() => {
+                if !parent_watchdog.is_parent_alive() {
+                    let _ = stdout.flush().await;
+                    std::process::exit(0);
+                }
+                continue;
+            }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -5504,5 +5720,156 @@ mod tests {
         let (_, _, _, voice_b) =
             build_audio_request_payload(&paths, &json!({"input": "hello"})).unwrap();
         assert_eq!(voice_b.as_deref(), Some("冰糖"));
+    }
+
+    #[test]
+    fn parse_explicit_parent_pid_supports_two_arg_and_equals_forms() {
+        assert_eq!(
+            parse_explicit_parent_pid_from_args(["tako-switch", "mcp-server", "--parent-pid", "4242"]),
+            Some(4242)
+        );
+        assert_eq!(
+            parse_explicit_parent_pid_from_args(["tako-switch", "mcp-server", "--parent-pid=9876"]),
+            Some(9876)
+        );
+        assert_eq!(
+            parse_explicit_parent_pid_from_args(["tako-switch", "mcp-server"]),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_parent_pid_probes_liveness_without_false_self_kill() {
+        // Explicit PID != direct parent_id() (e.g. grandparent or wrapper) must stay alive while PID exists.
+        let self_pid = std::process::id();
+        assert_ne!(self_pid, std::os::unix::process::parent_id());
+        let wd_self = ParentWatchdog::from_explicit(Some(self_pid));
+        assert!(wd_self.is_parent_alive(), "alive explicit PID must not trigger self-kill");
+
+        // Spawn a short-lived child and verify watchdog tracks live -> exited transition.
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 2"])
+            .spawn()
+            .expect("spawn probe child");
+        let child_pid = child.id();
+        let wd_child = ParentWatchdog::from_explicit(Some(child_pid));
+        assert!(wd_child.is_parent_alive(), "running explicit PID must be reported alive");
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(!wd_child.is_parent_alive(), "reaped explicit PID must be reported dead");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "child helper for orphan_mcp_server_exits_quickly_when_parent_is_sigkilled"]
+    fn mcp_watchdog_orphan_grandchild_helper() {
+        if std::env::var("TAKO_MCP_ORPHAN_TEST_ROLE").ok().as_deref() != Some("grandchild") {
+            return;
+        }
+        if let Ok(ready_file) = std::env::var("TAKO_MCP_ORPHAN_READY_FILE") {
+            let _ = std::fs::write(ready_file, format!("{}", std::process::id()));
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build current_thread runtime");
+        let _ = rt.block_on(run_stdio_server());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "child helper for orphan_mcp_server_exits_quickly_when_parent_is_sigkilled"]
+    fn mcp_watchdog_intermediate_parent_helper() {
+        if std::env::var("TAKO_MCP_ORPHAN_TEST_ROLE").ok().as_deref() != Some("parent") {
+            return;
+        }
+        let exe = std::env::current_exe().expect("current_exe");
+        // Inherit stdin/stdout so the pipe write-end held by the outer test keeps
+        // grandchild's stdin open (preventing EOF) even after this parent is SIGKILLed.
+        let _grandchild = std::process::Command::new(exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "mcp_server::tests::mcp_watchdog_orphan_grandchild_helper",
+                "--nocapture",
+            ])
+            .env("TAKO_MCP_ORPHAN_TEST_ROLE", "grandchild")
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn grandchild mcp-server helper");
+
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn orphan_mcp_server_exits_quickly_when_parent_is_sigkilled() {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let ready_file = tmp.path().join("grandchild.pid");
+        let tako_home = tmp.path().join(".tako");
+        let exe = std::env::current_exe().expect("current_exe");
+
+        let mut intermediate = Command::new(exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "mcp_server::tests::mcp_watchdog_intermediate_parent_helper",
+                "--nocapture",
+            ])
+            .env("HOME", tmp.path())
+            .env("TAKO_HOME", &tako_home)
+            .env("TAKO_MCP_WATCHDOG_MS", "100")
+            .env("TAKO_MCP_ORPHAN_TEST_ROLE", "parent")
+            .env("TAKO_MCP_ORPHAN_READY_FILE", &ready_file)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn intermediate parent");
+
+        // Keep the pipe write-end open in THIS test process so killing `intermediate`
+        // NEVER sends EOF to grandchild's inherited stdin!
+        let _held_stdin_pipe = intermediate.stdin.take().expect("take stdin");
+        let mut inherited_stdout = intermediate.stdout.take().expect("take stdout");
+
+        let boot_deadline = Instant::now() + Duration::from_secs(5);
+        while !ready_file.exists() {
+            assert!(
+                Instant::now() < boot_deadline,
+                "timed out waiting for grandchild mcp-server helper to boot"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Let grandchild record its initial_ppid inside run_stdio_server().
+        std::thread::sleep(Duration::from_millis(60));
+
+        // SIGKILL intermediate parent and reap it so grandchild becomes orphaned (ppid == 1)
+        // while `_held_stdin_pipe` stays open!
+        let kill_started = Instant::now();
+        intermediate.kill().expect("SIGKILL intermediate parent");
+        let _ = intermediate.wait();
+
+        // `inherited_stdout` only hits EOF once `grandchild` closes stdout on process exit.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut sink = Vec::new();
+            let _ = inherited_stdout.read_to_end(&mut sink);
+            let _ = done_tx.send(());
+        });
+
+        done_rx
+            .recv_timeout(Duration::from_millis(950))
+            .expect("orphaned mcp-server must self-terminate in < 1s when parent is SIGKILLed");
+        let elapsed = kill_started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "expected orphan watchdog exit in < 1s, took {elapsed:?}"
+        );
     }
 }

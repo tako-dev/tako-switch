@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
 import packageJson from "../../package.json";
 import {
+  AlertTriangle,
   ArrowUpCircle,
   Building2,
   Check,
   ChevronDown,
+  Copy,
   ExternalLink,
   FileText,
   KeyRound,
@@ -176,6 +178,8 @@ export function GeneralSettingsPanel({
   const [editingAliasId, setEditingAliasId] = useState<string | null>(null);
   const [editingAliasDraft, setEditingAliasDraft] = useState("");
   const [savingAlias, setSavingAlias] = useState(false);
+  const [exportingDiag, setExportingDiag] = useState(false);
+  const [exportedDiag, setExportedDiag] = useState(false);
 
   const [gatewayDisplayName, setGatewayDisplayName] = useState("Tako");
   const [outputDir, setOutputDir] = useState("");
@@ -265,6 +269,34 @@ export function GeneralSettingsPanel({
     );
   };
 
+  const handleExportDiagnostics = async () => {
+    if (exportingDiag) return;
+    setExportingDiag(true);
+    try {
+      const preview = await api.getSanitizedDiagnosticsPreview();
+      const serialized = JSON.stringify(preview ?? {}, null, 2);
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(serialized);
+      } else {
+        const textarea = document.createElement("textarea");
+        textarea.value = serialized;
+        textarea.style.position = "fixed";
+        textarea.style.opacity = "0";
+        document.body.appendChild(textarea);
+        textarea.select();
+        document.execCommand("copy");
+        document.body.removeChild(textarea);
+      }
+      setExportedDiag(true);
+      window.setTimeout(() => setExportedDiag(false), 2000);
+    } catch {
+      // Fallback: open in-app feedback modal which carries full sanitized diagnostics
+      onOpenFeedback();
+    } finally {
+      setExportingDiag(false);
+    }
+  };
+
   return (
     <div className="tako-page-sub flex flex-col">
       {/* Page Head */}
@@ -276,9 +308,32 @@ export function GeneralSettingsPanel({
           通用设置
         </h1>
         <p className="text-[12.5px] text-[var(--text-secondary)] mt-1">
-          管理所有桌面客户端共享的账号、上下文长度、网关、更新策略与外观偏好。
+          管理账号密钥、外观偏好、网络诊断与后台静默更新。
         </p>
       </div>
+
+      {/* Unhealthy Local Gateway Warning Banner (only shown when action is needed) */}
+      {anyTakoMode && dashboard && !dashboard.localGatewayHealthy && (
+        <div
+          data-testid="settings-gateway-warning"
+          className="rounded-[10px] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3.5 py-2.5 flex items-center justify-between gap-3 flex-wrap"
+        >
+          <div className="flex items-center gap-2 text-[12px] text-[var(--warning)] min-w-0">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span className="truncate">
+              本地统一网关未运行（{dashboard.localGatewayUrl ?? "http://127.0.0.1:18419"}）
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={fixingGateway}
+            onClick={onEnsureGateway}
+            className="h-7 px-2.5 rounded-[7px] bg-[var(--bg-card)] border border-[var(--warning-border)] text-[var(--warning)] text-[11.5px] font-semibold cursor-pointer disabled:opacity-50 shrink-0"
+          >
+            {fixingGateway ? "修复中..." : "立即启动"}
+          </button>
+        </div>
+      )}
 
       {/* Max Context Length Card (top card) */}
       <MaxContextLengthCard
@@ -429,8 +484,8 @@ export function GeneralSettingsPanel({
               </div>
               <p className="text-[12px] text-[var(--text-muted)] mt-0.5">
                 {savedKeys.length > 0
-                  ? "可在下方一键重新启用本地已保存的密钥，或添加新的 API Key / OAuth 登录。"
-                  : "登录后统一同步全部客户端与 MCP 能力；无需登录也可先浏览模型广场。"}
+                  ? "重新启用本地已保存密钥，或添加新 Key / OAuth 登录。"
+                  : "登录后自动同步全部客户端与 MCP 能力。"}
               </p>
             </div>
             <div className="flex items-center gap-2 shrink-0">
@@ -463,7 +518,7 @@ export function GeneralSettingsPanel({
                   本地密钥列表 ({savedKeys.length})
                 </div>
                 <p className="text-[11px] text-[var(--text-muted)] mt-0.5">
-                  以密钥为主体切换（同一账号可保存多把不同配置的 Key），切换后本地网关即时生效；新增或调整配额请在平台管理。
+                  支持同账号保存多把 Key，切换后本地网关即时生效。
                 </p>
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
@@ -640,7 +695,7 @@ export function GeneralSettingsPanel({
               首页与托盘显示的工具
             </h2>
             <p className="text-[11px] text-[var(--text-muted)] mt-0.5">
-              默认展示全部工具；可按需隐藏暂不使用的客户端，仅保留常用软件（至少保留 1 个）。
+              隐藏暂不使用的客户端（至少保留 1 项）。
             </p>
           </div>
           {hiddenAppsSet.size > 0 && (
@@ -709,77 +764,204 @@ export function GeneralSettingsPanel({
         onSavePatch={onSavePatch}
       />
 
-      {/* Two-Column Global Cards (stacks cleanly on narrow windows) */}
+      {/* Two-Column Global Cards: Appearance & Behavior + Silent Update & Diagnostics */}
       <div className="grid grid-cols-1 min-[700px]:grid-cols-2 gap-[var(--density-section-gap)]">
-        {/* Card 1: Gateway & Network */}
+        {/* Card 1: Appearance & Behavior */}
         <section className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] overflow-hidden flex flex-col">
           <div className="tako-panel-head border-b border-[var(--border)]">
             <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-              本地网关与标识
+              外观与行为
             </h2>
           </div>
           <div className="divide-y divide-[var(--border)] tako-panel-body flex-1">
             <div className="tako-setting-row flex items-center justify-between gap-3">
-              <div className="min-w-0">
+              <div className="min-w-0 flex-1">
                 <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
-                  本地统一网关
+                  开机自动启动
                 </div>
-                <div className="text-[11px] font-mono text-[var(--text-muted)] mt-0.5 truncate">
-                  {dashboard?.localGatewayUrl ?? "http://127.0.0.1:18419"}
+                <div className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug">
+                  登录后保持网关与托盘常驻。
                 </div>
               </div>
-              {!anyTakoMode ? (
-                <StatusPill tone="neutral">待机</StatusPill>
-              ) : dashboard?.localGatewayHealthy ? (
-                <StatusPill tone="ok">运行中</StatusPill>
-              ) : (
-                <button
-                  type="button"
-                  disabled={fixingGateway}
-                  onClick={onEnsureGateway}
-                  className="h-7 px-2.5 rounded-[7px] bg-[var(--warning-soft)] text-[var(--warning)] text-[11.5px] font-semibold cursor-pointer disabled:opacity-50 shrink-0"
-                >
-                  {fixingGateway ? "修复中..." : "立即启动"}
-                </button>
-              )}
+              <ToggleSwitch
+                checked={dashboard?.state.autoLaunchAtLogin ?? true}
+                disabled={savingSettings || !dashboard}
+                ariaLabel="开机自动启动"
+                data-testid="settings-auto-launch-at-login-toggle"
+                onChange={(next) =>
+                  void onSavePatch(
+                    { autoLaunchAtLogin: next },
+                    next ? "已开启开机自动启动" : "已关闭开机自动启动",
+                  )
+                }
+              />
             </div>
 
-            <div className="py-3 flex flex-col gap-1.5">
-              <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
-                网关显示名称
+            <div className="tako-setting-row flex items-center justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                  工作台模式
+                </div>
+                <div className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug">
+                  简洁直达主力工具，开发者管理全量桌面端与 CLI。
+                </div>
               </div>
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  maxLength={60}
-                  value={gatewayDisplayName}
-                  placeholder="Tako"
-                  onChange={(e) => setGatewayDisplayName(e.target.value)}
-                  className="flex-1 h-8 px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-canvas)] text-[12px] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
-                />
-                <button
-                  type="button"
-                  disabled={!nameDirty || savingSettings}
-                  onClick={() =>
-                    void onSavePatch(
-                      { gatewayDisplayName: gatewayDisplayName.trim() || "Tako" },
-                      "网关显示名称已保存",
-                    )
-                  }
-                  className="h-8 px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[11.5px] font-medium text-[var(--text-primary)] cursor-pointer disabled:opacity-45 shrink-0"
-                >
-                  保存
-                </button>
+              <SegmentedControl
+                testId="settings-ui-mode"
+                options={[
+                  { id: "simple", label: "简洁" },
+                  { id: "developer", label: "开发者" },
+                ]}
+                value={dashboard?.state.uiMode ?? "simple"}
+                onChange={(next) =>
+                  void onSavePatch(
+                    { uiMode: next, uiModeSelected: true },
+                    next === "simple" ? "已切换为简洁模式" : "已切换为开发者模式",
+                  )
+                }
+              />
+            </div>
+
+            <div className="tako-setting-row flex items-center justify-between gap-3">
+              <div className="min-w-0 flex-1 text-[12.5px] font-medium text-[var(--text-primary)]">
+                界面主题
               </div>
+              <SegmentedControl
+                testId="settings-theme-pref"
+                options={THEME_OPTIONS}
+                value={themePref}
+                onChange={onChangeTheme}
+              />
+            </div>
+
+            <div className="tako-setting-row flex items-center justify-between gap-3">
+              <div className="min-w-0 flex-1 text-[12.5px] font-medium text-[var(--text-primary)]">
+                界面密度
+              </div>
+              <SegmentedControl
+                testId="settings-ui-density"
+                options={DENSITY_OPTIONS}
+                value={uiDensity}
+                onChange={onChangeDensity}
+              />
+            </div>
+
+            <div className="tako-setting-row flex items-center justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                  {isEnterprise ? "菜单栏显示密钥剩余额度" : "菜单栏显示实时余额"}
+                </div>
+                <div className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug">
+                  {isEnterprise
+                    ? "状态栏展示当前密钥剩余额度（无限额自动隐藏）。"
+                    : "在系统状态栏展示当前余额。"}
+                </div>
+              </div>
+              <ToggleSwitch
+                checked={dashboard?.state.showTrayBalance ?? true}
+                disabled={savingSettings || !dashboard}
+                ariaLabel={isEnterprise ? "菜单栏显示密钥剩余额度" : "菜单栏显示实时余额"}
+                onChange={(next) =>
+                  void onSavePatch(
+                    { showTrayBalance: next },
+                    next
+                      ? isEnterprise
+                        ? "已开启菜单栏密钥剩余额度"
+                        : "已开启菜单栏实时余额"
+                      : isEnterprise
+                        ? "已关闭菜单栏密钥剩余额度"
+                        : "已关闭菜单栏实时余额",
+                  )
+                }
+              />
+            </div>
+
+            <div className="tako-setting-row flex items-center justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                  {isEnterprise
+                    ? "首页显示「当前密钥用量」卡片"
+                    : "首页显示「用量与邀请」卡片"}
+                </div>
+                <div className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug">
+                  关闭后仍可从顶栏账号下拉菜单进入。
+                </div>
+              </div>
+              <ToggleSwitch
+                checked={!(dashboard?.state.hideGrowthCard ?? false)}
+                disabled={savingSettings || !dashboard}
+                ariaLabel={
+                  isEnterprise
+                    ? "首页显示当前密钥用量卡片"
+                    : "首页显示用量与邀请卡片"
+                }
+                testId="setting-show-growth-card"
+                onChange={(next) =>
+                  void onSavePatch(
+                    { hideGrowthCard: !next },
+                    next
+                      ? isEnterprise
+                        ? "已恢复首页「当前密钥用量」卡片"
+                        : "已恢复首页「用量与邀请」卡片"
+                      : isEnterprise
+                        ? "已隐藏首页「当前密钥用量」卡片"
+                        : "已隐藏首页「用量与邀请」卡片",
+                  )
+                }
+              />
+            </div>
+
+            <div className="tako-setting-row flex items-center justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                  客户端优先简体中文
+                </div>
+                <div className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug">
+                  Codex / Claude / 反重力界面与中文交互偏好。
+                </div>
+              </div>
+              <ToggleSwitch
+                checked={dashboard?.state.preferChineseUi ?? true}
+                disabled={savingSettings || !dashboard}
+                ariaLabel="客户端优先简体中文"
+                onChange={(next) =>
+                  void onSavePatch(
+                    { preferChineseUi: next },
+                    next ? "已开启客户端简体中文偏好" : "已关闭客户端简体中文偏好",
+                  )
+                }
+              />
+            </div>
+
+            <div className="tako-setting-row flex items-center justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                  反重力进展反馈
+                </div>
+                <div className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug">
+                  行动前说明计划、关键节点简短同步，不覆盖已有规则。
+                </div>
+              </div>
+              <ToggleSwitch
+                checked={dashboard?.state.agyFeedbackPreset ?? true}
+                disabled={savingSettings || !dashboard}
+                ariaLabel="反重力进展反馈 Antigravity progress updates"
+                onChange={(next) =>
+                  void onSavePatch(
+                    { agyFeedbackPreset: next },
+                    next ? "已开启反重力进展反馈预设" : "已关闭反重力进展反馈预设",
+                  )
+                }
+              />
             </div>
           </div>
         </section>
 
-        {/* Card 2: Update Strategy */}
+        {/* Card 2: Silent Auto-Update, Diagnostics & Shortcuts */}
         <section className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] overflow-hidden flex flex-col">
           <div className="tako-panel-head border-b border-[var(--border)] flex items-center justify-between gap-2">
             <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-              更新策略
+              静默更新与诊断
             </h2>
             {lastCheckedAt && (
               <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
@@ -789,22 +971,26 @@ export function GeneralSettingsPanel({
           </div>
           <div className="divide-y divide-[var(--border)] tako-panel-body flex-1">
             <div className="tako-setting-row flex items-center justify-between gap-3">
-              <div className="min-w-0">
+              <div className="min-w-0 flex-1">
                 <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
-                  启动时自动检查更新
+                  后台静默自动更新
                 </div>
-                <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
-                  同时检查 Tako Switch 与已安装桌面端版本。
+                <div
+                  data-testid="settings-silent-update-desc"
+                  className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug"
+                >
+                  后台静默预下载并在托盘空闲时无感更新，不弹窗打断工作
                 </div>
               </div>
               <ToggleSwitch
                 checked={dashboard?.state.autoCheckUpdates ?? true}
                 disabled={savingSettings || !dashboard}
-                ariaLabel="启动时自动检查更新"
+                ariaLabel="后台静默自动更新"
+                data-testid="settings-auto-update-toggle"
                 onChange={(next) =>
                   void onSavePatch(
                     { autoCheckUpdates: next },
-                    next ? "已开启启动自动检查更新" : "已关闭启动自动检查更新",
+                    next ? "已开启后台静默自动更新" : "已关闭后台静默自动更新",
                   )
                 }
               />
@@ -833,7 +1019,7 @@ export function GeneralSettingsPanel({
                         ? "当前已是最新版本"
                         : selfUpdateView.error
                           ? selfUpdateView.error
-                          : "支持国内加速源与 GitHub 自动回退"}
+                          : "自动优选国内加速源与 GitHub 回退"}
                   </div>
                 </div>
 
@@ -884,8 +1070,8 @@ export function GeneralSettingsPanel({
                   </div>
                   <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
                     {updatableApps.length > 0
-                      ? "仅单独更新需要的客户端，也可在首页各工具行直接点击更新。"
-                      : "已显示的客户端均为当前受控版本"}
+                      ? `发现 ${updatableApps.length} 个客户端可更新`
+                      : "已显示的客户端均为受控最新版本"}
                   </div>
                 </div>
                 {updatableApps.length === 0 && <StatusPill tone="ok">最新</StatusPill>}
@@ -948,207 +1134,43 @@ export function GeneralSettingsPanel({
                 </div>
               )}
             </div>
-          </div>
-        </section>
-
-        {/* Card 3: Appearance & Behavior */}
-        <section className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] overflow-hidden flex flex-col">
-          <div className="tako-panel-head border-b border-[var(--border)]">
-            <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-              外观与行为
-            </h2>
-          </div>
-          <div className="divide-y divide-[var(--border)] tako-panel-body flex-1">
-            <div className="tako-setting-row flex items-center justify-between gap-3">
-              <div className="min-w-0 flex-1">
-                <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
-                  开机自动启动
-                </div>
-                <div className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug">
-                  登录系统后自动运行 Tako Switch，保持网关与托盘常驻（默认开启）。
-                </div>
-              </div>
-              <ToggleSwitch
-                checked={dashboard?.state.autoLaunchAtLogin ?? true}
-                disabled={savingSettings || !dashboard}
-                ariaLabel="开机自动启动"
-                data-testid="settings-auto-launch-at-login-toggle"
-                onChange={(next) =>
-                  void onSavePatch(
-                    { autoLaunchAtLogin: next },
-                    next ? "已开启开机自动启动" : "已关闭开机自动启动",
-                  )
-                }
-              />
-            </div>
 
             <div className="tako-setting-row flex items-center justify-between gap-3">
               <div className="min-w-0 flex-1">
                 <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
-                  工作台模式
+                  脱敏诊断报告与反馈
                 </div>
                 <div className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug">
-                  简洁模式按模型直达主力客户端；开发者模式完整管理桌面端、CLI 与 IDE 插件。
+                  不含对话与 API Key 原文，便于快速排障。
                 </div>
               </div>
-              <SegmentedControl
-                testId="settings-ui-mode"
-                options={[
-                  { id: "simple", label: "简洁" },
-                  { id: "developer", label: "开发者" },
-                ]}
-                value={dashboard?.state.uiMode ?? "simple"}
-                onChange={(next) =>
-                  void onSavePatch(
-                    { uiMode: next, uiModeSelected: true },
-                    next === "simple" ? "已切换为简洁模式" : "已切换为开发者模式",
-                  )
-                }
-              />
-            </div>
-
-            <div className="tako-setting-row flex items-center justify-between gap-3">
-              <div className="min-w-0 flex-1 text-[12.5px] font-medium text-[var(--text-primary)]">
-                界面主题
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  data-testid="settings-export-diagnostics"
+                  disabled={exportingDiag}
+                  onClick={() => void handleExportDiagnostics()}
+                  className="h-7 px-2.5 rounded-[7px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[11.5px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                >
+                  {exportingDiag ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : exportedDiag ? (
+                    <Check className="h-3 w-3 text-[var(--success)]" />
+                  ) : (
+                    <Copy className="h-3 w-3 text-[var(--text-secondary)]" />
+                  )}
+                  <span>{exportedDiag ? "已复制" : "导出诊断"}</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="settings-open-feedback"
+                  onClick={onOpenFeedback}
+                  className="h-7 px-2.5 rounded-[7px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[11.5px] font-medium text-[var(--accent)] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <MessageSquare className="h-3 w-3" />
+                  <span>反馈</span>
+                </button>
               </div>
-              <SegmentedControl
-                testId="settings-theme-pref"
-                options={THEME_OPTIONS}
-                value={themePref}
-                onChange={onChangeTheme}
-              />
-            </div>
-
-            <div className="tako-setting-row flex items-center justify-between gap-3">
-              <div className="min-w-0 flex-1">
-                <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
-                  界面密度
-                </div>
-                <div className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug">
-                  紧凑适合单屏高效总览，舒适提供更宽裕的阅读留白。
-                </div>
-              </div>
-              <SegmentedControl
-                testId="settings-ui-density"
-                options={DENSITY_OPTIONS}
-                value={uiDensity}
-                onChange={onChangeDensity}
-              />
-            </div>
-
-            <div className="tako-setting-row flex items-center justify-between gap-3">
-              <div className="min-w-0 flex-1">
-                <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
-                  {isEnterprise ? "菜单栏显示密钥剩余额度" : "菜单栏显示实时余额"}
-                </div>
-                <div className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug">
-                  {isEnterprise
-                    ? "在系统状态栏轻量化展示当前密钥剩余额度（无限额密钥自动隐藏）。"
-                    : "在系统状态栏轻量化展示当前余额。"}
-                </div>
-              </div>
-              <ToggleSwitch
-                checked={dashboard?.state.showTrayBalance ?? true}
-                disabled={savingSettings || !dashboard}
-                ariaLabel={isEnterprise ? "菜单栏显示密钥剩余额度" : "菜单栏显示实时余额"}
-                onChange={(next) =>
-                  void onSavePatch(
-                    { showTrayBalance: next },
-                    next
-                      ? isEnterprise
-                        ? "已开启菜单栏密钥剩余额度"
-                        : "已开启菜单栏实时余额"
-                      : isEnterprise
-                        ? "已关闭菜单栏密钥剩余额度"
-                        : "已关闭菜单栏实时余额",
-                  )
-                }
-              />
-            </div>
-
-            <div className="tako-setting-row flex items-center justify-between gap-3">
-              <div className="min-w-0 flex-1">
-                <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
-                  {isEnterprise
-                    ? "首页显示「当前密钥用量」卡片"
-                    : "首页显示「用量与邀请」卡片"}
-                </div>
-                <div className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug">
-                  {isEnterprise
-                    ? "在首页概览展示当前密钥的近 7 天消耗趋势与详情入口。关闭后仍可从顶栏账号下拉进入。"
-                    : "在首页概览展示近 7 天消耗趋势、快捷邀请链接与战报入口。关闭后仍可从顶栏账号下拉进入。"}
-                </div>
-              </div>
-              <ToggleSwitch
-                checked={!(dashboard?.state.hideGrowthCard ?? false)}
-                disabled={savingSettings || !dashboard}
-                ariaLabel={
-                  isEnterprise
-                    ? "首页显示当前密钥用量卡片"
-                    : "首页显示用量与邀请卡片"
-                }
-                testId="setting-show-growth-card"
-                onChange={(next) =>
-                  void onSavePatch(
-                    { hideGrowthCard: !next },
-                    next
-                      ? isEnterprise
-                        ? "已恢复首页「当前密钥用量」卡片"
-                        : "已恢复首页「用量与邀请」卡片"
-                      : isEnterprise
-                        ? "已隐藏首页「当前密钥用量」卡片"
-                        : "已隐藏首页「用量与邀请」卡片",
-                  )
-                }
-              />
-            </div>
-
-            <div className="tako-setting-row flex items-center justify-between gap-3">
-              <div className="min-w-0 flex-1">
-                <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
-                  客户端优先简体中文
-                </div>
-                <div className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug">
-                  Codex / Claude 界面与中文回复 · 反重力系统菜单与中文交互
-                </div>
-              </div>
-              <ToggleSwitch
-                checked={dashboard?.state.preferChineseUi ?? true}
-                disabled={savingSettings || !dashboard}
-                ariaLabel="客户端优先简体中文"
-                onChange={(next) =>
-                  void onSavePatch(
-                    { preferChineseUi: next },
-                    next ? "已开启客户端简体中文偏好" : "已关闭客户端简体中文偏好",
-                  )
-                }
-              />
-            </div>
-
-            <div className="tako-setting-row flex items-center justify-between gap-3">
-              <div className="min-w-0 flex-1">
-                <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
-                  反重力进展反馈
-                  <span className="ml-1.5 text-[10.5px] font-normal text-[var(--text-muted)]">
-                    Antigravity progress updates
-                  </span>
-                </div>
-                <div className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug">
-                  默认开启。简体中文回复，动手前先说明计划；仅在新发现、换方向、卡住或连续 4–5
-                  步时简短同步，不覆盖你已有的规则。
-                </div>
-              </div>
-              <ToggleSwitch
-                checked={dashboard?.state.agyFeedbackPreset ?? true}
-                disabled={savingSettings || !dashboard}
-                ariaLabel="反重力进展反馈 Antigravity progress updates"
-                onChange={(next) =>
-                  void onSavePatch(
-                    { agyFeedbackPreset: next },
-                    next ? "已开启反重力进展反馈预设" : "已关闭反重力进展反馈预设",
-                  )
-                }
-              />
             </div>
 
             <div className="tako-setting-row flex items-center justify-between gap-3">
@@ -1157,7 +1179,7 @@ export function GeneralSettingsPanel({
                   匿名使用诊断与故障上报
                 </div>
                 <div className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug">
-                  上报安装成功率、下载线路速度与脱敏崩溃日志，不含对话、API Key 或账号原文。
+                  仅上报安装成功率、下载线路与脱敏崩溃日志。
                 </div>
               </div>
               <ToggleSwitch
@@ -1172,17 +1194,25 @@ export function GeneralSettingsPanel({
                 }
               />
             </div>
-          </div>
-        </section>
 
-        {/* Card 4: MCP & Output */}
-        <section className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] overflow-hidden flex flex-col">
-          <div className="tako-panel-head border-b border-[var(--border)]">
-            <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-              MCP 与输出目录
-            </h2>
-          </div>
-          <div className="divide-y divide-[var(--border)] tako-panel-body flex-1">
+            <div className="tako-setting-row flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                  全局 MCP 能力
+                </div>
+                <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
+                  已开启 {mcpEnabledCount} / {mcpTotalCount} 项，同步至 Tako 模式客户端。
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigate("mcp")}
+                className="text-[12px] font-semibold text-[var(--accent)] hover:underline cursor-pointer shrink-0"
+              >
+                管理能力 →
+              </button>
+            </div>
+
             {remoteHubAllowed === true && (
               <div className="tako-setting-row flex items-center justify-between gap-3">
                 <div className="min-w-0">
@@ -1190,7 +1220,7 @@ export function GeneralSettingsPanel({
                     手机远程协同
                   </div>
                   <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
-                    管理手机端 Tako Mobile 远程唤起本机 IDE、确认门禁与受控本地文档同步。
+                    管理手机端远程唤起与受控文档同步。
                   </div>
                 </div>
                 <button
@@ -1203,64 +1233,15 @@ export function GeneralSettingsPanel({
                 </button>
               </div>
             )}
-
-            <div className="tako-setting-row flex items-center justify-between gap-3">
-              <div className="min-w-0">
-                <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
-                  全局 MCP 能力
-                </div>
-                <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
-                  当前已开启 {mcpEnabledCount} / {mcpTotalCount} 项能力，自动同步至 Tako 模式客户端。
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => onNavigate("mcp")}
-                className="text-[12px] font-semibold text-[var(--accent)] hover:underline cursor-pointer shrink-0"
-              >
-                管理能力 →
-              </button>
-            </div>
-
-            <div className="tako-setting-row flex flex-col gap-1.5">
-              <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
-                媒体文件输出目录
-              </div>
-              <div className="text-[11px] text-[var(--text-muted)]">
-                生图、视频与音频默认落盘位置（留空使用系统下载目录）。
-              </div>
-              <div className="flex items-center gap-2 mt-1">
-                <input
-                  type="text"
-                  value={outputDir}
-                  placeholder="~/Downloads/Tako"
-                  onChange={(e) => setOutputDir(e.target.value)}
-                  className="flex-1 h-8 px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-canvas)] text-[12px] font-mono text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
-                />
-                <button
-                  type="button"
-                  disabled={!outputDirDirty || savingSettings || !dashboard}
-                  onClick={() => {
-                    if (!dashboard) return;
-                    void onSavePatch(
-                      { mcp: { ...dashboard.state.mcp, outputDir: outputDir.trim() } },
-                      "媒体输出目录已保存",
-                    );
-                  }}
-                  className="h-8 px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[11.5px] font-medium text-[var(--text-primary)] cursor-pointer disabled:opacity-45 shrink-0"
-                >
-                  保存
-                </button>
-              </div>
-            </div>
           </div>
         </section>
       </div>
 
-      {/* Collapsible Advanced Configuration */}
+      {/* Collapsible Advanced Configuration (low-frequency gateway, custom endpoints, output dir & release channel) */}
       <div>
         <button
           type="button"
+          data-testid="settings-advanced-toggle"
           onClick={() => setAdvancedOpen((prev) => !prev)}
           className="w-full h-10 rounded-[10px] border border-dashed border-[var(--border-strong)] hover:border-[var(--accent)]/60 text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 transition cursor-pointer"
         >
@@ -1270,12 +1251,101 @@ export function GeneralSettingsPanel({
           <span>
             {advancedOpen
               ? "收起高级配置"
-              : "展开高级配置（服务端地址、Manifest 源与反馈）"}
+              : "展开高级配置（本地网关、输出目录、自定义端点与更新频道）"}
           </span>
         </button>
 
         {advancedOpen && (
-          <div className="mt-3 rounded-[13px] border border-[var(--border)] bg-[var(--bg-card)] p-4 flex flex-col gap-3.5">
+          <div
+            data-testid="settings-advanced-panel"
+            className="mt-3 rounded-[13px] border border-[var(--border)] bg-[var(--bg-card)] p-4 flex flex-col gap-3.5"
+          >
+            {/* Local Gateway Status & Display Name */}
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[var(--border)]">
+              <div className="min-w-0">
+                <div className="text-[12px] font-medium text-[var(--text-primary)]">
+                  本地统一网关
+                </div>
+                <div className="text-[11px] font-mono text-[var(--text-muted)] mt-0.5 truncate">
+                  {dashboard?.localGatewayUrl ?? "http://127.0.0.1:18419"}
+                </div>
+              </div>
+              {!anyTakoMode ? (
+                <StatusPill tone="neutral">待机</StatusPill>
+              ) : dashboard?.localGatewayHealthy ? (
+                <StatusPill tone="ok">运行中</StatusPill>
+              ) : (
+                <button
+                  type="button"
+                  disabled={fixingGateway}
+                  onClick={onEnsureGateway}
+                  className="h-7 px-2.5 rounded-[7px] bg-[var(--warning-soft)] text-[var(--warning)] text-[11.5px] font-semibold cursor-pointer disabled:opacity-50 shrink-0"
+                >
+                  {fixingGateway ? "修复中..." : "立即启动"}
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 min-[640px]:grid-cols-2 gap-3">
+              <div className="flex flex-col gap-1.5">
+                <label className="text-[12px] font-medium text-[var(--text-primary)]">
+                  网关显示名称
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    maxLength={60}
+                    value={gatewayDisplayName}
+                    placeholder="Tako"
+                    onChange={(e) => setGatewayDisplayName(e.target.value)}
+                    className="flex-1 min-w-0 h-8 px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-canvas)] text-[12px] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
+                  />
+                  <button
+                    type="button"
+                    disabled={!nameDirty || savingSettings}
+                    onClick={() =>
+                      void onSavePatch(
+                        { gatewayDisplayName: gatewayDisplayName.trim() || "Tako" },
+                        "网关显示名称已保存",
+                      )
+                    }
+                    className="h-8 px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[11.5px] font-medium text-[var(--text-primary)] cursor-pointer disabled:opacity-45 shrink-0"
+                  >
+                    保存
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-1.5">
+                <label className="text-[12px] font-medium text-[var(--text-primary)]">
+                  媒体文件输出目录
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={outputDir}
+                    placeholder="~/Downloads/Tako"
+                    onChange={(e) => setOutputDir(e.target.value)}
+                    className="flex-1 min-w-0 h-8 px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-canvas)] text-[12px] font-mono text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
+                  />
+                  <button
+                    type="button"
+                    disabled={!outputDirDirty || savingSettings || !dashboard}
+                    onClick={() => {
+                      if (!dashboard) return;
+                      void onSavePatch(
+                        { mcp: { ...dashboard.state.mcp, outputDir: outputDir.trim() } },
+                        "媒体输出目录已保存",
+                      );
+                    }}
+                    className="h-8 px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[11.5px] font-medium text-[var(--text-primary)] cursor-pointer disabled:opacity-45 shrink-0"
+                  >
+                    保存
+                  </button>
+                </div>
+              </div>
+            </div>
+
             <div className="flex flex-col gap-1.5">
               <label className="text-[12px] font-medium text-[var(--text-primary)]">
                 Tako 服务端地址 (baseUrl)
@@ -1295,7 +1365,7 @@ export function GeneralSettingsPanel({
                   客户端更新频道
                 </div>
                 <div className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug">
-                  稳定版面向全量用户；灰度尝鲜 (Canary) 可提前体验刚通过双机冒烟的候选客户端。
+                  稳定版面向全量用户；灰度尝鲜可提前体验候选客户端。
                 </div>
               </div>
               <SegmentedControl
@@ -1350,14 +1420,6 @@ export function GeneralSettingsPanel({
 
             <div className="pt-2 border-t border-[var(--border)] flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-4 text-[12px]">
-                <button
-                  type="button"
-                  onClick={onOpenFeedback}
-                  className="inline-flex items-center gap-1.5 text-[var(--accent)] hover:underline font-medium cursor-pointer"
-                >
-                  <MessageSquare className="h-3.5 w-3.5" />
-                  <span>应用内问题反馈</span>
-                </button>
                 <button
                   type="button"
                   onClick={() => void api.openUrl(TAKO_FEEDBACK_URL)}

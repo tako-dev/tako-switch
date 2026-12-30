@@ -717,14 +717,16 @@ export function WebPagePanel({
       {/* Page Header */}
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="min-w-0">
-          <div className="text-[11px] font-bold tracking-[0.08em] uppercase text-[var(--accent)] mb-1">
-            腾讯云 EdgeOne Makers · 内置托管
+          <div className="flex items-center gap-2">
+            <h1 className="text-[20px] font-semibold tracking-[-0.025em] text-[var(--text-primary)] leading-tight">
+              网站托管
+            </h1>
+            <span className="text-[10.5px] font-medium px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)]">
+              EdgeOne Pages
+            </span>
           </div>
-          <h1 className="text-[20px] font-semibold tracking-[-0.025em] text-[var(--text-primary)] leading-tight">
-            网站托管 · Tako Web Page
-          </h1>
-          <p className="text-[12.5px] text-[var(--text-secondary)] mt-1">
-            把本地网页或 AI 生成的网站一键发布到公网，集中管理上线记录、测速与环境变量。
+          <p className="text-[12px] text-[var(--text-secondary)] mt-1">
+            本地网页与 AI 生成站点一键部署到公网。
           </p>
         </div>
 
@@ -748,6 +750,7 @@ export function WebPagePanel({
           )}
           <button
             type="button"
+            data-testid="webpage-help-btn"
             onClick={() => setHelpOpen(true)}
             className={EXT_BUTTON}
           >
@@ -845,11 +848,6 @@ export function WebPagePanel({
                     CLI v{edgeOneStatus.cliVersion}
                   </span>
                 )}
-                {edgeOneStatus?.checkedAt && (
-                  <span className="text-[10.5px] text-[var(--text-muted)] hidden sm:inline">
-                    · {edgeOneStatus.cached ? "缓存" : "已同步"} {formatRelativeTime(edgeOneStatus.checkedAt)}
-                  </span>
-                )}
               </div>
 
               <div className="flex items-center gap-2 shrink-0">
@@ -858,7 +856,11 @@ export function WebPagePanel({
                   disabled={refreshingAccount || switchingWorkspace}
                   onClick={() => void handleManualRefresh()}
                   className={`${EXT_BUTTON} !h-7 !px-2 text-[11.5px]`}
-                  title="并发刷新账号与工作空间信息"
+                  title={
+                    edgeOneStatus?.checkedAt
+                      ? `并发刷新账号与工作空间（上次${edgeOneStatus.cached ? "缓存" : "同步"}：${formatRelativeTime(edgeOneStatus.checkedAt)}）`
+                      : "并发刷新账号与工作空间信息"
+                  }
                 >
                   <RefreshCw className={`h-3 w-3 ${refreshingAccount ? "animate-spin" : ""}`} />
                   <span>刷新</span>
@@ -958,15 +960,27 @@ export function WebPagePanel({
                   )}
                 </span>
                 <div className="min-w-0">
-                  <div className="text-[13px] font-semibold text-[var(--text-primary)]">
-                    {displayAuthError
-                      ? "EdgeOne 连接异常或登录已失效"
-                      : "尚未登录腾讯云 EdgeOne"}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[13px] font-semibold text-[var(--text-primary)]">
+                      {displayAuthError
+                        ? "EdgeOne 连接异常或登录已失效"
+                        : "EdgeOne 未启用"}
+                    </span>
+                    {!displayAuthError && (
+                      <span
+                        data-testid="webpage-ondemand-badge"
+                        className="text-[10.5px] font-medium px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
+                      >
+                        按需启用 · 未启用时零后台占用
+                      </span>
+                    )}
                   </div>
-                  <div className="text-[11.5px] text-[var(--text-secondary)] truncate">
+                  <div className="text-[11.5px] text-[var(--text-secondary)] mt-0.5">
                     {displayAuthError
-                      ? "本地站点记录仍完整保留，重新登录或重试后可继续部署。"
-                      : "点击右侧登录，Tako 自动准备 Node 与部署组件，无需手动配置 CLI 或 Token。"}
+                      ? "本地站点记录已保留，重新登录或重试检测即可恢复。"
+                      : edgeOneStatus?.ready
+                        ? "本地部署组件已就绪，登录腾讯云账号后即可发布站点。"
+                        : "未安装内置部署组件，首次登录时按需下载，不常驻后台。"}
                   </div>
                 </div>
               </div>
@@ -1017,7 +1031,8 @@ export function WebPagePanel({
         )}
       </section>
 
-      {/* 2. Quick Deploy Card (Drag & Drop + Native Picker + Live Streaming Progress) */}
+      {/* 2. Quick Deploy Card (shown once authenticated or when an active deploy/inspection is present) */}
+      {(authed || deploying || Boolean(inspection) || Boolean(lastDeployResult)) && (
       <section
         ref={deploySectionRef}
         data-testid="webpage-quick-deploy"
@@ -1033,9 +1048,6 @@ export function WebPagePanel({
             <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
               快捷部署
             </h2>
-            <span className="text-[11.5px] text-[var(--text-muted)] hidden sm:inline">
-              支持拖入网站文件夹、单个 .html 或 .zip 包
-            </span>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
             <button
@@ -1199,10 +1211,10 @@ export function WebPagePanel({
                   </span>
                   <div className="min-w-0">
                     <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
-                      {dragHover ? "松开鼠标即可识别待部署站点" : "拖拽网站文件夹、HTML 或 ZIP 到窗口内"}
+                      {dragHover ? "松开鼠标即可识别待部署站点" : "拖拽网站文件夹、HTML 或 ZIP 到此部署"}
                     </div>
                     <div className="text-[11.5px] text-[var(--text-muted)]">
-                      自动补齐单 HTML 入口并智能命名，全程本地打包直传 EdgeOne
+                      支持静态目录、单 HTML 文件或 ZIP 压缩包
                     </div>
                   </div>
                 </div>
@@ -1331,7 +1343,7 @@ export function WebPagePanel({
                 {deployAdvancedOpen && (
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] bg-[var(--bg-card)] border border-[var(--border)] px-3 py-2 text-[11.5px]">
                     <span className="text-[var(--text-secondary)]">
-                      加速区域（仅创建新项目时生效，与登录站点独立）
+                      加速区域（仅新建项目生效）
                     </span>
                     <SegmentedControl
                       value={deployArea}
@@ -1400,8 +1412,10 @@ export function WebPagePanel({
           </div>
         )}
       </section>
+      )}
 
-      {/* 3. Deployed Sites Management Section */}
+      {/* 3. Deployed Sites Management Section (hidden when unauthenticated with zero sites to keep first-time view clean) */}
+      {(authed || sites.length > 0) && (
       <section className="flex flex-col gap-2.5 min-w-0" data-testid="webpage-sites-section">
         <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
           <div className="flex items-center gap-2">
@@ -1481,67 +1495,28 @@ export function WebPagePanel({
           </div>
         )}
 
-        {/* Sites List or Empty States */}
+        {/* Sites List or Empty State */}
         {sites.length === 0 ? (
-          <div className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] px-6 py-8 flex flex-col items-center text-center gap-3">
-            <span className="h-11 w-11 rounded-[12px] bg-[var(--accent-soft)] text-[var(--accent)] inline-flex items-center justify-center">
-              <Globe2 className="h-5 w-5" />
-            </span>
-            <div className="max-w-[440px]">
-              <h3 className="text-[14px] font-semibold text-[var(--text-primary)]">
-                {authed ? "还没有上线站点" : "登录 EdgeOne，开启一键网站托管"}
-              </h3>
-              <p className="text-[12px] text-[var(--text-secondary)] mt-1 leading-relaxed">
-                {authed
-                  ? "把文件夹、单个 HTML 或 ZIP 拖到上方即可秒级发布；也可以直接在 Claude / Codex / WorkBuddy 中对 AI 说："
-                  : "完成腾讯云 EdgeOne 授权后，在这里拖入目录即可发布，AI 助手发布的网站也会自动同步到此列表。"}
-              </p>
+          <div className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] px-6 py-6 flex flex-col items-center text-center gap-2.5">
+            <div className="text-[13px] font-semibold text-[var(--text-primary)]">
+              暂无上线站点
             </div>
-            {authed ? (
-              <>
-                <button
-                  type="button"
-                  onClick={() => void copyText("ai-prompt", AI_PROMPT_SNIPPET, "已复制 AI 部署口令")}
-                  className="rounded-[9px] border border-[var(--accent-border)] bg-[var(--accent-soft)]/70 hover:bg-[var(--accent-soft)] px-3.5 py-2 text-[12px] font-medium text-[var(--accent)] inline-flex items-center gap-2 transition cursor-pointer"
-                  title="点击复制，直接粘贴给 Claude / Codex"
-                >
-                  <span>「{AI_PROMPT_SNIPPET}」</span>
-                  {copiedKey === "ai-prompt" ? (
-                    <Check className="h-3.5 w-3.5 text-[var(--success)]" />
-                  ) : (
-                    <Copy className="h-3.5 w-3.5" />
-                  )}
-                </button>
-                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => void handlePickSource("folder")}
-                    className={EXT_PRIMARY_BUTTON}
-                  >
-                    <Folder className="h-3.5 w-3.5" />
-                    <span>选择文件夹部署</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleCreateSampleSite()}
-                    className={EXT_BUTTON}
-                  >
-                    <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
-                    <span>生成演示页体验</span>
-                  </button>
-                </div>
-              </>
-            ) : (
-              <button
-                type="button"
-                disabled={authBusy}
-                onClick={() => void handleLogin()}
-                className={EXT_PRIMARY_BUTTON}
-              >
-                <Globe2 className="h-3.5 w-3.5" />
-                <span>立即浏览器一键登录</span>
-              </button>
-            )}
+            <p className="text-[12px] text-[var(--text-secondary)]">
+              拖入目录到上方部署，或复制口令让 AI 直接发布：
+            </p>
+            <button
+              type="button"
+              onClick={() => void copyText("ai-prompt", AI_PROMPT_SNIPPET, "已复制 AI 部署口令")}
+              className="rounded-[9px] border border-[var(--accent-border)] bg-[var(--accent-soft)]/70 hover:bg-[var(--accent-soft)] px-3.5 py-1.5 text-[12px] font-medium text-[var(--accent)] inline-flex items-center gap-2 transition cursor-pointer"
+              title="点击复制，直接粘贴给 Claude / Codex"
+            >
+              <span>「{AI_PROMPT_SNIPPET}」</span>
+              {copiedKey === "ai-prompt" ? (
+                <Check className="h-3.5 w-3.5 text-[var(--success)]" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" />
+              )}
+            </button>
           </div>
         ) : filteredSites.length === 0 ? (
           <div className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] px-6 py-8 flex flex-col items-center gap-2 text-center">
@@ -1680,6 +1655,7 @@ export function WebPagePanel({
                         </button>
                         <button
                           type="button"
+                          data-testid={`webpage-site-qr-${site.projectName}`}
                           onClick={() => setQrModalSite({ title: site.projectName, url: site.url })}
                           className="h-5 w-5 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] inline-flex items-center justify-center shrink-0 cursor-pointer"
                           title="手机扫码预览"
@@ -1908,10 +1884,12 @@ export function WebPagePanel({
           </div>
         )}
       </section>
+      )}
 
       {/* Local SVG QR Preview Modal (100% CSP Compliant) */}
       {qrModalSite && (
         <div
+          data-testid="webpage-qr-modal"
           className="fixed inset-0 z-50 modal-backdrop flex items-center justify-center p-4"
           onClick={() => setQrModalSite(null)}
         >
@@ -1987,7 +1965,7 @@ export function WebPagePanel({
           }
         >
           <p className="text-[12px] text-[var(--text-secondary)] leading-relaxed">
-            普通使用推荐直接「浏览器一键登录」；以下配置仅适用于 CI/CD 静态 Token 或希望固定默认部署项目名的场景。
+            仅适用于 CI/CD 静态 Token 或需要固定默认项目名的场景，日常使用推荐浏览器一键登录。
           </p>
           <label className="ext-field">
             <span>EDGEONE_PAGES_API_TOKEN（可选）</span>
@@ -2259,7 +2237,7 @@ export function WebPagePanel({
             <div className="p-4 flex flex-col gap-3 text-[12px] text-[var(--text-secondary)] leading-relaxed">
               <ol className="list-decimal pl-4 space-y-2">
                 <li>
-                  <strong className="text-[var(--text-primary)]">一次授权，自动托管环境</strong>：点击「浏览器一键登录」后，Tako 自动维护内置 Node 与 EdgeOne 组件，本地缓存状态，打开即用不卡顿。
+                  <strong className="text-[var(--text-primary)]">按需启用，零后台占用</strong>：未启用时不常驻进程；点击「浏览器一键登录」后，Tako 自动按需准备内置 Node 与 EdgeOne 组件并本地缓存状态。
                 </li>
                 <li>
                   <strong className="text-[var(--text-primary)]">拖放快捷部署 & 一键重部署</strong>：支持拖拽网站目录、单个 HTML 或 ZIP 包；发布后自动沉淀到下方站点列表，支持手机扫码预览、并发测速、预览/正式环境切换与环境变量管理。

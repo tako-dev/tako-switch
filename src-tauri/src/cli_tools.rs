@@ -29,11 +29,7 @@ fn traex_local_base_url() -> String {
     gateway_route_url("/v1")
 }
 
-#[cfg(not(target_os = "windows"))]
-const TAKO_CLI_INSTALL_CMD: &str =
-    "curl -fsSL https://cdn.jsdelivr.net/npm/tako-cli/install.sh | bash";
-#[cfg(target_os = "windows")]
-const TAKO_CLI_INSTALL_CMD: &str = "irm https://cdn.jsdelivr.net/npm/tako-cli/install.ps1 | iex";
+const TAKO_CLI_INSTALL_CMD: &str = "npm install -g tako-cli@latest";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -554,7 +550,7 @@ fn restore_traex_base_from_backup(paths: &AppPaths) -> Result<(), String> {
     write_atomic(&base_path, doc.to_string().as_bytes(), false)
 }
 
-fn find_cli_binary(paths: &AppPaths, names: &[&str]) -> Option<PathBuf> {
+pub(crate) fn find_cli_binary(paths: &AppPaths, names: &[&str]) -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = vec![
         paths.tako_dir.join("bin"),
         paths.home.join(".local").join("bin"),
@@ -565,26 +561,26 @@ fn find_cli_binary(paths: &AppPaths, names: &[&str]) -> Option<PathBuf> {
         paths.home.join("bin"),
     ];
 
-    #[cfg(target_os = "macos")]
-    {
-        dirs.push(PathBuf::from("/opt/homebrew/bin"));
-        dirs.push(PathBuf::from("/usr/local/bin"));
-        dirs.push(PathBuf::from("/usr/bin"));
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            let local_pb = PathBuf::from(local);
-            dirs.push(local_pb.join("agy").join("bin"));
-            dirs.push(local_pb.join("Programs").join("Antigravity").join("bin"));
-        }
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            dirs.push(PathBuf::from(appdata).join("npm"));
-        }
-    }
-
     if !paths.is_test {
+        #[cfg(target_os = "macos")]
+        {
+            dirs.push(PathBuf::from("/opt/homebrew/bin"));
+            dirs.push(PathBuf::from("/usr/local/bin"));
+            dirs.push(PathBuf::from("/usr/bin"));
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                let local_pb = PathBuf::from(local);
+                dirs.push(local_pb.join("agy").join("bin"));
+                dirs.push(local_pb.join("Programs").join("Antigravity").join("bin"));
+            }
+            if let Some(appdata) = std::env::var_os("APPDATA") {
+                dirs.push(PathBuf::from(appdata).join("npm"));
+            }
+        }
+
         if let Some(path_env) = std::env::var_os("PATH") {
             for dir in std::env::split_paths(&path_env) {
                 if !dirs.contains(&dir) {
@@ -708,6 +704,8 @@ fn is_tako_cli_key_synced(paths: &AppPaths) -> bool {
 
 pub fn detect_tako_cli_engine(paths: &AppPaths) -> TakoCliEngineInfo {
     let bin = find_tako_cli_binary(paths);
+    let mod_version = crate::module_host::read_active_module(paths, "tako-cli")
+        .map(|m| m.current_version);
     let pkg_version = read_json_version_field(
         &paths
             .tako_dir
@@ -716,7 +714,9 @@ pub fn detect_tako_cli_engine(paths: &AppPaths) -> TakoCliEngineInfo {
             .join("tako-cli")
             .join("package.json"),
     );
-    let version = pkg_version.or_else(|| bin.as_deref().and_then(|b| probe_cli_version(paths, b)));
+    let version = mod_version
+        .or(pkg_version)
+        .or_else(|| bin.as_deref().and_then(|b| probe_cli_version(paths, b)));
     TakoCliEngineInfo {
         installed: bin.is_some(),
         version,
@@ -1781,47 +1781,18 @@ pub fn install_or_update_tako_cli_for_paths(paths: &AppPaths) -> Result<CliActio
     }
 
     let existing = find_tako_cli_binary(paths);
-    let output = if let Some(tako_bin) = existing {
+    let managed_pack = crate::module_host::read_active_module(paths, "tako-cli").is_some();
+    if let (Some(tako_bin), false) = (existing, managed_pack) {
         let mut cmd = Command::new(&tako_bin);
         cmd.arg("update");
-        crate::win_quiet::quiet(cmd)
+        let output = crate::win_quiet::quiet(cmd)
             .output()
-            .map_err(|e| format!("执行 tako update 失败: {e}"))?
+            .map_err(|e| format!("执行 tako update 失败: {e}"))?;
+        if !output.status.success() {
+            crate::module_host::install_or_upgrade_tako_cli_pack_sync(paths)?;
+        }
     } else {
-        #[cfg(not(target_os = "windows"))]
-        {
-            Command::new("/bin/bash")
-                .args(["-lc", TAKO_CLI_INSTALL_CMD])
-                .output()
-                .map_err(|e| format!("安装 Tako CLI 失败: {e}"))?
-        }
-        #[cfg(target_os = "windows")]
-        {
-            { let mut cmd = Command::new("powershell"); cmd.args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-Command",
-                    TAKO_CLI_INSTALL_CMD,
-                ]); crate::win_quiet::quiet(cmd) }
-                .output()
-                .map_err(|e| format!("安装 Tako CLI 失败: {e}"))?
-        }
-    };
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let detail = if !stderr.trim().is_empty() {
-            stderr.trim().to_string()
-        } else {
-            stdout.trim().to_string()
-        };
-        let brief: String = detail.chars().take(280).collect();
-        return Err(format!("Tako CLI 安装/更新失败: {brief}"));
+        crate::module_host::install_or_upgrade_tako_cli_pack_sync(paths)?;
     }
 
     if read_main_api_key(paths).is_some() {
@@ -2080,9 +2051,15 @@ pub fn launch_cli_in_terminal_for_paths(
     };
 
     if !paths.is_test {
+        let tako_bin_dir = paths.tako_dir.join("bin").to_string_lossy().to_string();
         #[cfg(target_os = "macos")]
         {
-            let shell_line = format!("cd {} && {}", sh_single_quote(&dir_str), launch_cmd);
+            let shell_line = format!(
+                "export PATH={}:$PATH && cd {} && {}",
+                sh_single_quote(&tako_bin_dir),
+                sh_single_quote(&dir_str),
+                launch_cmd
+            );
             match term.id.as_str() {
                 "terminal-app" => {
                     let script = format!(
@@ -2143,9 +2120,14 @@ pub fn launch_cli_in_terminal_for_paths(
         }
         #[cfg(target_os = "windows")]
         {
+            let ps_path_prefix = format!(
+                "$env:PATH = '{};' + $env:PATH; ",
+                tako_bin_dir.replace('\'', "''")
+            );
             if term.id == "wt" {
+                let ps_cmd = format!("{ps_path_prefix}{launch_cmd}");
                 crate::win_quiet::allow_visible_console(Command::new("wt"))
-                    .args(["-d", &dir_str, "powershell", "-NoExit", "-Command", &launch_cmd])
+                    .args(["-d", &dir_str, "powershell", "-NoExit", "-Command", &ps_cmd])
                     .spawn()
                     .map_err(|e| format!("拉起 Windows Terminal 失败: {e}"))?;
             } else {
@@ -2154,7 +2136,7 @@ pub fn launch_cli_in_terminal_for_paths(
                         "-NoExit",
                         "-Command",
                         &format!(
-                            "Set-Location -LiteralPath '{}'; {launch_cmd}",
+                            "{ps_path_prefix}Set-Location -LiteralPath '{}'; {launch_cmd}",
                             dir_str.replace('\'', "''")
                         ),
                     ])
@@ -2190,7 +2172,7 @@ const NPM_REGISTRY_MIRROR: &str = "https://registry.npmmirror.com";
 const AGY_CLI_MANIFEST_URL: &str = "https://dl.lven.asia/tako-switch/agy-cli/manifests/index.json";
 
 const GROK_CLI_UPDATE_GUIDANCE: &str =
-    "Grok Build 官方未提供公开版本查询接口，请在终端执行 curl -fsSL https://x.ai/cli/install.sh | bash 升级到最新版";
+    "Grok Build 官方未提供公开版本查询接口，请通过 xAI 官方安装渠道升级到最新版";
 const TRAEX_UPDATE_GUIDANCE: &str =
     "TraeX CLI 由 TRAE 官方分发，请复制安装命令重新执行即可覆盖升级到最新版";
 
@@ -2511,9 +2493,15 @@ pub fn launch_custom_command_in_terminal_for_paths(
     if paths.is_test {
         return Ok(());
     }
+    let tako_bin_dir = paths.tako_dir.join("bin").to_string_lossy().to_string();
     #[cfg(target_os = "macos")]
     {
-        let shell_line = format!("cd {} && {}", sh_single_quote(&dir_str), launch_cmd);
+        let shell_line = format!(
+            "export PATH={}:$PATH && cd {} && {}",
+            sh_single_quote(&tako_bin_dir),
+            sh_single_quote(&dir_str),
+            launch_cmd
+        );
         match term.id.as_str() {
             "iterm2" => {
                 let script = format!(
@@ -2546,9 +2534,14 @@ pub fn launch_custom_command_in_terminal_for_paths(
     }
     #[cfg(target_os = "windows")]
     {
+        let ps_path_prefix = format!(
+            "$env:PATH = '{};' + $env:PATH; ",
+            tako_bin_dir.replace('\'', "''")
+        );
         if term.id == "wt" {
+            let ps_cmd = format!("{ps_path_prefix}{launch_cmd}");
             crate::win_quiet::allow_visible_console(Command::new("wt"))
-                .args(["-d", &dir_str, "powershell", "-NoExit", "-Command", launch_cmd])
+                .args(["-d", &dir_str, "powershell", "-NoExit", "-Command", &ps_cmd])
                 .spawn()
                 .map_err(|e| format!("拉起 Windows Terminal 失败: {e}"))?;
         } else {
@@ -2556,7 +2549,10 @@ pub fn launch_custom_command_in_terminal_for_paths(
                 .args([
                     "-NoExit",
                     "-Command",
-                    &format!("Set-Location -LiteralPath '{}'; {launch_cmd}", dir_str.replace('\'', "''")),
+                    &format!(
+                        "{ps_path_prefix}Set-Location -LiteralPath '{}'; {launch_cmd}",
+                        dir_str.replace('\'', "''")
+                    ),
                 ])
                 .spawn()
                 .map_err(|e| format!("拉起 PowerShell 失败: {e}"))?;

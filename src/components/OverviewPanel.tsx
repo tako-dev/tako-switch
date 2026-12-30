@@ -75,7 +75,9 @@ import {
 } from "../lib/growth";
 import { AppBrandIcon, IdeEditorIcon, IdePluginIcon } from "./BrandIcons";
 import { CliToolsSection } from "./CliToolsSection";
-import { CloudSeatBrandMark } from "./CloudSeatsPanel";
+import { CloudSeatBrandMark } from "./CloudSeatBrandMark";
+import { resolveActiveSeatTag, resolvePurchasedSeats } from "./cloud-seat-format";
+import { RemoteSyncStrip } from "./RemoteSyncStrip";
 import type { McpToolKey } from "./McpInlineTheater";
 import {
   APP_DISPLAY_NAMES,
@@ -163,6 +165,10 @@ interface OverviewPanelProps {
   busyCloudSeatKey?: string | null;
   onOpenCloudSeats?: () => void;
   onLaunchCloudSeat?: (target: CloudSeatLaunchTarget, accountCode?: string | null) => void;
+  remoteHubAllowed?: boolean;
+  remoteAccountIdentity?: string;
+  onOpenRemote?: () => void;
+  onRemoteAccessRevoked?: () => void;
 }
 
 const MODE_OPTIONS: { id: "official" | "tako"; label: string }[] = [
@@ -227,43 +233,29 @@ function briefIdePluginSummary(
 ): string {
   const parts: string[] = [];
   if (!editor?.installed) {
-    if (plugin.id === "claude-code") {
-      parts.push("未检测到该编辑器 · 安装后可一键接管");
-    } else if (plugin.mode !== "official") {
-      parts.push(
-        plugin.mode === "fusion"
-          ? "融合底层配置已就绪 · 安装编辑器后即生效"
-          : "Tako 底层配置已就绪 · 安装编辑器后即生效",
-      );
+    if (plugin.id !== "claude-code" && plugin.mode !== "official") {
+      parts.push(plugin.mode === "fusion" ? "融合配置已就绪 · 待安装编辑器" : "Tako 配置已就绪 · 待安装编辑器");
     } else {
-      parts.push("未检测到编辑器 · 无需桌面端也可提前写入配置");
+      parts.push("待安装编辑器");
     }
   } else {
     if (plugin.id === "claude-code") {
-      parts.push(
-        plugin.mode === "tako"
-          ? "直连本地网关 · Settings Sync 安全 · 与桌面端独立"
-          : "官方原版直连 · 保留你自己的 Anthropic 登录",
-      );
+      parts.push(plugin.mode === "tako" ? "直连本地网关" : "官方原版直连");
     } else if (plugin.id === "codex") {
       parts.push(
         plugin.mode === "fusion"
-          ? "融合 · 官方账号与 Tako 模型同列表 · 共用 ~/.codex"
+          ? "融合 · 官方与 Tako 同列表"
           : plugin.mode === "tako"
-            ? "Tako 全托管 · 免官方登录 · 共用 ~/.codex"
-            : "官方原版直连 · 未写入 Tako 代理",
+            ? "Tako 全托管"
+            : "官方原版直连",
       );
     } else {
-      parts.push(
-        plugin.mode === "tako"
-          ? "已注入本地网关环境变量 · 重启编辑器生效"
-          : "官方原版直连 · 未写入网关环境变量",
-      );
+      parts.push(plugin.mode === "tako" ? "本地网关环境变量已配置" : "官方原版直连");
     }
     if (!plugin.installed) {
-      parts.push(editor.cliAvailable ? "点击右侧安装插件" : "插件未安装");
+      parts.push(editor.cliAvailable ? "点击安装插件" : "插件未安装");
     } else if (plugin.mode !== "official" && plugin.mcpEnabled) {
-      parts.push("超级 MCP 已注入");
+      parts.push("MCP 已注入");
     }
   }
   return parts.join(" · ");
@@ -374,6 +366,10 @@ export function OverviewPanel({
   busyCloudSeatKey = null,
   onOpenCloudSeats,
   onLaunchCloudSeat,
+  remoteHubAllowed = false,
+  remoteAccountIdentity,
+  onOpenRemote,
+  onRemoteAccessRevoked,
 }: OverviewPanelProps) {
   const appsById = new Map((dashboard?.apps ?? []).map((app) => [app.id, app]));
   const desktopOrder = normalizeOrder(dashboard?.state.desktopAppOrder, CLIENT_ORDER);
@@ -680,15 +676,11 @@ export function OverviewPanel({
                     >
                       <span>已隐藏 {hiddenCount} 个工具 · 管理</span>
                     </button>
-                  ) : !editingOrder ? (
-                    <span className="hidden sm:inline text-[11.5px] text-[var(--text-muted)]">
-                      点右侧「设置」进入各软件独立配置
-                    </span>
-                  ) : (
+                  ) : editingOrder ? (
                     <span className="hidden sm:inline text-[11px] text-[var(--accent)]">
                       可拖拽或点箭头调整顺序
                     </span>
-                  )}
+                  ) : null}
                 </div>
               </div>
 
@@ -1299,7 +1291,7 @@ export function OverviewPanel({
                 {activeEditor && !activeEditor.installed && (
                   <div className="rounded-[10px] border border-[var(--border)] bg-[var(--bg-subtle)]/70 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[var(--text-secondary)]">
                     <span className="truncate">
-                      本机暂未检测到 {activeEditor.name}；Codex / Antigravity 底层配置仍可提前写入，安装后即生效。
+                      未检测到 {activeEditor.name} · 底层配置可提前写入
                     </span>
                     <button
                       type="button"
@@ -1605,23 +1597,44 @@ export function OverviewPanel({
         );
       })}
 
-      {/* Whitelist-Only Cloud Seats Entry Strip (ZERO DOM for non-whitelisted users) */}
+      {/* Remote Sync Strip (strict 简洁 ⊂ 专业 superset parity; ZERO DOM when not allowed) */}
+      {remoteHubAllowed === true && onOpenRemote && (
+        <RemoteSyncStrip
+          key={
+            remoteAccountIdentity ??
+            (dashboard?.account.loggedIn
+              ? `${dashboard.account.activeKeyId ?? ""}|${dashboard.account.maskedKey ?? ""}|${dashboard.state.baseUrl ?? ""}`
+              : "logged_out")
+          }
+          onOpenManage={onOpenRemote}
+          onNotify={onNotify ?? (() => {})}
+          onAccessRevoked={onRemoteAccessRevoked}
+        />
+      )}
+
+      {/* Cloud Seats Entry Strip (ZERO DOM when not allowed) */}
       {cloudSeats?.allowed === true && (() => {
         const activeLease = cloudSeats.activeLeases[0] ?? null;
-        const vehicleCount = cloudSeats.vehicles.length;
+        const activeSeatTag = resolveActiveSeatTag(cloudSeats);
+        const purchasedSeats = resolvePurchasedSeats(cloudSeats);
+        const hasSeatAccess =
+          purchasedSeats > 0 ||
+          Boolean(activeLease) ||
+          Boolean(cloudSeats.mySummary?.hasActiveLease);
+        const seatReady = cloudSeats.seatRuntimeReady ?? true;
         const remainCny = cloudSeats.user?.remainCny;
         const summaryParts: string[] = [];
-        if (activeLease) {
-          summaryParts.push(`当前在线 ${activeLease.accountCode}`);
-        } else if (vehicleCount > 0) {
-          summaryParts.push(`${vehicleCount} 辆 Ultra 车舱就绪`);
+        if (activeLease && activeSeatTag) {
+          summaryParts.push(`当前在线 ${activeSeatTag}`);
+        } else if (purchasedSeats > 0) {
+          summaryParts.push(`已开通 ${purchasedSeats}x 双轨坐席`);
         } else {
-          summaryParts.push("支持一键优选高额度车舱");
+          summaryParts.push("Gemini + Claude 双轨独立额度");
+          summaryParts.push("5x 起购");
         }
         if (typeof remainCny === "number") {
           summaryParts.push(`余额 ¥${remainCny.toFixed(2)}`);
         }
-        summaryParts.push("¥75/席 · 最低 5 席起");
 
         return (
           <section
@@ -1638,9 +1651,9 @@ export function OverviewPanel({
                   </span>
                   <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--accent-border)] shrink-0">
                     <ShieldCheck className="h-2.5 w-2.5" />
-                    <span>白名单</span>
+                    <span>双轨独立额度</span>
                   </span>
-                  {activeLease && (
+                  {(activeLease || cloudSeats.mySummary?.hasActiveLease) && (
                     <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[var(--success-soft)] text-[var(--success)] shrink-0">
                       租约在线
                     </span>
@@ -1653,12 +1666,12 @@ export function OverviewPanel({
             </div>
 
             <div className="flex items-center gap-1.5 flex-wrap shrink-0">
-              {onLaunchCloudSeat && (
+              {hasSeatAccess && onLaunchCloudSeat && (
                 <>
                   <button
                     type="button"
                     data-testid="overview-cloud-seats-launch-hub"
-                    disabled={busyCloudSeatKey !== null || !cloudSeats.takoCliInstalled}
+                    disabled={busyCloudSeatKey !== null || !seatReady}
                     onClick={() => onLaunchCloudSeat("hub")}
                     className="tako-btn-press h-[28px] px-2.5 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11.5px] font-medium inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
                   >
@@ -1668,12 +1681,12 @@ export function OverviewPanel({
                   <button
                     type="button"
                     data-testid="overview-cloud-seats-launch-tui"
-                    disabled={busyCloudSeatKey !== null || !cloudSeats.takoCliInstalled}
+                    disabled={busyCloudSeatKey !== null}
                     onClick={() => onLaunchCloudSeat("tui")}
                     className="tako-btn-press h-[28px] px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[11.5px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
                   >
                     <Terminal className="h-3 w-3 text-[var(--accent)] shrink-0" />
-                    <span>终端选车 TUI</span>
+                    <span>终端坐席 TUI</span>
                   </button>
                 </>
               )}
@@ -1682,9 +1695,13 @@ export function OverviewPanel({
                   type="button"
                   data-testid="open-cloud-seats-panel"
                   onClick={onOpenCloudSeats}
-                  className="tako-btn-press h-[28px] px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[11.5px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
+                  className={
+                    hasSeatAccess
+                      ? "tako-btn-press h-[28px] px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[11.5px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
+                      : "tako-btn-press h-[28px] px-3 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11.5px] font-medium inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
+                  }
                 >
-                  <span>坐席面板 →</span>
+                  <span>{hasSeatAccess ? "坐席面板 →" : "前往开通 →"}</span>
                 </button>
               )}
             </div>
@@ -1767,7 +1784,7 @@ export function OverviewPanel({
                 <p className="text-[11.5px] text-[var(--text-secondary)] truncate mt-0.5 tabular-nums">
                   {siteCount > 0
                     ? `${siteCount} 个站点${previewCount > 0 ? ` · ${previewCount} 个预览` : ""}`
-                    : "拖入目录或对话一句话上线"}
+                    : "暂无托管站点"}
                   {" · AI MCP "}
                   {mcp?.webPage ? "已启用" : "已关闭"}
                 </p>
@@ -1898,12 +1915,12 @@ export function OverviewPanel({
                 </span>
                 <div className="min-w-0 flex-1">
                   <div className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
-                    {savedCount > 0 ? "用量与邀请" : "注册 Tako 领新人体验金"}
+                    用量与邀请
                   </div>
                   <p className="text-[11.5px] text-[var(--text-secondary)] truncate mt-0.5">
                     {savedCount > 0
-                      ? "重新启用已存密钥即可查看消耗趋势、Top 模型并分享赚返利"
-                      : "一键接入主流 AI 客户端，填写好友邀请码注册可领体验金"}
+                      ? "启用已存密钥后查看消耗趋势与模型分布"
+                      : "登录或注册后同步客户端配置并查看实时用量"}
                   </p>
                 </div>
               </div>
@@ -2069,8 +2086,8 @@ export function OverviewPanel({
                   {promoParts.length > 0
                     ? promoParts.join(" · ")
                     : isEnterprise
-                      ? "查看当前密钥的每日消耗趋势与 Top 模型"
-                      : "查看每日消耗趋势、Top 模型，邀请好友注册赚返利"}
+                      ? "当前密钥每日消耗趋势与模型分布"
+                      : "每日消耗趋势与模型分布"}
                 </p>
               </div>
             </div>

@@ -302,25 +302,23 @@ export function PromptsHubView({
               </button>
             ))}
           </div>
-          <div className="flex shrink-0 items-center gap-2">
-            <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-[var(--success-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--success)]">
-              <LockKeyhole className="h-3 w-3" />
-              汉化规则受保护
+          <div className="flex min-w-0 items-center gap-2 text-[11px] text-[var(--text-muted)]">
+            <span className="hidden min-[680px]:inline max-w-[260px] truncate font-mono" title={state?.path}>
+              {state?.path}
+            </span>
+            <span className="shrink-0 whitespace-nowrap tabular-nums">
+              {formatSize(state?.liveBytes ?? 0)}
             </span>
             <ExtHelpPopover label="提示词目标路径">
               <p className="mb-1.5 font-medium text-[var(--text-primary)]">目标写入路径</p>
               <span className="break-all font-mono text-[11px]">{state?.path}</span>
+              <p className="mt-2">
+                {state?.hasChineseBlock
+                  ? "汉化托管块已锁定，保存预设不会修改汉化规则。"
+                  : "用户正文与汉化规则独立保存。"}
+              </p>
             </ExtHelpPopover>
           </div>
-        </div>
-        <div className="flex min-w-0 items-center gap-2 text-[11px] text-[var(--text-muted)] px-0.5">
-          <span className="min-w-0 truncate font-mono" title={state?.path}>
-            {state?.path}
-          </span>
-          <span className="shrink-0">·</span>
-          <span className="shrink-0 whitespace-nowrap tabular-nums">
-            {formatSize(state?.liveBytes ?? 0)}
-          </span>
         </div>
       </div>
 
@@ -377,22 +375,17 @@ export function PromptsHubView({
                 type="button"
                 disabled={busy}
                 onClick={() => navigate(() => setSelectedId(preset.id))}
-                className="mt-2 block w-full min-w-0 text-left cursor-pointer"
+                className="mt-1.5 flex w-full min-w-0 items-center justify-between gap-2 text-left cursor-pointer"
               >
-                <div className="truncate text-[11px] text-[var(--text-muted)]">
+                <span className="min-w-0 flex-1 truncate text-[11px] text-[var(--text-muted)]">
                   {preset.content.split("\n").find((line) => line.trim()) ||
                     "空白预设"}
-                </div>
-                <div className="mt-2 flex items-center justify-between gap-2 text-[10px] text-[var(--text-muted)]">
-                  <span>
-                    {state.activeId === preset.id ? "当前启用" : "已保存"}
-                  </span>
-                  <span className="tabular-nums">
-                    {formatSize(
-                      new TextEncoder().encode(preset.content).length,
-                    )}
-                  </span>
-                </div>
+                </span>
+                <span className="shrink-0 text-[10px] tabular-nums text-[var(--text-muted)]">
+                  {formatSize(
+                    new TextEncoder().encode(preset.content).length,
+                  )}
+                </span>
               </button>
             </div>
           ))}
@@ -406,10 +399,7 @@ export function PromptsHubView({
           )}
         </div>
         <div className="flex min-w-0 flex-col">
-          <div className="relative flex min-w-0 flex-wrap items-center justify-between gap-1.5 pb-2">
-            <span className="text-[11px] font-medium text-[var(--text-muted)] px-0.5">
-              Markdown 正文编辑
-            </span>
+          <div className="relative flex min-w-0 flex-wrap items-center justify-end gap-1.5 pb-2">
             <div className="flex items-center gap-1.5">
             <div className="relative min-w-0" ref={syncRef}>
               <button
@@ -511,12 +501,12 @@ export function PromptsHubView({
                 未选择预设
               </div>
             )}
-            <div className="flex min-w-0 items-center gap-1.5 border-t border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-2 text-[10.5px] text-[var(--text-muted)]">
+            <div className="flex min-w-0 items-center gap-1.5 border-t border-[var(--border)] bg-[var(--bg-subtle)]/60 px-3 py-1.5 text-[10.5px] text-[var(--text-muted)]">
               <LockKeyhole className="h-3 w-3 shrink-0" />
-              <span className="min-w-0 leading-relaxed">
+              <span className="min-w-0 truncate">
                 {state?.hasChineseBlock
-                  ? "汉化托管块已锁定，保存预设不会修改汉化规则。"
-                  : "用户正文与汉化规则独立保存。"}
+                  ? "汉化托管块已锁定，仅修改用户正文"
+                  : "用户正文与汉化规则独立保存"}
               </span>
             </div>
           </div>

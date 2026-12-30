@@ -365,7 +365,7 @@ export function GrowthPanel({
                   重新激活密钥查看用量与邀请
                 </h2>
                 <p className="text-[12.5px] text-[var(--text-secondary)] mt-1 leading-relaxed">
-                  你已退出当前会话，本地仍保留 {savedKeys.length} 把密钥。重新启用后即可查看消耗趋势、Top 模型与专属邀请返利。
+                  本地保留 {savedKeys.length} 把密钥，重新启用即可查看消耗趋势、Top 模型与邀请返利。
                 </p>
               </div>
             </div>
@@ -445,10 +445,10 @@ export function GrowthPanel({
             </span>
             <div className="min-w-0">
               <h2 className="text-[15px] font-semibold text-[var(--text-primary)]">
-                注册 Tako，领取新人体验金并解锁用量与邀请中心
+                注册 Tako，解锁用量与邀请中心
               </h2>
               <p className="text-[12.5px] text-[var(--text-secondary)] mt-1 leading-relaxed">
-                一个账号畅用 Claude Desktop、Codex、Antigravity 与 WorkBuddy，实时追踪消耗趋势，邀请好友还可获得钱包返利。
+                统一管理多端额度消耗，追踪 Top 模型并获取邀请返利。
               </p>
             </div>
           </div>
@@ -656,7 +656,7 @@ export function GrowthPanel({
               </div>
               <span className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)] shrink-0">
                 <ShieldCheck className="h-3.5 w-3.5 text-[var(--system)]" />
-                <span>已隔离主账号钱包与邀请数据</span>
+                <span>仅统计当前密钥</span>
               </span>
             </div>
 
@@ -892,8 +892,8 @@ export function GrowthPanel({
             </h3>
             <p className="text-[12px] text-[var(--text-secondary)] mt-1">
               {isEnterprise
-                ? "请联系企业管理员升级服务端版本以启用当前密钥的趋势与模型统计。"
-                : "你仍可在 Web 控制台查看完整消耗明细与邀请返利记录。"}
+                ? "请联系企业管理员升级服务端以启用密钥趋势统计。"
+                : "可前往 Web 控制台查看完整消耗与返利明细。"}
             </p>
           </div>
           {!isEnterprise && (

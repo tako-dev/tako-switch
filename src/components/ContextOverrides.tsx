@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
-  AlertCircle, AlertTriangle, Check, ChevronDown, ChevronRight, CircleCheck,
+  AlertCircle, AlertTriangle, Check, ChevronDown, CircleCheck,
   Layers, Plus, Search, ShieldCheck, SlidersHorizontal, Trash2, X,
 } from "lucide-react";
 import { api, type ContextModel, type ContextSeries, type SettingsPatch } from "../lib/api";
@@ -360,15 +360,9 @@ export function ContextOverrides({ series, models, globalWindow, globalWarning, 
         <ChevronDown className="ovr-chevron" size={15} />
       </button>
       {expanded && <div className="ovr-body" id="context-overrides">
-        <div className="ovr-legend">
-          <span className="ovr-legend-label">生效优先级</span>
-          {["单模型覆盖", "系列设定", "全局默认"].map((text, index) =>
-            <span className="priority" key={text}><span className="lg-chip"><i>{index + 1}</i>{text}</span><ChevronRight size={12} /></span>)}
-          <span className="lg-chip guard"><ShieldCheck size={12} />按模型与平台支持上限自动适配</span>
-        </div>
         <div className="ovr-group">
           <div className="ovr-group-head"><span className="ovr-group-title">按系列批量设置</span>
-            <span className="ovr-group-hint">选「跟随全局」即恢复默认</span></div>
+            <span className="ovr-group-hint">优先级：单模型 &gt; 系列 &gt; 全局（选「跟随全局」恢复默认）</span></div>
           <div className="series-list">
             {keys.map(key => <SeriesRow key={key} group={key} value={series[key]} disabled={disabled}
               clamped={catalog.filter(model => model.series === key && !Object.hasOwn(models, model.id) && (series[key] ?? 0) > model.maxWindow)}
@@ -382,11 +376,11 @@ export function ContextOverrides({ series, models, globalWindow, globalWarning, 
         </div>
         {!globalWarning && high.length > 0 && <div className="ctx-warn-strip ovr-warn" role="status">
           <AlertTriangle size={14} /><span><strong>高消耗提醒：</strong>
-          {high.length > 3 ? `${high.length} 项设置` : high.join("、")} 超过 400K，将显著增加 Token 消耗与响应耗时，部分模型存在阶梯计费。</span>
+          {high.length > 3 ? `${high.length} 项设置` : high.join("、")} 超过 400K，会增加 Token 消耗与耗时（部分模型阶梯计费）。</span>
         </div>}
         <div className="ovr-group">
           <div className="ovr-group-head"><span className="ovr-group-title">单模型覆盖</span>
-            <span className="ovr-group-hint">{entries.length ? "移除后恢复按所属系列生效" : "优先于系列设定和全局默认"}</span></div>
+            <span className="ovr-group-hint">{entries.length ? "移除后恢复按所属系列生效" : "按需为个别模型单独指定上限"}</span></div>
           <div className="model-list">
             {entries.map(([id, value]) => {
               const model = byId.get(id);
@@ -396,7 +390,7 @@ export function ContextOverrides({ series, models, globalWindow, globalWarning, 
                   <ModelFamilyIcon family={model?.family ?? ""} size="sm" />
                   <span className="model-id">{id}</span>
                   {value < 100_000 ? <CompactFloorHint tokens={value} /> :
-                    <span className="model-note">{model ? `优先于${groups[model.series].title}设定（${inherited ? label(inherited) : "跟随全局"}）` : status === "ready" ? "当前目录不可用" : ""}</span>}
+                    <span className="model-note">{model ? `高于${groups[model.series].title.replace(" 系列", "")}（${inherited ? label(inherited) : "全局"}）` : status === "ready" ? "当前目录不可用" : ""}</span>}
                 </div>
                 <div className="model-actions">
                   {model && value > model.maxWindow && <span className="model-eff">实际 {label(model.maxWindow)}</span>}
