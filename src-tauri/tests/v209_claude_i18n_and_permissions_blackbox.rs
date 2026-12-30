@@ -2119,3 +2119,81 @@ fn tc_209_07_windows_partial_patch_self_heals_asar_integrity_mismatch() {
     assert_eq!(fs::read(&app_path).unwrap(), app_bytes);
     assert_eq!(fs::read(&ion_path).unwrap(), ion_bytes);
 }
+
+#[test]
+fn tc_209_09_windows_stale_orig_backup_refreshes_and_restores() {
+    let (tmp, mut paths) = setup_sandbox();
+
+    let squirrel_root = tmp.path().join("AnthropicClaude");
+    fs::create_dir_all(&squirrel_root).unwrap();
+    let root_stub_exe = squirrel_root.join("Claude.exe");
+    fs::write(&root_stub_exe, b"MZ-squirrel-launcher-stub").unwrap();
+
+    let app_dir = squirrel_root.join("app-20.3155.2");
+    let res_dir = app_dir.join("resources");
+    fs::create_dir_all(&res_dir).unwrap();
+    let (app_bytes, app_hdr_sha) = build_clean_claude_app_asar("20.3155.2");
+    let (ion_bytes, ion_hdr_sha) = build_clean_claude_ion_asar("20.3155.2", false);
+    let (clean_exe, _, _) =
+        build_synthetic_pe32_plus_exe(Some(true), &app_hdr_sha, &ion_hdr_sha, false);
+    let exe_path = app_dir.join("claude.exe");
+    let app_path = res_dir.join("app.asar");
+    let ion_path = res_dir.join("ion-dist.asar");
+    fs::write(&exe_path, &clean_exe).unwrap();
+    fs::write(&app_path, &app_bytes).unwrap();
+    fs::write(&ion_path, &ion_bytes).unwrap();
+
+    paths.claude_app_override_dir = Some(root_stub_exe.clone());
+
+    let patched = patch_claude_ui_for_paths(&paths).expect("initial patch");
+    assert_eq!(patched.status, UiPatchStatus::Patched);
+
+    let orig_backup = paths
+        .backups_dir("claude")
+        .join("ui_patch")
+        .join("Claude.exe.orig");
+    assert!(orig_backup.is_file());
+    assert_eq!(fs::read(&orig_backup).unwrap(), clean_exe);
+
+    // Simulate a stale `.orig` backup (e.g. left over from another app version) combined with
+    // patched ASARs + clean on-disk executable (half-patched repair state).
+    let (stale_exe, _, _) = build_synthetic_pe32_plus_exe(
+        Some(true),
+        &"9".repeat(64),
+        &"8".repeat(64),
+        false,
+    );
+    assert_ne!(stale_exe, clean_exe);
+    fs::write(&exe_path, &clean_exe).unwrap();
+    fs::write(&orig_backup, &stale_exe).unwrap();
+
+    assert_eq!(
+        inspect_claude_ui_patch(&paths).status,
+        UiPatchStatus::OutdatedAfterUpgrade
+    );
+    let repaired = patch_claude_ui_for_paths(&paths).expect("repair with stale .orig backup");
+    assert_eq!(repaired.status, UiPatchStatus::Patched);
+
+    // Stale backup must have been refreshed to the clean executable that meta records.
+    assert_eq!(
+        fs::read(&orig_backup).unwrap(),
+        clean_exe,
+        "stale Claude.exe.orig must be refreshed to the clean on-disk executable"
+    );
+    let meta: Value = serde_json::from_slice(
+        &fs::read(paths.backups_dir("claude").join("ui_patch").join("patch-meta.json")).unwrap(),
+    )
+    .unwrap();
+    let expected_orig_sha = sha256_hex(&clean_exe);
+    assert_eq!(
+        meta.get("originalWinExeSha256").and_then(Value::as_str),
+        Some(expected_orig_sha.as_str())
+    );
+
+    // Restore must now verify SHA-256 and recover every file byte-for-byte.
+    let restored = restore_claude_ui_for_paths(&paths).expect("restore after stale backup refresh");
+    assert_eq!(restored.status, UiPatchStatus::Unpatched);
+    assert_eq!(fs::read(&exe_path).unwrap(), clean_exe);
+    assert_eq!(fs::read(&app_path).unwrap(), app_bytes);
+    assert_eq!(fs::read(&ion_path).unwrap(), ion_bytes);
+}

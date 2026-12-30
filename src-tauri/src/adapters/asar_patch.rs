@@ -342,49 +342,105 @@ pub(crate) fn stage_bundle_file_checked(
     Ok(tmp_path)
 }
 
+#[cfg(windows)]
+fn sibling_tako_old_path(target_path: &Path) -> std::path::PathBuf {
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("bundle.bin");
+    let nonce: u32 = rand::random();
+    target_path.with_file_name(format!(
+        ".{file_name}.tako-old.{}.{nonce:08x}",
+        std::process::id()
+    ))
+}
+
 /// Rename a previously staged temp file onto `target_path`, classifying OS errors.
+/// Never deletes the target before a replacement has landed: on Windows a locked target (or a
+/// temp file held by an AV scanner) must leave the original executable intact.
 pub(crate) fn commit_staged_bundle_file_checked(
     app_id: AppId,
     action: &str,
     tmp_path: &Path,
     target_path: &Path,
 ) -> Result<(), String> {
-    if let Err(err) = fs::rename(tmp_path, target_path) {
-        #[cfg(windows)]
-        {
-            if target_path.exists() {
-                if let Err(rm_err) = fs::remove_file(target_path) {
-                    let _ = fs::remove_file(tmp_path);
-                    return Err(map_bundle_io_err(
-                        app_id,
-                        action,
-                        target_path,
-                        "覆盖目标文件",
-                        rm_err,
-                    ));
-                }
-                if fs::rename(tmp_path, target_path).is_ok() {
-                    return Ok(());
+    match fs::rename(tmp_path, target_path) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            #[cfg(windows)]
+            {
+                // Fall back to a non-destructive swap: move the existing target aside to a hidden
+                // `.tako-old` sibling, then move the staged file in; restore the original if the
+                // second rename still fails.
+                if target_path.exists() {
+                    let old_path = sibling_tako_old_path(target_path);
+                    let _ = fs::remove_file(&old_path);
+                    if fs::rename(target_path, &old_path).is_ok() {
+                        match fs::rename(tmp_path, target_path) {
+                            Ok(()) => {
+                                let _ = fs::remove_file(&old_path);
+                                return Ok(());
+                            }
+                            Err(swap_err) => {
+                                let restored = fs::rename(&old_path, target_path).is_ok();
+                                let _ = fs::remove_file(tmp_path);
+                                let mapped = map_bundle_io_err(
+                                    app_id,
+                                    action,
+                                    target_path,
+                                    "原子替换",
+                                    swap_err,
+                                );
+                                if restored {
+                                    return Err(mapped);
+                                }
+                                return Err(format!(
+                                    "{mapped}；且恢复原文件失败，原文件保留在 {}",
+                                    old_path.display()
+                                ));
+                            }
+                        }
+                    }
                 }
             }
+            let _ = fs::remove_file(tmp_path);
+            Err(map_bundle_io_err(
+                app_id,
+                action,
+                target_path,
+                "原子替换",
+                err,
+            ))
         }
-        let _ = fs::remove_file(tmp_path);
-        return Err(map_bundle_io_err(
-            app_id,
-            action,
-            target_path,
-            "原子替换",
-            err,
-        ));
     }
-    Ok(())
 }
 
 /// A staged target file plus the bytes currently on disk, used to roll back a partial commit.
 pub(crate) struct StagedBundleWrite<'a> {
     pub tmp_path: std::path::PathBuf,
     pub target_path: std::path::PathBuf,
-    pub pre_op_bytes: &'a [u8],
+    /// Bytes on disk before this operation; `None` means the target did not exist (rollback
+    /// removes it again instead of leaving an empty file behind).
+    pub pre_op_bytes: Option<&'a [u8]>,
+}
+
+fn restore_pre_op_target(
+    app_id: AppId,
+    action: &str,
+    target_path: &Path,
+    pre_op_bytes: Option<&[u8]>,
+) -> Result<(), String> {
+    match pre_op_bytes {
+        Some(bytes) => write_bundle_file_checked(app_id, action, target_path, bytes, false),
+        None => {
+            if target_path.exists() {
+                fs::remove_file(target_path).map_err(|e| {
+                    map_bundle_io_err(app_id, action, target_path, "回滚删除新建文件", e)
+                })?;
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Restore every committed target back to its pre-operation bytes (reverse order). Returns any
@@ -396,13 +452,9 @@ pub(crate) fn rollback_committed_bundle_writes(
 ) -> Vec<String> {
     let mut errors = Vec::new();
     for write in writes.iter().rev() {
-        if let Err(err) = write_bundle_file_checked(
-            app_id,
-            action,
-            &write.target_path,
-            write.pre_op_bytes,
-            false,
-        ) {
+        if let Err(err) =
+            restore_pre_op_target(app_id, action, &write.target_path, write.pre_op_bytes)
+        {
             errors.push(err);
         }
     }
@@ -426,20 +478,34 @@ pub(crate) fn commit_staged_bundle_writes_checked(
                 for rest in &writes[committed.len()..] {
                     let _ = fs::remove_file(&rest.tmp_path);
                 }
-                let rollback_errors: Vec<String> = committed
-                    .iter()
-                    .rev()
-                    .filter_map(|done| {
-                        write_bundle_file_checked(
-                            app_id,
-                            action,
-                            &done.target_path,
-                            done.pre_op_bytes,
-                            false,
-                        )
-                        .err()
-                    })
-                    .collect();
+                let mut rollback_errors = Vec::new();
+                // Defensive: if the failed target vanished (e.g. an interrupted swap), put its
+                // pre-operation bytes back instead of leaving the client executable missing.
+                if let Some(failed) = writes.get(committed.len()) {
+                    if !failed.target_path.exists() {
+                        if let Some(bytes) = failed.pre_op_bytes {
+                            if let Err(e) = write_bundle_file_checked(
+                                app_id,
+                                action,
+                                &failed.target_path,
+                                bytes,
+                                false,
+                            ) {
+                                rollback_errors.push(e);
+                            }
+                        }
+                    }
+                }
+                for done in committed.iter().rev() {
+                    if let Err(e) = restore_pre_op_target(
+                        app_id,
+                        action,
+                        &done.target_path,
+                        done.pre_op_bytes,
+                    ) {
+                        rollback_errors.push(e);
+                    }
+                }
                 if rollback_errors.is_empty() {
                     return Err(err);
                 }
@@ -731,10 +797,11 @@ pub fn patch_windows_pe_asar_integrity(
             .windows(new_lower.len())
             .any(|w| w.eq_ignore_ascii_case(new_lower.as_bytes()));
         let old_lower = old_hash.to_ascii_lowercase();
+        let same_hash = old_lower == new_lower;
         let has_old = out
             .windows(old_lower.len())
             .any(|w| w.eq_ignore_ascii_case(old_lower.as_bytes()));
-        if !has_new || has_old {
+        if !has_new || (!same_hash && has_old) {
             return Err(format!(
                 "Windows PE ASAR 完整性哈希替换校验失败（新哈希存在={has_new}，旧哈希残留={has_old}）"
             ));
@@ -902,6 +969,11 @@ pub fn windows_pe_asar_integrity_matches_file(
     let mut buf = vec![0u8; CHUNK + CARRY];
     let mut filled = 0usize;
     let mut base_offset: u64 = 0;
+    // Absolute offsets of the next unexamined candidate in each scan. Candidates that fall into
+    // the CARRY overlap are not re-examined, and every candidate in a window is tried (a decoy
+    // `[{"file":` or a malformed fuse sentinel early in the window must not hide the real one).
+    let mut next_fuse_scan_abs: u64 = 0;
+    let mut next_needle_scan_abs: u64 = 0;
 
     loop {
         let read = file.read(&mut buf[filled..])?;
@@ -910,26 +982,75 @@ pub fn windows_pe_asar_integrity_matches_file(
         }
         let valid = filled + read;
         let window = &buf[..valid];
+        let window_end_abs = base_offset + valid as u64;
 
         if fuse.is_none() {
-            if let Some(idx) = window.windows(sentinel.len()).position(|w| w == sentinel) {
-                let start = idx + sentinel.len();
-                if start + 2 <= valid {
-                    let ver = window[start];
-                    let len = window[start + 1] as usize;
-                    if ver == 1 && len > 4 && start + 2 + len <= valid {
-                        fuse = match window[start + 2 + 4] {
-                            b'1' => Some(true),
-                            b'0' => Some(false),
-                            _ => None,
-                        };
-                    }
+            loop {
+                if next_fuse_scan_abs < base_offset {
+                    next_fuse_scan_abs = base_offset;
                 }
+                if next_fuse_scan_abs >= window_end_abs {
+                    break;
+                }
+                let rel_start = (next_fuse_scan_abs - base_offset) as usize;
+                let Some(rel) = window[rel_start..]
+                    .windows(sentinel.len())
+                    .position(|w| w == sentinel)
+                else {
+                    break;
+                };
+                let idx = rel_start + rel;
+                let abs = base_offset + idx as u64;
+                let start = idx + sentinel.len();
+                if start + 2 > valid {
+                    // Truncated at the window edge; retry once the carried bytes are read.
+                    next_fuse_scan_abs = abs;
+                    break;
+                }
+                let ver = window[start];
+                let len = window[start + 1] as usize;
+                if ver != 1 || len <= 4 {
+                    next_fuse_scan_abs = abs + 1;
+                    continue;
+                }
+                if start + 2 + len > valid {
+                    next_fuse_scan_abs = abs;
+                    break;
+                }
+                fuse = match window[start + 2 + 4] {
+                    b'1' => Some(true),
+                    b'0' => Some(false),
+                    _ => None,
+                };
+                next_fuse_scan_abs = abs + 1;
+                break;
             }
         }
+        if fuse == Some(false) {
+            // Integrity validation fuse is disabled: Electron never validates ASAR headers.
+            return Ok(true);
+        }
         if entries.is_none() {
-            if let Some(idx) = window.windows(needle.len()).position(|w| w == needle) {
+            loop {
+                if next_needle_scan_abs < base_offset {
+                    next_needle_scan_abs = base_offset;
+                }
+                if next_needle_scan_abs >= window_end_abs {
+                    break;
+                }
+                let rel_start = (next_needle_scan_abs - base_offset) as usize;
+                if rel_start + needle.len() > valid {
+                    break;
+                }
+                let Some(rel) = window[rel_start..]
+                    .windows(needle.len())
+                    .position(|w| w == needle)
+                else {
+                    break;
+                };
+                let idx = rel_start + rel;
                 let abs = base_offset + idx as u64;
+                next_needle_scan_abs = abs + 1;
                 let mut json_buf = vec![0u8; WINDOWS_PE_ASAR_INTEGRITY_MAX_JSON];
                 file.seek(SeekFrom::Start(abs))?;
                 let mut json_len = 0usize;
@@ -940,8 +1061,13 @@ pub fn windows_pe_asar_integrity_matches_file(
                     }
                     json_len += r;
                 }
-                entries = parse_windows_pe_asar_integrity_json_at(&json_buf[..json_len], 0);
-                file.seek(SeekFrom::Start(base_offset + valid as u64))?;
+                file.seek(SeekFrom::Start(window_end_abs))?;
+                if let Some(parsed) =
+                    parse_windows_pe_asar_integrity_json_at(&json_buf[..json_len], 0)
+                {
+                    entries = Some(parsed);
+                    break;
+                }
             }
         }
         for (i, &(_, hash)) in expected.iter().enumerate() {
@@ -1425,6 +1551,10 @@ mod tests {
             assert!(patched_str.contains(h_new_1));
             assert!(patched_str.contains(h_new_2));
             assert!(!patched_str.contains(h_old_1));
+
+            // Replacing a hash with itself (case-insensitive) must not trip the post-check.
+            let same = patch_windows_pe_asar_integrity(&exe_on, &[(h_old_1, h_old_1)]).unwrap();
+            assert!(same.is_some());
         }
     }
 
@@ -1530,41 +1660,182 @@ mod tests {
         fs::create_dir_all(&dir2).unwrap();
         let target1 = dir1.join("app.asar");
         let target2 = dir2.join("ion-dist.asar");
+        let created_target = dir1.join("created-exe.bin");
         fs::write(&target1, b"old-app").unwrap();
         fs::write(&target2, b"old-ion").unwrap();
 
         let tmp1 =
             stage_bundle_file_checked(AppId::Claude, "patch", &target1, b"new-app", false).unwrap();
+        let tmp_created = stage_bundle_file_checked(
+            AppId::Claude,
+            "patch",
+            &created_target,
+            b"new-exe",
+            false,
+        )
+        .unwrap();
         let tmp2 =
             stage_bundle_file_checked(AppId::Claude, "patch", &target2, b"new-ion", false).unwrap();
 
-        // Make the second target directory read-only so its rename fails at commit time.
+        // Make the last target's directory read-only so its rename fails at commit time.
         fs::set_permissions(&dir2, fs::Permissions::from_mode(0o555)).unwrap();
         let writes = [
             StagedBundleWrite {
                 tmp_path: tmp1.clone(),
                 target_path: target1.clone(),
-                pre_op_bytes: b"old-app",
+                pre_op_bytes: Some(b"old-app"),
+            },
+            StagedBundleWrite {
+                tmp_path: tmp_created.clone(),
+                target_path: created_target.clone(),
+                pre_op_bytes: None,
             },
             StagedBundleWrite {
                 tmp_path: tmp2.clone(),
                 target_path: target2.clone(),
-                pre_op_bytes: b"old-ion",
+                pre_op_bytes: Some(b"old-ion"),
             },
         ];
         let err = commit_staged_bundle_writes_checked(AppId::Claude, "patch", &writes)
             .expect_err("commit into read-only dir must fail");
         assert!(!err.is_empty());
 
-        // First target must be rolled back to its pre-op bytes; second stays untouched.
+        // First target must be rolled back to its pre-op bytes; a newly created target must be
+        // removed again; the failed target stays untouched.
         assert_eq!(fs::read(&target1).unwrap(), b"old-app");
+        assert!(
+            !created_target.exists(),
+            "target that did not exist before must be removed on rollback"
+        );
         assert_eq!(fs::read(&target2).unwrap(), b"old-ion");
         assert!(!tmp1.exists(), "staged temp must be removed after rollback");
+        assert!(!tmp_created.exists(), "staged temp must be removed after rollback");
 
         let _ = fs::set_permissions(&dir2, fs::Permissions::from_mode(0o755));
         // The read-only directory prevented best-effort temp cleanup for the failed target.
         let _ = fs::remove_file(&tmp2);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    const PE32_PLUS_HEADER_LEN: usize = 0x80 + 24 + 240 + 64;
+
+    fn build_pe_skeleton() -> Vec<u8> {
+        let e_lfanew = 0x80usize;
+        let size_of_opt = 240usize;
+        let mut buf = vec![0u8; e_lfanew + 24 + size_of_opt + 64];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[0x3c..0x40].copy_from_slice(&(e_lfanew as u32).to_le_bytes());
+        buf[e_lfanew..e_lfanew + 4].copy_from_slice(b"PE\0\0");
+        let coff = e_lfanew + 4;
+        buf[coff + 16..coff + 18].copy_from_slice(&(size_of_opt as u16).to_le_bytes());
+        let opt = e_lfanew + 24;
+        buf[opt..opt + 2].copy_from_slice(&0x020bu16.to_le_bytes());
+        buf[opt + 64..opt + 68].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        buf[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+        buf
+    }
+
+    fn write_at_offset(buf: &mut Vec<u8>, offset: usize, data: &[u8]) {
+        if buf.len() < offset + data.len() {
+            buf.resize(offset + data.len(), 0);
+        }
+        buf[offset..offset + data.len()].copy_from_slice(data);
+    }
+
+    fn finalize_pe_with_cert(mut buf: Vec<u8>, cert: &[u8]) -> Vec<u8> {
+        let opt = 0x80 + 24;
+        let sec_off = opt + 144;
+        let cert_off = buf.len() as u32;
+        let cert_len = cert.len() as u32;
+        buf[sec_off..sec_off + 4].copy_from_slice(&cert_off.to_le_bytes());
+        buf[sec_off + 4..sec_off + 8].copy_from_slice(&cert_len.to_le_bytes());
+        buf.extend_from_slice(cert);
+        buf
+    }
+
+    fn fuse_v1_block(fuse_char: u8) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(ELECTRON_FUSE_V1_SENTINEL);
+        v.push(1);
+        v.push(9);
+        v.extend_from_slice(&[b'0', b'1', b'0', b'0', fuse_char, b'1', b'0', b'0', b'1']);
+        v
+    }
+
+    #[test]
+    fn windows_pe_streaming_verifier_scans_all_candidates_across_chunks_and_carry() {
+        let app_h = "a".repeat(64);
+        let ion_h = "b".repeat(64);
+        let real_json = format!(
+            r#"[{{"file":"resources\\app.asar","alg":"SHA256","value":"{app_h}"}},{{"file":"resources\\ion-dist.asar","alg":"SHA256","value":"{ion_h}"}}]"#
+        );
+        let decoy_json = br#"[{"file":"decoy.js","size":42}]"#;
+        let mut decoy_sentinel = Vec::new();
+        decoy_sentinel.extend_from_slice(ELECTRON_FUSE_V1_SENTINEL);
+        decoy_sentinel.push(2); // invalid FuseV1 version
+        decoy_sentinel.push(9);
+        decoy_sentinel.extend_from_slice(b"000000000");
+        let cert = vec![0x30u8; 64];
+        let swapped = [
+            ("resources/app.asar", ion_h.as_str()),
+            ("resources/ion-dist.asar", app_h.as_str()),
+        ];
+        let matching = [
+            ("resources/app.asar", app_h.as_str()),
+            ("resources/ion-dist.asar", ion_h.as_str()),
+        ];
+
+        // Case 1: decoy `[{"file":` in the same window before the real integrity JSON.
+        let mut buf = build_pe_skeleton();
+        write_at_offset(&mut buf, PE32_PLUS_HEADER_LEN, &fuse_v1_block(b'1'));
+        write_at_offset(&mut buf, 1024, decoy_json);
+        write_at_offset(&mut buf, 2048, real_json.as_bytes());
+        let exe = finalize_pe_with_cert(buf, &cert);
+        assert!(windows_pe_asar_integrity_matches(&exe, &matching));
+        assert!(
+            !windows_pe_asar_integrity_matches(&exe, &swapped),
+            "real JSON must be parsed even when a decoy needle appears earlier in the window"
+        );
+
+        // Case 2: decoy in the 8 KiB CARRY region of the first 4 MiB+8 KiB window, real JSON
+        // right after it (inside the next window).
+        let carry_start = 4 * 1024 * 1024 + 6 * 1024;
+        let mut buf = build_pe_skeleton();
+        write_at_offset(&mut buf, PE32_PLUS_HEADER_LEN, &fuse_v1_block(b'1'));
+        write_at_offset(&mut buf, carry_start, decoy_json);
+        write_at_offset(&mut buf, carry_start + 1024, real_json.as_bytes());
+        let exe2 = finalize_pe_with_cert(buf, &cert);
+        assert!(!windows_pe_asar_integrity_matches(&exe2, &swapped));
+        let tmp = std::env::temp_dir().join(format!(
+            "tako_test_pe_decoy_{}_{:08x}.exe",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        fs::write(&tmp, &exe2).unwrap();
+        assert!(!windows_pe_asar_integrity_matches_file(&tmp, &swapped).unwrap());
+        assert!(windows_pe_asar_integrity_matches_file(&tmp, &matching).unwrap());
+
+        // Case 3: invalid fuse sentinel decoy before the real fuse sentinel in the carry region.
+        let mut buf = build_pe_skeleton();
+        write_at_offset(&mut buf, carry_start, &decoy_sentinel);
+        write_at_offset(&mut buf, carry_start + 256, &fuse_v1_block(b'1'));
+        write_at_offset(&mut buf, carry_start + 1024, real_json.as_bytes());
+        let exe3 = finalize_pe_with_cert(buf, &cert);
+        fs::write(&tmp, &exe3).unwrap();
+        assert!(
+            !windows_pe_asar_integrity_matches_file(&tmp, &swapped).unwrap(),
+            "real fuse sentinel after an invalid decoy sentinel must still be detected"
+        );
+        assert!(windows_pe_asar_integrity_matches_file(&tmp, &matching).unwrap());
+
+        // Case 4: fuse disabled ('0') short-circuits to consistent even with mismatched hashes.
+        let mut buf = build_pe_skeleton();
+        write_at_offset(&mut buf, PE32_PLUS_HEADER_LEN, &fuse_v1_block(b'0'));
+        write_at_offset(&mut buf, 1024, real_json.as_bytes());
+        let exe4 = finalize_pe_with_cert(buf, &cert);
+        fs::write(&tmp, &exe4).unwrap();
+        assert!(windows_pe_asar_integrity_matches_file(&tmp, &swapped).unwrap());
+        let _ = fs::remove_file(&tmp);
     }
 
     #[test]

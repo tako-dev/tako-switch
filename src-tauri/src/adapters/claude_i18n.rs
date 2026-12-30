@@ -721,6 +721,8 @@ fn windows_exe_edge_fingerprint(path: &Path, len: u64) -> Option<String> {
     sample.extend_from_slice(&head);
     if len > tail_len as u64 {
         file.seek(SeekFrom::Start(len - tail_len as u64)).ok()?;
+    } else {
+        file.seek(SeekFrom::Start(0)).ok()?;
     }
     let mut tail = vec![0u8; tail_len];
     file.read_exact(&mut tail).ok()?;
@@ -803,44 +805,39 @@ fn windows_pe_bytes_match_headers(
 
 /// Pick the executable bytes that carry the clean ASAR header hashes so re-patching is
 /// deterministic even if the on-disk exe is already patched or the `.orig` backup is stale.
-fn select_clean_windows_exe_bytes(
+fn select_clean_windows_exe_bytes<'a>(
     exe_path: &Path,
     backup_dir: &Path,
     app_header_sha: &str,
     ion_header_sha: &str,
-    pre_op_bytes: Option<&[u8]>,
-) -> Result<Option<Vec<u8>>, String> {
-    let orig_exe_path = backup_dir.join("Claude.exe.orig");
-    let orig_bytes = if orig_exe_path.is_file() {
-        Some(
-            fs::read(&orig_exe_path)
-                .map_err(|e| format!("读取 {} 失败: {e}", orig_exe_path.display()))?,
-        )
-    } else {
-        None
+    pre_op_bytes: Option<&'a [u8]>,
+) -> Result<Option<Cow<'a, [u8]>>, String> {
+    let current_bytes: Option<Cow<'a, [u8]>> = match pre_op_bytes {
+        Some(bytes) => Some(Cow::Borrowed(bytes)),
+        None if exe_path.is_file() => Some(Cow::Owned(read_bundle_file_checked(
+            AppId::Claude,
+            "patch",
+            exe_path,
+        )?)),
+        None => None,
     };
-    let current_bytes = if exe_path.is_file() {
-        match pre_op_bytes {
-            Some(bytes) => Some(bytes.to_vec()),
-            None => Some(read_bundle_file_checked(AppId::Claude, "patch", exe_path)?),
+    if let Some(ref cur) = current_bytes {
+        if windows_pe_bytes_match_headers(cur, app_header_sha, ion_header_sha) {
+            return Ok(current_bytes);
         }
-    } else {
-        None
-    };
-    match (current_bytes, orig_bytes) {
-        (Some(cur), Some(orig)) => {
-            if windows_pe_bytes_match_headers(&cur, app_header_sha, ion_header_sha) {
-                Ok(Some(cur))
-            } else if windows_pe_bytes_match_headers(&orig, app_header_sha, ion_header_sha) {
-                Ok(Some(orig))
-            } else {
-                Ok(Some(cur))
-            }
-        }
-        (Some(cur), None) => Ok(Some(cur)),
-        (None, Some(orig)) => Ok(Some(orig)),
-        (None, None) => Ok(None),
     }
+    // Only read the `.orig` backup when the on-disk executable cannot serve as the clean base.
+    let orig_exe_path = backup_dir.join("Claude.exe.orig");
+    if orig_exe_path.is_file() {
+        let orig = fs::read(&orig_exe_path)
+            .map_err(|e| format!("读取 {} 失败: {e}", orig_exe_path.display()))?;
+        if windows_pe_bytes_match_headers(&orig, app_header_sha, ion_header_sha)
+            || current_bytes.is_none()
+        {
+            return Ok(Some(Cow::Owned(orig)));
+        }
+    }
+    Ok(current_bytes)
 }
 
 fn read_archive_app_version(archive: &AsarArchive) -> Option<String> {
@@ -2441,6 +2438,17 @@ pub fn patch_claude_ui_for_paths(paths: &AppPaths) -> Result<UiPatchInfo, String
     patch_claude_ui_for_paths_for_port(paths, crate::agy_proxy::active_gateway_port())
 }
 
+type CleanClaudePatchBases<'a> = (
+    AsarArchive,
+    String,
+    String,
+    AsarArchive,
+    String,
+    String,
+    Option<Cow<'a, [u8]>>,
+    bool,
+);
+
 fn patch_claude_ui_for_paths_for_port(
     paths: &AppPaths,
     gateway_port: u16,
@@ -2470,6 +2478,9 @@ fn patch_claude_ui_for_paths_for_port(
     cleanup_stale_ui_patch_temp_siblings(&target.ion_asar_path);
     if let Some(ref plist_path) = target.info_plist_path {
         cleanup_stale_ui_patch_temp_siblings(plist_path);
+    }
+    if let Some(ref exe_path) = target.win_exe_path {
+        cleanup_stale_ui_patch_temp_siblings(exe_path);
     }
 
     let current_app_bytes = read_bundle_file_checked(AppId::Claude, "patch", &target.app_asar_path)?;
@@ -2554,8 +2565,8 @@ fn patch_claude_ui_for_paths_for_port(
             let exe_bytes = read_bundle_file_checked(AppId::Claude, "patch", exe_path)?;
             if inspect_electron_asar_integrity_fuse(&exe_bytes) == Some(true) {
                 probe_bundle_write_access(AppId::Claude, "patch", exe_path)?;
+                pre_op_win_exe_bytes = Some(exe_bytes);
             }
-            pre_op_win_exe_bytes = Some(exe_bytes);
         }
     }
 
@@ -2569,7 +2580,7 @@ fn patch_claude_ui_for_paths_for_port(
         orig_ion_header_sha,
         clean_win_exe_bytes_opt,
         need_refresh_backups,
-    ) = if both_marked {
+    ): CleanClaudePatchBases<'_> = if both_marked {
         let app_marker = serde_json::from_slice::<ClaudePatchMarker>(
             current_app_archive.get_file(PATCH_MARKER_FILE).unwrap(),
         )
@@ -2595,14 +2606,18 @@ fn patch_claude_ui_for_paths_for_port(
         let app_hdr_sha = extract_asar_header_sha256(&clean_app_bytes)?;
         let ion_hdr_sha = extract_asar_header_sha256(&clean_ion_bytes)?;
 
-        let clean_exe = if let Some(ref exe_path) = target.win_exe_path {
-            select_clean_windows_exe_bytes(
-                exe_path,
-                &backup_dir,
-                &app_hdr_sha,
-                &ion_hdr_sha,
-                pre_op_win_exe_bytes.as_deref(),
-            )?
+        let clean_exe = if pre_op_win_exe_bytes.is_some() {
+            if let Some(ref exe_path) = target.win_exe_path {
+                select_clean_windows_exe_bytes(
+                    exe_path,
+                    &backup_dir,
+                    &app_hdr_sha,
+                    &ion_hdr_sha,
+                    pre_op_win_exe_bytes.as_deref(),
+                )?
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -2655,14 +2670,18 @@ fn patch_claude_ui_for_paths_for_port(
         let app_hdr_sha = extract_asar_header_sha256(&clean_app_bytes)?;
         let ion_hdr_sha = extract_asar_header_sha256(&clean_ion_bytes)?;
 
-        let clean_exe = if let Some(ref exe_path) = target.win_exe_path {
-            select_clean_windows_exe_bytes(
-                exe_path,
-                &backup_dir,
-                &app_hdr_sha,
-                &ion_hdr_sha,
-                pre_op_win_exe_bytes.as_deref(),
-            )?
+        let clean_exe = if pre_op_win_exe_bytes.is_some() {
+            if let Some(ref exe_path) = target.win_exe_path {
+                select_clean_windows_exe_bytes(
+                    exe_path,
+                    &backup_dir,
+                    &app_hdr_sha,
+                    &ion_hdr_sha,
+                    pre_op_win_exe_bytes.as_deref(),
+                )?
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -2717,13 +2736,13 @@ fn patch_claude_ui_for_paths_for_port(
     let mut patched_win_exe_opt: Option<(Vec<u8>, String, String)> = None;
     if let Some(ref clean_exe_bytes) = clean_win_exe_bytes_opt {
         if let Some(patched_exe) = patch_windows_pe_asar_integrity(
-            clean_exe_bytes,
+            clean_exe_bytes.as_ref(),
             &[
                 (&orig_app_header_sha, &new_app_header_sha),
                 (&orig_ion_header_sha, &new_ion_header_sha),
             ],
         )? {
-            let orig_exe_sha = sha256_hex(clean_exe_bytes);
+            let orig_exe_sha = sha256_hex(clean_exe_bytes.as_ref());
             let patched_exe_sha = sha256_hex(&patched_exe);
             patched_win_exe_opt = Some((patched_exe, orig_exe_sha, patched_exe_sha));
         }
@@ -2758,14 +2777,28 @@ fn patch_claude_ui_for_paths_for_port(
         }
         if patched_win_exe_opt.is_some() {
             if let Some(ref clean_exe_bytes) = clean_win_exe_bytes_opt {
-                write_atomic(&backup_dir.join("Claude.exe.orig"), clean_exe_bytes, false)?;
+                write_atomic(
+                    &backup_dir.join("Claude.exe.orig"),
+                    clean_exe_bytes.as_ref(),
+                    false,
+                )?;
             }
         }
-    } else if patched_win_exe_opt.is_some() && !backup_dir.join("Claude.exe.orig").is_file() {
+    } else if patched_win_exe_opt.is_some() {
         if let Some(ref clean_exe_bytes) = clean_win_exe_bytes_opt {
-            write_atomic(&backup_dir.join("Claude.exe.orig"), clean_exe_bytes, false)?;
+            // Refresh a missing or stale backup so restore/meta SHA-256 can never mismatch.
+            let orig_exe_path = backup_dir.join("Claude.exe.orig");
+            let expected_sha = sha256_hex(clean_exe_bytes.as_ref());
+            let backup_matches = orig_exe_path.is_file()
+                && fs::read(&orig_exe_path)
+                    .map(|existing| sha256_hex(&existing).eq_ignore_ascii_case(&expected_sha))
+                    .unwrap_or(false);
+            if !backup_matches {
+                write_atomic(&orig_exe_path, clean_exe_bytes.as_ref(), false)?;
+            }
         }
     }
+    drop(clean_win_exe_bytes_opt);
 
     // Stage every patched bundle file first so a lock/permission failure on one file can never
     // leave a half-patched bundle. On Windows the executable is committed first: a running or
@@ -2788,7 +2821,7 @@ fn patch_claude_ui_for_paths_for_port(
             staged_writes.push(StagedBundleWrite {
                 tmp_path: tmp,
                 target_path: exe_path.clone(),
-                pre_op_bytes: pre_op,
+                pre_op_bytes: Some(pre_op),
             });
         }
         let app_tmp = stage_bundle_file_checked(
@@ -2801,7 +2834,7 @@ fn patch_claude_ui_for_paths_for_port(
         staged_writes.push(StagedBundleWrite {
             tmp_path: app_tmp,
             target_path: target.app_asar_path.clone(),
-            pre_op_bytes: &current_app_bytes,
+            pre_op_bytes: Some(&current_app_bytes),
         });
         let ion_tmp = stage_bundle_file_checked(
             AppId::Claude,
@@ -2813,7 +2846,7 @@ fn patch_claude_ui_for_paths_for_port(
         staged_writes.push(StagedBundleWrite {
             tmp_path: ion_tmp,
             target_path: target.ion_asar_path.clone(),
-            pre_op_bytes: &current_ion_bytes,
+            pre_op_bytes: Some(&current_ion_bytes),
         });
         Ok(())
     })();
@@ -2959,6 +2992,9 @@ pub fn restore_claude_ui_for_paths(paths: &AppPaths) -> Result<UiPatchInfo, Stri
     if let Some(ref plist_path) = target.info_plist_path {
         cleanup_stale_ui_patch_temp_siblings(plist_path);
     }
+    if let Some(ref exe_path) = target.win_exe_path {
+        cleanup_stale_ui_patch_temp_siblings(exe_path);
+    }
 
     let current_app_bytes =
         read_bundle_file_checked(AppId::Claude, "restore", &target.app_asar_path)?;
@@ -3037,6 +3073,7 @@ pub fn restore_claude_ui_for_paths(paths: &AppPaths) -> Result<UiPatchInfo, Stri
     } else {
         None
     };
+    // `None` means the executable was missing before restore (rollback removes it again).
     let pre_op_exe_bytes: Option<Vec<u8>> = if restore_exe_bytes.is_some() {
         match target.win_exe_path {
             Some(ref exe_path) if exe_path.is_file() => Some(read_bundle_file_checked(
@@ -3044,9 +3081,7 @@ pub fn restore_claude_ui_for_paths(paths: &AppPaths) -> Result<UiPatchInfo, Stri
                 "restore",
                 exe_path,
             )?),
-            // Missing executable: restore recreates it; nothing to roll back to.
-            Some(_) => Some(Vec::new()),
-            None => None,
+            _ => None,
         }
     } else {
         None
@@ -3054,6 +3089,17 @@ pub fn restore_claude_ui_for_paths(paths: &AppPaths) -> Result<UiPatchInfo, Stri
 
     let mut staged_writes: Vec<StagedBundleWrite<'_>> = Vec::new();
     let stage_result: Result<(), String> = (|| {
+        // Same commit order as patch: on Windows commit `claude.exe` first so a locked client
+        // fails before either ASAR is touched.
+        if let (Some(ref exe_path), Some(ref bytes)) = (&target.win_exe_path, &restore_exe_bytes) {
+            let exe_tmp =
+                stage_bundle_file_checked(AppId::Claude, "restore", exe_path, bytes, false)?;
+            staged_writes.push(StagedBundleWrite {
+                tmp_path: exe_tmp,
+                target_path: exe_path.clone(),
+                pre_op_bytes: pre_op_exe_bytes.as_deref(),
+            });
+        }
         let app_tmp = stage_bundle_file_checked(
             AppId::Claude,
             "restore",
@@ -3064,7 +3110,7 @@ pub fn restore_claude_ui_for_paths(paths: &AppPaths) -> Result<UiPatchInfo, Stri
         staged_writes.push(StagedBundleWrite {
             tmp_path: app_tmp,
             target_path: target.app_asar_path.clone(),
-            pre_op_bytes: &current_app_bytes,
+            pre_op_bytes: Some(&current_app_bytes),
         });
         let ion_tmp = stage_bundle_file_checked(
             AppId::Claude,
@@ -3076,19 +3122,8 @@ pub fn restore_claude_ui_for_paths(paths: &AppPaths) -> Result<UiPatchInfo, Stri
         staged_writes.push(StagedBundleWrite {
             tmp_path: ion_tmp,
             target_path: target.ion_asar_path.clone(),
-            pre_op_bytes: &current_ion_bytes,
+            pre_op_bytes: Some(&current_ion_bytes),
         });
-        if let (Some(ref exe_path), Some(ref bytes), Some(ref pre_op)) =
-            (&target.win_exe_path, &restore_exe_bytes, &pre_op_exe_bytes)
-        {
-            let exe_tmp =
-                stage_bundle_file_checked(AppId::Claude, "restore", exe_path, bytes, false)?;
-            staged_writes.push(StagedBundleWrite {
-                tmp_path: exe_tmp,
-                target_path: exe_path.clone(),
-                pre_op_bytes: pre_op,
-            });
-        }
         Ok(())
     })();
     if let Err(err) = stage_result {
@@ -4189,5 +4224,32 @@ mod tests {
             ion_zh.get("UJPHMm0vsr").and_then(Value::as_str),
             Some("修改后批准")
         );
+    }
+
+    #[test]
+    fn windows_exe_edge_fingerprint_handles_small_and_medium_files() {
+        let tmp = TempDir::new().unwrap();
+        for len in [0usize, 1, 100, 4096, 4097, 10_000, 64 * 1024] {
+            let path = tmp.path().join(format!("exe-{len}.bin"));
+            let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            fs::write(&path, &data).unwrap();
+            let fp = windows_exe_edge_fingerprint(&path, len as u64);
+            assert!(
+                fp.is_some(),
+                "edge fingerprint must succeed for {len}-byte file"
+            );
+            // Changing any byte in a small/medium file must change the fingerprint.
+            if len > 0 {
+                let mut changed = data.clone();
+                changed[len / 2] ^= 0xFF;
+                let changed_path = tmp.path().join(format!("exe-{len}-changed.bin"));
+                fs::write(&changed_path, &changed).unwrap();
+                assert_ne!(
+                    fp,
+                    windows_exe_edge_fingerprint(&changed_path, len as u64),
+                    "fingerprint must change when content changes (len={len})"
+                );
+            }
+        }
     }
 }
