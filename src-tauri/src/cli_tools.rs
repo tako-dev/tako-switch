@@ -29,11 +29,18 @@ fn traex_local_base_url() -> String {
     gateway_route_url("/v1")
 }
 
+// Windows PowerShell 5.1 may default to TLS 1.0/1.1, and cdn.jsdelivr.net /
+// gitee raw are unreliable from mainland China. Enable TLS 1.2 first and pull
+// the installer from the Tako gateway's same-origin mirror.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const TAKO_CLI_WINDOWS_INSTALL_CMD: &str =
+    "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm https://tako.shiroha.tech/cli/install.ps1 | iex";
+
 #[cfg(not(target_os = "windows"))]
 const TAKO_CLI_INSTALL_CMD: &str =
     "curl -fsSL https://cdn.jsdelivr.net/npm/tako-cli/install.sh | bash";
 #[cfg(target_os = "windows")]
-const TAKO_CLI_INSTALL_CMD: &str = "irm https://cdn.jsdelivr.net/npm/tako-cli/install.ps1 | iex";
+const TAKO_CLI_INSTALL_CMD: &str = TAKO_CLI_WINDOWS_INSTALL_CMD;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -3562,5 +3569,20 @@ trust_level = "trusted"
         let after = read_json_object_or_empty(&settings_path).unwrap();
         assert_eq!(after["env"]["ANTHROPIC_AUTH_TOKEN"].as_str(), Some("sk-b"));
         assert!(after["env"].get("ANTHROPIC_BASE_URL").is_none());
+    }
+
+    #[test]
+    fn tako_cli_windows_install_cmd_enables_tls_before_same_origin_download() {
+        let tls = TAKO_CLI_WINDOWS_INSTALL_CMD
+            .find("[Net.ServicePointManager]::SecurityProtocol")
+            .expect("Windows install command must enable TLS explicitly");
+        let tls12 = TAKO_CLI_WINDOWS_INSTALL_CMD
+            .find("[Net.SecurityProtocolType]::Tls12")
+            .expect("Windows install command must enable TLS 1.2");
+        let irm = TAKO_CLI_WINDOWS_INSTALL_CMD
+            .find("irm https://tako.shiroha.tech/cli/install.ps1")
+            .expect("Windows install command must use the same-origin installer mirror");
+        assert!(tls < tls12 && tls12 < irm);
+        assert!(!TAKO_CLI_WINDOWS_INSTALL_CMD.contains("gitee.com"));
     }
 }

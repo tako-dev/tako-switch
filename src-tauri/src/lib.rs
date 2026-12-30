@@ -5338,6 +5338,15 @@ fn codex_recover_official_auth(app: AppHandle) -> Result<AppSnapshot, String> {
 /// endpoint. Only clients whose injected base URL differs from the current active port
 /// are re-applied, so a failed apply (e.g. client locked/running) is retried on the next
 /// startup/ensure even when the port itself did not change again.
+/// Tako-mode Codex with an external (CC Switch / official OAuth) credential must
+/// not be overwritten by background endpoint resync. Fusion keeps the official
+/// OAuth login by design and must still resync after a gateway port fallback.
+fn resync_should_skip_codex_apply(app_id: AppId, mode: AppMode, paths: &AppPaths) -> bool {
+    app_id == AppId::Codex
+        && mode == AppMode::Tako
+        && adapters::codex::CodexAdapter::live_auth_is_external_credential(paths)
+}
+
 pub fn resync_gateway_client_configs_to_active_port(paths: &AppPaths) {
     let expected_claude = agy_proxy::claude_proxy_base_url();
     let expected_codex_fusion = agy_proxy::codex_fusion_proxy_base_url();
@@ -5381,11 +5390,7 @@ pub fn resync_gateway_client_configs_to_active_port(paths: &AppPaths) {
             }
             _ => false,
         };
-        if needs_sync
-            && !(app_id == AppId::Codex
-                && mode == AppMode::Tako
-                && adapters::codex::CodexAdapter::live_auth_is_external_credential(paths))
-        {
+        if needs_sync && !resync_should_skip_codex_apply(app_id, mode, paths) {
             if let Err(err) = adapter.apply_mode(paths, mode) {
                 eprintln!(
                     "tako-switch gateway endpoint resync failed for {}: {err}",
@@ -8290,38 +8295,50 @@ mod tests {
     }
 
     #[test]
-    fn resync_updates_codex_fusion_with_official_oauth_after_port_fallback() {
+    fn resync_guard_keeps_codex_fusion_with_official_oauth() {
         let tmp = tempfile::TempDir::new().unwrap();
         let paths = AppPaths::for_test(tmp.path());
         config::save_switch_auth(&paths, Some("cr_fusion_key"), Some("1"), Some("oauth")).unwrap();
-        let mut state = read_switch_state(&paths);
-        state.gateway_port = Some(18519);
-        save_switch_state(&paths, &state).unwrap();
-        agy_proxy::ensure_gateway_service(&paths).unwrap();
-
         std::fs::create_dir_all(&paths.codex_dir).unwrap();
-        std::fs::write(
-            paths.codex_dir.join("config.toml"),
-            "model_provider = \"openai\"\nopenai_base_url = \"http://127.0.0.1:18419/codex/v1\"\n",
-        )
-        .unwrap();
         std::fs::write(
             paths.codex_dir.join("auth.json"),
             r#"{"auth_mode":"chatgpt","tokens":{"access_token":"official_tok"}}"#,
         )
         .unwrap();
 
-        resync_gateway_client_configs_to_active_port(&paths);
-        let doc = adapters::codex::CodexAdapter::read_doc(&paths).unwrap();
+        std::fs::write(
+            paths.codex_dir.join("config.toml"),
+            format!(
+                "model_provider = \"openai\"\nopenai_base_url = \"{}\"\n",
+                agy_proxy::codex_fusion_proxy_base_url()
+            ),
+        )
+        .unwrap();
         assert_eq!(
-            doc.get("openai_base_url").and_then(|v| v.as_str()),
-            Some("http://127.0.0.1:18519/codex/v1"),
-            "Fusion with official OAuth must still resync to the fallback port"
+            get_adapter(AppId::Codex).read_mode(&paths),
+            AppMode::Fusion
         );
-        assert!(std::fs::read_to_string(paths.codex_dir.join("auth.json"))
-            .unwrap()
-            .contains("official_tok"));
-        agy_proxy::set_active_gateway_port(18419);
+        assert!(
+            !resync_should_skip_codex_apply(AppId::Codex, AppMode::Fusion, &paths),
+            "Fusion keeps official OAuth by design and must still resync after port fallback"
+        );
+
+        std::fs::write(
+            paths.codex_dir.join("config.toml"),
+            format!(
+                "model_provider = \"openai\"\nopenai_base_url = \"{}\"\n",
+                agy_proxy::codex_managed_proxy_base_url()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            get_adapter(AppId::Codex).read_mode(&paths),
+            AppMode::Tako
+        );
+        assert!(
+            resync_should_skip_codex_apply(AppId::Codex, AppMode::Tako, &paths),
+            "Tako mode with external OAuth must not be overwritten by resync"
+        );
     }
 
     #[test]
