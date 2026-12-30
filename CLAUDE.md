@@ -67,6 +67,7 @@
    - 任何首次修改目标客户端配置或凭据文件前，必须先通过 `config.rs` 写入 `~/.tako/switch/backups/<app>/`。
    - `apply_mode(AppMode::Official)` 必须幂等且完整恢复原始文件（无备份则安全移除注入键，保留用户原有配置）。
    - 所有配置文件写入一律使用 `write_atomic` 防止半截文件损坏。
+   - 与 CC Switch 等第三方切换器共存时，不得用首次整文件备份覆盖第三方后续写入：Claude Code `env.*`、Codex provider/model/`openai_base_url`/`model_catalog_json`/`auth.json`、Claude Desktop `appliedId` 与 IDE Claude Code 环境变量必须先按键快照再写，切回 Official 仅还原仍为 Tako 写入的值（见 `decisions/ADR-cc-switch-coexistence-key-snapshot.md`）。
 2. **`ClaudeAdapter` 隔离与 MCP 投递规则（`src-tauri/src/adapters/claude.rs` + `agy_proxy.rs`）**：
    - 写入官方原生 `Claude-3p` 隔离配置槽（`inferenceCredentialKind: "static"` + `_meta.json` `entries`）与 `managedMcpServers`（`transport: "stdio"` + `toolPolicy`）；`1p` 官方登录槽与对话历史保持隔离。
    - 切换为 `AppMode::Tako` 时，Tako MCP **只允许**通过 3p profile 的 `managedMcpServers`（`stdio`）注入，**严禁**同时往 3p 用户态 `claude_desktop_config.json` 写入同名 `tako` 服务（否则 Claude Desktop 会重复拉起两个 MCP 进程）。

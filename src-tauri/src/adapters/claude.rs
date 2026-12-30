@@ -218,6 +218,52 @@ impl ClaudeAdapter {
             .join(format!("{TAKO_CLAUDE_3P_UUID}.json"))
     }
 
+    fn applied_id_snapshot_path(paths: &AppPaths) -> PathBuf {
+        paths
+            .backups_dir("claude")
+            .join("3p_meta_applied.snapshot.json")
+    }
+
+    /// Remember which 3p profile was applied right before Tako took over.
+    /// Refreshed on every fresh takeover so a profile selected by a third-party
+    /// switcher (e.g. CC Switch) after the first backup is never lost.
+    fn record_applied_id_snapshot(
+        paths: &AppPaths,
+        meta: &Map<String, Value>,
+    ) -> Result<(), String> {
+        let current = meta.get("appliedId").and_then(Value::as_str);
+        if current == Some(TAKO_CLAUDE_3P_UUID) {
+            return Ok(());
+        }
+        let payload = serde_json::json!({
+            "appliedId": current.filter(|id| *id != TAKO_CLAUDE_3P_UUID),
+        });
+        let bytes = serde_json::to_vec_pretty(&payload)
+            .map_err(|e| format!("序列化 Claude 3p appliedId 快照失败: {e}"))?;
+        write_atomic(&Self::applied_id_snapshot_path(paths), &bytes, false)
+    }
+
+    /// `Some(Some(id))` = restore `id`, `Some(None)` = there was no appliedId
+    /// before Tako, `None` = legacy install with no snapshot.
+    fn read_applied_id_snapshot(paths: &AppPaths) -> Option<Option<String>> {
+        let raw = fs::read(Self::applied_id_snapshot_path(paths)).ok()?;
+        let value: Value = serde_json::from_slice(&raw).ok()?;
+        Some(
+            value
+                .get("appliedId")
+                .and_then(Value::as_str)
+                .filter(|id| *id != TAKO_CLAUDE_3P_UUID)
+                .map(str::to_string),
+        )
+    }
+
+    fn clear_applied_id_snapshot(paths: &AppPaths) {
+        let path = Self::applied_id_snapshot_path(paths);
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+    }
+
     fn claude_3p_app_config_path(paths: &AppPaths) -> PathBuf {
         paths.claude_3p_dir.join("config.json")
     }
@@ -1264,14 +1310,17 @@ impl ClaudeAdapter {
             let mut meta = Self::read_meta_3p_self_healing(paths)?;
             let mut changed = false;
             if meta.get("appliedId").and_then(Value::as_str) == Some(TAKO_CLAUDE_3P_UUID) {
-                let restored_applied = read_backup(paths, "claude", "3p_meta.json")
-                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                    .and_then(|v| {
-                        v.get("appliedId")
-                            .and_then(Value::as_str)
-                            .filter(|id| *id != TAKO_CLAUDE_3P_UUID)
-                            .map(str::to_string)
-                    });
+                let restored_applied = match Self::read_applied_id_snapshot(paths) {
+                    Some(snapshot_applied) => snapshot_applied,
+                    None => read_backup(paths, "claude", "3p_meta.json")
+                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                        .and_then(|v| {
+                            v.get("appliedId")
+                                .and_then(Value::as_str)
+                                .filter(|id| *id != TAKO_CLAUDE_3P_UUID)
+                                .map(str::to_string)
+                        }),
+                };
                 if let Some(prev) = restored_applied {
                     meta.insert("appliedId".to_string(), Value::String(prev));
                 } else {
@@ -1298,6 +1347,7 @@ impl ClaudeAdapter {
         if prof_path.exists() {
             let _ = fs::remove_file(&prof_path);
         }
+        Self::clear_applied_id_snapshot(paths);
         Ok(())
     }
 }
@@ -1624,6 +1674,7 @@ impl DesktopAppAdapter for ClaudeAdapter {
                 write_atomic(&Self::profile_3p_path(paths), &prof_bytes, true)?;
 
                 let mut meta = Self::read_meta_3p_self_healing(paths)?;
+                Self::record_applied_id_snapshot(paths, &meta)?;
                 meta.insert(
                     "appliedId".to_string(),
                     Value::String(TAKO_CLAUDE_3P_UUID.to_string()),
@@ -1671,6 +1722,9 @@ impl DesktopAppAdapter for ClaudeAdapter {
             format!("1p MCP 配置: {}", Self::mcp_1p_path(paths).display()),
             format!("3p 网关目录: {}", paths.claude_3p_dir.display()),
         ];
+        if crate::config::detect_cc_switch_coexistence(paths) {
+            notes.push("检测到 CC Switch 共存：Tako 切回官方时只还原 Tako 自有配置，不覆盖 CC Switch 写入的 provider 字段".to_string());
+        }
         let mode = self.read_mode(paths);
         if mode == AppMode::Tako {
             match read_json_object_or_empty(&Self::profile_3p_path(paths)) {
@@ -4070,5 +4124,56 @@ mod tests {
             .expect("upgrade must backfill claude-haiku-5-5 from persisted catalog");
         assert_eq!(haiku["anthropicFamilyTier"].as_str(), Some("haiku"));
         assert_eq!(haiku["isFamilyDefault"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn claude_desktop_official_restores_latest_applied_profile_from_cc_switch() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_claude_secret"), Some("2"), Some("oauth")).unwrap();
+
+        let meta_path = ClaudeAdapter::meta_3p_path(&paths);
+        fs::create_dir_all(meta_path.parent().unwrap()).unwrap();
+        let write_meta = |applied_id: &str| {
+            let meta = serde_json::json!({
+                "appliedId": applied_id,
+                "entries": [
+                    { "id": "orig-profile", "name": "Original", "provider": "gateway" },
+                    { "id": "cc-switch-profile", "name": "CC Switch", "provider": "gateway" }
+                ]
+            });
+            fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+        };
+        write_meta("orig-profile");
+
+        let adapter = ClaudeAdapter;
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        assert_eq!(
+            read_json_object_or_empty(&meta_path).unwrap()["appliedId"].as_str(),
+            Some(TAKO_CLAUDE_3P_UUID)
+        );
+        adapter.apply_mode(&paths, AppMode::Official).unwrap();
+        assert_eq!(
+            read_json_object_or_empty(&meta_path).unwrap()["appliedId"].as_str(),
+            Some("orig-profile")
+        );
+
+        // CC Switch selects its own Claude Desktop profile after the first backup.
+        write_meta("cc-switch-profile");
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        adapter.apply_mode(&paths, AppMode::Official).unwrap();
+        let meta = read_json_object_or_empty(&meta_path).unwrap();
+        assert_eq!(
+            meta["appliedId"].as_str(),
+            Some("cc-switch-profile"),
+            "must restore the latest CC Switch applied profile, not the stale first backup"
+        );
+        let entries = meta["entries"].as_array().unwrap();
+        assert!(entries
+            .iter()
+            .any(|e| e["id"].as_str() == Some("cc-switch-profile")));
+        assert!(!entries
+            .iter()
+            .any(|e| e["id"].as_str() == Some(TAKO_CLAUDE_3P_UUID)));
     }
 }

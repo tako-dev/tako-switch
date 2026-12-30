@@ -341,6 +341,183 @@ fn claude_cli_settings_path(paths: &AppPaths) -> PathBuf {
     paths.home.join(".claude").join("settings.json")
 }
 
+/// Env keys Tako writes into `~/.claude/settings.json`. Third-party switchers
+/// such as CC Switch patch the same keys, so Tako snapshots the pre-takeover
+/// values per key and only restores keys that are still Tako-owned.
+const CLAUDE_CLI_MANAGED_ENV_KEYS: [&str; 3] = [
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_MODEL",
+];
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeCliEnvSnapshot {
+    /// Values that existed before Tako took over (`key -> value`).
+    #[serde(default)]
+    original: Map<String, Value>,
+    /// Keys that were absent before Tako took over.
+    #[serde(default)]
+    absent: Vec<String>,
+    /// Values Tako itself last wrote, used to distinguish Tako-owned values
+    /// from values later written by CC Switch / the user.
+    #[serde(default)]
+    written: Map<String, Value>,
+}
+
+fn claude_cli_env_snapshot_path(paths: &AppPaths) -> PathBuf {
+    paths
+        .backups_dir("claude-cli")
+        .join("settings.env.snapshot.json")
+}
+
+fn read_claude_cli_env_snapshot(paths: &AppPaths) -> Option<ClaudeCliEnvSnapshot> {
+    let raw = fs::read(claude_cli_env_snapshot_path(paths)).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+fn write_claude_cli_env_snapshot(
+    paths: &AppPaths,
+    snapshot: &ClaudeCliEnvSnapshot,
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(snapshot)
+        .map_err(|e| format!("序列化 Claude Code 环境变量快照失败: {e}"))?;
+    write_atomic(&claude_cli_env_snapshot_path(paths), &bytes, true)
+}
+
+fn clear_claude_cli_env_snapshot(paths: &AppPaths) {
+    let path = claude_cli_env_snapshot_path(paths);
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn is_tako_owned_claude_cli_env(
+    key: &str,
+    current: Option<&Value>,
+    snapshot: Option<&ClaudeCliEnvSnapshot>,
+) -> bool {
+    let current = current.and_then(Value::as_str).map(str::trim);
+    match key {
+        "ANTHROPIC_BASE_URL" => current.is_some_and(is_local_tako_gateway_url),
+        "ANTHROPIC_AUTH_TOKEN" => current == Some(CLAUDE_CODE_LOCAL_PLACEHOLDER_TOKEN),
+        "ANTHROPIC_MODEL" => {
+            let written = snapshot
+                .and_then(|s| s.written.get(key))
+                .and_then(Value::as_str)
+                .map(str::trim);
+            current.is_some() && written == current
+        }
+        _ => false,
+    }
+}
+
+/// Capture the values displaced by a Tako takeover. When the live value is
+/// already Tako-owned (repeat apply), the earlier original snapshot is kept;
+/// when a third-party switcher wrote a fresh value in between, the snapshot is
+/// refreshed so restoring later never resurrects an older provider.
+fn capture_claude_cli_env_snapshot(
+    paths: &AppPaths,
+    env: Option<&Map<String, Value>>,
+    written: &Map<String, Value>,
+) -> Result<(), String> {
+    let mut snapshot = read_claude_cli_env_snapshot(paths).unwrap_or_default();
+    for key in CLAUDE_CLI_MANAGED_ENV_KEYS {
+        let current = env.and_then(|e| e.get(key));
+        if is_tako_owned_claude_cli_env(key, current, Some(&snapshot)) {
+            continue;
+        }
+        snapshot.absent.retain(|k| k != key);
+        snapshot.original.remove(key);
+        match current {
+            Some(value) => {
+                snapshot.original.insert(key.to_string(), value.clone());
+            }
+            None => snapshot.absent.push(key.to_string()),
+        }
+    }
+    snapshot.written = written.clone();
+    write_claude_cli_env_snapshot(paths, &snapshot)
+}
+
+/// Restore `env` keys displaced by Tako. A key is only restored/removed when
+/// its live value is still Tako-owned; values written by CC Switch or the user
+/// are left untouched. Returns whether the settings object changed.
+fn restore_claude_cli_env_snapshot(
+    paths: &AppPaths,
+    root: &mut Map<String, Value>,
+) -> Result<bool, String> {
+    let snapshot = read_claude_cli_env_snapshot(paths);
+    let mut env = root
+        .get("env")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut changed = false;
+
+    match snapshot.as_ref() {
+        Some(snapshot) => {
+            for key in CLAUDE_CLI_MANAGED_ENV_KEYS {
+                let Some(current) = env.get(key) else {
+                    continue;
+                };
+                if !is_tako_owned_claude_cli_env(key, Some(current), Some(snapshot)) {
+                    // CC Switch / user already rewrote this key: never clobber.
+                    continue;
+                }
+                if let Some(original) = snapshot.original.get(key) {
+                    env.insert(key.to_string(), original.clone());
+                    changed = true;
+                } else {
+                    env.remove(key);
+                    changed = true;
+                }
+            }
+        }
+        None => {
+            // Legacy install without a snapshot: only strip values that are
+            // unmistakably Tako's own, never a third-party provider's values.
+            let state = read_switch_state(paths);
+            let saved_model = state
+                .cli_tool_prefs
+                .get("claude-cli")
+                .and_then(|p| p.model.as_deref())
+                .map(str::trim);
+            for key in CLAUDE_CLI_MANAGED_ENV_KEYS {
+                let current = env.get(key);
+                let owned = match key {
+                    "ANTHROPIC_BASE_URL" => current
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_some_and(is_local_tako_gateway_url),
+                    "ANTHROPIC_AUTH_TOKEN" => {
+                        current.and_then(Value::as_str).map(str::trim)
+                            == Some(CLAUDE_CODE_LOCAL_PLACEHOLDER_TOKEN)
+                    }
+                    "ANTHROPIC_MODEL" => current
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_some_and(|m| saved_model == Some(m) || m == DEFAULT_CLAUDE_CLI_MODEL),
+                    _ => false,
+                };
+                if owned {
+                    env.remove(key);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    if changed {
+        if env.is_empty() {
+            root.remove("env");
+        } else {
+            root.insert("env".to_string(), Value::Object(env));
+        }
+    }
+    Ok(changed)
+}
+
 fn tako_cli_config_path(paths: &AppPaths) -> PathBuf {
     paths.tako_dir.join("config.json")
 }
@@ -1321,10 +1498,16 @@ pub fn get_cli_tools_snapshot_for_paths(paths: &AppPaths) -> CliToolsSnapshot {
                     tako_cli.installed,
                 ),
                 has_backup,
-                notes: vec![
-                    "优先通过 Tako CLI（tako --claude）隔离安装与运行，按会话透传模型且自动启用 1M 协议".to_string(),
-                    "同时兼容写入 ~/.claude/settings.json 本地网关，在任意终端直接运行 claude 也可生效".to_string(),
-                ],
+                notes: {
+                    let mut notes = vec![
+                        "优先通过 Tako CLI（tako --claude）隔离安装与运行，按会话透传模型且自动启用 1M 协议".to_string(),
+                        "同时兼容写入 ~/.claude/settings.json 本地网关，在任意终端直接运行 claude 也可生效".to_string(),
+                    ];
+                    if crate::config::detect_cc_switch_coexistence(paths) {
+                        notes.push("检测到本机 CC Switch：Tako 接管前会快照原有环境变量，切回官方时自动还原，不覆盖 CC Switch 的成品号配置".to_string());
+                    }
+                    notes
+                },
             });
             continue;
         }
@@ -1531,6 +1714,26 @@ pub fn set_cli_tool_mode_for_paths(
                         backup_file_once(paths, "claude-cli", "settings.json", &settings_path)?;
                     }
                     let mut root = read_json_object_or_empty(&settings_path)?;
+                    // Snapshot the pre-takeover env values (CC Switch / user
+                    // provider) before overwriting them so Official can restore.
+                    let mut written = Map::new();
+                    written.insert(
+                        "ANTHROPIC_BASE_URL".to_string(),
+                        Value::String(claude_code_proxy_base_url()),
+                    );
+                    written.insert(
+                        "ANTHROPIC_AUTH_TOKEN".to_string(),
+                        Value::String(CLAUDE_CODE_LOCAL_PLACEHOLDER_TOKEN.to_string()),
+                    );
+                    written.insert(
+                        "ANTHROPIC_MODEL".to_string(),
+                        Value::String(preferred_model.clone()),
+                    );
+                    capture_claude_cli_env_snapshot(
+                        paths,
+                        root.get("env").and_then(Value::as_object),
+                        &written,
+                    )?;
                     let env_val = root
                         .entry("env".to_string())
                         .or_insert_with(|| Value::Object(Map::new()));
@@ -1564,15 +1767,16 @@ pub fn set_cli_tool_mode_for_paths(
                 AppMode::Official => {
                     if settings_path.exists() {
                         let mut root = read_json_object_or_empty(&settings_path)?;
-                        if let Some(env) = root.get_mut("env").and_then(Value::as_object_mut) {
-                            env.remove("ANTHROPIC_BASE_URL");
-                            env.remove("ANTHROPIC_AUTH_TOKEN");
-                            env.remove("ANTHROPIC_MODEL");
+                        let changed = restore_claude_cli_env_snapshot(paths, &mut root)?;
+                        if changed {
+                            let bytes = serde_json::to_vec_pretty(&Value::Object(root))
+                                .map_err(|e| {
+                                    format!("序列化 {} 失败: {e}", settings_path.display())
+                                })?;
+                            write_atomic(&settings_path, &bytes, false)?;
                         }
-                        let bytes = serde_json::to_vec_pretty(&Value::Object(root))
-                            .map_err(|e| format!("序列化 {} 失败: {e}", settings_path.display()))?;
-                        write_atomic(&settings_path, &bytes, false)?;
                     }
+                    clear_claude_cli_env_snapshot(paths);
                     // Keep managing the CLI default permission mode only while Claude Desktop
                     // is still Tako-managed; otherwise strip Tako-owned values.
                     let desktop_managed =
@@ -1707,7 +1911,11 @@ pub fn update_cli_tool_config_for_paths(
             save_switch_state(paths, &state)?;
 
             let settings_path = claude_cli_settings_path(paths);
-            if settings_path.exists() || read_claude_cli_mode(paths) == AppMode::Tako {
+            // Only edit `~/.claude/settings.json` while the CLI is actually
+            // Tako-managed. In Official mode that file belongs to the user or a
+            // third-party switcher such as CC Switch — writing ANTHROPIC_MODEL
+            // there would silently hijack their active provider.
+            if read_claude_cli_mode(paths) == AppMode::Tako {
                 if settings_path.exists() {
                     backup_file_once(paths, "claude-cli", "settings.json", &settings_path)?;
                 }
@@ -1724,6 +1932,15 @@ pub fn update_cli_tool_config_for_paths(
                 let bytes = serde_json::to_vec_pretty(&Value::Object(root))
                     .map_err(|e| format!("序列化 {} 失败: {e}", settings_path.display()))?;
                 write_atomic(&settings_path, &bytes, false)?;
+                // Keep the snapshot's Tako-written model in sync while preserving
+                // the original pre-takeover value for restore.
+                if let Some(mut snapshot) = read_claude_cli_env_snapshot(paths) {
+                    snapshot.written.insert(
+                        "ANTHROPIC_MODEL".to_string(),
+                        Value::String(next_model.clone()),
+                    );
+                    write_claude_cli_env_snapshot(paths, &snapshot)?;
+                }
             }
 
             Ok(CliActionOutcome {
@@ -2934,5 +3151,145 @@ trust_level = "trusted"
             result.updated_count + result.skipped_count,
             result.entries.len() as u32
         );
+    }
+
+    #[test]
+    fn claude_cli_tako_official_restores_cc_switch_env_values() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_tako_test"), Some("tester"), None).unwrap();
+
+        let settings_path = claude_cli_settings_path(&paths);
+        write_atomic(
+            &settings_path,
+            br#"{
+  "permissions": {"allow": ["Read"]},
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://cc-switch.example/anthropic",
+    "ANTHROPIC_AUTH_TOKEN": "sk-cc-purchased-account",
+    "ANTHROPIC_MODEL": "claude-cc-model",
+    "CUSTOM_FLAG": "1"
+  }
+}"#,
+            false,
+        )
+        .unwrap();
+
+        set_cli_tool_mode_for_paths(&paths, CliToolId::ClaudeCli, AppMode::Tako).unwrap();
+        let tako_root = read_json_object_or_empty(&settings_path).unwrap();
+        assert_eq!(
+            tako_root["env"]["ANTHROPIC_BASE_URL"].as_str(),
+            Some(claude_code_proxy_base_url().as_str())
+        );
+        assert_eq!(
+            tako_root["env"]["ANTHROPIC_AUTH_TOKEN"].as_str(),
+            Some(CLAUDE_CODE_LOCAL_PLACEHOLDER_TOKEN)
+        );
+        assert!(claude_cli_env_snapshot_path(&paths).exists());
+
+        set_cli_tool_mode_for_paths(&paths, CliToolId::ClaudeCli, AppMode::Official).unwrap();
+        let restored = read_json_object_or_empty(&settings_path).unwrap();
+        assert_eq!(
+            restored["env"]["ANTHROPIC_BASE_URL"].as_str(),
+            Some("https://cc-switch.example/anthropic")
+        );
+        assert_eq!(
+            restored["env"]["ANTHROPIC_AUTH_TOKEN"].as_str(),
+            Some("sk-cc-purchased-account")
+        );
+        assert_eq!(
+            restored["env"]["ANTHROPIC_MODEL"].as_str(),
+            Some("claude-cc-model")
+        );
+        assert_eq!(restored["env"]["CUSTOM_FLAG"].as_str(), Some("1"));
+        assert!(!claude_cli_env_snapshot_path(&paths).exists());
+    }
+
+    #[test]
+    fn claude_cli_official_does_not_clobber_third_party_switch_after_tako() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_tako_test"), Some("tester"), None).unwrap();
+
+        let settings_path = claude_cli_settings_path(&paths);
+        write_atomic(
+            &settings_path,
+            br#"{"env":{"ANTHROPIC_BASE_URL":"https://old.example","ANTHROPIC_AUTH_TOKEN":"sk-old","ANTHROPIC_MODEL":"claude-old"}}"#,
+            false,
+        )
+        .unwrap();
+
+        set_cli_tool_mode_for_paths(&paths, CliToolId::ClaudeCli, AppMode::Tako).unwrap();
+        // CC Switch switches to a new provider while Tako still has a snapshot.
+        write_atomic(
+            &settings_path,
+            br#"{"env":{"ANTHROPIC_BASE_URL":"https://new.example","ANTHROPIC_AUTH_TOKEN":"sk-new","ANTHROPIC_MODEL":"claude-new"}}"#,
+            false,
+        )
+        .unwrap();
+
+        set_cli_tool_mode_for_paths(&paths, CliToolId::ClaudeCli, AppMode::Official).unwrap();
+        let after = read_json_object_or_empty(&settings_path).unwrap();
+        assert_eq!(
+            after["env"]["ANTHROPIC_BASE_URL"].as_str(),
+            Some("https://new.example")
+        );
+        assert_eq!(after["env"]["ANTHROPIC_AUTH_TOKEN"].as_str(), Some("sk-new"));
+        assert_eq!(after["env"]["ANTHROPIC_MODEL"].as_str(), Some("claude-new"));
+        assert!(!claude_cli_env_snapshot_path(&paths).exists());
+    }
+
+    #[test]
+    fn claude_cli_update_model_in_official_mode_does_not_touch_settings() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_tako_test"), Some("tester"), None).unwrap();
+
+        let settings_path = claude_cli_settings_path(&paths);
+        let original = br#"{"env":{"ANTHROPIC_BASE_URL":"https://cc-switch.example","ANTHROPIC_AUTH_TOKEN":"sk-cc","ANTHROPIC_MODEL":"claude-cc-model"}}"#;
+        write_atomic(&settings_path, original, false).unwrap();
+
+        update_cli_tool_config_for_paths(
+            &paths,
+            CliToolId::ClaudeCli,
+            Some("claude-opus-5-5".to_string()),
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(fs::read(&settings_path).unwrap(), original.to_vec());
+    }
+
+    #[test]
+    fn claude_cli_legacy_without_snapshot_only_strips_tako_owned_values() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_tako_test"), Some("tester"), None).unwrap();
+
+        let settings_path = claude_cli_settings_path(&paths);
+        write_atomic(
+            &settings_path,
+            format!(
+                r#"{{"env":{{"ANTHROPIC_BASE_URL":"{}","ANTHROPIC_AUTH_TOKEN":"{}","ANTHROPIC_MODEL":"claude-foreign-model","CUSTOM_FLAG":"1"}}}}"#,
+                claude_code_proxy_base_url(),
+                CLAUDE_CODE_LOCAL_PLACEHOLDER_TOKEN
+            )
+            .as_bytes(),
+            false,
+        )
+        .unwrap();
+        assert!(!claude_cli_env_snapshot_path(&paths).exists());
+
+        set_cli_tool_mode_for_paths(&paths, CliToolId::ClaudeCli, AppMode::Official).unwrap();
+        let after = read_json_object_or_empty(&settings_path).unwrap();
+        assert!(after["env"].get("ANTHROPIC_BASE_URL").is_none());
+        assert!(after["env"].get("ANTHROPIC_AUTH_TOKEN").is_none());
+        // A non-Tako model written by another switcher is never deleted.
+        assert_eq!(
+            after["env"]["ANTHROPIC_MODEL"].as_str(),
+            Some("claude-foreign-model")
+        );
+        assert_eq!(after["env"]["CUSTOM_FLAG"].as_str(), Some("1"));
     }
 }

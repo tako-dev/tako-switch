@@ -48,6 +48,29 @@ Tako Switch 在每次写入前都会自动备份原配置至 `~/.tako/switch/bac
 
 ---
 
+## 与 CC Switch 等第三方配置切换器共存（Coexistence）
+
+Tako Switch 与 **CC Switch** 等切换器会读写同一批 Claude Code / Codex 配置文件（`~/.claude/settings.json`、`~/.codex/config.toml`、`~/.codex/auth.json`），但 Tako Switch 采用**按键快照 + 只还原自有字段**的非破坏性策略：
+
+- **接管前按 key 快照**：写入 `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_MODEL`，以及 Codex 的 `model_provider` / `model` / `openai_base_url` / `model_catalog_json` 之前，先把原值（含“原本不存在”）记录到 `~/.tako/switch/backups/` 的独立快照；每次重新接管都会刷新为最新的第三方配置，不会停留在首次备份。
+- **切回「官方」只还 Tako 自己的账**：仅当磁盘上的值仍是 Tako 写入的值时才还原/移除；如果 CC Switch 或你本人已经改写了这些字段，Tako 绝不覆盖。CC Switch 写入的 provider、成品号 Key 与官方登录态都会保留。
+- **不碰 CC Switch 自己的数据目录**：Tako Switch 不读写 `~/.cc-switch/`，也不会覆盖 CC Switch 的 provider 数据库或备份。
+- **检测到共存会提示**：客户端「诊断」会额外提示已检测到 CC Switch；建议同一时刻只让一方处于接管状态，切换前可先在 Tako Switch 点「官方」再操作 CC Switch，或直接在 CC Switch 切换（Tako Switch 会把配置识别为官方并停止托管）。
+- **已经冲突怎么恢复**：在 Tako Switch 将对应客户端切回「官方」即可还原 Tako 接管前的值；CC Switch 自身也会在 `~/.cc-switch/backups/live-first-write/` 保留首次改写前的原始配置。
+
+### 手动接入 Tako 的 Base URL（`/v1` 规则）
+
+在 CC Switch 或任意第三方工具中手动填写 Tako 地址时，请按协议区分是否带 `/v1`：
+
+| 客户端 / 协议 | 填写字段 | Tako 云端直连地址 | Tako Switch 本地网关地址 |
+|---|---|---|---|
+| **Claude Code**（Anthropic Messages） | `ANTHROPIC_BASE_URL` | `https://tako.shiroha.tech`（**不要带 `/v1`**） | `http://127.0.0.1:18419/claude-code`（**不要带 `/v1`**） |
+| **Codex / OpenAI 兼容**（Responses / Chat Completions） | `base_url` / `OPENAI_BASE_URL` | `https://tako.shiroha.tech/v1`（**必须带 `/v1`**） | 全托管 `http://127.0.0.1:18419/codex-managed/v1`；融合 `http://127.0.0.1:18419/codex/v1`（均带 `/v1`） |
+
+> 第三方工具卡片上的「连通性检查」通常只探测域名是否可达，不校验真实路由；Codex / OpenAI 兼容地址漏写 `/v1` 时可能显示“连通成功”，但真正发起对话会返回 404 或报错。Claude Code 的 Anthropic 协议会自动追加 `/v1/messages`，因此 `ANTHROPIC_BASE_URL` 反而不能带 `/v1`。
+
+---
+
 ## 内置本地统一网关与 6 合 1 Tako 超级 MCP
 
 - **本地统一网关（`http://127.0.0.1:18419`）**：随应用自动托管运行，为三端桌面客户端提供本地代理路由（`/claude`、`/codex` 及 Gemini 协议适配）、动态模型目录、推理档位展开与用量/额度查询支撑。

@@ -33,6 +33,7 @@ pub const CODEX_PURE_VIEW_DETAIL_MODE: &str = "STEPS_COMMANDS";
 const CREDENTIALS_STORE_SNAPSHOT_FILE: &str = "cli_auth_credentials_store.snapshot.json";
 const CONVERSATION_DETAIL_MODE_SNAPSHOT_FILE: &str =
     "desktop_conversation_detail_mode.snapshot.json";
+const PROVIDER_SNAPSHOT_FILE: &str = "provider.snapshot.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,6 +41,23 @@ struct StashedTomlString {
     had_key: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_value: Option<String>,
+}
+
+/// Per-key snapshot of the provider fields Tako is about to displace in
+/// `~/.codex/config.toml`. Unlike the first-ever `config.toml` backup, this is
+/// refreshed whenever a third-party switcher (CC Switch) or the user wrote a
+/// fresh provider, so switching back never resurrects an older provider.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexProviderSnapshot {
+    #[serde(default)]
+    model_provider: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    openai_base_url: Option<String>,
+    #[serde(default)]
+    model_catalog_json: Option<String>,
 }
 
 /// Read-only probe of the Codex login posture used to pick the default mode
@@ -304,6 +322,191 @@ impl CodexAdapter {
         paths.codex_dir.join("auth.json")
     }
 
+    fn provider_snapshot_path(paths: &AppPaths) -> PathBuf {
+        paths.backups_dir("codex").join(PROVIDER_SNAPSHOT_FILE)
+    }
+
+    fn read_provider_snapshot(paths: &AppPaths) -> Option<CodexProviderSnapshot> {
+        let raw = fs::read(Self::provider_snapshot_path(paths)).ok()?;
+        serde_json::from_slice(&raw).ok()
+    }
+
+    fn write_provider_snapshot(
+        paths: &AppPaths,
+        snapshot: &CodexProviderSnapshot,
+    ) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(snapshot)
+            .map_err(|e| format!("序列化 Codex provider 快照失败: {e}"))?;
+        write_atomic(&Self::provider_snapshot_path(paths), &bytes, false)
+    }
+
+    fn clear_provider_snapshot(paths: &AppPaths) {
+        let path = Self::provider_snapshot_path(paths);
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    fn is_legacy_tako_provider(doc: &DocumentMut) -> bool {
+        doc.get("model_provider").and_then(|v| v.as_str()) == Some("tako")
+            && doc
+                .get("model_providers")
+                .and_then(|i| i.as_table_like())
+                .map(|t| t.contains_key("tako"))
+                .unwrap_or(false)
+    }
+
+    fn is_tako_owned_config(doc: &DocumentMut) -> bool {
+        let provider = doc.get("model_provider").and_then(|v| v.as_str());
+        let provider_is_tako_default = provider.is_none() || provider == Some("openai");
+        (Self::is_fusion_config_doc(doc) || Self::is_managed_config_doc(doc))
+            && provider_is_tako_default
+            || Self::is_legacy_tako_provider(doc)
+    }
+
+    fn points_at_tako_catalog(doc: &DocumentMut, paths: &AppPaths) -> bool {
+        let fusion_ours = Self::fusion_catalog_path(paths).to_string_lossy().to_string();
+        let managed_ours = Self::managed_catalog_path(paths).to_string_lossy().to_string();
+        doc.get("model_catalog_json")
+            .and_then(|v| v.as_str())
+            .map(|s| {
+                let trimmed = s.trim();
+                trimmed == fusion_ours || trimmed == managed_ours
+            })
+            .unwrap_or(false)
+    }
+
+    /// Record the provider fields currently in `config.toml` before Tako
+    /// overwrites them. Repeat Tako applies keep the earlier snapshot; a fresh
+    /// third-party provider written in between refreshes it.
+    fn capture_provider_snapshot(paths: &AppPaths) -> Result<(), String> {
+        let doc = Self::read_doc(paths)?;
+        if Self::is_tako_owned_config(&doc) {
+            return Ok(());
+        }
+        let previous = Self::read_provider_snapshot(paths);
+        let current_base = doc
+            .get("openai_base_url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(str::to_string);
+        let base_is_tako = current_base
+            .as_deref()
+            .is_some_and(|u| {
+                is_tako_gateway_route_url(u, "/codex/v1")
+                    || is_tako_gateway_route_url(u, "/codex-managed/v1")
+            });
+        let current_catalog = doc
+            .get("model_catalog_json")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string);
+        let catalog_is_tako = Self::points_at_tako_catalog(&doc, paths);
+        let snapshot = CodexProviderSnapshot {
+            model_provider: doc
+                .get("model_provider")
+                .and_then(|v| v.as_str())
+                .filter(|p| *p != "tako")
+                .map(str::to_string),
+            model: doc
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            openai_base_url: if base_is_tako {
+                previous.as_ref().and_then(|p| p.openai_base_url.clone())
+            } else {
+                current_base
+            },
+            model_catalog_json: if catalog_is_tako {
+                previous.as_ref().and_then(|p| p.model_catalog_json.clone())
+            } else {
+                current_catalog
+            },
+        };
+        Self::write_provider_snapshot(paths, &snapshot)
+    }
+
+    fn restore_provider_snapshot(doc: &mut DocumentMut, snapshot: &CodexProviderSnapshot) {
+        match snapshot
+            .model_provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && *p != "tako")
+        {
+            Some(provider) => {
+                doc["model_provider"] = toml_edit::value(provider);
+            }
+            None => {
+                doc.remove("model_provider");
+            }
+        }
+        match snapshot
+            .openai_base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
+            Some(url) => {
+                doc["openai_base_url"] = toml_edit::value(url);
+            }
+            None => {
+                doc.remove("openai_base_url");
+            }
+        }
+        match snapshot
+            .model_catalog_json
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            Some(path) => {
+                doc["model_catalog_json"] = toml_edit::value(path);
+            }
+            None => {
+                doc.remove("model_catalog_json");
+            }
+        }
+    }
+
+    fn restore_model_snapshot(doc: &mut DocumentMut, snapshot: &CodexProviderSnapshot) {
+        let current = doc
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let is_tako_injected = current
+            .as_deref()
+            .map(|m| {
+                let lower = m.to_ascii_lowercase();
+                lower.starts_with(TAKO_MODEL_PREFIX)
+                    || lower == DEFAULT_CODEX_TAKO_MODEL
+                    || lower == DEFAULT_CODEX_FUSION_MODEL
+            })
+            .unwrap_or(false);
+        if !is_tako_injected && current.is_some() {
+            // A model written by the user or CC Switch while Tako was active stays.
+            return;
+        }
+        match snapshot
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            Some(original) => {
+                doc["model"] = toml_edit::value(original);
+            }
+            None => {
+                if is_tako_injected {
+                    doc.remove("model");
+                }
+            }
+        }
+    }
+
     pub fn agents_md_path(paths: &AppPaths) -> PathBuf {
         paths.codex_dir.join("AGENTS.md")
     }
@@ -352,8 +555,9 @@ impl CodexAdapter {
         paths: &AppPaths,
     ) -> Result<(), String> {
         let snap_path = Self::credentials_store_snapshot_path(paths);
-        if !snap_path.exists() {
-            let current = read_cli_auth_credentials_store(doc);
+        let current = read_cli_auth_credentials_store(doc);
+        let refresh = !snap_path.exists() || current.as_deref() != Some("file");
+        if refresh {
             let snap = StashedTomlString {
                 had_key: current.is_some(),
                 previous_value: current,
@@ -367,13 +571,18 @@ impl CodexAdapter {
     }
 
     /// Restore `cli_auth_credentials_store` from the full-managed snapshot if one
-    /// exists. Returns `true` when the snapshot was applied and should be removed
-    /// after `config.toml` is persisted.
+    /// exists. Only the Tako-locked `"file"` value is touched; a value written by
+    /// a third-party switcher or the user wins. Returns `true` when the snapshot
+    /// was consumed and should be removed after `config.toml` is persisted.
     fn restore_credentials_store_in_doc(doc: &mut DocumentMut, paths: &AppPaths) -> bool {
         let snap_path = Self::credentials_store_snapshot_path(paths);
         let Some(snap) = Self::read_stashed_toml_string(&snap_path) else {
             return false;
         };
+        if read_cli_auth_credentials_store(doc).as_deref() != Some("file") {
+            // External change (e.g. CC Switch switched provider): leave it alone.
+            return true;
+        }
         if snap.had_key {
             if let Some(prev) = snap.previous_value {
                 doc["cli_auth_credentials_store"] = toml_edit::value(prev);
@@ -611,13 +820,20 @@ impl CodexAdapter {
         if auth_path.exists() {
             let bytes = fs::read(&auth_path)
                 .map_err(|e| format!("读取 {} 失败: {e}", auth_path.display()))?;
-            if Self::is_oauth_auth_json(&bytes) {
-                let bdir = paths.backups_dir("codex");
-                let absent = bdir.join("auth.json.absent");
-                if absent.exists() {
-                    let _ = fs::remove_file(absent);
+            if !bytes.is_empty() {
+                let kind = classify_auth_json(&bytes, read_main_api_key(paths).as_deref());
+                // OAuth official login or a third-party API key (e.g. CC Switch's
+                // purchased account) is user-owned state about to be displaced:
+                // always refresh the stash so Official restores the latest login,
+                // not whichever one happened to exist on the first takeover.
+                if matches!(kind, "oauth_chatgpt" | "other_api_key") {
+                    let bdir = paths.backups_dir("codex");
+                    let absent = bdir.join("auth.json.absent");
+                    if absent.exists() {
+                        let _ = fs::remove_file(absent);
+                    }
+                    return write_atomic(&bdir.join("auth.json"), &bytes, true);
                 }
-                return write_atomic(&bdir.join("auth.json"), &bytes, true);
             }
         }
         backup_file_once(paths, "codex", "auth.json", &auth_path)
@@ -820,6 +1036,18 @@ impl CodexAdapter {
             .and_then(|i| i.as_table_like())
             .map(|t| !t.is_empty())
             .unwrap_or(false);
+
+        let current_locale = doc
+            .get("desktop")
+            .and_then(|i| i.as_table_like())
+            .and_then(|t| t.get("localeOverride"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        // Only undo the zh-CN value Tako injects; any other locale belongs to the
+        // user / third-party tool and must survive untouched.
+        if current_locale.as_deref() != Some("zh-CN") {
+            return;
+        }
 
         if let Some(locale_item) = orig_locale {
             if doc
@@ -1149,7 +1377,14 @@ impl DesktopAppAdapter for CodexAdapter {
 
         match mode {
             AppMode::Official => {
-                Self::restore_official_auth(paths)?;
+                let was_tako_managed = Self::is_tako_owned_config(&doc);
+                let live_auth_is_tako = Self::live_auth_is_hijacked_tako_key(paths);
+                // Restore the stashed login only when Tako still owns the config
+                // or its own Tako key is still live. If CC Switch already switched
+                // the provider (and cleared/rewrote auth.json), leave auth alone.
+                if was_tako_managed || live_auth_is_tako {
+                    Self::restore_official_auth(paths)?;
+                }
                 let remove_cred_snap = Self::restore_credentials_store_in_doc(&mut doc, paths);
                 let remove_view_snap = if Self::conversation_detail_mode_snapshot_path(paths)
                     .exists()
@@ -1160,8 +1395,19 @@ impl DesktopAppAdapter for CodexAdapter {
                     false
                 };
                 Self::remove_local_proxy_keys(&mut doc, paths);
-                Self::restore_backup_provider(&mut doc, paths);
-                Self::restore_backup_model(&mut doc, paths);
+                if was_tako_managed {
+                    if let Some(snapshot) = Self::read_provider_snapshot(paths) {
+                        Self::restore_provider_snapshot(&mut doc, &snapshot);
+                        Self::restore_model_snapshot(&mut doc, &snapshot);
+                    } else {
+                        // Legacy installs without a per-key snapshot fall back to
+                        // the original first-write backup.
+                        Self::restore_backup_provider(&mut doc, paths);
+                        Self::restore_backup_model(&mut doc, paths);
+                    }
+                }
+                // If CC Switch already switched provider, its provider/model
+                // fields win; only Tako-owned residual keys above are cleaned.
                 Self::restore_backup_desktop_locale(&mut doc, paths);
                 Self::set_mcp_server(&mut doc, paths, false);
                 Self::remove_legacy_edgeone_mcp_server(&mut doc);
@@ -1178,6 +1424,7 @@ impl DesktopAppAdapter for CodexAdapter {
                 if remove_view_snap {
                     Self::remove_conversation_detail_mode_snapshot(paths);
                 }
+                Self::clear_provider_snapshot(paths);
                 sync_managed_chinese_markdown(
                     paths,
                     "codex",
@@ -1195,6 +1442,7 @@ impl DesktopAppAdapter for CodexAdapter {
                     .ok_or_else(|| "请先登录 Tako 账号或填入 Key，再切换到全 Tako 模式".to_string())?;
                 let state = read_switch_state(paths);
                 ensure_gateway_service(paths)?;
+                Self::capture_provider_snapshot(paths)?;
 
                 // Full-managed rides the SAME built-in-provider detour as
                 // fusion (`openai_base_url` on the stock `openai` provider),
@@ -1257,6 +1505,7 @@ impl DesktopAppAdapter for CodexAdapter {
                 }
                 let state = read_switch_state(paths);
                 ensure_gateway_service(paths)?;
+                Self::capture_provider_snapshot(paths)?;
 
                 // Fusion keeps the official login in place. The only allowed
                 // overwrite is of our own hijacked artifact: when live auth is
@@ -1327,6 +1576,9 @@ impl DesktopAppAdapter for CodexAdapter {
         let mut notes = Vec::new();
         let config_path = Self::config_path(paths);
         notes.push(format!("配置路径: {}", config_path.display()));
+        if crate::config::detect_cc_switch_coexistence(paths) {
+            notes.push("检测到 CC Switch 共存：Tako 只接管本地网关字段，切回官方只还原 Tako 自有字段，不覆盖 CC Switch 的 provider 与登录凭据".to_string());
+        }
 
         match Self::read_doc(paths) {
             Err(err) => issues.push(err),
@@ -2791,5 +3043,175 @@ conversationDetailMode = "STEPS_PROSE"
                 "apply_mode({mode:?}) must never overwrite user model_reasoning_effort=persistent"
             );
         }
+    }
+
+    #[test]
+    fn codex_tako_official_restores_cc_switch_provider_and_auth() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        fs::write(
+            CodexAdapter::config_path(&paths),
+            r#"model_provider = "packy"
+model = "claude-sonnet-5-5"
+openai_base_url = "https://cc-switch.example/v1"
+
+[model_providers.packy]
+name = "Packy"
+base_url = "https://cc-switch.example/v1"
+wire_api = "responses"
+"#,
+        )
+        .unwrap();
+        write_auth(&paths, r#"{"OPENAI_API_KEY":"sk-cc-purchased"}"#);
+        save_switch_auth(&paths, Some("cr_tako_key"), Some("1"), Some("oauth")).unwrap();
+        let adapter = CodexAdapter;
+
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        assert_eq!(adapter.read_mode(&paths), AppMode::Tako);
+
+        adapter.apply_mode(&paths, AppMode::Official).unwrap();
+        assert_eq!(adapter.read_mode(&paths), AppMode::Official);
+        let doc = CodexAdapter::read_doc(&paths).unwrap();
+        assert_eq!(
+            doc.get("model_provider").and_then(|v| v.as_str()),
+            Some("packy")
+        );
+        assert_eq!(
+            doc.get("model").and_then(|v| v.as_str()),
+            Some("claude-sonnet-5-5")
+        );
+        assert_eq!(
+            doc.get("openai_base_url").and_then(|v| v.as_str()),
+            Some("https://cc-switch.example/v1")
+        );
+        assert!(doc.get("model_catalog_json").is_none());
+        assert!(doc.get("cli_auth_credentials_store").is_none());
+        assert!(
+            !doc.get("mcp_servers")
+                .and_then(|i| i.as_table_like())
+                .map(|t| t.contains_key("tako"))
+                .unwrap_or(false),
+            "Tako MCP must be removed on Official"
+        );
+        let auth = fs::read_to_string(paths.codex_dir.join("auth.json")).unwrap();
+        assert!(auth.contains("sk-cc-purchased"));
+        assert!(!auth.contains("cr_tako_key"));
+    }
+
+    #[test]
+    fn codex_official_after_cc_switch_takeover_preserves_new_provider_and_auth() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_tako_key"), Some("1"), Some("oauth")).unwrap();
+        let adapter = CodexAdapter;
+
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        let managed_catalog = CodexAdapter::managed_catalog_path(&paths)
+            .to_string_lossy()
+            .to_string();
+        let managed_catalog_toml = toml_edit::value(managed_catalog.as_str()).to_string();
+        // CC Switch patches key fields but leaves Tako residual catalog/MCP keys.
+        fs::write(
+            CodexAdapter::config_path(&paths),
+            format!(
+                r#"model_provider = "newprovider"
+model = "gpt-5-new"
+model_catalog_json = {managed_catalog_toml}
+cli_auth_credentials_store = "file"
+
+[model_providers.newprovider]
+name = "New"
+base_url = "https://new.example/v1"
+wire_api = "responses"
+
+[mcp_servers.tako]
+command = "tako-switch"
+args = ["mcp-server"]
+"#
+            ),
+        )
+        .unwrap();
+        write_auth(&paths, r#"{"OPENAI_API_KEY":"sk-new-purchased"}"#);
+
+        adapter.apply_mode(&paths, AppMode::Official).unwrap();
+        let doc = CodexAdapter::read_doc(&paths).unwrap();
+        assert_eq!(
+            doc.get("model_provider").and_then(|v| v.as_str()),
+            Some("newprovider"),
+            "CC Switch provider must never be reverted to a stale backup"
+        );
+        assert_eq!(
+            doc.get("model").and_then(|v| v.as_str()),
+            Some("gpt-5-new")
+        );
+        assert!(
+            doc.get("model_catalog_json").is_none(),
+            "Tako residual catalog must be cleaned"
+        );
+        assert!(doc.get("cli_auth_credentials_store").is_none());
+        assert!(!doc
+            .get("mcp_servers")
+            .and_then(|i| i.as_table_like())
+            .map(|t| t.contains_key("tako"))
+            .unwrap_or(false));
+        let auth = fs::read_to_string(paths.codex_dir.join("auth.json")).unwrap();
+        assert!(auth.contains("sk-new-purchased"));
+    }
+
+    #[test]
+    fn codex_snapshot_and_auth_stash_refresh_after_cc_switch_changes_provider() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        save_switch_auth(&paths, Some("cr_tako_key"), Some("1"), Some("oauth")).unwrap();
+        let adapter = CodexAdapter;
+
+        fs::write(
+            CodexAdapter::config_path(&paths),
+            r#"model_provider = "provider-x"
+model = "model-x"
+openai_base_url = "https://x.example/v1"
+"#,
+        )
+        .unwrap();
+        write_auth(&paths, r#"{"OPENAI_API_KEY":"sk-x"}"#);
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        adapter.apply_mode(&paths, AppMode::Official).unwrap();
+        let doc_x = CodexAdapter::read_doc(&paths).unwrap();
+        assert_eq!(
+            doc_x.get("model_provider").and_then(|v| v.as_str()),
+            Some("provider-x")
+        );
+        assert!(fs::read_to_string(paths.codex_dir.join("auth.json"))
+            .unwrap()
+            .contains("sk-x"));
+
+        // CC Switch switches to a different purchased provider between Tako rounds.
+        fs::write(
+            CodexAdapter::config_path(&paths),
+            r#"model_provider = "provider-y"
+model = "model-y"
+openai_base_url = "https://y.example/v1"
+"#,
+        )
+        .unwrap();
+        write_auth(&paths, r#"{"OPENAI_API_KEY":"sk-y"}"#);
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        adapter.apply_mode(&paths, AppMode::Official).unwrap();
+
+        let doc_y = CodexAdapter::read_doc(&paths).unwrap();
+        assert_eq!(
+            doc_y.get("model_provider").and_then(|v| v.as_str()),
+            Some("provider-y"),
+            "snapshot must refresh to the latest CC Switch provider, not the first backup"
+        );
+        assert_eq!(doc_y.get("model").and_then(|v| v.as_str()), Some("model-y"));
+        assert_eq!(
+            doc_y.get("openai_base_url").and_then(|v| v.as_str()),
+            Some("https://y.example/v1")
+        );
+        let auth_y = fs::read_to_string(paths.codex_dir.join("auth.json")).unwrap();
+        assert!(auth_y.contains("sk-y"));
     }
 }
