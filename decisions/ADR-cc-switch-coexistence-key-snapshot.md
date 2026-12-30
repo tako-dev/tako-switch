@@ -33,9 +33,14 @@ Consequences observed in the field:
    replaces relying on the immutable first-write backup for ownership restore
    (the first-write backup is kept for legacy fallback).
    - Claude Code CLI: `settings.env.snapshot.json` under `backups/claude-cli/`.
-   - Codex: `provider.snapshot.json` under `backups/codex/`; `stash_official_auth`
-     refreshes the auth stash whenever the live `auth.json` is a user-owned
-     OAuth login or third-party API key.
+   - Codex: `provider.snapshot.json` under `backups/codex/` captures provider
+     fields plus the pre-takeover `auth.json` (or its absence) and the SHA-256 of
+     the Tako-written auth file, so key rotation/logout still recognises Tako's
+     own key and a keyring login (no file) never resurrects a stale stash.
+   - Claude Code CLI / IDE plugin: `ANTHROPIC_API_KEY` is stashed and removed on
+     takeover (mutual exclusion with `ANTHROPIC_AUTH_TOKEN`) and restored only
+     while Tako still owns the provider group; external provider switches never
+     receive old credentials or model values back-filled.
    - Claude Desktop: `3p_meta_applied.snapshot.json` records the `appliedId`
      replaced by Tako so a CC Switch profile selected later is restored.
    - IDE Claude Code plugin: `claude_code_env.snapshot.json` per editor bucket.

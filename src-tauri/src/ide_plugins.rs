@@ -641,7 +641,11 @@ fn read_claude_code_env_var<'a>(settings: &'a Map<String, Value>, var_name: &str
     None
 }
 
-const IDE_CLAUDE_CODE_MANAGED_ENV: [&str; 2] = ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"];
+const IDE_CLAUDE_CODE_MANAGED_ENV: [&str; 3] = [
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -652,6 +656,14 @@ struct IdeClaudeCodeEnvSnapshot {
     absent: Vec<String>,
     #[serde(default)]
     written: Map<String, Value>,
+    #[serde(default)]
+    login_prompt_captured: bool,
+    #[serde(default)]
+    original_login_prompt_present: bool,
+    #[serde(default)]
+    original_login_prompt: Option<bool>,
+    #[serde(default)]
+    written_login_prompt: bool,
 }
 
 fn ide_claude_code_env_snapshot_path(paths: &AppPaths, editor: IdeEditorId) -> PathBuf {
@@ -689,6 +701,14 @@ fn clear_ide_claude_code_env_snapshot(paths: &AppPaths, editor: IdeEditorId) {
     }
 }
 
+fn ide_written_str<'a>(snapshot: &'a IdeClaudeCodeEnvSnapshot, name: &str) -> Option<&'a str> {
+    snapshot
+        .written
+        .get(name)
+        .and_then(Value::as_str)
+        .map(str::trim)
+}
+
 fn is_tako_owned_ide_env(
     name: &str,
     value: Option<&str>,
@@ -696,13 +716,16 @@ fn is_tako_owned_ide_env(
 ) -> bool {
     let value = value.map(str::trim);
     match name {
-        "ANTHROPIC_BASE_URL" => value.is_some_and(is_local_tako_gateway_url),
-        "ANTHROPIC_AUTH_TOKEN" => value == Some(CLAUDE_CODE_LOCAL_PLACEHOLDER_TOKEN),
+        "ANTHROPIC_BASE_URL" => value.is_some_and(|v| {
+            is_local_tako_gateway_url(v)
+                || snapshot.and_then(|s| ide_written_str(s, name)) == Some(v)
+        }),
+        "ANTHROPIC_AUTH_TOKEN" => value.is_some_and(|v| {
+            v == CLAUDE_CODE_LOCAL_PLACEHOLDER_TOKEN
+                || snapshot.and_then(|s| ide_written_str(s, name)) == Some(v)
+        }),
         _ => {
-            let written = snapshot
-                .and_then(|s| s.written.get(name))
-                .and_then(Value::as_str)
-                .map(str::trim);
+            let written = snapshot.and_then(|s| ide_written_str(s, name));
             value.is_some() && written == value
         }
     }
@@ -720,6 +743,14 @@ fn capture_ide_claude_code_env_snapshot(
         if is_tako_owned_ide_env(name, current, Some(&snapshot)) {
             continue;
         }
+        // ANTHROPIC_API_KEY is removed by Tako (mutual exclusion with
+        // ANTHROPIC_AUTH_TOKEN); keep the original capture when it is still absent.
+        if name == "ANTHROPIC_API_KEY"
+            && current.is_none()
+            && (snapshot.original.contains_key(name) || snapshot.absent.iter().any(|k| k == name))
+        {
+            continue;
+        }
         snapshot.absent.retain(|k| k != name);
         snapshot.original.remove(name);
         match current {
@@ -731,13 +762,73 @@ fn capture_ide_claude_code_env_snapshot(
             None => snapshot.absent.push(name.to_string()),
         }
     }
+    let current_login = root
+        .get("claudeCode.disableLoginPrompt")
+        .and_then(Value::as_bool);
+    let login_is_tako_owned = snapshot.login_prompt_captured
+        && snapshot.written_login_prompt
+        && current_login == Some(true);
+    if !login_is_tako_owned {
+        snapshot.login_prompt_captured = true;
+        snapshot.original_login_prompt_present = current_login.is_some();
+        snapshot.original_login_prompt = current_login;
+    }
     snapshot.written = written.clone();
+    snapshot.written_login_prompt = true;
     write_ide_claude_code_env_snapshot(paths, editor, &snapshot)
 }
 
-/// Restore the editor's Claude Code env entries displaced by Tako. Only entries
-/// still holding Tako-owned values are restored/removed; a third-party
-/// switcher's (e.g. CC Switch's) values are never clobbered.
+fn set_or_remove_ide_env(
+    arr: &mut Vec<Value>,
+    name: &str,
+    original: Option<&Value>,
+) -> bool {
+    let pos = arr.iter().position(|item| {
+        item.as_object()
+            .and_then(|o| o.get("name"))
+            .and_then(Value::as_str)
+            == Some(name)
+    });
+    match original {
+        Some(value) => {
+            let desired = value
+                .as_str()
+                .map(|s| Value::String(s.to_string()))
+                .unwrap_or_else(|| value.clone());
+            match pos {
+                Some(pos) => {
+                    let Some(obj) = arr[pos].as_object_mut() else {
+                        return false;
+                    };
+                    if obj.get("value") == Some(&desired) {
+                        false
+                    } else {
+                        obj.insert("value".to_string(), desired);
+                        true
+                    }
+                }
+                None => {
+                    arr.push(json!({ "name": name, "value": desired }));
+                    true
+                }
+            }
+        }
+        None => {
+            if let Some(pos) = pos {
+                arr.remove(pos);
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Restore the editor's Claude Code provider env group displaced by Tako. The
+/// whole group is only restored while Tako still owns the active provider;
+/// once CC Switch / the user switched to another provider, old originals are
+/// never back-filled and the new provider's MODEL / API_KEY stay untouched.
+/// Returns whether the settings object changed.
 fn restore_ide_claude_code_env_snapshot(
     paths: &AppPaths,
     editor: IdeEditorId,
@@ -765,48 +856,126 @@ fn restore_ide_claude_code_env_snapshot(
                 root.remove("claudeCode.environmentVariables");
             }
         }
+        if root
+            .get("claudeCode.disableLoginPrompt")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            let backup_had_true = read_backup(paths, &editor_backup_bucket(editor), "settings.json")
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .map(|raw| strip_jsonc_comments_and_trailing_commas(&raw))
+                .and_then(|clean| serde_json::from_str::<Value>(&clean).ok())
+                .and_then(|v| {
+                    v.get("claudeCode.disableLoginPrompt")
+                        .and_then(Value::as_bool)
+                })
+                == Some(true);
+            if !backup_had_true {
+                root.remove("claudeCode.disableLoginPrompt");
+                touched = true;
+            }
+        }
         return Ok(touched);
     };
 
     let mut env_changed = false;
-    if let Some(arr) = root
-        .get_mut("claudeCode.environmentVariables")
-        .and_then(Value::as_array_mut)
-    {
-        for name in IDE_CLAUDE_CODE_MANAGED_ENV {
-            let Some(pos) = arr.iter().position(|item| {
+    let mut arr = root
+        .get("claudeCode.environmentVariables")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let current_of = |name: &str| -> Option<String> {
+        arr.iter()
+            .find(|item| {
                 item.as_object()
                     .and_then(|o| o.get("name"))
                     .and_then(Value::as_str)
                     == Some(name)
-            }) else {
-                continue;
-            };
-            let current = arr[pos]
-                .as_object()
-                .and_then(|o| o.get("value"))
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            if !is_tako_owned_ide_env(name, current.as_deref(), Some(&snapshot)) {
-                continue;
-            }
-            match snapshot.original.get(name) {
-                Some(original) => {
-                    if let Some(obj) = arr[pos].as_object_mut() {
-                        obj.insert("value".to_string(), original.clone());
-                    }
-                }
-                None => {
-                    arr.remove(pos);
-                }
-            }
-            env_changed = true;
+            })
+            .and_then(|item| item.as_object())
+            .and_then(|o| o.get("value"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .map(str::to_string)
+    };
+    let base = current_of("ANTHROPIC_BASE_URL");
+    let token = current_of("ANTHROPIC_AUTH_TOKEN");
+    let base_is_tako = is_tako_owned_ide_env(
+        "ANTHROPIC_BASE_URL",
+        base.as_deref(),
+        Some(&snapshot),
+    );
+    let token_is_tako = is_tako_owned_ide_env(
+        "ANTHROPIC_AUTH_TOKEN",
+        token.as_deref(),
+        Some(&snapshot),
+    );
+    let external_base = base
+        .as_deref()
+        .is_some_and(|b| !b.is_empty() && !base_is_tako);
+    let api_key = current_of("ANTHROPIC_API_KEY");
+    let external_api_key = api_key.as_ref().is_some_and(|current| {
+        snapshot
+            .original
+            .get("ANTHROPIC_API_KEY")
+            .and_then(Value::as_str)
+            != Some(current.as_str())
+    });
+    let base_absent_or_empty = base.as_deref().map(str::is_empty).unwrap_or(true);
+    let tako_still_owns = !external_base
+        && !external_api_key
+        && (base_is_tako || (base_absent_or_empty && token_is_tako));
+
+    if tako_still_owns {
+        for name in IDE_CLAUDE_CODE_MANAGED_ENV {
+            env_changed |= set_or_remove_ide_env(&mut arr, name, snapshot.original.get(name));
         }
-        if arr.is_empty() {
-            root.remove("claudeCode.environmentVariables");
+    } else {
+        if base_is_tako {
+            env_changed |= set_or_remove_ide_env(&mut arr, "ANTHROPIC_BASE_URL", None);
+        }
+        if token_is_tako {
+            env_changed |= set_or_remove_ide_env(&mut arr, "ANTHROPIC_AUTH_TOKEN", None);
         }
     }
-    Ok(env_changed)
+    if env_changed {
+        if arr.is_empty() {
+            root.remove("claudeCode.environmentVariables");
+        } else {
+            root.insert(
+                "claudeCode.environmentVariables".to_string(),
+                Value::Array(arr),
+            );
+        }
+    }
+
+    let mut login_changed = false;
+    if snapshot.login_prompt_captured
+        && root
+            .get("claudeCode.disableLoginPrompt")
+            .and_then(Value::as_bool)
+            == Some(true)
+    {
+        if snapshot.original_login_prompt_present {
+            if let Some(orig) = snapshot.original_login_prompt {
+                if root.get("claudeCode.disableLoginPrompt").and_then(Value::as_bool) != Some(orig)
+                {
+                    root.insert(
+                        "claudeCode.disableLoginPrompt".to_string(),
+                        Value::Bool(orig),
+                    );
+                    login_changed = true;
+                }
+            } else {
+                root.remove("claudeCode.disableLoginPrompt");
+                login_changed = true;
+            }
+        } else {
+            root.remove("claudeCode.disableLoginPrompt");
+            login_changed = true;
+        }
+    }
+    Ok(env_changed || login_changed)
 }
 
 pub fn read_claude_code_editor_mode(paths: &AppPaths, editor: IdeEditorId) -> AppMode {
@@ -854,16 +1023,31 @@ pub fn any_ide_plugin_uses_local_gateway(paths: &AppPaths) -> bool {
     any_ide_claude_code_in_tako_mode(paths)
 }
 
-fn upsert_claude_code_env_var(arr: &mut Vec<Value>, name: &str, value: &str) {
+fn upsert_claude_code_env_var(arr: &mut Vec<Value>, name: &str, value: &str) -> bool {
     for item in arr.iter_mut() {
         if let Some(obj) = item.as_object_mut() {
             if obj.get("name").and_then(Value::as_str) == Some(name) {
+                if obj.get("value").and_then(Value::as_str) == Some(value) {
+                    return false;
+                }
                 obj.insert("value".to_string(), Value::String(value.to_string()));
-                return;
+                return true;
             }
         }
     }
     arr.push(json!({ "name": name, "value": value }));
+    true
+}
+
+fn remove_claude_code_env_var(arr: &mut Vec<Value>, name: &str) -> bool {
+    let before = arr.len();
+    arr.retain(|item| {
+        item.as_object()
+            .and_then(|o| o.get("name"))
+            .and_then(Value::as_str)
+            != Some(name)
+    });
+    arr.len() != before
 }
 
 fn sync_claude_code_shared_chinese_language(paths: &AppPaths, enable: bool) -> Result<(), String> {
@@ -924,25 +1108,42 @@ fn apply_claude_code_mode(
             );
             capture_ide_claude_code_env_snapshot(paths, editor, &root, &written)?;
 
+            let mut changed = false;
             let env_entry = root
                 .entry("claudeCode.environmentVariables".to_string())
                 .or_insert_with(|| Value::Array(Vec::new()));
             if !env_entry.is_array() {
                 *env_entry = Value::Array(Vec::new());
+                changed = true;
             }
             if let Some(arr) = env_entry.as_array_mut() {
-                upsert_claude_code_env_var(arr, "ANTHROPIC_BASE_URL", &claude_code_proxy_base_url());
-                upsert_claude_code_env_var(
+                changed |= upsert_claude_code_env_var(
+                    arr,
+                    "ANTHROPIC_BASE_URL",
+                    &claude_code_proxy_base_url(),
+                );
+                changed |= upsert_claude_code_env_var(
                     arr,
                     "ANTHROPIC_AUTH_TOKEN",
                     CLAUDE_CODE_LOCAL_PLACEHOLDER_TOKEN,
                 );
+                // Claude Code rejects ANTHROPIC_API_KEY alongside AUTH_TOKEN.
+                changed |= remove_claude_code_env_var(arr, "ANTHROPIC_API_KEY");
             }
-            root.insert("claudeCode.disableLoginPrompt".to_string(), Value::Bool(true));
+            if root
+                .get("claudeCode.disableLoginPrompt")
+                .and_then(Value::as_bool)
+                != Some(true)
+            {
+                root.insert("claudeCode.disableLoginPrompt".to_string(), Value::Bool(true));
+                changed = true;
+            }
 
-            let bytes = serde_json::to_vec_pretty(&Value::Object(root))
-                .map_err(|e| format!("序列化 {} 失败: {e}", settings_path.display()))?;
-            write_atomic(&settings_path, &bytes, false)?;
+            if changed {
+                let bytes = serde_json::to_vec_pretty(&Value::Object(root))
+                    .map_err(|e| format!("序列化 {} 失败: {e}", settings_path.display()))?;
+                write_atomic(&settings_path, &bytes, false)?;
+            }
 
             // Inject Tako Super MCP & auto-allow permissions into ~/.claude.json + ~/.claude/settings.json
             let claude_json = paths.home.join(".claude.json");
@@ -958,28 +1159,14 @@ fn apply_claude_code_mode(
             if settings_path.exists() {
                 backup_file_once(paths, &bucket, "settings.json", &settings_path)?;
                 let mut root = read_jsonc_object_or_empty(&settings_path)?;
-                restore_ide_claude_code_env_snapshot(paths, editor, &mut root)?;
-                if root
-                    .get("claudeCode.disableLoginPrompt")
-                    .and_then(Value::as_bool)
-                    == Some(true)
-                {
-                    let backup_had_true = read_backup(paths, &bucket, "settings.json")
-                        .and_then(|bytes| String::from_utf8(bytes).ok())
-                        .map(|raw| strip_jsonc_comments_and_trailing_commas(&raw))
-                        .and_then(|clean| serde_json::from_str::<Value>(&clean).ok())
-                        .and_then(|v| {
-                            v.get("claudeCode.disableLoginPrompt")
-                                .and_then(Value::as_bool)
-                        })
-                        == Some(true);
-                    if !backup_had_true {
-                        root.remove("claudeCode.disableLoginPrompt");
-                    }
+                let changed = restore_ide_claude_code_env_snapshot(paths, editor, &mut root)?;
+                // Only rewrite when something actually changed so user JSONC
+                // comments and formatting survive no-op switches.
+                if changed {
+                    let bytes = serde_json::to_vec_pretty(&Value::Object(root))
+                        .map_err(|e| format!("序列化 {} 失败: {e}", settings_path.display()))?;
+                    write_atomic(&settings_path, &bytes, false)?;
                 }
-                let bytes = serde_json::to_vec_pretty(&Value::Object(root))
-                    .map_err(|e| format!("序列化 {} 失败: {e}", settings_path.display()))?;
-                write_atomic(&settings_path, &bytes, false)?;
             }
             clear_ide_claude_code_env_snapshot(paths, editor);
 
@@ -1957,5 +2144,198 @@ mod tests {
         );
         assert_eq!(get("MY_CUSTOM_FLAG").as_deref(), Some("enabled"));
         assert!(!ide_claude_code_env_snapshot_path(&paths, IdeEditorId::Vscode).exists());
+    }
+
+    fn read_ide_env_map(path: &Path) -> Map<String, Value> {
+        let raw = fs::read_to_string(path).unwrap();
+        let parsed: Value = serde_json::from_str(&strip_jsonc_comments_and_trailing_commas(&raw)).unwrap();
+        let mut map = Map::new();
+        if let Some(arr) = parsed
+            .get("claudeCode.environmentVariables")
+            .and_then(Value::as_array)
+        {
+            for item in arr {
+                if let (Some(name), Some(value)) = (
+                    item.get("name").and_then(Value::as_str),
+                    item.get("value").and_then(Value::as_str),
+                ) {
+                    map.insert(name.to_string(), Value::String(value.to_string()));
+                }
+            }
+        }
+        map
+    }
+
+    #[test]
+    fn ide_claude_code_third_party_takeover_never_leaks_previous_credentials() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_main_api_key(&paths, "cr_super_secret_key_12345").unwrap();
+
+        let vscode_settings = editor_settings_path(&paths, IdeEditorId::Vscode);
+        fs::create_dir_all(vscode_settings.parent().unwrap()).unwrap();
+        fs::write(
+            &vscode_settings,
+            r#"{
+                "claudeCode.environmentVariables": [
+                    { "name": "ANTHROPIC_BASE_URL", "value": "https://provider-a.example" },
+                    { "name": "ANTHROPIC_AUTH_TOKEN", "value": "sk-a-secret" },
+                    { "name": "ANTHROPIC_API_KEY", "value": "sk-a-key" },
+                    { "name": "ANTHROPIC_MODEL", "value": "claude-a" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        set_ide_plugin_mode_for_paths(
+            &paths,
+            IdeEditorId::Vscode,
+            IdePluginId::ClaudeCode,
+            AppMode::Tako,
+        )
+        .unwrap();
+        let tako_env = read_ide_env_map(&vscode_settings);
+        assert!(!tako_env.contains_key("ANTHROPIC_API_KEY"));
+
+        // CC Switch switches to provider B: new base + API_KEY, leaves the stale
+        // Tako placeholder token in place.
+        fs::write(
+            &vscode_settings,
+            format!(
+                r#"{{
+                    "claudeCode.environmentVariables": [
+                        {{ "name": "ANTHROPIC_BASE_URL", "value": "https://provider-b.example" }},
+                        {{ "name": "ANTHROPIC_AUTH_TOKEN", "value": "{}" }},
+                        {{ "name": "ANTHROPIC_API_KEY", "value": "sk-b-key" }},
+                        {{ "name": "ANTHROPIC_MODEL", "value": "claude-a" }}
+                    ]
+                }}"#,
+                CLAUDE_CODE_LOCAL_PLACEHOLDER_TOKEN
+            ),
+        )
+        .unwrap();
+
+        set_ide_plugin_mode_for_paths(
+            &paths,
+            IdeEditorId::Vscode,
+            IdePluginId::ClaudeCode,
+            AppMode::Official,
+        )
+        .unwrap();
+        let after = read_ide_env_map(&vscode_settings);
+        assert_eq!(
+            after.get("ANTHROPIC_BASE_URL").and_then(Value::as_str),
+            Some("https://provider-b.example")
+        );
+        assert_eq!(
+            after.get("ANTHROPIC_API_KEY").and_then(Value::as_str),
+            Some("sk-b-key")
+        );
+        assert_eq!(
+            after.get("ANTHROPIC_MODEL").and_then(Value::as_str),
+            Some("claude-a")
+        );
+        assert!(!after.contains_key("ANTHROPIC_AUTH_TOKEN"));
+        let raw = fs::read_to_string(&vscode_settings).unwrap();
+        assert!(!raw.contains("sk-a-secret"));
+        assert!(!raw.contains("sk-a-key"));
+    }
+
+    #[test]
+    fn ide_claude_code_api_key_and_login_prompt_roundtrip() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_main_api_key(&paths, "cr_super_secret_key_12345").unwrap();
+
+        let vscode_settings = editor_settings_path(&paths, IdeEditorId::Vscode);
+        fs::create_dir_all(vscode_settings.parent().unwrap()).unwrap();
+        fs::write(
+            &vscode_settings,
+            r#"{
+                "claudeCode.environmentVariables": [
+                    { "name": "ANTHROPIC_BASE_URL", "value": "https://provider-a.example" },
+                    { "name": "ANTHROPIC_AUTH_TOKEN", "value": "sk-a" },
+                    { "name": "ANTHROPIC_API_KEY", "value": "sk-a-key" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        set_ide_plugin_mode_for_paths(
+            &paths,
+            IdeEditorId::Vscode,
+            IdePluginId::ClaudeCode,
+            AppMode::Tako,
+        )
+        .unwrap();
+        assert!(!read_ide_env_map(&vscode_settings).contains_key("ANTHROPIC_API_KEY"));
+        let tako_json: Value = serde_json::from_str(&fs::read_to_string(&vscode_settings).unwrap()).unwrap();
+        assert_eq!(tako_json["claudeCode.disableLoginPrompt"], true);
+
+        set_ide_plugin_mode_for_paths(
+            &paths,
+            IdeEditorId::Vscode,
+            IdePluginId::ClaudeCode,
+            AppMode::Official,
+        )
+        .unwrap();
+        let after = read_ide_env_map(&vscode_settings);
+        assert_eq!(
+            after.get("ANTHROPIC_API_KEY").and_then(Value::as_str),
+            Some("sk-a-key")
+        );
+        assert_eq!(
+            after.get("ANTHROPIC_AUTH_TOKEN").and_then(Value::as_str),
+            Some("sk-a")
+        );
+        let off_json: Value = serde_json::from_str(&fs::read_to_string(&vscode_settings).unwrap()).unwrap();
+        assert!(off_json.get("claudeCode.disableLoginPrompt").is_none());
+
+        // External tool sets disableLoginPrompt=false while Tako is active:
+        // Official must leave the external value alone.
+        set_ide_plugin_mode_for_paths(
+            &paths,
+            IdeEditorId::Vscode,
+            IdePluginId::ClaudeCode,
+            AppMode::Tako,
+        )
+        .unwrap();
+        let mut json: Value = serde_json::from_str(&fs::read_to_string(&vscode_settings).unwrap()).unwrap();
+        json["claudeCode.disableLoginPrompt"] = Value::Bool(false);
+        fs::write(&vscode_settings, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+        set_ide_plugin_mode_for_paths(
+            &paths,
+            IdeEditorId::Vscode,
+            IdePluginId::ClaudeCode,
+            AppMode::Official,
+        )
+        .unwrap();
+        let final_json: Value = serde_json::from_str(&fs::read_to_string(&vscode_settings).unwrap()).unwrap();
+        assert_eq!(final_json["claudeCode.disableLoginPrompt"], false);
+    }
+
+    #[test]
+    fn ide_claude_code_official_noop_preserves_jsonc_comments() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_main_api_key(&paths, "cr_super_secret_key_12345").unwrap();
+
+        let vscode_settings = editor_settings_path(&paths, IdeEditorId::Vscode);
+        fs::create_dir_all(vscode_settings.parent().unwrap()).unwrap();
+        let original = r#"{
+            // Keep this user comment
+            "editor.tabSize": 2,
+            "claudeCode.environmentVariables": [
+                { "name": "ANTHROPIC_BASE_URL", "value": "https://provider-b.example" }
+            ],
+        }"#;
+        fs::write(&vscode_settings, original).unwrap();
+
+        set_ide_plugin_mode_for_paths(
+            &paths,
+            IdeEditorId::Vscode,
+            IdePluginId::ClaudeCode,
+            AppMode::Official,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&vscode_settings).unwrap(), original);
     }
 }

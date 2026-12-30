@@ -156,6 +156,15 @@ struct ClaudeManagedModelSettingsMeta {
     /// mapped to any pre-existing user `autoCompactWindow` value captured before Tako took over.
     #[serde(default)]
     managed_native_keys: BTreeMap<String, Option<Value>>,
+    /// Top-level `model` value Tako last wrote (only when the user had no explicit model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    managed_default_model: Option<String>,
+    /// Whether a user-authored top-level `model` existed before Tako took over.
+    #[serde(default)]
+    preexisting_model_present: bool,
+    /// The user-authored top-level `model` displaced by Tako, restored on Official.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preexisting_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -222,6 +231,33 @@ impl ClaudeAdapter {
         paths
             .backups_dir("claude")
             .join("3p_meta_applied.snapshot.json")
+    }
+
+    /// True when Claude Desktop's 3p `appliedId` points at a non-Tako profile
+    /// (e.g. CC Switch), so background auto-takeover must not overwrite it.
+    pub fn has_external_applied_profile(paths: &AppPaths) -> bool {
+        let Ok(meta) = read_json_object_or_empty(&Self::meta_3p_path(paths)) else {
+            return false;
+        };
+        let Some(applied) = meta.get("appliedId").and_then(Value::as_str) else {
+            return false;
+        };
+        if applied == TAKO_CLAUDE_3P_UUID {
+            return false;
+        }
+        let profile = paths
+            .claude_3p_dir
+            .join("configLibrary")
+            .join(format!("{applied}.json"));
+        let in_entries = meta
+            .get("entries")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .any(|e| e.get("id").and_then(Value::as_str) == Some(applied))
+            })
+            .unwrap_or(false);
+        profile.exists() || in_entries
     }
 
     /// Remember which 3p profile was applied right before Tako took over.
@@ -824,7 +860,11 @@ impl ClaudeAdapter {
         meta: &ClaudeManagedModelSettingsMeta,
     ) -> Result<(), String> {
         let path = Self::claude_managed_model_settings_meta_path(paths);
-        if meta.managed_native_keys.is_empty() {
+        if meta.managed_native_keys.is_empty()
+            && meta.managed_default_model.is_none()
+            && !meta.preexisting_model_present
+            && meta.preexisting_model.is_none()
+        {
             if path.exists() {
                 fs::remove_file(&path)
                     .map_err(|e| format!("移除 {} 失败: {e}", path.display()))?;
@@ -945,16 +985,33 @@ impl ClaudeAdapter {
 
         if enable {
             // Default Claude Code / Desktop Code sessions to Opus 5.5 when user has not pinned a model.
-            let has_explicit_model = root
+            let current_model = root
                 .get("model")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .is_some_and(|s| !s.is_empty());
-            if !has_explicit_model {
-                root.insert(
-                    "model".to_string(),
-                    Value::String(DEFAULT_CLAUDE_TAKO_MODEL.to_string()),
-                );
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            match current_model {
+                None => {
+                    if meta.managed_default_model.is_none() {
+                        meta.preexisting_model_present = false;
+                        meta.preexisting_model = None;
+                    }
+                    root.insert(
+                        "model".to_string(),
+                        Value::String(DEFAULT_CLAUDE_TAKO_MODEL.to_string()),
+                    );
+                    meta.managed_default_model = Some(DEFAULT_CLAUDE_TAKO_MODEL.to_string());
+                }
+                Some(model)
+                    if meta.managed_default_model.as_deref() == Some(model.as_str()) => {}
+                Some(_) => {
+                    // User / CC Switch pinned an explicit model: never overwrite,
+                    // release ownership so Official leaves it untouched.
+                    meta.managed_default_model = None;
+                    meta.preexisting_model_present = false;
+                    meta.preexisting_model = None;
+                }
             }
 
             let settings = root.entry("modelSettings").or_insert_with(|| Value::Object(Map::new()))
@@ -964,14 +1021,37 @@ impl ClaudeAdapter {
                 root.remove("modelSettings");
             }
         } else {
-            let backup_had_model = backup_obj
-                .as_ref()
-                .is_some_and(|o| o.contains_key("model"));
-
-            if !backup_had_model
-                && root.get("model").and_then(Value::as_str) == Some(DEFAULT_CLAUDE_TAKO_MODEL)
-            {
-                root.remove("model");
+            if let Some(managed_model) = meta.managed_default_model.clone() {
+                let current_model = root
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .map(str::to_string);
+                if current_model.as_deref() == Some(managed_model.as_str()) {
+                    if meta.preexisting_model_present {
+                        if let Some(prev) = meta.preexisting_model.clone() {
+                            root.insert("model".to_string(), Value::String(prev));
+                        } else {
+                            root.remove("model");
+                        }
+                    } else {
+                        root.remove("model");
+                    }
+                }
+                meta.managed_default_model = None;
+                meta.preexisting_model_present = false;
+                meta.preexisting_model = None;
+            } else {
+                // Legacy metadata (before per-key model ownership tracking): only
+                // strip the exact default Tako value when the first backup had none.
+                let backup_had_model = backup_obj
+                    .as_ref()
+                    .is_some_and(|o| o.contains_key("model"));
+                if !backup_had_model
+                    && root.get("model").and_then(Value::as_str) == Some(DEFAULT_CLAUDE_TAKO_MODEL)
+                {
+                    root.remove("model");
+                }
             }
 
             if let Some(ms_obj) = root.get_mut("modelSettings").and_then(Value::as_object_mut) {
@@ -4175,5 +4255,44 @@ mod tests {
         assert!(!entries
             .iter()
             .any(|e| e["id"].as_str() == Some(TAKO_CLAUDE_3P_UUID)));
+    }
+
+    #[test]
+    fn claude_model_settings_default_model_not_stuck_from_first_backup() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_claude_secret"), Some("2"), Some("oauth")).unwrap();
+        let settings_path = ClaudeAdapter::claude_code_settings_path(&paths);
+        fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+        fs::write(&settings_path, r#"{"model":"user-model"}"#).unwrap();
+        let adapter = ClaudeAdapter;
+
+        // First takeover: backup snapshot contains a user `model`.
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        assert!(read_backup(&paths, "claude", "claude_code_settings.json")
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v.get("model").cloned())
+            .is_some());
+
+        // Later the user / CC Switch deletes the model; Tako then injects its
+        // default model. Official must remove that default instead of keeping it
+        // forever because the stale first backup once had a model.
+        let mut root = read_json_object_or_empty(&settings_path).unwrap();
+        root.remove("model");
+        fs::write(
+            &settings_path,
+            serde_json::to_vec_pretty(&Value::Object(root)).unwrap(),
+        )
+        .unwrap();
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        let tako_root = read_json_object_or_empty(&settings_path).unwrap();
+        assert_eq!(tako_root["model"].as_str(), Some("claude-opus-5-5"));
+
+        adapter.apply_mode(&paths, AppMode::Official).unwrap();
+        let after = read_json_object_or_empty(&settings_path).unwrap();
+        assert!(
+            after.get("model").is_none(),
+            "Tako default model must be removed when pre-takeover had no model; after={after:?}"
+        );
     }
 }

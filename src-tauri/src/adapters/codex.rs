@@ -12,6 +12,7 @@ use crate::config::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::PathBuf;
 use toml_edit::{Array, DocumentMut, Item, Table, Value as TomlValue};
@@ -58,6 +59,18 @@ struct CodexProviderSnapshot {
     openai_base_url: Option<String>,
     #[serde(default)]
     model_catalog_json: Option<String>,
+    /// Whether the pre-takeover auth.json snapshot was captured (distinguishes
+    /// a real "absent" recording from a legacy snapshot that predates auth capture).
+    #[serde(default)]
+    auth_captured: bool,
+    #[serde(default)]
+    auth_had_file: bool,
+    #[serde(default)]
+    auth_content: Option<Vec<u8>>,
+    /// SHA-256 of the auth.json Tako last wrote. Lets us recognise our own key
+    /// even after the Tako main key is rotated or logged out.
+    #[serde(default)]
+    auth_written_sha256: Option<String>,
 }
 
 /// Read-only probe of the Codex login posture used to pick the default mode
@@ -137,19 +150,27 @@ impl CodexAdapter {
 
         let live_kind = match fs::read(&auth_path) {
             Ok(bytes) if !bytes.is_empty() => {
-                classify_auth_json(&bytes, tako_key.as_deref()).to_string()
+                if Self::auth_bytes_are_tako_owned(paths, &bytes) {
+                    "tako_key_only".to_string()
+                } else {
+                    classify_auth_json(&bytes, tako_key.as_deref()).to_string()
+                }
             }
             _ => "missing_or_empty".to_string(),
         };
-        let backup_kind = match fs::read(&backup_path) {
-            Ok(bytes) if !bytes.is_empty() => {
-                match classify_auth_json(&bytes, tako_key.as_deref()) {
-                    "oauth_chatgpt" => "oauth_chatgpt",
-                    "other_api_key" | "tako_key_only" => "other_api_key",
-                    _ => "missing_or_empty",
+        let backup_kind = match Self::stashed_auth_bytes(paths) {
+            Some(bytes) if !bytes.is_empty() => {
+                if Self::auth_bytes_are_tako_owned(paths, &bytes) {
+                    "missing_or_empty".to_string()
+                } else {
+                    match classify_auth_json(&bytes, tako_key.as_deref()) {
+                        "oauth_chatgpt" => "oauth_chatgpt",
+                        "other_api_key" | "tako_key_only" => "other_api_key",
+                        _ => "missing_or_empty",
+                    }
+                    .to_string()
                 }
             }
-            .to_string(),
             _ => "missing_or_empty".to_string(),
         };
 
@@ -242,8 +263,96 @@ impl CodexAdapter {
 
     pub fn is_fusion_active(paths: &AppPaths) -> bool {
         Self::read_doc(paths)
-            .map(|doc| Self::is_fusion_config_doc(&doc))
+            .map(|doc| {
+                Self::is_fusion_config_doc(&doc) && Self::provider_is_tako_default(&doc)
+            })
             .unwrap_or(false)
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        hex::encode(hasher.finalize())
+    }
+
+    /// True when the bytes match either the current Tako main key or the exact
+    /// auth.json Tako last wrote (survives Tako key rotation / logout).
+    fn auth_bytes_are_tako_owned(paths: &AppPaths, bytes: &[u8]) -> bool {
+        if classify_auth_json(bytes, read_main_api_key(paths).as_deref()) == "tako_key_only" {
+            return true;
+        }
+        Self::read_provider_snapshot(paths)
+            .and_then(|s| s.auth_written_sha256)
+            .is_some_and(|hash| hash.eq_ignore_ascii_case(&Self::sha256_hex(bytes)))
+    }
+
+    /// True when live auth.json holds a user-owned credential (official OAuth
+    /// or a third-party API key) that Tako did not write.
+    pub fn live_auth_is_external_credential(paths: &AppPaths) -> bool {
+        let Ok(bytes) = fs::read(Self::auth_path(paths)) else {
+            return false;
+        };
+        if bytes.is_empty() || Self::auth_bytes_are_tako_owned(paths, &bytes) {
+            return false;
+        }
+        matches!(
+            classify_auth_json(&bytes, read_main_api_key(paths).as_deref()),
+            "oauth_chatgpt" | "other_api_key"
+        )
+    }
+
+    /// True when config.toml carries a non-Tako provider selected by the user or
+    /// a third-party switcher (e.g. CC Switch).
+    pub fn has_external_provider_config(paths: &AppPaths) -> bool {
+        let Ok(doc) = Self::read_doc(paths) else {
+            return false;
+        };
+        let custom_provider = doc
+            .get("model_provider")
+            .and_then(|v| v.as_str())
+            .is_some_and(|p| !p.eq_ignore_ascii_case("tako") && p != "openai");
+        let custom_tables = doc
+            .get("model_providers")
+            .and_then(|i| i.as_table_like())
+            .map(|t| t.iter().any(|(name, _)| name != "tako"))
+            .unwrap_or(false);
+        let external_base = doc
+            .get("openai_base_url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_some_and(|u| {
+                !u.is_empty()
+                    && !is_tako_gateway_route_url(u, "/codex/v1")
+                    && !is_tako_gateway_route_url(u, "/codex-managed/v1")
+            });
+        custom_provider || custom_tables || external_base
+    }
+
+    pub fn has_external_provider_or_auth(paths: &AppPaths) -> bool {
+        Self::has_external_provider_config(paths) || Self::live_auth_is_external_credential(paths)
+    }
+
+    fn stashed_auth_bytes(paths: &AppPaths) -> Option<Vec<u8>> {
+        if let Some(snapshot) = Self::read_provider_snapshot(paths) {
+            if snapshot.auth_captured {
+                return if snapshot.auth_had_file {
+                    snapshot.auth_content
+                } else {
+                    None
+                };
+            }
+        }
+        read_backup(paths, "codex", "auth.json")
+    }
+
+    fn has_stashed_auth(paths: &AppPaths) -> bool {
+        if let Some(snapshot) = Self::read_provider_snapshot(paths) {
+            if snapshot.auth_captured {
+                return true;
+            }
+        }
+        read_backup(paths, "codex", "auth.json").is_some()
+            || paths.backups_dir("codex").join("auth.json.absent").exists()
     }
 
     /// Affected-user recovery: current auth.json is a hijacked Tako key but the
@@ -260,36 +369,52 @@ impl CodexAdapter {
         if !probe.recoverable {
             return Err("备份中没有可恢复的官方登录，请切回官方模式后重新登录".to_string());
         }
-        let Some(bytes) = read_backup(paths, "codex", "auth.json") else {
+        let Some(bytes) = Self::stashed_auth_bytes(paths) else {
             return Err("读取官方登录备份失败".to_string());
         };
         write_atomic(&Self::auth_path(paths), &bytes, true)?;
         CodexAdapter.apply_mode(paths, AppMode::Fusion)
     }
 
-    /// Live auth.json holds ONLY the Tako key (classic hijacked artifact).
-    /// When the user owns any other key or OAuth login, we must not touch it.
+    /// Live auth.json holds ONLY a Tako-written credential (current key or a
+    /// previously written hash). Any other key or OAuth login is user-owned.
     fn live_auth_is_hijacked_tako_key(paths: &AppPaths) -> bool {
         let auth_path = Self::auth_path(paths);
         let Ok(bytes) = fs::read(&auth_path) else {
             return false;
         };
-        classify_auth_json(&bytes, read_main_api_key(paths).as_deref()) == "tako_key_only"
+        !bytes.is_empty() && Self::auth_bytes_are_tako_owned(paths, &bytes)
     }
 
-    /// Restore the official login backup unless the live file already carries a
-    /// user-owned login (OAuth OR their own API key). A live file reduced to the
-    /// hijacked Tako key is safe to overwrite.
+    /// Restore the pre-takeover auth snapshot unless the live file already
+    /// carries a user-owned login (OAuth OR their own API key).
     fn restore_official_auth(paths: &AppPaths) -> Result<(), String> {
         let auth_path = Self::auth_path(paths);
-        if auth_path.exists() {
-            if let Ok(bytes) = fs::read(&auth_path) {
+        if let Ok(bytes) = fs::read(&auth_path) {
+            if !bytes.is_empty() {
                 if Self::is_oauth_auth_json(&bytes) {
                     return Ok(());
                 }
-                let kind = classify_auth_json(&bytes, read_main_api_key(paths).as_deref());
-                if kind == "other_api_key" {
+                if !Self::auth_bytes_are_tako_owned(paths, &bytes)
+                    && classify_auth_json(&bytes, read_main_api_key(paths).as_deref())
+                        == "other_api_key"
+                {
                     // User re-logged with their own key after we took over; never overwrite.
+                    return Ok(());
+                }
+            }
+        }
+        if let Some(snapshot) = Self::read_provider_snapshot(paths) {
+            if snapshot.auth_captured {
+                if snapshot.auth_had_file {
+                    if let Some(content) = snapshot.auth_content {
+                        return write_atomic(&auth_path, &content, true);
+                    }
+                } else {
+                    if auth_path.exists() {
+                        fs::remove_file(&auth_path)
+                            .map_err(|e| format!("移除临时 {} 失败: {e}", auth_path.display()))?;
+                    }
                     return Ok(());
                 }
             }
@@ -337,7 +462,7 @@ impl CodexAdapter {
     ) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(snapshot)
             .map_err(|e| format!("序列化 Codex provider 快照失败: {e}"))?;
-        write_atomic(&Self::provider_snapshot_path(paths), &bytes, false)
+        write_atomic(&Self::provider_snapshot_path(paths), &bytes, true)
     }
 
     fn clear_provider_snapshot(paths: &AppPaths) {
@@ -356,11 +481,14 @@ impl CodexAdapter {
                 .unwrap_or(false)
     }
 
-    fn is_tako_owned_config(doc: &DocumentMut) -> bool {
+    fn provider_is_tako_default(doc: &DocumentMut) -> bool {
         let provider = doc.get("model_provider").and_then(|v| v.as_str());
-        let provider_is_tako_default = provider.is_none() || provider == Some("openai");
+        provider.is_none() || provider == Some("openai")
+    }
+
+    fn is_tako_owned_config(doc: &DocumentMut) -> bool {
         (Self::is_fusion_config_doc(doc) || Self::is_managed_config_doc(doc))
-            && provider_is_tako_default
+            && Self::provider_is_tako_default(doc)
             || Self::is_legacy_tako_provider(doc)
     }
 
@@ -424,11 +552,83 @@ impl CodexAdapter {
             } else {
                 current_catalog
             },
+            // Auth snapshot fields are owned by stash_auth_snapshot; keep them
+            // across provider refreshes within the same takeover round.
+            auth_captured: previous.as_ref().is_some_and(|p| p.auth_captured),
+            auth_had_file: previous.as_ref().is_some_and(|p| p.auth_had_file),
+            auth_content: previous.as_ref().and_then(|p| p.auth_content.clone()),
+            auth_written_sha256: previous.as_ref().and_then(|p| p.auth_written_sha256.clone()),
         };
         Self::write_provider_snapshot(paths, &snapshot)
     }
 
-    fn restore_provider_snapshot(doc: &mut DocumentMut, snapshot: &CodexProviderSnapshot) {
+    fn sync_auth_backup(paths: &AppPaths, bytes: Option<&[u8]>) -> Result<(), String> {
+        let bdir = paths.backups_dir("codex");
+        let backup = bdir.join("auth.json");
+        let absent = bdir.join("auth.json.absent");
+        match bytes {
+            Some(content) => {
+                if absent.exists() {
+                    let _ = fs::remove_file(&absent);
+                }
+                write_atomic(&backup, content, true)
+            }
+            None => {
+                if backup.exists() {
+                    let _ = fs::remove_file(&backup);
+                }
+                write_atomic(&absent, b"absent", false)
+            }
+        }
+    }
+
+    /// Capture the pre-takeover auth.json (or its absence) and record the
+    /// SHA-256 of the Tako auth.json about to be written. Repeat Tako applies
+    /// keep the earlier original; a rotated/absent live file never resurrects
+    /// an older credential.
+    fn stash_auth_snapshot(paths: &AppPaths, tako_auth_bytes: &[u8]) -> Result<(), String> {
+        let mut snapshot = Self::read_provider_snapshot(paths).unwrap_or_default();
+        let live = fs::read(Self::auth_path(paths))
+            .ok()
+            .filter(|b| !b.is_empty());
+        match live {
+            Some(bytes) if !Self::auth_bytes_are_tako_owned(paths, &bytes) => {
+                snapshot.auth_captured = true;
+                snapshot.auth_had_file = true;
+                snapshot.auth_content = Some(bytes.clone());
+                Self::sync_auth_backup(paths, Some(&bytes))?;
+            }
+            Some(_) => {
+                // Live file is Tako's own (repeat apply / key rotation): keep
+                // the original pre-takeover snapshot untouched.
+                if !snapshot.auth_captured {
+                    // Legacy snapshot without auth capture: fall back to the
+                    // first-write backup as the original.
+                    snapshot.auth_captured = true;
+                    let backup = read_backup(paths, "codex", "auth.json");
+                    snapshot.auth_had_file = backup.is_some();
+                    snapshot.auth_content = backup;
+                }
+            }
+            None => {
+                // No live auth.json (keyring login or logged out): clear stale
+                // stash so Official never resurrects an old purchased account.
+                snapshot.auth_captured = true;
+                snapshot.auth_had_file = false;
+                snapshot.auth_content = None;
+                Self::sync_auth_backup(paths, None)?;
+            }
+        }
+        snapshot.auth_written_sha256 = Some(Self::sha256_hex(tako_auth_bytes));
+        Self::write_provider_snapshot(paths, &snapshot)
+    }
+
+    fn restore_provider_snapshot(
+        doc: &mut DocumentMut,
+        snapshot: &CodexProviderSnapshot,
+        restore_base_url: bool,
+        restore_catalog: bool,
+    ) {
         match snapshot
             .model_provider
             .as_deref()
@@ -442,30 +642,34 @@ impl CodexAdapter {
                 doc.remove("model_provider");
             }
         }
-        match snapshot
-            .openai_base_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|u| !u.is_empty())
-        {
-            Some(url) => {
-                doc["openai_base_url"] = toml_edit::value(url);
-            }
-            None => {
-                doc.remove("openai_base_url");
+        if restore_base_url {
+            match snapshot
+                .openai_base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+            {
+                Some(url) => {
+                    doc["openai_base_url"] = toml_edit::value(url);
+                }
+                None => {
+                    doc.remove("openai_base_url");
+                }
             }
         }
-        match snapshot
-            .model_catalog_json
-            .as_deref()
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-        {
-            Some(path) => {
-                doc["model_catalog_json"] = toml_edit::value(path);
-            }
-            None => {
-                doc.remove("model_catalog_json");
+        if restore_catalog {
+            match snapshot
+                .model_catalog_json
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            {
+                Some(path) => {
+                    doc["model_catalog_json"] = toml_edit::value(path);
+                }
+                None => {
+                    doc.remove("model_catalog_json");
+                }
             }
         }
     }
@@ -655,6 +859,17 @@ impl CodexAdapter {
     }
 
     fn restore_default_pure_view_in_doc(doc: &mut DocumentMut, paths: &AppPaths) -> bool {
+        let snap_path = Self::conversation_detail_mode_snapshot_path(paths);
+        let snap_exists = snap_path.exists();
+        // Only undo the STEPS_COMMANDS value Tako itself injected. If CC Switch
+        // or the user already changed/removed it, leave it untouched and just
+        // consume any stale snapshot.
+        if Self::read_desktop_conversation_detail_mode(doc).as_deref()
+            != Some(CODEX_PURE_VIEW_DETAIL_MODE)
+        {
+            return snap_exists;
+        }
+
         let backup_doc = read_backup(paths, "codex", "config.toml")
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .and_then(|s| s.parse::<DocumentMut>().ok());
@@ -665,7 +880,6 @@ impl CodexAdapter {
             .map(|t| !t.is_empty())
             .unwrap_or(false);
 
-        let snap_path = Self::conversation_detail_mode_snapshot_path(paths);
         let (target_value, consumed_snapshot) =
             if let Some(snap) = Self::read_stashed_toml_string(&snap_path) {
                 let prev = if snap.had_key {
@@ -694,15 +908,10 @@ impl CodexAdapter {
             if let Some(desktop) = doc.get_mut("desktop").and_then(|i| i.as_table_like_mut()) {
                 desktop.insert("conversationDetailMode", toml_edit::value(orig_mode));
             }
-        } else if consumed_snapshot
-            || Self::read_desktop_conversation_detail_mode(doc).as_deref()
-                == Some(CODEX_PURE_VIEW_DETAIL_MODE)
-        {
-            if let Some(desktop) = doc.get_mut("desktop").and_then(|i| i.as_table_like_mut()) {
-                desktop.remove("conversationDetailMode");
-                if desktop.is_empty() && !had_nonempty_backup_desktop {
-                    doc.remove("desktop");
-                }
+        } else if let Some(desktop) = doc.get_mut("desktop").and_then(|i| i.as_table_like_mut()) {
+            desktop.remove("conversationDetailMode");
+            if desktop.is_empty() && !had_nonempty_backup_desktop {
+                doc.remove("desktop");
             }
         }
         consumed_snapshot
@@ -743,28 +952,15 @@ impl CodexAdapter {
     }
 
     /// True when an existing full-managed config predates Local Work hardening:
-    /// either `cli_auth_credentials_store` is not locked to `"file"` or live
-    /// `auth.json` still carries an official OAuth login / lacks `OPENAI_API_KEY`.
+    /// `cli_auth_credentials_store` is not locked to `"file"`, or auth.json is
+    /// missing/empty. A non-empty live auth.json that Tako did not write is an
+    /// external credential (CC Switch / official OAuth) and must never trigger a
+    /// silent Tako re-apply.
     pub(crate) fn needs_managed_work_hardening(paths: &AppPaths, doc: &DocumentMut) -> bool {
         if read_cli_auth_credentials_store(doc).as_deref() != Some("file") {
             return true;
         }
-        match fs::read(Self::auth_path(paths)) {
-            Ok(bytes) if !bytes.is_empty() => {
-                if Self::is_oauth_auth_json(&bytes) {
-                    return true;
-                }
-                serde_json::from_slice::<JsonValue>(&bytes)
-                    .ok()
-                    .and_then(|v| {
-                        v.get("OPENAI_API_KEY")
-                            .and_then(JsonValue::as_str)
-                            .map(|s| s.trim().is_empty())
-                    })
-                    .unwrap_or(true)
-            }
-            _ => true,
-        }
+        !matches!(fs::read(Self::auth_path(paths)), Ok(bytes) if !bytes.is_empty())
     }
 
     pub fn sync_standalone_chinese_locale(paths: &AppPaths, enable: bool) -> Result<(), String> {
@@ -813,30 +1009,6 @@ impl CodexAdapter {
             .and_then(JsonValue::as_object)
             .map(|t| !t.is_empty())
             .unwrap_or(false)
-    }
-
-    fn stash_official_auth(paths: &AppPaths) -> Result<(), String> {
-        let auth_path = Self::auth_path(paths);
-        if auth_path.exists() {
-            let bytes = fs::read(&auth_path)
-                .map_err(|e| format!("读取 {} 失败: {e}", auth_path.display()))?;
-            if !bytes.is_empty() {
-                let kind = classify_auth_json(&bytes, read_main_api_key(paths).as_deref());
-                // OAuth official login or a third-party API key (e.g. CC Switch's
-                // purchased account) is user-owned state about to be displaced:
-                // always refresh the stash so Official restores the latest login,
-                // not whichever one happened to exist on the first takeover.
-                if matches!(kind, "oauth_chatgpt" | "other_api_key") {
-                    let bdir = paths.backups_dir("codex");
-                    let absent = bdir.join("auth.json.absent");
-                    if absent.exists() {
-                        let _ = fs::remove_file(absent);
-                    }
-                    return write_atomic(&bdir.join("auth.json"), &bytes, true);
-                }
-            }
-        }
-        backup_file_once(paths, "codex", "auth.json", &auth_path)
     }
 
     /// True when `openai_base_url` already points at the expected local gateway route.
@@ -1333,22 +1505,16 @@ impl DesktopAppAdapter for CodexAdapter {
         let Ok(doc) = Self::read_doc(paths) else {
             return AppMode::Official;
         };
-        if Self::is_managed_config_doc(&doc) {
+        if Self::is_managed_config_doc(&doc) && Self::provider_is_tako_default(&doc) {
             return AppMode::Tako;
         }
-        if Self::is_fusion_config_doc(&doc) {
+        if Self::is_fusion_config_doc(&doc) && Self::provider_is_tako_default(&doc) {
             return AppMode::Fusion;
         }
         // Legacy full-managed configs (custom `[model_providers.tako]` table)
         // still read back as Tako so the UI reflects what the user chose and a
         // re-apply migrates them onto the built-in-provider detour.
-        let is_tako_provider = doc.get("model_provider").and_then(|v| v.as_str()) == Some("tako")
-            && doc
-                .get("model_providers")
-                .and_then(|i| i.as_table_like())
-                .map(|t| t.contains_key("tako"))
-                .unwrap_or(false);
-        if is_tako_provider {
+        if Self::is_legacy_tako_provider(&doc) {
             AppMode::Tako
         } else {
             AppMode::Official
@@ -1394,10 +1560,18 @@ impl DesktopAppAdapter for CodexAdapter {
                 } else {
                     false
                 };
+                let had_tako_base =
+                    Self::is_fusion_config_doc(&doc) || Self::is_managed_config_doc(&doc);
+                let had_tako_catalog = Self::points_at_tako_catalog(&doc, paths);
                 Self::remove_local_proxy_keys(&mut doc, paths);
                 if was_tako_managed {
                     if let Some(snapshot) = Self::read_provider_snapshot(paths) {
-                        Self::restore_provider_snapshot(&mut doc, &snapshot);
+                        Self::restore_provider_snapshot(
+                            &mut doc,
+                            &snapshot,
+                            had_tako_base,
+                            had_tako_catalog,
+                        );
                         Self::restore_model_snapshot(&mut doc, &snapshot);
                     } else {
                         // Legacy installs without a per-key snapshot fall back to
@@ -1484,12 +1658,12 @@ impl DesktopAppAdapter for CodexAdapter {
                 // `codex_preserve_official_auth` state can silently keep
                 // Codex/Work on official cloud auth.
                 Self::lock_credentials_store_to_file(&mut doc, paths)?;
-                Self::stash_official_auth(paths)?;
                 let auth_payload = serde_json::json!({
                     "OPENAI_API_KEY": api_key,
                 });
                 let auth_bytes = serde_json::to_vec_pretty(&auth_payload)
                     .map_err(|e| format!("序列化 Codex auth.json 失败: {e}"))?;
+                Self::stash_auth_snapshot(paths, &auth_bytes)?;
                 write_atomic(&Self::auth_path(paths), &auth_bytes, true)?;
 
                 Self::set_mcp_server(&mut doc, paths, true);
@@ -1513,8 +1687,7 @@ impl DesktopAppAdapter for CodexAdapter {
                 // marker records that auth.json was created by full-managed
                 // (e.g. keyring OAuth users), restore or remove it so official
                 // login works cleanly again. A user-owned login is never touched.
-                let has_backup_or_absent = read_backup(paths, "codex", "auth.json").is_some()
-                    || paths.backups_dir("codex").join("auth.json.absent").exists();
+                let has_backup_or_absent = Self::has_stashed_auth(paths);
                 if Self::live_auth_is_hijacked_tako_key(paths) && has_backup_or_absent {
                     Self::restore_official_auth(paths)?;
                 }
@@ -3213,5 +3386,151 @@ openai_base_url = "https://y.example/v1"
         );
         let auth_y = fs::read_to_string(paths.codex_dir.join("auth.json")).unwrap();
         assert!(auth_y.contains("sk-y"));
+    }
+
+    #[test]
+    fn codex_read_mode_and_fusion_require_default_provider() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        let adapter = CodexAdapter;
+
+        // CC Switch selected a custom provider while a Tako base URL lingered.
+        fs::write(
+            CodexAdapter::config_path(&paths),
+            format!(
+                "model_provider = \"custom\"\nopenai_base_url = \"{}\"\n",
+                codex_fusion_proxy_base_url()
+            ),
+        )
+        .unwrap();
+        assert_eq!(adapter.read_mode(&paths), AppMode::Official);
+        assert!(!CodexAdapter::is_fusion_active(&paths));
+        assert!(CodexAdapter::has_external_provider_config(&paths));
+
+        fs::write(
+            CodexAdapter::config_path(&paths),
+            format!(
+                "model_provider = \"openai\"\nopenai_base_url = \"{}\"\n",
+                codex_fusion_proxy_base_url()
+            ),
+        )
+        .unwrap();
+        assert_eq!(adapter.read_mode(&paths), AppMode::Fusion);
+        assert!(CodexAdapter::is_fusion_active(&paths));
+    }
+
+    #[test]
+    fn codex_hardening_never_overwrites_external_oauth_or_api_key() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_tako_key"), Some("1"), Some("oauth")).unwrap();
+        let adapter = CodexAdapter;
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        let doc = CodexAdapter::read_doc(&paths).unwrap();
+
+        write_auth(
+            &paths,
+            r#"{"auth_mode":"chatgpt","tokens":{"access_token":"official_tok"}}"#,
+        );
+        assert!(!CodexAdapter::needs_managed_work_hardening(&paths, &doc));
+        assert!(CodexAdapter::live_auth_is_external_credential(&paths));
+
+        write_auth(&paths, r#"{"OPENAI_API_KEY":"sk-cc-purchased"}"#);
+        assert!(!CodexAdapter::needs_managed_work_hardening(&paths, &doc));
+        assert!(CodexAdapter::live_auth_is_external_credential(&paths));
+    }
+
+    #[test]
+    fn codex_auth_snapshot_clears_stale_backup_when_keyring_has_no_auth_file() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_tako_key"), Some("1"), Some("oauth")).unwrap();
+        let adapter = CodexAdapter;
+
+        let bdir = paths.backups_dir("codex");
+        fs::create_dir_all(&bdir).unwrap();
+        fs::write(bdir.join("auth.json"), r#"{"OPENAI_API_KEY":"sk-stale"}"#).unwrap();
+
+        // No live auth.json (OS keyring login): Tako must clear the stale stash.
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        assert!(!bdir.join("auth.json").exists());
+        assert!(bdir.join("auth.json.absent").exists());
+
+        adapter.apply_mode(&paths, AppMode::Official).unwrap();
+        assert!(
+            !paths.codex_dir.join("auth.json").exists(),
+            "stale purchased account must not be resurrected when pre-takeover had no file"
+        );
+    }
+
+    #[test]
+    fn codex_auth_snapshot_survives_tako_key_rotation_and_logout() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_key_1"), Some("1"), Some("oauth")).unwrap();
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        write_auth(&paths, r#"{"OPENAI_API_KEY":"sk-external"}"#);
+        let adapter = CodexAdapter;
+
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        assert!(fs::read_to_string(paths.codex_dir.join("auth.json"))
+            .unwrap()
+            .contains("cr_key_1"));
+
+        // Rotate the Tako main key and re-apply: the old Tako key on disk must
+        // still be recognised as Tako-owned, not as a third-party credential.
+        save_switch_auth(&paths, Some("cr_key_2"), Some("1"), Some("oauth")).unwrap();
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        assert!(fs::read_to_string(paths.codex_dir.join("auth.json"))
+            .unwrap()
+            .contains("cr_key_2"));
+        assert!(fs::read_to_string(paths.backups_dir("codex").join("auth.json"))
+            .unwrap()
+            .contains("sk-external"));
+
+        // Logout from Tako (no current main key): Official must still restore
+        // the real external credential from the snapshot.
+        save_switch_auth(&paths, None, None, None).unwrap();
+        adapter.apply_mode(&paths, AppMode::Official).unwrap();
+        let restored = fs::read_to_string(paths.codex_dir.join("auth.json")).unwrap();
+        assert!(restored.contains("sk-external"));
+        assert!(!restored.contains("cr_key_"));
+    }
+
+    #[test]
+    fn codex_official_preserves_custom_catalog_and_pure_view_when_external_changed() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_tako_key"), Some("1"), Some("oauth")).unwrap();
+        let mut state = read_switch_state(&paths);
+        state.codex_default_pure_view = true;
+        save_switch_state(&paths, &state).unwrap();
+        let adapter = CodexAdapter;
+
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        let mut doc = CodexAdapter::read_doc(&paths).unwrap();
+        doc["model_catalog_json"] = toml_edit::value("/custom/catalog.json");
+        if let Some(desktop) = doc.get_mut("desktop").and_then(|i| i.as_table_like_mut()) {
+            desktop.insert("conversationDetailMode", toml_edit::value("CUSTOM_VIEW"));
+        }
+        fs::write(CodexAdapter::config_path(&paths), doc.to_string()).unwrap();
+
+        adapter.apply_mode(&paths, AppMode::Official).unwrap();
+        let after = CodexAdapter::read_doc(&paths).unwrap();
+        assert_eq!(
+            after.get("model_catalog_json").and_then(|v| v.as_str()),
+            Some("/custom/catalog.json"),
+            "user/CC Switch catalog must not be overwritten when Tako did not own it"
+        );
+        assert_eq!(
+            after
+                .get("desktop")
+                .and_then(|i| i.as_table_like())
+                .and_then(|t| t.get("conversationDetailMode"))
+                .and_then(|v| v.as_str()),
+            Some("CUSTOM_VIEW")
+        );
+        assert!(after.get("openai_base_url").is_none());
     }
 }
