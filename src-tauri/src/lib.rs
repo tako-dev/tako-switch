@@ -5381,7 +5381,10 @@ pub fn resync_gateway_client_configs_to_active_port(paths: &AppPaths) {
             }
             _ => false,
         };
-        if needs_sync {
+        if needs_sync
+            && !(app_id == AppId::Codex
+                && adapters::codex::CodexAdapter::live_auth_is_external_credential(paths))
+        {
             if let Err(err) = adapter.apply_mode(paths, mode) {
                 eprintln!(
                     "tako-switch gateway endpoint resync failed for {}: {err}",

@@ -52,6 +52,8 @@ struct StashedTomlString {
 #[serde(rename_all = "camelCase")]
 struct CodexProviderSnapshot {
     #[serde(default)]
+    provider_captured: bool,
+    #[serde(default)]
     model_provider: Option<String>,
     #[serde(default)]
     model: Option<String>,
@@ -533,6 +535,7 @@ impl CodexAdapter {
             .map(str::to_string);
         let catalog_is_tako = Self::points_at_tako_catalog(&doc, paths);
         let snapshot = CodexProviderSnapshot {
+            provider_captured: true,
             model_provider: doc
                 .get("model_provider")
                 .and_then(|v| v.as_str())
@@ -1166,7 +1169,7 @@ impl CodexAdapter {
                 }
             }
             Some(orig) => {
-                if is_tako_prefixed {
+                if is_tako_prefixed || is_injected_default {
                     if !orig.to_ascii_lowercase().starts_with(TAKO_MODEL_PREFIX) {
                         doc["model"] = toml_edit::value(orig);
                     } else {
@@ -1565,7 +1568,9 @@ impl DesktopAppAdapter for CodexAdapter {
                 let had_tako_catalog = Self::points_at_tako_catalog(&doc, paths);
                 Self::remove_local_proxy_keys(&mut doc, paths);
                 if was_tako_managed {
-                    if let Some(snapshot) = Self::read_provider_snapshot(paths) {
+                    if let Some(snapshot) = Self::read_provider_snapshot(paths)
+                        .filter(|snapshot| snapshot.provider_captured)
+                    {
                         Self::restore_provider_snapshot(
                             &mut doc,
                             &snapshot,
@@ -3532,5 +3537,38 @@ openai_base_url = "https://y.example/v1"
             Some("CUSTOM_VIEW")
         );
         assert!(after.get("openai_base_url").is_none());
+    }
+
+    #[test]
+    fn codex_legacy_tako_config_reapply_still_restores_first_backup_provider() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("cr_tako_key"), Some("1"), Some("oauth")).unwrap();
+        fs::create_dir_all(&paths.codex_dir).unwrap();
+        fs::create_dir_all(paths.backups_dir("codex")).unwrap();
+        fs::write(
+            paths.backups_dir("codex").join("config.toml"),
+            "model_provider = \"packy\"\nmodel = \"gpt-5\"\n\n[model_providers.packy]\nname = \"Packy\"\nbase_url = \"https://cc-switch.example/v1\"\n",
+        )
+        .unwrap();
+        fs::write(
+            CodexAdapter::config_path(&paths),
+            format!(
+                "model_provider = \"openai\"\nmodel = \"gpt-6.2-sol\"\nopenai_base_url = \"{}\"\n",
+                codex_managed_proxy_base_url()
+            ),
+        )
+        .unwrap();
+        let adapter = CodexAdapter;
+
+        // Legacy install already Tako-managed before snapshots existed.
+        adapter.apply_mode(&paths, AppMode::Tako).unwrap();
+        adapter.apply_mode(&paths, AppMode::Official).unwrap();
+        let doc = CodexAdapter::read_doc(&paths).unwrap();
+        assert_eq!(
+            doc.get("model_provider").and_then(|v| v.as_str()),
+            Some("packy")
+        );
+        assert_eq!(doc.get("model").and_then(|v| v.as_str()), Some("gpt-5"));
     }
 }
