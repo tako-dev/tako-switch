@@ -1,7 +1,7 @@
 {
   "name": "tako-switch",
   "private": true,
-  "version": "2.4.38",
+  "version": "2.4.39",
   "description": "Ultra-simple Tako desktop app configurator & built-in Tako Super MCP host",
   "type": "module",
   "scripts": {
