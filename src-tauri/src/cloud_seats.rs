@@ -408,13 +408,41 @@ fn canonical_os_label() -> &'static str {
     }
 }
 
-fn detect_system_hostname_and_uuid(paths: &AppPaths) -> (String, String) {
-    let host = std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .unwrap_or_else(|_| "tako-host".to_string());
-    if paths.is_test {
-        return (host, String::new());
+fn probe_system_hostname(paths: &AppPaths) -> String {
+    if let Ok(h) = std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")) {
+        let t = h.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
     }
+    if !paths.is_test {
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(out) = crate::win_quiet::quiet(std::process::Command::new("/usr/sbin/scutil"))
+                .args(["--get", "LocalHostName"])
+                .output()
+            {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !s.is_empty() {
+                        return s;
+                    }
+                }
+            }
+        }
+        if let Ok(out) = crate::win_quiet::quiet(std::process::Command::new("hostname")).output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() {
+                    return s;
+                }
+            }
+        }
+    }
+    "tako-host".to_string()
+}
+
+fn probe_system_hardware_uuid() -> String {
     #[cfg(target_os = "macos")]
     {
         if let Ok(out) = crate::win_quiet::quiet(std::process::Command::new("/usr/sbin/ioreg"))
@@ -427,7 +455,7 @@ fn detect_system_hostname_and_uuid(paths: &AppPaths) -> (String, String) {
                     if let Some(val) = line.split('"').nth(3) {
                         let trimmed = val.trim();
                         if !trimmed.is_empty() {
-                            return (host, trimmed.to_string());
+                            return trimmed.to_string();
                         }
                     }
                 }
@@ -440,7 +468,7 @@ fn detect_system_hostname_and_uuid(paths: &AppPaths) -> (String, String) {
             if let Ok(raw) = fs::read_to_string(p) {
                 let trimmed = raw.trim();
                 if !trimmed.is_empty() {
-                    return (host, trimmed.to_string());
+                    return trimmed.to_string();
                 }
             }
         }
@@ -456,12 +484,48 @@ fn detect_system_hostname_and_uuid(paths: &AppPaths) -> (String, String) {
             if let Ok(guid) = key.get_value::<String, _>("MachineGuid") {
                 let trimmed = guid.trim();
                 if !trimmed.is_empty() {
-                    return (host, trimmed.to_string());
+                    return trimmed.to_string();
                 }
             }
         }
     }
-    (host, String::new())
+    String::new()
+}
+
+fn detect_system_hostname_and_uuid(paths: &AppPaths) -> (String, String) {
+    let host = probe_system_hostname(paths);
+    if paths.is_test {
+        return (host, String::new());
+    }
+    let mut uuid = probe_system_hardware_uuid();
+    if uuid.is_empty() {
+        std::thread::sleep(Duration::from_millis(50));
+        uuid = probe_system_hardware_uuid();
+    }
+    (host, uuid)
+}
+
+fn now_utc_rfc3339() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
 }
 
 /// Reads or atomically persists `~/.tako/agy-seat/hardware-id.json` (`0600` on Unix)
@@ -481,17 +545,30 @@ pub fn resolve_or_persist_hardware_id_with(
     };
 
     let mut effective_uuid = raw_uuid.trim().to_string();
+    let mut cached_match: Option<(String, String)> = None;
     if let Ok(raw_json) = fs::read_to_string(&cache_path) {
         if let Ok(val) = serde_json::from_str::<Value>(&raw_json) {
-            if val.get("version").and_then(Value::as_i64) == Some(1) {
+            let ver_ok = val.get("version").and_then(Value::as_i64) == Some(1);
+            let plat_ok = val.get("platform").and_then(Value::as_str) == Some(norm_os.as_str());
+            if ver_ok && plat_ok {
+                let cached_uuid = val
+                    .get("raw_uuid")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let cached_hw = val
+                    .get("device_hardware_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| is_valid_canonical_hw_id(s))
+                    .map(str::to_string);
+                if let (Some(u), Some(h)) = (cached_uuid.as_ref(), cached_hw.as_ref()) {
+                    cached_match = Some((u.clone(), h.clone()));
+                }
                 if effective_uuid.is_empty() {
-                    if let Some(cached_uuid) = val
-                        .get("raw_uuid")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        effective_uuid = cached_uuid.to_string();
+                    if let Some(u) = cached_uuid {
+                        effective_uuid = u;
                     }
                 }
                 if effective_uuid.is_empty() {
@@ -508,15 +585,22 @@ pub fn resolve_or_persist_hardware_id_with(
     }
 
     let hw_id = format_canonical_hardware_id(&norm_os, &effective_uuid, host, arch);
-    let mut payload = json!({
+    if effective_uuid.is_empty() {
+        return Ok(hw_id);
+    }
+    if let Some((ref c_uuid, ref c_hw)) = cached_match {
+        if c_uuid == &effective_uuid && c_hw == &hw_id {
+            return Ok(hw_id);
+        }
+    }
+    let payload = json!({
         "version": 1,
         "hardware_id": hw_id,
         "device_hardware_id": hw_id,
         "platform": norm_os,
+        "raw_uuid": effective_uuid,
+        "updated_at": now_utc_rfc3339(),
     });
-    if !effective_uuid.is_empty() {
-        payload["raw_uuid"] = Value::String(effective_uuid);
-    }
     let serialized = format!(
         "{}\n",
         serde_json::to_string_pretty(&payload)
@@ -1212,6 +1296,49 @@ fn sanitize_account_code(raw: Option<String>) -> Option<String> {
     }
 }
 
+fn quote_posix_arg(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn quote_powershell_arg(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn build_cloud_seat_cli_shell_command(
+    program: &std::path::Path,
+    prefix_args: &[String],
+    account_code: Option<&str>,
+    gateway_url: &str,
+    windows_ps: bool,
+) -> String {
+    let mut tokens: Vec<String> = Vec::new();
+    tokens.push(program.to_string_lossy().to_string());
+    if prefix_args.is_empty() {
+        tokens.extend(["agy".into(), "seat".into()]);
+    } else {
+        tokens.extend(prefix_args.iter().cloned());
+    }
+    tokens.extend(["start".into(), "cli".into(), "--restore-on-exit".into()]);
+    if let Some(code) = account_code {
+        tokens.push("--account".into());
+        tokens.push(code.to_string());
+    }
+    if gateway_url != DEFAULT_SEAT_GATEWAY_URL {
+        tokens.push("--gateway".into());
+        tokens.push(gateway_url.to_string());
+    }
+    if windows_ps {
+        let quoted: Vec<String> = tokens.iter().map(|t| quote_powershell_arg(t)).collect();
+        format!("& {}", quoted.join(" "))
+    } else {
+        tokens
+            .iter()
+            .map(|t| quote_posix_arg(t))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
 pub async fn launch_cloud_seat_session_for_paths(
     paths: &AppPaths,
     target: String,
@@ -1253,32 +1380,89 @@ pub async fn launch_cloud_seat_session_for_paths(
             cmd.spawn()
                 .map_err(|e| format!("启动云端坐席桌面版失败: {e}"))?;
             Ok(match clean_account {
-                Some(code) => format!("正在以云端坐席模式启动 Antigravity 桌面版（指定车舱 {code}）"),
-                None => "正在以云端坐席模式启动 Antigravity 桌面版（自动优选高额度车舱）".to_string(),
+                Some(code) => format!(
+                    "正在以云端坐席模式启动 Antigravity 桌面版（节点 {}）",
+                    mask_seat_node_label(&code)
+                ),
+                None => "正在以云端坐席模式启动 Antigravity 桌面版（自动优选高额度节点）".to_string(),
             })
         }
-        "cli" | "tui" => {
+        "cli" => {
+            let (program, prefix_args) =
+                crate::module_host::resolve_cloud_seat_runner(paths).await?;
+            // Ensure Tako CLI auth is synced before opening interactive terminal (never leak API key into shell history).
+            let _ = sync_tako_cli_auth_for_paths(paths);
+            let shell_cmd = build_cloud_seat_cli_shell_command(
+                &program,
+                &prefix_args,
+                clean_account.as_deref(),
+                &gateway_url,
+                cfg!(windows),
+            );
+            launch_custom_command_in_terminal_for_paths(paths, &shell_cmd, None)?;
+            Ok("已在终端启动 Antigravity 云端坐席 CLI".to_string())
+        }
+        "tui" => {
             if find_tako_cli_binary(paths).is_none() {
                 crate::module_host::ensure_tako_cli_on_demand(paths).await?;
             }
-            // Ensure Tako CLI auth is synced before opening interactive terminal (never leak API key into shell history).
             let _ = sync_tako_cli_auth_for_paths(paths);
-            let shell_cmd = if normalized == "tui" {
-                "tako agy seat".to_string()
-            } else if let Some(code) = clean_account.as_deref() {
-                format!("tako agy seat start cli --account {code} --restore-on-exit")
-            } else {
-                "tako agy seat start cli --restore-on-exit".to_string()
-            };
-            launch_custom_command_in_terminal_for_paths(paths, &shell_cmd, None)?;
-            Ok(if normalized == "tui" {
-                "已在终端打开云端坐席交互式 TUI（tako agy seat）".to_string()
-            } else {
-                "已在终端启动 Antigravity 云端坐席 CLI".to_string()
-            })
+            launch_custom_command_in_terminal_for_paths(paths, "tako agy seat", None)?;
+            Ok("已在终端打开云端坐席交互式 TUI（tako agy seat）".to_string())
         }
         _ => Err(format!("不支持的云端坐席启动目标: {target}")),
     }
+}
+
+fn mask_seat_node_label(code: &str) -> String {
+    let trimmed = code.trim();
+    if trimmed.is_empty() {
+        return "最优云端节点".to_string();
+    }
+    if trimmed.contains("••") {
+        return trimmed.to_string();
+    }
+    let hex = crate::module_host::sha256_hex(trimmed.as_bytes());
+    format!("U20-••{}", &hex[..4].to_ascii_uppercase())
+}
+
+async fn exec_cloud_seat_runner_json(
+    paths: &AppPaths,
+    program: &std::path::Path,
+    prefix_args: &[String],
+    args: Vec<String>,
+    api_key: &str,
+) -> Result<Value, String> {
+    let mut std_cmd = crate::win_quiet::quiet(std::process::Command::new(program));
+    std_cmd
+        .args(prefix_args)
+        .args(&args)
+        .env("TAKO_SEAT_API_KEY", api_key)
+        .env("TAKO_HOME", &paths.tako_dir)
+        .stdin(Stdio::null());
+    if paths.is_test {
+        std_cmd.env("HOME", &paths.home);
+    }
+    let mut cmd = tokio::process::Command::from(std_cmd);
+    cmd.kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+        .await
+        .map_err(|_| "执行云端坐席运行时指令超时（20s）".to_string())?
+        .map_err(|e| format!("执行云端坐席运行时指令失败: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let parsed = serde_json::from_str::<Value>(&stdout).ok();
+    if !output.status.success() {
+        let msg = parsed
+            .as_ref()
+            .and_then(|v| v.get("error").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(if !stderr.is_empty() { Some(stderr) } else { None })
+            .unwrap_or_else(|| "云端坐席指令执行失败".to_string());
+        return Err(msg);
+    }
+    Ok(parsed.unwrap_or(Value::Null))
 }
 
 pub async fn run_cloud_seat_action_for_paths(
@@ -1299,35 +1483,6 @@ pub async fn run_cloud_seat_action_for_paths(
     let clean_account = sanitize_account_code(account_code);
     let act = action.trim().to_ascii_lowercase();
 
-    let run_cli = |args: Vec<String>| -> Result<Value, String> {
-        let mut cmd = crate::win_quiet::quiet(std::process::Command::new(&program));
-        cmd.args(&prefix_args)
-            .args(&args)
-            .env("TAKO_SEAT_API_KEY", &api_key)
-            .env("TAKO_HOME", &paths.tako_dir)
-            .stdin(Stdio::null());
-        if paths.is_test {
-            cmd.env("HOME", &paths.home);
-        }
-        let output = cmd
-            .output()
-            .map_err(|e| format!("执行云端坐席运行时指令失败: {e}"))?;
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let parsed = serde_json::from_str::<Value>(&stdout).ok();
-        if !output.status.success() {
-            let msg = parsed
-                .as_ref()
-                .and_then(|v| v.get("error").and_then(Value::as_str))
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or(if !stderr.is_empty() { Some(stderr) } else { None })
-                .unwrap_or_else(|| "云端坐席指令执行失败".to_string());
-            return Err(msg);
-        }
-        Ok(parsed.unwrap_or(Value::Null))
-    };
-
     match act.as_str() {
         "switch" => {
             let target = clean_account.unwrap_or_else(|| "auto".to_string());
@@ -1342,19 +1497,27 @@ pub async fn run_cloud_seat_action_for_paths(
                 args.push("--gateway".to_string());
                 args.push(gateway_url);
             }
-            let out = run_cli(args)?;
-            let code = out
-                .get("account_code")
+            let out =
+                exec_cloud_seat_runner_json(paths, &program, &prefix_args, args, &api_key).await?;
+            let node_label = out
+                .get("account_tag")
                 .and_then(Value::as_str)
-                .unwrap_or("最优车舱");
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    out.get("account_code")
+                        .and_then(Value::as_str)
+                        .map(mask_seat_node_label)
+                })
+                .unwrap_or_else(|| "最优云端节点".to_string());
             let switched = out
                 .get("switched")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             if switched {
-                Ok(format!("已零重启热切换至 {code}"))
+                Ok(format!("已零重启热切换至 {node_label}"))
             } else {
-                Ok(format!("当前已在最优高额度车舱 {code}"))
+                Ok(format!("当前已在最优高额度节点 {node_label}"))
             }
         }
         "release" => {
@@ -1368,13 +1531,22 @@ pub async fn run_cloud_seat_action_for_paths(
                 rel_args.push("--gateway".to_string());
                 rel_args.push(gateway_url);
             }
-            let _ = run_cli(rel_args)?;
-            let _ = run_cli(vec![
-                "agy".to_string(),
-                "seat".to_string(),
-                "restore-personal".to_string(),
-                "--json".to_string(),
-            ]);
+            let _ =
+                exec_cloud_seat_runner_json(paths, &program, &prefix_args, rel_args, &api_key)
+                    .await?;
+            let _ = exec_cloud_seat_runner_json(
+                paths,
+                &program,
+                &prefix_args,
+                vec![
+                    "agy".to_string(),
+                    "seat".to_string(),
+                    "restore-personal".to_string(),
+                    "--json".to_string(),
+                ],
+                &api_key,
+            )
+            .await;
             Ok("已归还云端坐席并无损还原个人登录态".to_string())
         }
         _ => Err(format!("不支持的云端坐席操作: {action}")),
@@ -1696,12 +1868,93 @@ mod tests {
         let sw_msg = run_cloud_seat_action_for_paths(&paths, "switch".into(), None, Some(&ok_url))
             .await
             .unwrap();
-        assert!(sw_msg.contains("ultra-own-s2"));
+        assert!(!sw_msg.contains("ultra-own-s2") && sw_msg.contains("U20-••"));
         let rel_msg =
             run_cloud_seat_action_for_paths(&paths, "release".into(), None, Some(&ok_url))
                 .await
                 .unwrap();
         assert!(rel_msg.contains("已归还云端坐席"));
+
+        // "cli" launch also works with standalone agy-seat-runtime.mjs + pure Node/JS runtime (no tako-cli!).
+        let cli_msg = launch_cloud_seat_session_for_paths(
+            &paths,
+            "cli".into(),
+            Some("ultra-own-s2".into()),
+            Some(&ok_url),
+        )
+        .await
+        .unwrap();
+        assert!(cli_msg.contains("云端坐席 CLI"));
         h_ok.abort();
+    }
+
+    #[test]
+    fn hardware_id_cache_skips_empty_uuid_and_validates_platform_and_cli_shell_quoting() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let cache_file = hardware_id_cache_path(&paths);
+
+        // Empty UUID MUST NOT persist a fallback-only hardware-id.json!
+        let fb = resolve_or_persist_hardware_id_with(&paths, "darwin", "", "MacBook", "arm64").unwrap();
+        assert!(fb.starts_with("hw-"));
+        assert!(!cache_file.exists(), "empty UUID must not persist hardware-id.json");
+
+        // Mismatched platform cache is ignored.
+        let foreign = json!({
+            "version": 1,
+            "platform": "windows",
+            "raw_uuid": "11111111-2222-3333-4444-555555555555",
+            "hardware_id": "hw-00000000000000000000000000000000",
+            "device_hardware_id": "hw-00000000000000000000000000000000"
+        });
+        write_atomic(&cache_file, foreign.to_string().as_bytes(), true).unwrap();
+        let darwin_fb =
+            resolve_or_persist_hardware_id_with(&paths, "darwin", "", "MacBook", "arm64").unwrap();
+        assert_eq!(darwin_fb, fb);
+
+        // Valid UUID persists updated_at and skips redundant rewrite on identical call.
+        let hw = resolve_or_persist_hardware_id_with(
+            &paths,
+            "darwin",
+            "AABBCCDD-1122-3344-5566-77889900AABB",
+            "MacBook",
+            "arm64",
+        )
+        .unwrap();
+        let first_raw = fs::read_to_string(&cache_file).unwrap();
+        let parsed: Value = serde_json::from_str(&first_raw).unwrap();
+        assert!(parsed.get("updated_at").and_then(Value::as_str).is_some_and(|s| s.ends_with('Z')));
+        let hw_again = resolve_or_persist_hardware_id_with(
+            &paths,
+            "darwin",
+            "AABBCCDD-1122-3344-5566-77889900AABB",
+            "MacBook",
+            "arm64",
+        )
+        .unwrap();
+        assert_eq!(hw_again, hw);
+        assert_eq!(fs::read_to_string(&cache_file).unwrap(), first_raw);
+
+        // Shell quoting for pure-Node CLI seat runner (Unix & Windows PowerShell).
+        let unix_cmd = build_cloud_seat_cli_shell_command(
+            std::path::Path::new("/Users/John Doe/bin/node"),
+            &["/Users/John Doe/it's/agy-seat-runtime.mjs".into()],
+            Some("ultra-own-s2"),
+            "https://custom.seat.test",
+            false,
+        );
+        assert!(unix_cmd.starts_with("'/Users/John Doe/bin/node' '/Users/John Doe/it'\\''s/agy-seat-runtime.mjs' 'start' 'cli' '--restore-on-exit' '--account' 'ultra-own-s2' '--gateway' 'https://custom.seat.test'"));
+
+        let win_cmd = build_cloud_seat_cli_shell_command(
+            std::path::Path::new(r"C:\Program Files (x86)\Node\node.exe"),
+            &[r"C:\Users\O'Brian\.tako\agy-seat-runtime.mjs".into()],
+            Some("ultra-own-s2"),
+            DEFAULT_SEAT_GATEWAY_URL,
+            true,
+        );
+        assert_eq!(
+            win_cmd,
+            "& 'C:\\Program Files (x86)\\Node\\node.exe' 'C:\\Users\\O''Brian\\.tako\\agy-seat-runtime.mjs' 'start' 'cli' '--restore-on-exit' '--account' 'ultra-own-s2'"
+        );
     }
 }

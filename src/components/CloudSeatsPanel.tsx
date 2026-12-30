@@ -282,71 +282,73 @@ export function CloudSeatsPanel({
         </section>
       )}
 
-      {/* Native Desktop & CLI Launch Bar */}
-      <section className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] px-[var(--density-card-px)] py-2.5 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            data-testid="cloud-seats-launch-hub"
-            disabled={isBusy || !seatReady}
-            onClick={() => onLaunch("hub")}
-            className="tako-btn-press h-[32px] px-3.5 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
-          >
-            <Laptop className="h-3.5 w-3.5 shrink-0" />
-            <span>{busyKey === "hub:auto" ? "正在启动桌面版..." : "启动桌面版"}</span>
-          </button>
-
-          <div className="inline-flex items-center rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] overflow-hidden divide-x divide-[var(--border)]">
+      {/* Native Desktop & CLI Launch Bar (only when user has active seats or live lease) */}
+      {(totalPurchasedSeats > 0 || hasActiveSession) && (
+        <section className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] px-[var(--density-card-px)] py-2.5 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              data-testid="cloud-seats-launch-cli"
+              data-testid="cloud-seats-launch-hub"
               disabled={isBusy || !seatReady}
-              onClick={() => onLaunch("cli")}
-              className="tako-btn-press h-[32px] px-3 bg-transparent hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
+              onClick={() => onLaunch("hub")}
+              className="tako-btn-press h-[32px] px-3.5 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
             >
-              <Terminal className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
-              <span>{busyKey === "cli:auto" ? "正在启动 CLI..." : "CLI 坐席启动"}</span>
+              <Laptop className="h-3.5 w-3.5 shrink-0" />
+              <span>{busyKey === "hub:auto" ? "正在启动桌面版..." : "启动桌面版"}</span>
             </button>
 
-            <button
-              type="button"
-              data-testid="cloud-seats-launch-tui"
-              disabled={isBusy || !seatReady}
-              onClick={() => onLaunch("tui")}
-              title="打开终端坐席交互面板 (TUI)"
-              className="tako-btn-press h-[32px] px-2.5 bg-[var(--bg-subtle)]/55 hover:bg-[var(--bg-subtle)] text-[11px] font-mono font-semibold text-[var(--text-secondary)] hover:text-[var(--accent)] inline-flex items-center transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
-            >
-              <span>{busyKey === "tui:auto" ? "..." : "TUI"}</span>
-            </button>
+            <div className="inline-flex items-center rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] overflow-hidden divide-x divide-[var(--border)]">
+              <button
+                type="button"
+                data-testid="cloud-seats-launch-cli"
+                disabled={isBusy || !seatReady}
+                onClick={() => onLaunch("cli")}
+                className="tako-btn-press h-[32px] px-3 bg-transparent hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
+              >
+                <Terminal className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
+                <span>{busyKey === "cli:auto" ? "正在启动 CLI..." : "CLI 坐席启动"}</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="cloud-seats-launch-tui"
+                disabled={isBusy || !seatReady}
+                onClick={() => onLaunch("tui")}
+                title="打开终端坐席交互面板 (TUI)"
+                className="tako-btn-press h-[32px] px-2.5 bg-[var(--bg-subtle)]/55 hover:bg-[var(--bg-subtle)] text-[11px] font-mono font-semibold text-[var(--text-secondary)] hover:text-[var(--accent)] inline-flex items-center transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
+              >
+                <span>{busyKey === "tui:auto" ? "..." : "TUI"}</span>
+              </button>
+            </div>
           </div>
-        </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            data-testid="cloud-seats-hot-switch"
-            disabled={isBusy || !seatReady}
-            onClick={() => onAction("switch")}
-            className="tako-btn-press h-[32px] px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
-          >
-            <ArrowRightLeft className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
-            <span>{busyKey === "switch:auto" ? "热切中..." : "零重启热切高额度"}</span>
-          </button>
-
-          {hasActiveSession && (
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              data-testid="cloud-seats-release"
+              data-testid="cloud-seats-hot-switch"
               disabled={isBusy || !seatReady}
-              onClick={() => onAction("release")}
-              className="tako-btn-press h-[32px] px-3 rounded-[8px] border border-[var(--danger-border)] bg-[var(--danger-soft)] hover:brightness-95 text-[12px] font-medium text-[var(--danger)] inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
+              onClick={() => onAction("switch")}
+              className="tako-btn-press h-[32px] px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
             >
-              <LogOut className="h-3.5 w-3.5 shrink-0" />
-              <span>{busyKey === "release:auto" ? "归还中..." : "归还并还原个人号"}</span>
+              <ArrowRightLeft className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
+              <span>{busyKey === "switch:auto" ? "热切中..." : "零重启热切高额度"}</span>
             </button>
-          )}
-        </div>
-      </section>
+
+            {hasActiveSession && (
+              <button
+                type="button"
+                data-testid="cloud-seats-release"
+                disabled={isBusy || !seatReady}
+                onClick={() => onAction("release")}
+                className="tako-btn-press h-[32px] px-3 rounded-[8px] border border-[var(--danger-border)] bg-[var(--danger-soft)] hover:brightness-95 text-[12px] font-medium text-[var(--danger)] inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
+              >
+                <LogOut className="h-3.5 w-3.5 shrink-0" />
+                <span>{busyKey === "release:auto" ? "归还中..." : "归还并还原个人号"}</span>
+              </button>
+            )}
+          </div>
+        </section>
+      )}
 
       <AssignedNodesCard assignedAccounts={assignedAccounts} />
 

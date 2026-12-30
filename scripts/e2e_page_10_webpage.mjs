@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { createServer } from "vite";
 
+const root = fileURLToPath(new URL("../", import.meta.url));
 const SCREENSHOT_DIR =
   process.env.WEBPAGE_E2E_SHOTS ??
   path.join(process.env.PAGE_E2E_SCREENSHOT_ROOT || path.join(root, "src-tauri", "target", "page-e2e"), "page-10-webpage");
@@ -425,6 +427,7 @@ async function assertNoHorizontalOverflow(page, label) {
 }
 
 const server = await createServer({
+  root,
   server: { port: 0, strictPort: false, hmr: false },
   logLevel: "error",
 });

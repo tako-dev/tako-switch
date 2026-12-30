@@ -550,7 +550,7 @@ fn restore_traex_base_from_backup(paths: &AppPaths) -> Result<(), String> {
     write_atomic(&base_path, doc.to_string().as_bytes(), false)
 }
 
-fn find_cli_binary(paths: &AppPaths, names: &[&str]) -> Option<PathBuf> {
+pub(crate) fn find_cli_binary(paths: &AppPaths, names: &[&str]) -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = vec![
         paths.tako_dir.join("bin"),
         paths.home.join(".local").join("bin"),
@@ -2172,7 +2172,7 @@ const NPM_REGISTRY_MIRROR: &str = "https://registry.npmmirror.com";
 const AGY_CLI_MANIFEST_URL: &str = "https://dl.lven.asia/tako-switch/agy-cli/manifests/index.json";
 
 const GROK_CLI_UPDATE_GUIDANCE: &str =
-    "Grok Build 官方未提供公开版本查询接口，请在终端执行 curl -fsSL https://x.ai/cli/install.sh | bash 升级到最新版";
+    "Grok Build 官方未提供公开版本查询接口，请通过 xAI 官方安装渠道升级到最新版";
 const TRAEX_UPDATE_GUIDANCE: &str =
     "TraeX CLI 由 TRAE 官方分发，请复制安装命令重新执行即可覆盖升级到最新版";
 

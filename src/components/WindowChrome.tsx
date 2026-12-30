@@ -209,7 +209,7 @@ export function WindowsCaptionControls({
         onClick={onMinimize}
         title="最小化"
         aria-label="最小化窗口"
-        className={`w-[46px] h-full inline-flex items-center justify-center transition-colors duration-100 cursor-pointer ${idleTone} hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:bg-[var(--border)]`}
+        className={`w-[38px] min-[820px]:w-[46px] h-full inline-flex items-center justify-center transition-colors duration-100 cursor-pointer ${idleTone} hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:bg-[var(--border)]`}
       >
         <svg
           width="10"
@@ -234,7 +234,7 @@ export function WindowsCaptionControls({
         onClick={onToggleMaximize}
         title={isMaximized ? "向下还原" : "最大化"}
         aria-label={isMaximized ? "向下还原窗口" : "最大化窗口"}
-        className={`w-[46px] h-full inline-flex items-center justify-center transition-colors duration-100 cursor-pointer ${idleTone} hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:bg-[var(--border)]`}
+        className={`w-[38px] min-[820px]:w-[46px] h-full inline-flex items-center justify-center transition-colors duration-100 cursor-pointer ${idleTone} hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:bg-[var(--border)]`}
       >
         {isMaximized ? (
           <svg
@@ -287,7 +287,7 @@ export function WindowsCaptionControls({
         onClick={onClose}
         title="关闭"
         aria-label="关闭窗口"
-        className={`w-[46px] h-full inline-flex items-center justify-center transition-colors duration-100 cursor-pointer ${idleTone} hover:bg-[#e81123] hover:text-white active:bg-[#c50f1f] active:text-white`}
+        className={`w-[38px] min-[820px]:w-[46px] h-full inline-flex items-center justify-center transition-colors duration-100 cursor-pointer ${idleTone} hover:bg-[#e81123] hover:text-white active:bg-[#c50f1f] active:text-white`}
       >
         <svg
           width="10"

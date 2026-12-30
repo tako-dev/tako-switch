@@ -47,6 +47,84 @@ def run_step(name: str, cmd: list[str], cwd: Path, env: dict[str, str], timeout:
     return {"name": name, "ok": ok, "detail": detail[:500]}
 
 
+def _discover_extra_paths(base_env: dict[str, str]) -> None:
+    """Ensure cargo / rustup / homebrew are on PATH in clean macOS sandboxes."""
+    current = base_env.get("PATH", "").split(os.pathsep) if base_env.get("PATH") else []
+    candidates = [
+        str(Path.home() / ".cargo" / "bin"),
+        *sorted(glob.glob("/Users/*/botmux/.cargo/bin")),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+    ]
+    for p in candidates:
+        if p and Path(p).is_dir() and p not in current:
+            current.insert(0, p)
+    base_env["PATH"] = os.pathsep.join(current)
+
+
+def _find_playwright_chromium(search_roots: list[Path]) -> str | None:
+    patterns = [
+        "chromium_headless_shell-*/chrome-headless-shell-*/chrome-headless-shell",
+        "chromium_headless_shell-*/chrome-mac*/headless_shell",
+        "chromium-*/chrome-mac*/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+        "chromium-*/chrome-linux/chrome",
+    ]
+    for root in search_roots:
+        if not root.exists():
+            continue
+        for pat in patterns:
+            matches = sorted(root.glob(pat), reverse=True)
+            for m in matches:
+                if m.is_file() and os.access(m, os.X_OK):
+                    return str(m)
+    return None
+
+
+def _ensure_playwright_chromium(base_env: dict[str, str], repo_root: Path) -> str | None:
+    existing = base_env.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH")
+    if existing and Path(existing).is_file():
+        return existing
+
+    lab_cache = Path(base_env.get("LAB_CACHE") or tempfile.gettempdir())
+    cache_pw = lab_cache / "ms-playwright"
+    search_roots = [
+        cache_pw,
+        Path.home() / "Library" / "Caches" / "ms-playwright",
+        *[Path(p) for p in sorted(glob.glob("/Users/*/botmux/Library/Caches/ms-playwright"))],
+    ]
+    found = _find_playwright_chromium(search_roots)
+    if found:
+        base_env["PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH"] = found
+        return found
+
+    # Fallback: install chromium-headless-shell into $LAB_CACHE/ms-playwright
+    install_env = dict(base_env)
+    install_env["PLAYWRIGHT_BROWSERS_PATH"] = str(cache_pw)
+    cache_pw.mkdir(parents=True, exist_ok=True)
+    print(f"=== [SETUP] Installing chromium-headless-shell into {cache_pw} ===", flush=True)
+    proc = subprocess.run(
+        ["npx", "playwright", "install", "chromium-headless-shell"],
+        cwd=str(repo_root),
+        env=install_env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    if proc.returncode == 0:
+        found = _find_playwright_chromium([cache_pw])
+        if found:
+            base_env["PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH"] = found
+            base_env["PLAYWRIGHT_BROWSERS_PATH"] = str(cache_pw)
+            return found
+    else:
+        print(
+            f"[WARN] playwright install chromium-headless-shell failed (rc={proc.returncode}): {(proc.stderr or proc.stdout)[-400:]}",
+            file=sys.stderr,
+            flush=True,
+        )
+    return None
+
+
 def main() -> int:
     lab_out = Path(os.environ.get("LAB_OUT") or tempfile.mkdtemp(prefix="tako-wave1-labout-"))
     lab_out.mkdir(parents=True, exist_ok=True)
@@ -54,6 +132,7 @@ def main() -> int:
 
     clean_home = Path(tempfile.mkdtemp(prefix="tako-wave1-clean-home-"))
     base_env = dict(os.environ)
+    _discover_extra_paths(base_env)
     # Keep Cargo/Rustup/Node/Playwright caches accessible while isolating Tako state
     base_env["TAKO_HOME"] = str(clean_home / ".tako")
     base_env["PAGE_E2E_SCREENSHOT_ROOT"] = str(scratch_screenshots)
@@ -102,16 +181,19 @@ def main() -> int:
         runtime_mjs = REPO_ROOT / "src-tauri" / "resources" / "modules" / "cloud-seats" / "agy-seat-runtime.mjs"
         seat_test_js = """
 import assert from 'node:assert/strict';
-import { spawn, execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { spawn, execFile, execFileSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 const runtime = process.env.SEAT_RUNTIME_MJS;
 const root = mkdtempSync(join(tmpdir(), 'tb-seat-e2e-'));
 const home = join(root, 'home');
-const takoHome = join(root, 'tako');
+const takoHome = join(home, '.tako');
 mkdirSync(join(home, '.gemini', 'antigravity-cli'), { recursive: true });
 const unified = join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified');
 const personal = JSON.stringify({ token: { access_token: 'ya29.personal-clean-sbx' }, unified: true });
@@ -121,31 +203,38 @@ const ver = execFileSync(process.execPath, [runtime, '--version'], { encoding: '
 assert.match(ver, /^tako-agy-seat-runtime v0\\.3\\./);
 
 let currentAccount = 'seat-pool-a';
+let currentToken = '';
 let acquires = 0;
 const gw = createServer((req, res) => {
   let body = '';
   req.on('data', c => body += c);
   req.on('end', () => {
     res.setHeader('content-type', 'application/json');
-    if (req.url?.startsWith('/api/v1/carpool/access')) {
+    const url = req.url || '';
+    if (url.startsWith('/api/v1/carpool/access')) {
       res.end(JSON.stringify({ ok: true, allowed: true, user_id: 7 }));
-    } else if (req.url?.startsWith('/api/v1/seat/acquire')) {
+    } else if (url === '/api/v1/leases/acquire') {
       acquires++;
+      currentToken = `ya29.tako-seat.lease-${acquires}`;
       res.end(JSON.stringify({
-        lease_id: 101, provider: 'gemini', account_code: currentAccount,
-        access_token: 'ya29.seat-lease-101', expires_at: new Date(Date.now() + 1800_000).toISOString(),
-        upstream_base_url: `http://127.0.0.1:${gw.address().port}/upstream`
+        lease_id: 100 + acquires, provider: 'gemini', lease_token: currentToken,
+        account_code: currentAccount, account_email: 'seat-user@tako.local',
+        slot_no: 1, max_seats: 20, auto_switch: true, billing_covered: true,
+        installation_id: 'cloud-iid-tb', expires_at: '2099-01-01T00:00:00Z',
+        remain_quota: 500000, remain_cny: 100, reused_existing: acquires > 1,
       }));
-    } else if (req.url?.startsWith('/api/v1/seat/switch')) {
+    } else if (url === '/api/v1/leases/switch') {
       const reqJson = JSON.parse(body || '{}');
-      currentAccount = reqJson.target_account_code || 'seat-pool-b';
+      const prevAcc = currentAccount;
+      currentAccount = reqJson.account_code && reqJson.account_code !== 'auto' ? reqJson.account_code : 'seat-pool-b';
       res.end(JSON.stringify({
-        switched: true, lease_id: 102, account_code: currentAccount,
-        access_token: 'ya29.seat-lease-102', expires_at: new Date(Date.now() + 1800_000).toISOString()
+        ok: true, switched: true, already_switched: false, account_code: currentAccount, remaining_pct: 95,
+        lease: { id: 100 + acquires, provider: 'gemini', account_code: currentAccount, slot_no: 2 },
+        switch_event: { lease_id: 100 + acquires, from_account_code: prevAcc, to_account_code: currentAccount, to_slot_no: 2 },
       }));
-    } else if (req.url?.startsWith('/api/v1/seat/release') || req.url?.startsWith('/api/v1/seat/renew')) {
-      res.end(JSON.stringify({ ok: true, expires_at: new Date(Date.now() + 1800_000).toISOString() }));
-    } else if (req.url?.startsWith('/upstream/')) {
+    } else if (url === '/api/v1/leases/release' || url === '/api/v1/leases/renew') {
+      res.end(JSON.stringify({ ok: true, released: true, expires_at: '2099-01-01T00:00:00Z' }));
+    } else if (url.startsWith('/proxy/')) {
       res.end(JSON.stringify({ ok: true, account: currentAccount, auth: req.headers.authorization }));
     } else {
       res.statusCode = 404; res.end('{}');
@@ -167,27 +256,43 @@ const iv = setInterval(() => { if (existsSync(${JSON.stringify(stopFile)})) { cl
 
 const env = { ...process.env, HOME: home, USERPROFILE: home, TAKO_HOME: takoHome, TAKO_SEAT_API_KEY: 'sk-tb-clean', TAKO_SEAT_GATEWAY_URL: gwUrl, TAKO_NO_PAUSE_ON_ERROR: '1' };
 const child = spawn(process.execPath, [runtime, 'agy', 'seat', 'start', 'cli', '--restore-on-exit', '--bin', process.execPath, '--', mockClient], { env, stdio: 'pipe' });
+let childErr = '';
+child.stderr.on('data', d => childErr += d.toString());
 
-const t0 = Date.now();
-while (!existsSync(readyFile)) {
-  if (Date.now() - t0 > 12000) throw new Error('Timed out waiting for seat bridge ready');
-  await new Promise(r => setTimeout(r, 50));
+try {
+  const t0 = Date.now();
+  while (!existsSync(readyFile)) {
+    if (Date.now() - t0 > 12000) throw new Error('Timed out waiting for seat bridge ready: ' + childErr);
+    await new Promise(r => setTimeout(r, 50));
+  }
+  assert.equal(acquires, 1);
+  assert.equal(existsSync(join(home, '.tako', 'agy-seat', 'hardware-id.json')), true);
+
+  const { stdout: swOut } = await execFileAsync(process.execPath, [runtime, 'agy', 'seat', 'switch', 'seat-pool-b', '--json'], { env, encoding: 'utf8' });
+  assert.equal(JSON.parse(swOut).account_code, 'seat-pool-b');
+
+  writeFileSync(stopFile, '1');
+  await new Promise((res, rej) => { child.on('exit', c => c === 0 ? res() : rej(new Error('exit ' + c + ' ' + childErr))); });
+  const tRestore = Date.now();
+  while (readFileSync(unified, 'utf8') !== personal && Date.now() - tRestore < 5000) {
+    await new Promise(r => setTimeout(r, 50));
+  }
+  assert.equal(readFileSync(unified, 'utf8'), personal);
+  console.log('CLEAN_SANDBOX_STANDALONE_SEAT_OK', ver);
+} finally {
+  gw.close();
+  rmSync(root, { recursive: true, force: true });
 }
-assert.equal(acquires, 1);
-assert.equal(existsSync(join(takoHome, 'agy-seat', 'hardware-id.json')), true);
-
-const swOut = execFileSync(process.execPath, [runtime, 'agy', 'seat', 'switch', 'seat-pool-b', '--json'], { env, encoding: 'utf8' });
-assert.equal(JSON.parse(swOut).account_code, 'seat-pool-b');
-
-writeFileSync(stopFile, '1');
-await new Promise((res, rej) => { child.on('exit', c => c === 0 ? res() : rej(new Error('exit ' + c))); });
-await new Promise(r => setTimeout(r, 400));
-assert.equal(readFileSync(unified, 'utf8'), personal);
-gw.close();
-console.log('CLEAN_SANDBOX_STANDALONE_SEAT_OK', ver);
 """
         seat_env = dict(base_env)
         seat_env["SEAT_RUNTIME_MJS"] = str(runtime_mjs)
+        seat_env["TAKO_DEV"] = "1"
+        seat_env["NO_PROXY"] = "127.0.0.1,localhost"
+        seat_env["no_proxy"] = "127.0.0.1,localhost"
+        seat_env["HTTP_PROXY"] = ""
+        seat_env["HTTPS_PROXY"] = ""
+        seat_env["http_proxy"] = ""
+        seat_env["https_proxy"] = ""
         summary.append(
             run_step(
                 "02. Clean-sandbox standalone agy-seat-runtime (zero tako-cli)",
@@ -199,7 +304,8 @@ console.log('CLEAN_SANDBOX_STANDALONE_SEAT_OK', ver);
         )
 
         # 3. Rust Microkernel + Orphan Watchdog + Minisign Module Host + v2.4.x Compatibility Tests
-        if shutil.which("cargo"):
+        cargo_bin = shutil.which("cargo", path=base_env.get("PATH"))
+        if cargo_bin:
             for mod_label, test_filter in [
                 ("03a. Rust window_lifecycle (30s destroy & SwitchTxGuard)", "window_lifecycle::"),
                 ("03b. Rust module_host (Minisign Ed25519 & HTTPS tako-cli)", "module_host"),
@@ -210,14 +316,24 @@ console.log('CLEAN_SANDBOX_STANDALONE_SEAT_OK', ver);
                 summary.append(
                     run_step(
                         mod_label,
-                        ["cargo", "test", "--lib", test_filter],
+                        [cargo_bin, "test", "--lib", test_filter],
                         REPO_ROOT / "src-tauri",
                         base_env,
                         timeout=300,
                     )
                 )
+        else:
+            summary.append(
+                {
+                    "name": "03. Rust cargo discovery",
+                    "ok": False,
+                    "detail": f"cargo not found in PATH={base_env.get('PATH', '')[:200]}",
+                }
+            )
 
         # 4. All 12 Per-Page Real Chromium Playwright E2E Suites
+        chromium_exe = _ensure_playwright_chromium(base_env, REPO_ROOT)
+        print(f"Resolved PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH={chromium_exe or '(default)'}", flush=True)
         page_scripts = sorted(glob.glob(str(REPO_ROOT / "scripts" / "e2e_page_*.mjs")))
         if len(page_scripts) < 12:
             summary.append(

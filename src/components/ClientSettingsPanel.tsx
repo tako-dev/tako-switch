@@ -35,7 +35,11 @@ import {
 import { formatUnsupportedPlatformMessage } from "../lib/install-progress";
 import { AppBrandIcon } from "./BrandIcons";
 import { CloudSeatBrandMark } from "./CloudSeatBrandMark";
-import { resolveActiveSeatTag, resolvePurchasedSeats } from "./cloud-seat-format";
+import {
+  resolveActiveSeatTag,
+  resolvePurchasedSeats,
+  scrubCloudSeatText,
+} from "./cloud-seat-format";
 import { MaxContextLengthCard } from "./MaxContextLengthCard";
 import {
   APP_DISPLAY_NAMES,
@@ -150,10 +154,15 @@ function getUiPatchPresentation(app: AppSnapshot): {
 }
 
 function sanitizeDiagnosticNote(note: string): string {
-  return note
-    .replace(/127\.0\.0\.1:\d+/g, "本地网关")
-    .replace(/localhost:\d+/g, "本地网关")
-    .replace(/\b(?:tako-managed-[a-z0-9-]+|sk-[a-z0-9_-]*placeholder[a-z0-9_-]*|placeholder[_-]?token[a-z0-9_-]*)\b/gi, "本地托管凭据");
+  return scrubCloudSeatText(
+    note
+      .replace(/127\.0\.0\.1:\d+/g, "本地网关")
+      .replace(/localhost:\d+/g, "本地网关")
+      .replace(
+        /\b(?:tako-managed-[a-z0-9-]+|sk-[a-z0-9_-]*placeholder[a-z0-9_-]*|placeholder[_-]?token[a-z0-9_-]*)\b/gi,
+        "本地托管凭据",
+      ),
+  );
 }
 
 export function ClientSettingsPanel({
@@ -762,6 +771,10 @@ export function ClientSettingsPanel({
             const activeLease = cloudSeats.activeLeases[0] ?? null;
             const activeSeatTag = resolveActiveSeatTag(cloudSeats);
             const purchasedSeats = resolvePurchasedSeats(cloudSeats);
+            const hasSeatAccess =
+              purchasedSeats > 0 ||
+              Boolean(activeLease) ||
+              Boolean(cloudSeats.mySummary?.hasActiveLease);
             const seatReady = cloudSeats.seatRuntimeReady ?? true;
             return (
               <div
@@ -798,7 +811,7 @@ export function ClientSettingsPanel({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
-                  {onLaunchCloudSeat && (
+                  {hasSeatAccess && onLaunchCloudSeat && (
                     <>
                       <button
                         type="button"
@@ -827,9 +840,13 @@ export function ClientSettingsPanel({
                       type="button"
                       data-testid="agy-open-cloud-seats-panel"
                       onClick={onOpenCloudSeats}
-                      className="tako-btn-press h-[30px] px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+                      className={
+                        hasSeatAccess
+                          ? "tako-btn-press h-[30px] px-3 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+                          : "tako-btn-press h-[30px] px-3.5 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+                      }
                     >
-                      <span>打开云端坐席面板 →</span>
+                      <span>{hasSeatAccess ? "打开云端坐席面板 →" : "前往开通 →"}</span>
                     </button>
                   )}
                 </div>

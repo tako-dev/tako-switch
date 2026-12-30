@@ -395,10 +395,10 @@ function installPage01Mock(config = {}) {
         takoClientId: null,
         managedByTakoCli: false,
         canOneClickInstall: false,
-        installSource: "system",
-        installed: true,
-        binaryPath: "/usr/local/bin/traex",
-        version: "0.213.1",
+        installSource: config.traexInstalled === false ? "none" : "system",
+        installed: config.traexInstalled !== false,
+        binaryPath: config.traexInstalled === false ? null : "/usr/local/bin/traex",
+        version: config.traexInstalled === false ? null : "0.213.1",
         mode: "fusion",
         supportedModes: ["fusion", "tako", "official"],
         configPath: "~/.trae/tako.traecli.toml",
@@ -961,12 +961,19 @@ function installPage01Mock(config = {}) {
   };
 }
 
-const FORBIDDEN_JARGON = ["白名单", "选车", "车舱", "拼车", "上车"];
+const FORBIDDEN_JARGON = ["白名单", "选车", "车舱", "拼车", "上车", "内测", "绿色保底"];
 
 async function assertZeroJargonAndCleanLayout(page, label) {
   const audit = await page.evaluate((forbidden) => {
     const bodyText = document.body.innerText || "";
+    const titlesText = Array.from(document.querySelectorAll("[title]"))
+      .map((el) => el.getAttribute("title") || "")
+      .join("\n");
+    const combinedText = `${bodyText}\n${titlesText}`;
     const hitJargon = forbidden.filter((word) => bodyText.includes(word));
+    const rawInstallRe =
+      /\b(?:curl|wget|irm|iwr)\b[\s\S]*?\|\s*(?:sudo\s+)?(?:ba|z)?sh\b|\b(?:irm|iwr)\b[\s\S]*?\|\s*iex\b/i;
+    const hasRawInstallScript = rawInstallRe.test(combinedText);
     const vw = window.innerWidth;
     const docOverflow = document.documentElement.scrollWidth - vw;
 
@@ -991,6 +998,7 @@ async function assertZeroJargonAndCleanLayout(page, label) {
 
     return {
       hitJargon,
+      hasRawInstallScript,
       docOverflow,
       brokenImgs,
       rowOverflows,
@@ -1002,6 +1010,11 @@ async function assertZeroJargonAndCleanLayout(page, label) {
     audit.hitJargon,
     [],
     `[${label}] Forbidden jargon detected: ${audit.hitJargon.join(", ")}`,
+  );
+  assert.equal(
+    audit.hasRawInstallScript,
+    false,
+    `[${label}] Raw curl|bash or irm|iex install script leaked into DOM or title attribute!`,
   );
   assert.equal(
     audit.hasRawInternalSeatSlug,
@@ -1173,6 +1186,7 @@ try {
       theme: "light",
       homeEntryView: "cli",
       takoCliInstalled: false,
+      traexInstalled: false,
       cloudSeatsAllowed: false,
     });
 
@@ -1182,6 +1196,17 @@ try {
       0,
       "Cloud Seats strip must render ZERO DOM when not allowed",
     );
+
+    // Uninstalled TraeX (whose backend installCommand is curl ... | bash) must NEVER expose raw script
+    const traexRow = page.getByTestId("overview-cli-traex");
+    const traexText = await traexRow.innerText();
+    assert.ok(
+      traexText.includes("安装官方客户端并启用命令行工具后自动识别") &&
+        !traexText.includes("curl") &&
+        !traexText.includes("bash"),
+      `Uninstalled TraeX must display calm Chinese manual hint without curl|bash, got: ${traexText}`,
+    );
+    await page.getByTestId("cli-guide-traex").waitFor({ state: "visible" });
 
     const banner = page.getByTestId("tako-cli-engine-banner");
     await banner.waitFor({ state: "visible" });

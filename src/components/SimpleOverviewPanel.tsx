@@ -114,7 +114,6 @@ interface SimpleOverviewPanelProps {
   onOpenGrowth: (openPoster?: boolean) => void;
   onHideGrowthCard: () => void;
   onOpenModelSquare: () => void;
-  onOpenParetoBoard?: () => void;
   onOAuthLogin: () => void;
   onNotify: (message: string) => void;
   cloudSeats?: CloudSeatsSnapshot | null;
@@ -275,7 +274,6 @@ export function SimpleOverviewPanel({
   onOpenGrowth,
   onHideGrowthCard,
   onOpenModelSquare,
-  onOpenParetoBoard,
   onOAuthLogin,
   onNotify,
   cloudSeats = null,
@@ -1057,6 +1055,10 @@ export function SimpleOverviewPanel({
         const activeLease = cloudSeats.activeLeases[0] ?? null;
         const activeSeatTag = resolveActiveSeatTag(cloudSeats);
         const purchasedSeats = resolvePurchasedSeats(cloudSeats);
+        const hasSeatAccess =
+          purchasedSeats > 0 ||
+          Boolean(activeLease) ||
+          Boolean(cloudSeats.mySummary?.hasActiveLease);
         const seatReady = cloudSeats.seatRuntimeReady ?? true;
         return (
           <section
@@ -1088,7 +1090,7 @@ export function SimpleOverviewPanel({
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
-              {onLaunchCloudSeat && (
+              {hasSeatAccess && onLaunchCloudSeat && (
                 <button
                   type="button"
                   data-testid="simple-cloud-seats-launch"
@@ -1107,7 +1109,7 @@ export function SimpleOverviewPanel({
                   onClick={onOpenCloudSeats}
                   className="tako-btn-press h-6 px-2 rounded-[6px] text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-card)] inline-flex items-center gap-0.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
                 >
-                  <span>进入面板</span>
+                  <span>{hasSeatAccess ? "进入面板" : "前往开通"}</span>
                   <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                 </button>
               )}
@@ -1309,19 +1311,6 @@ export function SimpleOverviewPanel({
                 <div className="pt-1 flex items-center justify-between gap-2 text-[11.5px] text-[var(--text-muted)]">
                   <span>CLI、IDE 插件与全量模型请切顶部「开发者」</span>
                   <div className="flex items-center gap-3 shrink-0 ml-auto">
-                    {onOpenParetoBoard && (
-                      <button
-                        type="button"
-                        data-testid="simple-guide-open-pareto"
-                        onClick={() => {
-                          setShowGuide(false);
-                          onOpenParetoBoard();
-                        }}
-                        className="text-[var(--accent)] font-semibold hover:underline cursor-pointer shrink-0"
-                      >
-                        帕累托能力榜 →
-                      </button>
-                    )}
                     <button
                       type="button"
                       onClick={() => {

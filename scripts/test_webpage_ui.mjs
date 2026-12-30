@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { createServer } from "vite";
 
-if (!process.env.PLAYWRIGHT_MODULE) {
-  throw new Error("Set PLAYWRIGHT_MODULE to an installed playwright/index.mjs path.");
-}
-const { chromium } = await import(pathToFileURL(process.env.PLAYWRIGHT_MODULE).href);
+const root = fileURLToPath(new URL("../", import.meta.url));
+const { chromium } = process.env.PLAYWRIGHT_MODULE
+  ? await import(pathToFileURL(path.resolve(process.env.PLAYWRIGHT_MODULE)).href)
+  : await import("playwright");
 
-const URL = process.env.TAKO_TEST_URL ?? "http://127.0.0.1:1420/";
 const SCREENSHOT_DIR = process.env.WEBPAGE_UI_SHOTS ?? "/tmp/tako-webpage-ui-shots";
 fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
 
@@ -142,6 +142,8 @@ function installMock(init) {
       preferChineseUi: true,
       uiDensity: density,
       themePref: theme,
+      uiMode: "developer",
+      uiModeSelected: true,
       mcp: mcpState,
       hiddenApps: [],
     },
@@ -297,10 +299,45 @@ function installMock(init) {
   };
 }
 
-const browser = await chromium.launch({
-  channel: process.env.PLAYWRIGHT_CHANNEL ?? "chrome",
-  headless: true,
-});
+let server;
+let baseUrl = process.env.TAKO_TEST_URL;
+if (!baseUrl) {
+  server = await createServer({
+    root,
+    server: { host: "127.0.0.1", port: 0, strictPort: false, hmr: false },
+  });
+  await server.listen();
+  const address = server.httpServer.address();
+  const port = typeof address === "object" && address ? address.port : 1420;
+  baseUrl = `http://127.0.0.1:${port}/`;
+}
+
+const launchCandidates = [
+  ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
+    ? [{ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH }]
+    : []),
+  ...(process.env.PLAYWRIGHT_CHANNEL
+    ? [{ headless: true, channel: process.env.PLAYWRIGHT_CHANNEL }]
+    : []),
+  { headless: true },
+  { headless: true, channel: "chrome" },
+  {
+    headless: true,
+    executablePath:
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  },
+];
+let browser;
+let lastErr;
+for (const opts of launchCandidates) {
+  try {
+    browser = await chromium.launch(opts);
+    break;
+  } catch (err) {
+    lastErr = err;
+  }
+}
+if (!browser) throw lastErr;
 
 try {
   for (const viewport of [
@@ -311,7 +348,7 @@ try {
       const ctx = await browser.newContext({ viewport });
       const page = await ctx.newPage();
       await page.addInitScript(installMock, { theme, density: "compact" });
-      await page.goto(URL, { waitUntil: "networkidle" });
+      await page.goto(baseUrl, { waitUntil: "networkidle" });
 
       // 1. Overview: classic desktop client rows intact + 3 capability cards visible
       await page.getByTestId("overview-webpage-card").waitFor();
@@ -346,9 +383,11 @@ try {
 
       // Search filter
       await page.getByTestId("webpage-sites-search").fill("campaign");
+      await page.getByTestId("webpage-site-row-portfolio").waitFor({ state: "detached" });
       assert.equal(await page.getByTestId("webpage-site-row-campaign-preview").count(), 1);
       assert.equal(await page.getByTestId("webpage-site-row-portfolio").count(), 0);
       await page.getByTestId("webpage-sites-search").fill("");
+      await page.getByTestId("webpage-site-row-portfolio").waitFor({ state: "visible" });
 
       const wpOverflow = await page.evaluate(() => ({
         doc: document.documentElement.scrollWidth,
@@ -375,4 +414,5 @@ try {
   }
 } finally {
   await browser.close();
+  await server?.close();
 }

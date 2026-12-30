@@ -77,6 +77,7 @@ import { AppBrandIcon, IdeEditorIcon, IdePluginIcon } from "./BrandIcons";
 import { CliToolsSection } from "./CliToolsSection";
 import { CloudSeatBrandMark } from "./CloudSeatBrandMark";
 import { resolveActiveSeatTag, resolvePurchasedSeats } from "./cloud-seat-format";
+import { RemoteSyncStrip } from "./RemoteSyncStrip";
 import type { McpToolKey } from "./McpInlineTheater";
 import {
   APP_DISPLAY_NAMES,
@@ -164,6 +165,10 @@ interface OverviewPanelProps {
   busyCloudSeatKey?: string | null;
   onOpenCloudSeats?: () => void;
   onLaunchCloudSeat?: (target: CloudSeatLaunchTarget, accountCode?: string | null) => void;
+  remoteHubAllowed?: boolean;
+  remoteAccountIdentity?: string;
+  onOpenRemote?: () => void;
+  onRemoteAccessRevoked?: () => void;
 }
 
 const MODE_OPTIONS: { id: "official" | "tako"; label: string }[] = [
@@ -361,6 +366,10 @@ export function OverviewPanel({
   busyCloudSeatKey = null,
   onOpenCloudSeats,
   onLaunchCloudSeat,
+  remoteHubAllowed = false,
+  remoteAccountIdentity,
+  onOpenRemote,
+  onRemoteAccessRevoked,
 }: OverviewPanelProps) {
   const appsById = new Map((dashboard?.apps ?? []).map((app) => [app.id, app]));
   const desktopOrder = normalizeOrder(dashboard?.state.desktopAppOrder, CLIENT_ORDER);
@@ -1588,11 +1597,30 @@ export function OverviewPanel({
         );
       })}
 
+      {/* Remote Sync Strip (strict 简洁 ⊂ 专业 superset parity; ZERO DOM when not allowed) */}
+      {remoteHubAllowed === true && onOpenRemote && (
+        <RemoteSyncStrip
+          key={
+            remoteAccountIdentity ??
+            (dashboard?.account.loggedIn
+              ? `${dashboard.account.activeKeyId ?? ""}|${dashboard.account.maskedKey ?? ""}|${dashboard.state.baseUrl ?? ""}`
+              : "logged_out")
+          }
+          onOpenManage={onOpenRemote}
+          onNotify={onNotify ?? (() => {})}
+          onAccessRevoked={onRemoteAccessRevoked}
+        />
+      )}
+
       {/* Cloud Seats Entry Strip (ZERO DOM when not allowed) */}
       {cloudSeats?.allowed === true && (() => {
         const activeLease = cloudSeats.activeLeases[0] ?? null;
         const activeSeatTag = resolveActiveSeatTag(cloudSeats);
         const purchasedSeats = resolvePurchasedSeats(cloudSeats);
+        const hasSeatAccess =
+          purchasedSeats > 0 ||
+          Boolean(activeLease) ||
+          Boolean(cloudSeats.mySummary?.hasActiveLease);
         const seatReady = cloudSeats.seatRuntimeReady ?? true;
         const remainCny = cloudSeats.user?.remainCny;
         const summaryParts: string[] = [];
@@ -1638,7 +1666,7 @@ export function OverviewPanel({
             </div>
 
             <div className="flex items-center gap-1.5 flex-wrap shrink-0">
-              {onLaunchCloudSeat && (
+              {hasSeatAccess && onLaunchCloudSeat && (
                 <>
                   <button
                     type="button"
@@ -1667,9 +1695,13 @@ export function OverviewPanel({
                   type="button"
                   data-testid="open-cloud-seats-panel"
                   onClick={onOpenCloudSeats}
-                  className="tako-btn-press h-[28px] px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[11.5px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
+                  className={
+                    hasSeatAccess
+                      ? "tako-btn-press h-[28px] px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[11.5px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
+                      : "tako-btn-press h-[28px] px-3 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11.5px] font-medium inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
+                  }
                 >
-                  <span>坐席面板 →</span>
+                  <span>{hasSeatAccess ? "坐席面板 →" : "前往开通 →"}</span>
                 </button>
               )}
             </div>

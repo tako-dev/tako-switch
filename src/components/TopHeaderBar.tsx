@@ -241,13 +241,15 @@ export function TopHeaderBar({
     >
       {/* Left: Brand + Mode Switcher on Home, Prominent Back + Title on Subpages */}
       <div
-        className={`flex items-center gap-2 min-[820px]:gap-2.5 min-w-0 shrink-0 ${
-          isSubpage ? "max-w-[54%]" : ""
+        className={`flex items-center gap-1.5 min-[820px]:gap-2.5 min-w-0 ${
+          isSubpage ? "flex-1 max-w-[56%]" : "shrink-0"
         }`}
       >
         <div
           data-tauri-drag-region="deep"
-          className={`flex items-center gap-1.5 min-[820px]:gap-2 min-w-0 shrink-0 transition-opacity ${
+          className={`flex items-center gap-1.5 min-[820px]:gap-2 min-w-0 ${
+            isSubpage ? "flex-1" : "shrink-0"
+          } transition-opacity ${
             !windowFocused ? "opacity-80" : ""
           }`}
         >
@@ -258,15 +260,18 @@ export function TopHeaderBar({
                 data-testid="topbar-back-home"
                 onClick={onGoHome}
                 title="返回首页 (Esc)"
-                className="h-8 px-3 -ml-1 rounded-[9px] border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] text-[12.5px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer shrink-0 shadow-[var(--shadow-card)]"
+                aria-label="返回首页"
+                className="h-8 px-2 min-[780px]:px-3 -ml-1 rounded-[9px] border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] text-[12px] min-[780px]:text-[12.5px] font-semibold inline-flex items-center gap-1 min-[780px]:gap-1.5 transition cursor-pointer shrink-0 shadow-[var(--shadow-card)] whitespace-nowrap"
               >
-                <ArrowLeft className="h-3.5 w-3.5 text-[var(--text-primary)]" />
-                <span>返回首页</span>
+                <ArrowLeft className="h-3.5 w-3.5 text-[var(--text-primary)] shrink-0" />
+                <span>
+                  <span className="hidden min-[780px]:inline">返回</span>首页
+                </span>
               </button>
               <span className="text-[var(--border-strong)] shrink-0">/</span>
               <span
                 data-testid="topbar-subpage-title"
-                className="text-[13.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] truncate"
+                className="text-[13px] min-[780px]:text-[13.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] truncate min-w-0"
               >
                 {subpageTitle(activeRoute, isEnterprise)}
               </span>
@@ -278,7 +283,7 @@ export function TopHeaderBar({
               </div>
               <span
                 data-testid="topbar-brand-title"
-                className="text-[13.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] whitespace-nowrap shrink-0"
+                className="hidden min-[780px]:inline text-[13.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] whitespace-nowrap shrink-0"
               >
                 Tako Switch
               </span>
@@ -337,11 +342,11 @@ export function TopHeaderBar({
       <div data-tauri-drag-region className="flex-1 h-full min-w-[4px]" />
 
       {/* Right App Actions (Recharge + Account + Tools) + Native Windows Caption Controls */}
-      <div className="flex items-center h-full min-w-0 shrink-0 ml-auto">
+      <div className="flex items-center h-full min-w-0 shrink ml-auto">
         <div
           data-tauri-drag-region="false"
           className={`flex items-center gap-1 min-[800px]:gap-1.5 min-w-0 ${
-            isWindows ? "pr-1.5" : ""
+            isWindows ? "pr-1 min-[820px]:pr-1.5" : ""
           }`}
         >
           {account?.loggedIn ? (
@@ -352,14 +357,21 @@ export function TopHeaderBar({
                   data-testid="topbar-recharge"
                   onClick={() => void api.openUrl(walletUrl)}
                   title="前往 Tako 钱包充值"
-                  className="h-8 px-2 min-[800px]:px-2.5 rounded-[9px] border border-[var(--accent)]/30 bg-[var(--accent-soft)] hover:bg-[var(--accent)] hover:text-white text-[var(--accent)] text-[12px] font-medium inline-flex items-center gap-1 min-[800px]:gap-1.5 transition cursor-pointer shrink-0 whitespace-nowrap"
+                  aria-label="充值"
+                  className={`h-8 rounded-[9px] border border-[var(--accent)]/30 bg-[var(--accent-soft)] hover:bg-[var(--accent)] hover:text-white text-[var(--accent)] text-[12px] font-medium inline-flex items-center transition cursor-pointer shrink-0 whitespace-nowrap ${
+                    isWindows
+                      ? "w-8 px-0 justify-center min-[800px]:w-auto min-[800px]:px-2.5 min-[800px]:gap-1.5"
+                      : "px-2 min-[800px]:px-2.5 gap-1 min-[800px]:gap-1.5"
+                  }`}
                 >
                   <Wallet className="h-3.5 w-3.5 shrink-0" />
-                  <span>充值</span>
+                  <span className={isWindows ? "hidden min-[800px]:inline" : ""}>
+                    充值
+                  </span>
                 </button>
               )}
 
-              <div className="relative min-w-0" ref={popoverRef}>
+              <div className="relative min-w-0 shrink" ref={popoverRef}>
                 <button
                   type="button"
                   data-testid="topbar-key-switcher"
@@ -760,18 +772,24 @@ export function TopHeaderBar({
               </div>
             </>
           ) : (
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1 min-[820px]:gap-1.5 min-w-0">
               {savedKeys.length > 0 && (
-                <div className="relative" ref={popoverRef}>
+                <div className="relative min-w-0 shrink-0" ref={popoverRef}>
                   <button
                     type="button"
                     data-testid="topbar-saved-keys-logged-out"
                     onClick={() => setAccountOpen((prev) => !prev)}
-                    className="h-8 px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer"
+                    title={`已存密钥 (${savedKeys.length})`}
+                    className="h-8 px-1.5 min-[820px]:px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[11.5px] min-[820px]:text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1 min-[820px]:gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
                   >
-                    <KeyRound className="h-3.5 w-3.5 text-[var(--accent)]" />
-                    <span>已存密钥 ({savedKeys.length})</span>
-                    <ChevronDown className="h-3 w-3 text-[var(--text-muted)]" />
+                    <KeyRound className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
+                    <span className="hidden min-[820px]:inline">
+                      已存密钥 ({savedKeys.length})
+                    </span>
+                    <span className="min-[820px]:hidden tabular-nums">
+                      密钥({savedKeys.length})
+                    </span>
+                    <ChevronDown className="hidden min-[780px]:inline h-3 w-3 text-[var(--text-muted)] shrink-0" />
                   </button>
                   {accountOpen && (
                     <div className="absolute right-0 mt-1.5 w-[296px] rounded-[13px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-modal)] p-3 z-40 flex flex-col gap-2">
@@ -846,9 +864,9 @@ export function TopHeaderBar({
                 data-testid="topbar-key-login"
                 onClick={onOpenKeyModal}
                 title="使用 API Key 登录"
-                className="h-8 px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer"
+                className="h-8 px-1.5 min-[820px]:px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[11.5px] min-[820px]:text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 min-[820px]:gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
               >
-                <KeyRound className="h-3.5 w-3.5" />
+                <KeyRound className="hidden min-[780px]:inline h-3.5 w-3.5 shrink-0" />
                 <span>Key 登录</span>
               </button>
               {onOpenRegister && (
@@ -856,7 +874,7 @@ export function TopHeaderBar({
                   type="button"
                   data-testid="header-register"
                   onClick={onOpenRegister}
-                  className="h-8 px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
+                  className="h-8 px-1.5 min-[820px]:px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[11.5px] min-[820px]:text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer whitespace-nowrap shrink-0"
                 >
                   注册
                 </button>
@@ -866,7 +884,7 @@ export function TopHeaderBar({
                 data-testid="topbar-oauth-login"
                 onClick={onOAuthLogin}
                 disabled={loggingIn}
-                className="h-8 px-3 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium transition cursor-pointer disabled:opacity-60"
+                className="h-8 px-2 min-[820px]:px-3 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11.5px] min-[820px]:text-[12px] font-medium transition cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
               >
                 {loggingIn ? "登录中..." : "登录 Tako"}
               </button>

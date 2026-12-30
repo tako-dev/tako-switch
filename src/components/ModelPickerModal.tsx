@@ -2177,24 +2177,31 @@ export function ModelPickerModal({
               >
                 {data ? `${filteredModels.length} 个模型` : "加载中..."}
               </span>
-              {isSimpleMode && !deferredSearch.trim() && (
-                <button
-                  type="button"
-                  onClick={() => setSimpleShowAll((prev) => !prev)}
-                  className="h-6 px-2 rounded-[6px] border border-[var(--border)] bg-[var(--bg-canvas)]/70 hover:bg-[var(--bg-subtle)] text-[10.5px] text-[var(--accent)] font-medium transition cursor-pointer whitespace-nowrap"
+              {isSimpleMode && (
+                <div
+                  data-testid="plaza-simple-mode-banner"
+                  className="inline-flex items-center gap-1.5 shrink-0"
                 >
-                  {simpleShowAll ? "仅看精选" : "展开全部"}
-                </button>
-              )}
-              {isSimpleMode && onSwitchToDeveloperMode && (
-                <button
-                  type="button"
-                  data-testid="plaza-switch-to-dev-btn"
-                  onClick={onSwitchToDeveloperMode}
-                  className="text-[11px] font-medium text-[var(--accent)] hover:underline shrink-0 whitespace-nowrap cursor-pointer"
-                >
-                  开发者模式 →
-                </button>
+                  {!deferredSearch.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => setSimpleShowAll((prev) => !prev)}
+                      className="h-6 px-2 rounded-[6px] border border-[var(--border)] bg-[var(--bg-canvas)]/70 hover:bg-[var(--bg-subtle)] text-[10.5px] text-[var(--accent)] font-medium transition cursor-pointer whitespace-nowrap"
+                    >
+                      {simpleShowAll ? "仅看精选" : "展开全部"}
+                    </button>
+                  )}
+                  {onSwitchToDeveloperMode && (
+                    <button
+                      type="button"
+                      data-testid="plaza-switch-to-dev-btn"
+                      onClick={onSwitchToDeveloperMode}
+                      className="text-[11px] font-medium text-[var(--accent)] hover:underline shrink-0 whitespace-nowrap cursor-pointer"
+                    >
+                      开发者模式 →
+                    </button>
+                  )}
+                </div>
               )}
               {activeFetchAppId === "codex" &&
                 (codexSeriesFold?.foldedIds.length ?? 0) > 0 &&

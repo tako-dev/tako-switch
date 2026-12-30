@@ -855,22 +855,44 @@ fn resolve_mcp_watchdog_interval() -> Duration {
 
 #[cfg(unix)]
 struct ParentWatchdog {
-    initial_ppid: u32,
+    explicit_pid: Option<u32>,
+    boot_ppid: u32,
+}
+
+#[cfg(unix)]
+fn is_unix_pid_alive(pid: u32) -> bool {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return false;
+    }
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let rc = unsafe { kill(pid as i32, 0) };
+    if rc == 0 {
+        return true;
+    }
+    // EPERM (1 on macOS & Linux) means the process is alive under another uid/sandbox.
+    std::io::Error::last_os_error().raw_os_error() == Some(1)
 }
 
 #[cfg(unix)]
 impl ParentWatchdog {
+    fn from_explicit(explicit_pid: Option<u32>) -> Self {
+        Self {
+            explicit_pid,
+            boot_ppid: std::os::unix::process::parent_id(),
+        }
+    }
+
     fn capture() -> Self {
-        let initial_ppid = parse_explicit_parent_pid_from_args(std::env::args())
-            .unwrap_or_else(std::os::unix::process::parent_id);
-        Self { initial_ppid }
+        Self::from_explicit(parse_explicit_parent_pid_from_args(std::env::args()))
     }
 
     fn is_parent_alive(&self) -> bool {
-        if self.initial_ppid <= 1 {
-            return false;
+        if let Some(pid) = self.explicit_pid {
+            return is_unix_pid_alive(pid);
         }
-        std::os::unix::process::parent_id() == self.initial_ppid
+        !(self.boot_ppid > 1 && std::os::unix::process::parent_id() != self.boot_ppid)
     }
 }
 
@@ -5714,6 +5736,28 @@ mod tests {
             parse_explicit_parent_pid_from_args(["tako-switch", "mcp-server"]),
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_parent_pid_probes_liveness_without_false_self_kill() {
+        // Explicit PID != direct parent_id() (e.g. grandparent or wrapper) must stay alive while PID exists.
+        let self_pid = std::process::id();
+        assert_ne!(self_pid, std::os::unix::process::parent_id());
+        let wd_self = ParentWatchdog::from_explicit(Some(self_pid));
+        assert!(wd_self.is_parent_alive(), "alive explicit PID must not trigger self-kill");
+
+        // Spawn a short-lived child and verify watchdog tracks live -> exited transition.
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 2"])
+            .spawn()
+            .expect("spawn probe child");
+        let child_pid = child.id();
+        let wd_child = ParentWatchdog::from_explicit(Some(child_pid));
+        assert!(wd_child.is_parent_alive(), "running explicit PID must be reported alive");
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(!wd_child.is_parent_alive(), "reaped explicit PID must be reported dead");
     }
 
     #[cfg(unix)]

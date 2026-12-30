@@ -36,7 +36,11 @@ import {
 } from "../lib/plaza-pricing";
 import { CliToolIcon } from "./BrandIcons";
 import { ModelFamilyIcon } from "./ModelIcons";
-import { CLI_TOOL_SHORT_NAMES, formatVersion } from "./UiPrimitives";
+import {
+  CLI_TOOL_SHORT_NAMES,
+  formatVersion,
+  isRawInstallScript,
+} from "./UiPrimitives";
 
 interface CliToolDetailPanelProps {
   toolId: CliToolId;
@@ -67,14 +71,6 @@ interface CliToolDetailPanelProps {
   onChangeWorkDir: (workDir: string) => void;
   onRefresh: () => void;
   onNotify: (message: string) => void;
-}
-
-const RAW_INSTALL_SCRIPT_RE =
-  /\b(?:curl|wget|irm|iwr)\b[\s\S]*?\|\s*(?:sudo\s+)?(?:ba|z)?sh\b|\b(?:irm|iwr)\b[\s\S]*?\|\s*iex\b/i;
-
-function isRawInstallScript(text: string | null | undefined): boolean {
-  if (!text) return false;
-  return RAW_INSTALL_SCRIPT_RE.test(text);
 }
 
 function sanitizeConfigPreview(raw: string): string {

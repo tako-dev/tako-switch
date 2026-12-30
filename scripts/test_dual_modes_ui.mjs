@@ -2247,7 +2247,7 @@ async function runBrowserCases() {
     await context.close();
   }
 
-  // 12. Pareto Frontier Ranking Board (820x650 Light + Dark + Simple Mode Direct Entry)
+  // 12. L1 Ratified Subtraction: Pareto Board Removed -> Clean Web Board Link in Model Square (Light)
   {
     const { context, page, pageErrors } = await openPage(
       {
@@ -2259,61 +2259,35 @@ async function runBrowserCases() {
       { width: 820, height: 650 },
     );
 
-    // Open guide modal in Simple Mode -> jump straight to Pareto ranking board
+    // Guide modal in Simple Mode no longer exposes removed Pareto board shortcut
     await page.getByTestId("simple-open-guide").click();
-    await page.getByTestId("simple-guide-open-pareto").click();
-    await page.getByTestId("pareto-board-view").waitFor({ state: "visible" });
-    await page.getByTestId("pareto-picks-strip").waitFor({ state: "visible" });
-    await page.getByTestId("pareto-pick-flagship").waitFor({ state: "visible" });
-    await page.getByTestId("pareto-pick-sweetspot").waitFor({ state: "visible" });
-    await page.getByTestId("pareto-pick-budget").waitFor({ state: "visible" });
-    await page.getByTestId("pareto-chart-card").waitFor({ state: "visible" });
-    await page.getByTestId("pareto-frontier-line").waitFor({ state: "visible" });
-    await page.getByTestId("pareto-ranking-table").waitFor({ state: "visible" });
-
-    // Verify full catalog is plotted on Pareto board even in Simple Mode (7 ranked models, 4 frontier)
-    const totalRows = await page.locator('[data-testid^="pareto-row-"]').count();
-    assert.equal(totalRows, 7, `Pareto board should plot all 7 ranked models (got ${totalRows})`);
-
-    // Filter to frontier-only -> exactly 4 frontier models remain
-    await page.getByTestId("pareto-scope-frontier").click();
-    const frontierRows = await page.locator('[data-testid^="pareto-row-"]').count();
-    assert.equal(frontierRows, 4, `Pareto frontier-only filter should show 4 frontier models (got ${frontierRows})`);
-    await page.getByTestId("pareto-scope-all").click();
-
-    // Verify Pareto board scroll container scrolls cleanly
-    const paretoScroll = await page.evaluate(() => {
-      const el = document.querySelector('[data-testid="pareto-scroll-container"]');
-      if (!el) return null;
-      const before = el.scrollTop;
-      el.scrollTop = 180;
-      const after = el.scrollTop;
-      el.scrollTop = 0;
-      return {
-        clientHeight: el.clientHeight,
-        scrollHeight: el.scrollHeight,
-        before,
-        after,
-      };
-    });
-    assert.ok(
-      paretoScroll && paretoScroll.scrollHeight > paretoScroll.clientHeight && paretoScroll.after > paretoScroll.before,
-      `Pareto board container must scroll cleanly (got ${JSON.stringify(paretoScroll)})`,
+    await page.getByTestId("simple-guide-modal").waitFor({ state: "visible" });
+    assert.equal(
+      await page.getByTestId("simple-guide-open-pareto").count(),
+      0,
+      "Removed simple-guide-open-pareto shortcut must not render",
     );
-
-    await assertCleanLayoutAndIcons(page, "820-pareto-board-light");
-    await page.screenshot({ path: path.join(outputDir, "28-pareto-board-light-820.png") });
-
-    // Switch back to Plaza list -> verify #rank chips & Pareto quick filter work
-    await page.getByTestId("plaza-bucket-plaza").click();
-    await page.getByTestId("model-rank-chip-gemini-4-neon").waitFor({ state: "visible" });
-    await page.getByTestId("plaza-quick-pareto").click();
-    await page.getByText("Gemini 4 Neon").waitFor({ state: "visible" });
+    await page.getByRole("button", { name: "去模型广场 →" }).click();
+    await page.getByTestId("model-square-surface").waitFor({ state: "visible" });
+    assert.equal(
+      await page.getByTestId("plaza-bucket-pareto").count(),
+      0,
+      "Removed Pareto bucket must not render in Model Square",
+    );
+    assert.equal(
+      await page.getByTestId("pareto-chart-card").count(),
+      0,
+      "Removed Pareto chart card must not render",
+    );
+    await page.getByTestId("plaza-open-web-board").waitFor({ state: "visible" });
+    await page.getByTestId("plaza-open-web-board").click();
+    await assertCleanLayoutAndIcons(page, "820-web-board-entry-light");
+    await page.screenshot({ path: path.join(outputDir, "28-model-square-web-board-light-820.png") });
     assert.deepEqual(pageErrors, []);
     await context.close();
   }
 
-  // 13. Pareto Board Dark Theme (820x650)
+  // 13. Model Square Web Board Link Dark Theme (820x650)
   {
     const { context, page, pageErrors } = await openPage(
       {
@@ -2324,11 +2298,12 @@ async function runBrowserCases() {
       { width: 820, height: 650 },
     );
     await page.getByTestId("open-model-square-btn").click();
-    await page.getByTestId("plaza-bucket-pareto").click();
-    await page.getByTestId("pareto-board-view").waitFor({ state: "visible" });
-    await page.getByTestId("pareto-row-claude-fable-5-2").click();
-    await assertCleanLayoutAndIcons(page, "820-pareto-board-dark");
-    await page.screenshot({ path: path.join(outputDir, "29-pareto-board-dark-820.png") });
+    await page.getByTestId("model-square-surface").waitFor({ state: "visible" });
+    assert.equal(await page.getByTestId("plaza-bucket-pareto").count(), 0);
+    assert.equal(await page.getByTestId("pareto-board-view").count(), 0);
+    await page.getByTestId("plaza-open-web-board").waitFor({ state: "visible" });
+    await assertCleanLayoutAndIcons(page, "820-web-board-entry-dark");
+    await page.screenshot({ path: path.join(outputDir, "29-model-square-web-board-dark-820.png") });
     assert.deepEqual(pageErrors, []);
     await context.close();
   }

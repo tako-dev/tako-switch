@@ -1089,6 +1089,11 @@ try {
 
   const modal = page.getByTestId("model-picker-modal-backdrop");
   await modal.waitFor({ state: "visible" });
+  assert.equal(
+    await page.getByTestId("announcement-drawer").count(),
+    0,
+    "AnnouncementDrawer must close automatically when announcement quick action opens ModelPickerModal",
+  );
   await modal.getByTestId("model-picker-modal-title").waitFor({ state: "visible" });
   assert.match(
     await modal.getByTestId("model-picker-modal-title").innerText(),
@@ -1130,6 +1135,11 @@ try {
   await page.getByText("Claude Opus 5.5 现已开放客户端勾选").first().click();
   await page.getByText("弹窗选择 Claude 模型").click();
   await modal.waitFor({ state: "visible" });
+  assert.equal(
+    await page.getByTestId("announcement-drawer").count(),
+    0,
+    "AnnouncementDrawer must close automatically in Dark Theme when announcement quick action opens ModelPickerModal",
+  );
   const shot7 = path.join(screenshotDir, "07-modal-picker-claude-dark.png");
   await page.screenshot({ path: shot7 });
   savedScreenshots.push(shot7);

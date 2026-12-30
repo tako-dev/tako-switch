@@ -19,6 +19,12 @@ async function loadChromium() {
 
 async function launchBrowser(chromium) {
   const candidates = [];
+  if (process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH) {
+    candidates.push({
+      headless: true,
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
+    });
+  }
   if (process.env.PLAYWRIGHT_CHROME_PATH) {
     candidates.push({
       headless: true,
@@ -790,6 +796,12 @@ try {
 
     await page.getByTestId("network-diag-modal-close").click();
     await page.getByTestId("network-diag-modal").waitFor({ state: "detached" });
+
+    // Verify lazy-loaded FeedbackModal opens & closes cleanly
+    await page.locator("footer").getByRole("button", { name: "问题反馈" }).click();
+    await page.getByTestId("feedback-modal").waitFor({ state: "visible" });
+    await page.getByRole("button", { name: "关闭反馈弹窗" }).click();
+    await page.getByTestId("feedback-modal").waitFor({ state: "detached" });
 
     await assertNoHorizontalOverflow(page, "settings-dark");
     assert.deepEqual(pageErrors, [], `settings-dark pageerrors: ${pageErrors.join("; ")}`);

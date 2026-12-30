@@ -18,6 +18,14 @@ async function loadChromium() {
 
 async function launchBrowser(chromium) {
   const candidates = [
+    ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
+      ? [
+          {
+            headless: true,
+            executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
+          },
+        ]
+      : []),
     { headless: true },
     { headless: true, channel: "chrome" },
     {

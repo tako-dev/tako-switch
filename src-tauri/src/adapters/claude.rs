@@ -1764,11 +1764,11 @@ impl DesktopAppAdapter for ClaudeAdapter {
                                 });
                             if allowed {
                                 notes.push(format!(
-                                    "自定义子代理模型: {sub}（已加入 3p 白名单；通过 Tako Switch 重启 Claude 桌面端即可生效）"
+                                    "自定义子代理模型: {sub}（已加入模型允许列表；通过 Tako Switch 重启 Claude 桌面端即可生效）"
                                 ));
                             } else {
                                 notes.push(format!(
-                                    "提示: 本地 CLAUDE_CODE_SUBAGENT_MODEL={sub} 尚未同步到 3p 白名单，请重新点击 Tako"
+                                    "提示: 本地 CLAUDE_CODE_SUBAGENT_MODEL={sub} 尚未同步到模型允许列表，请重新点击 Tako"
                                 ));
                             }
                         }

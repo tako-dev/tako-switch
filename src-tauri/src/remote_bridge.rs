@@ -2064,7 +2064,7 @@ pub async fn bind_if_needed_with_wait(
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("当前账号暂未开通手机远程协同内测白名单");
+            .unwrap_or("当前账号暂未开通手机远程协同访问权限");
         return Ok(BindOutcome::GrayNotAllowed(gray_msg.to_string()));
     }
 
@@ -7344,7 +7344,7 @@ async fn require_remote_hub_access_for_paths(paths: &AppPaths) -> Result<(), Str
 
     if !resolve_remote_hub_access(paths, &hub_url, api_key, key_id, false).await {
         disconnect_active_ws_if_matches(paths, key_id, expected_conn_id, true).await;
-        return Err("手机远程协同当前仅对白名单用户开放".to_string());
+        return Err("手机远程协同当前仅对已授权账号开放".to_string());
     }
     Ok(())
 }
@@ -11391,15 +11391,15 @@ mod tests {
         let err1 = set_remote_prefs_for_paths(&paths, Some(true), Some(false))
             .await
             .unwrap_err();
-        assert!(err1.contains("白名单"));
+        assert!(err1.contains("授权") || err1.contains("权限"));
         let err2 = add_sync_dir_for_paths(&paths, sync_dir.clone())
             .await
             .unwrap_err();
-        assert!(err2.contains("白名单"));
+        assert!(err2.contains("授权") || err2.contains("权限"));
         let err3 = remove_sync_dir_for_paths(&paths, "/existing/dir".to_string())
             .await
             .unwrap_err();
-        assert!(err3.contains("白名单"));
+        assert!(err3.contains("授权") || err3.contains("权限"));
         assert_eq!(fs::read_to_string(&cfg_path).unwrap(), before_raw);
         let _ = srv.await;
     }

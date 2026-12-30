@@ -897,6 +897,16 @@ try {
       0,
       `Scenario B (${theme}): empty bound devices card should not clutter 0-seat view`,
     );
+    assert.equal(
+      await panel.getByTestId("cloud-seats-launch-hub").count(),
+      0,
+      `Scenario B (${theme}): launch hub bar must be hidden when 0 seats & no active lease`,
+    );
+    assert.equal(
+      await panel.getByTestId("cloud-seats-hot-switch").count(),
+      0,
+      `Scenario B (${theme}): hot-switch button must be hidden when 0 seats & no active lease`,
+    );
 
     const cta = panel.getByTestId("cloud-seats-open-web");
     await cta.click();

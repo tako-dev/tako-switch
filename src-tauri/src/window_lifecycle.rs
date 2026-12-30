@@ -13,8 +13,11 @@ static ACTIVE_SWITCH_TX: AtomicUsize = AtomicUsize::new(0);
 static EXPLICIT_APP_QUIT: AtomicBool = AtomicBool::new(false);
 static TRAY_HOST_ARMED: AtomicBool = AtomicBool::new(false);
 static MAIN_WINDOW_HIDDEN: AtomicBool = AtomicBool::new(false);
+static DESTROYING_MAIN: AtomicBool = AtomicBool::new(false);
+static PENDING_TRAY_UPDATE_CHECK: AtomicBool = AtomicBool::new(false);
 static CLOSE_EPOCH: AtomicU64 = AtomicU64::new(0);
 static REOPEN_NOTIFY: OnceLock<Notify> = OnceLock::new();
+static LIFECYCLE_OP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// RAII transaction guard protecting in-flight client/auth/UI-patch/seat switches
 /// from having the `"main"` WebView destroyed mid-operation after the window hides.
@@ -50,7 +53,17 @@ pub fn should_prevent_exit(has_tray_host: bool, exit_code: Option<i32>) -> bool 
 }
 
 pub fn bump_close_epoch() -> u64 { CLOSE_EPOCH.fetch_add(1, Ordering::SeqCst) + 1 }
+pub fn cancel_pending_destroy() -> u64 { bump_close_epoch() }
 pub fn current_close_epoch() -> u64 { CLOSE_EPOCH.load(Ordering::SeqCst) }
+pub fn is_destroying_main() -> bool { DESTROYING_MAIN.load(Ordering::SeqCst) }
+pub fn clear_destroying_main() { DESTROYING_MAIN.store(false, Ordering::SeqCst); }
+pub fn lock_lifecycle_op() -> std::sync::MutexGuard<'static, ()> {
+    LIFECYCLE_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+pub fn mark_pending_tray_update_check() { PENDING_TRAY_UPDATE_CHECK.store(true, Ordering::SeqCst); }
+pub fn take_pending_tray_update_check() -> bool {
+    PENDING_TRAY_UPDATE_CHECK.swap(false, Ordering::SeqCst)
+}
 
 fn parse_idle_destroy_delay_from_vars(
     keep_webview: Option<&str>,
@@ -136,19 +149,44 @@ fn schedule_idle_destroy_for_window<R: Runtime>(win: WebviewWindow<R>, epoch: u6
     let retry_delay = retry_destroy_delay();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(delay).await;
-        if current_close_epoch() != epoch || is_window_currently_visible(&win) {
-            return;
-        }
-        if SwitchTxGuard::active_count() > 0 {
-            tokio::time::sleep(retry_delay).await;
-            if current_close_epoch() != epoch
-                || SwitchTxGuard::active_count() > 0
-                || is_window_currently_visible(&win)
-            {
+        loop {
+            if current_close_epoch() != epoch || is_window_currently_visible(&win) {
                 return;
             }
+            if SwitchTxGuard::active_count() > 0 {
+                tokio::time::sleep(retry_delay).await;
+                continue;
+            }
+            let destroy_res = {
+                let _op = lock_lifecycle_op();
+                if current_close_epoch() != epoch
+                    || SwitchTxGuard::active_count() > 0
+                    || is_window_currently_visible(&win)
+                {
+                    return;
+                }
+                DESTROYING_MAIN.store(true, Ordering::SeqCst);
+                win.destroy()
+            };
+            if destroy_res.is_err() || win.app_handle().get_webview_window("main").is_none() {
+                DESTROYING_MAIN.store(false, Ordering::SeqCst);
+            } else {
+                let app_handle = win.app_handle().clone();
+                for _ in 0..10 {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    if !DESTROYING_MAIN.load(Ordering::SeqCst)
+                        || app_handle.get_webview_window("main").is_none()
+                    {
+                        DESTROYING_MAIN.store(false, Ordering::SeqCst);
+                        break;
+                    }
+                }
+                if app_handle.get_webview_window("main").is_none() {
+                    DESTROYING_MAIN.store(false, Ordering::SeqCst);
+                }
+            }
+            return;
         }
-        let _ = win.destroy();
     });
 }
 
@@ -189,6 +227,9 @@ pub fn attach_main_window_handlers<R: Runtime>(app: &AppHandle<R>, win: &Webview
             mark_main_window_shown();
             bump_close_epoch();
         }
+        WindowEvent::Destroyed => {
+            DESTROYING_MAIN.store(false, Ordering::SeqCst);
+        }
         _ => {}
     });
 }
@@ -198,15 +239,34 @@ pub fn attach_main_window_handlers<R: Runtime>(app: &AppHandle<R>, win: &Webview
 pub fn recreate_main_window_if_configured<R: Runtime>(
     app: &AppHandle<R>,
 ) -> Option<WebviewWindow<R>> {
-    let win_cfg = app
+    let win_cfg = match app
         .config()
         .app
         .windows
         .iter()
         .find(|w| w.label == "main")
-        .or_else(|| app.config().app.windows.first())?;
-    let builder = tauri::WebviewWindowBuilder::from_config(app, win_cfg).ok()?;
-    let win = builder.build().ok()?;
+        .or_else(|| app.config().app.windows.first())
+    {
+        Some(cfg) => cfg,
+        None => {
+            eprintln!("tako-switch window_lifecycle: no main window config found");
+            return None;
+        }
+    };
+    let builder = match tauri::WebviewWindowBuilder::from_config(app, win_cfg) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("tako-switch window_lifecycle: WebviewWindowBuilder::from_config failed: {err}");
+            return None;
+        }
+    };
+    let win = match builder.build() {
+        Ok(w) => w,
+        Err(err) => {
+            eprintln!("tako-switch window_lifecycle: WebviewWindowBuilder::build failed: {err}");
+            return None;
+        }
+    };
     attach_main_window_handlers(app, &win);
     Some(win)
 }
@@ -290,6 +350,7 @@ mod tests {
     fn focus_existing_main_window_recreates_destroyed_webview_from_config() {
         let _lk = LIFECYCLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_explicit_quit();
+        clear_destroying_main();
         let mut ctx = mock_context(noop_assets());
         ctx.config_mut().app.windows = vec![WindowConfig {
             label: "main".to_string(),
@@ -302,10 +363,21 @@ mod tests {
         assert!(handle.get_webview_window("main").is_none());
         assert!(!is_main_window_visible(handle));
 
+        // Simulate t=30.0s destroy-in-progress race: wake waits for DESTROYING_MAIN to clear.
+        DESTROYING_MAIN.store(true, Ordering::SeqCst);
+        let clear_thread = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(60));
+            clear_destroying_main();
+        });
         crate::focus_existing_main_window(handle);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while handle.get_webview_window("main").is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        clear_thread.join().unwrap();
         assert!(
             handle.get_webview_window("main").is_some(),
-            "focus_existing_main_window must recreate main WebView from config"
+            "focus_existing_main_window must recreate main WebView from config after destroy completes"
         );
         assert!(is_main_window_visible(handle));
         TRAY_HOST_ARMED.store(false, Ordering::SeqCst);
@@ -341,13 +413,14 @@ mod tests {
                     mark_main_window_hidden();
                     let epoch = bump_close_epoch();
                     let tx_guard = SwitchTxGuard::acquire();
-                    std::env::set_var("TAKO_SWITCH_WEBVIEW_RETRY_SECS", "0.12");
+                    std::env::set_var("TAKO_SWITCH_WEBVIEW_RETRY_SECS", "0.04");
                     schedule_idle_destroy_for_window(win, epoch, Duration::from_millis(20));
 
-                    std::thread::sleep(Duration::from_millis(60));
-                    assert_eq!(exit_cnt_loop.load(Ordering::SeqCst), 0, "must defer destroy while SwitchTxGuard active");
+                    // Hold SwitchTxGuard across multiple retry cycles (140ms > 3x40ms) to verify loop keeps deferring.
+                    std::thread::sleep(Duration::from_millis(140));
+                    assert_eq!(exit_cnt_loop.load(Ordering::SeqCst), 0, "must keep deferring destroy across multiple retry cycles while SwitchTxGuard active");
                     drop(tx_guard);
-                    std::thread::sleep(Duration::from_millis(200));
+                    std::thread::sleep(Duration::from_millis(160));
                     std::env::remove_var("TAKO_SWITCH_WEBVIEW_RETRY_SECS");
                 }
                 tauri::RunEvent::MainEventsCleared

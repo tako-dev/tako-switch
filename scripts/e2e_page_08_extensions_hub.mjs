@@ -636,6 +636,14 @@ async function assertCleanLayout(page, label) {
 
 async function launchBrowser() {
   const candidates = [
+    ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
+      ? [
+          {
+            headless: true,
+            executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
+          },
+        ]
+      : []),
     ...(process.env.EXT_HUB_CHROME
       ? [{ headless: true, executablePath: process.env.EXT_HUB_CHROME }]
       : []),

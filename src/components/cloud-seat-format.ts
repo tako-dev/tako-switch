@@ -80,3 +80,15 @@ export function resolvePurchasedSeats(snapshot: CloudSeatsSnapshot): number {
   }
   return snapshot.activeSubscriptions.reduce((acc, s) => acc + s.seatsPurchased, 0);
 }
+
+/**
+ * Defensive commercial scrubber for backend messages/diagnostics:
+ * ensures internal codenames, raw account slugs, or legacy jargon never leak into UI.
+ */
+export function scrubCloudSeatText(text: string): string {
+  if (!text) return text;
+  return text
+    .replace(/车舱/g, "云端节点")
+    .replace(/3p\s*白名单/gi, "模型允许列表")
+    .replace(/\bultra-own-[a-z0-9_-]+\b/gi, (match) => maskAccountCode(match));
+}

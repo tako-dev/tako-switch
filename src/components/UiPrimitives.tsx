@@ -137,6 +137,14 @@ export function formatVersion(version?: string | null): string {
   return `v${version.replace(/^v/i, "")}`;
 }
 
+export const RAW_INSTALL_SCRIPT_RE =
+  /\b(?:curl|wget|irm|iwr)\b[\s\S]*?\|\s*(?:sudo\s+)?(?:ba|z)?sh\b|\b(?:irm|iwr)\b[\s\S]*?\|\s*iex\b/i;
+
+export function isRawInstallScript(text?: string | null): boolean {
+  if (!text) return false;
+  return RAW_INSTALL_SCRIPT_RE.test(text);
+}
+
 export function formatBytes(bytes?: number | null): string {
   if (!bytes || bytes <= 0) return "";
   if (bytes >= 1_073_741_824) return `${(bytes / 1_073_741_824).toFixed(2)} GB`;

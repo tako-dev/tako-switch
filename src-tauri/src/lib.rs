@@ -1477,21 +1477,51 @@ fn restore_and_focus_window<W: FocusableWindow>(win: &W) {
 pub fn focus_existing_main_window<R: tauri::Runtime>(app: &AppHandle<R>) {
     let was_visible = window_lifecycle::is_main_window_visible(app);
     window_lifecycle::mark_main_window_shown();
-    window_lifecycle::bump_close_epoch();
+    window_lifecycle::cancel_pending_destroy();
 
     #[cfg(target_os = "macos")]
     let _ = app.show();
 
-    let target_win = app
-        .get_webview_window("main")
-        .or_else(|| app.webview_windows().into_values().next())
-        .or_else(|| window_lifecycle::recreate_main_window_if_configured(app));
-    if let Some(win) = target_win {
+    let existing_win = {
+        let _op = window_lifecycle::lock_lifecycle_op();
+        if !window_lifecycle::is_destroying_main() {
+            app.get_webview_window("main")
+                .or_else(|| app.webview_windows().into_values().next())
+        } else {
+            None
+        }
+    };
+    if let Some(win) = existing_win {
         restore_and_focus_window(&win);
+        if !was_visible {
+            window_lifecycle::notify_main_window_reopened();
+        }
+        return;
     }
-    if !was_visible {
-        window_lifecycle::notify_main_window_reopened();
-    }
+
+    // Never call WebviewWindowBuilder::build() synchronously inside Windows WM_COPYDATA
+    // (single-instance) or tray menu/icon event handlers (wry#583 deadlock).
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(600);
+        while std::time::Instant::now() < deadline {
+            if !window_lifecycle::is_destroying_main()
+                && app_clone.get_webview_window("main").is_none()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let _op = window_lifecycle::lock_lifecycle_op();
+        let target_win = app_clone
+            .get_webview_window("main")
+            .or_else(|| app_clone.webview_windows().into_values().next())
+            .or_else(|| window_lifecycle::recreate_main_window_if_configured(&app_clone));
+        if let Some(win) = target_win {
+            restore_and_focus_window(&win);
+            window_lifecycle::notify_main_window_reopened();
+        }
+    });
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -1590,6 +1620,14 @@ async fn get_dashboard(app: AppHandle, refresh_account: bool) -> Result<Dashboar
         .as_ref()
         .map(|m| compute_updates_from_snapshots(&apps, m))
         .unwrap_or_default();
+
+    if window_lifecycle::take_pending_tray_update_check() {
+        let app_emit = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            let _ = app_emit.emit("request-check-updates", ());
+        });
+    }
 
     Ok(DashboardPayload {
         account,
@@ -1829,6 +1867,7 @@ async fn register_account(
     aff_code: Option<String>,
     turnstile_token: Option<String>,
 ) -> Result<AccountStatus, String> {
+    let _tx_guard = window_lifecycle::SwitchTxGuard::acquire();
     let started_at = std::time::Instant::now();
     let paths = AppPaths::detect()?;
     let ui_mode = read_switch_state(&paths).ui_mode;
@@ -1946,6 +1985,7 @@ async fn add_saved_key(
     alias: Option<String>,
     activate: Option<bool>,
 ) -> Result<AccountStatus, String> {
+    let _tx_guard = window_lifecycle::SwitchTxGuard::acquire();
     let started_at = std::time::Instant::now();
     let paths = AppPaths::detect()?;
     let ui_mode = read_switch_state(&paths).ui_mode;
@@ -2152,6 +2192,7 @@ async fn set_ide_plugin_mode(
     plugin_id: config::IdePluginId,
     mode: AppMode,
 ) -> Result<ide_plugins::IdeActionOutcome, String> {
+    let _tx_guard = window_lifecycle::SwitchTxGuard::acquire();
     let outcome = tokio::task::spawn_blocking(move || {
         let paths = AppPaths::detect()?;
         let res = ide_plugins::set_ide_plugin_mode_for_paths(&paths, editor_id, plugin_id, mode)?;
@@ -2286,6 +2327,7 @@ async fn set_cli_tool_mode(
     tool_id: cli_tools::CliToolId,
     mode: AppMode,
 ) -> Result<cli_tools::CliActionOutcome, String> {
+    let _tx_guard = window_lifecycle::SwitchTxGuard::acquire();
     let (paths, res) = tokio::task::spawn_blocking(move || {
         let paths = AppPaths::detect()?;
         let res = cli_tools::set_cli_tool_mode_for_paths(&paths, tool_id, mode)?;
@@ -2363,6 +2405,7 @@ async fn update_cli_tool_config(
 async fn install_or_update_tako_cli(
     app: AppHandle,
 ) -> Result<cli_tools::CliActionOutcome, String> {
+    let _tx_guard = window_lifecycle::SwitchTxGuard::acquire();
     let res = tokio::task::spawn_blocking(move || {
         let paths = AppPaths::detect()?;
         cli_tools::install_or_update_tako_cli_for_paths(&paths)
@@ -4221,6 +4264,7 @@ async fn set_prefer_chinese_ui(
     patch_antigravity: bool,
     auto_restart: bool,
 ) -> Result<DashboardPayload, String> {
+    let _tx_guard = window_lifecycle::SwitchTxGuard::acquire();
     let paths_for_sync = AppPaths::detect()?;
     let app_for_emit = app.clone();
     let res = match tauri::async_runtime::spawn_blocking(move || {
@@ -4633,6 +4677,7 @@ async fn run_elevated_ui_patch_worker(
     app_id: AppId,
     action: String,
 ) -> Result<AppSnapshot, String> {
+    let _tx_guard = window_lifecycle::SwitchTxGuard::acquire();
     let normalized_action = match action.trim() {
         "patch" => "patch",
         "restore" => "restore",
@@ -5729,6 +5774,7 @@ async fn install_self_update(
     app: AppHandle,
     pending: tauri::State<'_, PendingSelfUpdate>,
 ) -> Result<(), String> {
+    let _tx_guard = window_lifecycle::SwitchTxGuard::acquire();
     let entry = {
         let guard = pending.0.lock().await;
         guard.clone()
@@ -6130,8 +6176,15 @@ pub fn run() {
                             }
                         });
                     } else if id == "tray:updates" || id == "tray:updates-check" {
+                        let needs_recreate = app.get_webview_window("main").is_none()
+                            || window_lifecycle::is_destroying_main();
+                        if needs_recreate {
+                            window_lifecycle::mark_pending_tray_update_check();
+                        }
                         show_main_window(app);
-                        let _ = app.emit("request-check-updates", ());
+                        if !needs_recreate {
+                            let _ = app.emit("request-check-updates", ());
+                        }
                     } else if id == "tray:quit" {
                         window_lifecycle::mark_explicit_quit();
                         keep_awake::release_keep_awake();

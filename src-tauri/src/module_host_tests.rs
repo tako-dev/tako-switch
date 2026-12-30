@@ -4,6 +4,8 @@ use flate2::Compression;
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::json;
+use sha1::Sha1;
+use sha2::Sha512;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -281,12 +283,142 @@ async fn ensure_tako_cli_from_registries_verifies_integrity_unpacks_and_never_to
 
     // Valid shasum + sha512 integrity unpacks and writes ~/.tako/bin/tako wrapper.
     let ok_url = format!("http://127.0.0.1:{port}/latest");
-    let bin = install_tako_cli_from_registries(&paths, &[&ok_url]).await.unwrap();
+    let custom_rt = paths.tako_dir.join("bin").join("bun-custom");
+    let bin = install_tako_cli_from_registries_with_runtime(&paths, &[&ok_url], Some(&custom_rt))
+        .await
+        .unwrap();
     assert!(bin.is_file());
     assert_eq!(
         read_active_module(&paths, "tako-cli").unwrap().current_version,
         "0.3.105"
     );
     assert_eq!(fs::read_to_string(&zshrc).unwrap(), "# original user zshrc\n");
+    srv.abort();
+}
+
+#[test]
+fn wrapper_generation_handles_spaces_parens_dollar_and_flat_errorlevel() {
+    let win = render_tako_cli_windows_cmd(
+        r"C:\Users\John Doe\$tako\modules\tako-cli\dist\index.js",
+        r"C:\Program Files (x86)\Tako\bun.exe",
+    );
+    assert!(win.contains("set \"ENTRY=C:\\Users\\John Doe\\$tako\\modules\\tako-cli\\dist\\index.js\""));
+    assert!(win.contains("set \"JS_RT=C:\\Program Files (x86)\\Tako\\bun.exe\""));
+    assert!(win.contains("goto :run_rt"));
+    assert!(win.contains("\r\nexit /b %ERRORLEVEL%\r\n"));
+    assert!(!win.contains("if exist \"%~dp0bun.exe\" ("), "must not wrap exit /b %ERRORLEVEL% in parenthesized if block");
+
+    let sh = render_tako_cli_unix_sh(
+        "/Users/John Doe/$USER/it's/dist/index.js",
+        "/opt/Tako (x86)/$HOME/bin/bun",
+    );
+    assert!(sh.contains("ENTRY='/Users/John Doe/$USER/it'\\''s/dist/index.js'"));
+    assert!(sh.contains("JS_RT='/opt/Tako (x86)/$HOME/bin/bun'"));
+}
+
+#[test]
+fn signed_module_rejects_traversal_and_enforces_pack_binding_and_integrity_algo() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::for_test(tmp.path());
+    let payload = b"export const v = 1;\n";
+    let digest = sha256_hex(payload);
+    let (pub_b64, sig_ok) =
+        build_minisign_keypair_and_sign(payload, "timestamp:1767000000\tpack:cloud-seats@1.0.0");
+
+    // Path traversal in pack_id / version / file_name MUST fail before any write.
+    for (p, v, f) in [
+        ("../escape", "1.0.0", "a.mjs"),
+        ("cloud-seats", "../1.0.0", "a.mjs"),
+        ("cloud-seats", "1.0.0", "../evil.mjs"),
+        ("cloud-seats", "1.0.0", "sub/a.mjs"),
+        ("cloud-seats", "1.0.0", ".hidden"),
+    ] {
+        assert!(
+            install_signed_module_file(&paths, p, v, f, payload, &digest, &sig_ok, &pub_b64).is_err(),
+            "must reject unsafe segment ({p}, {v}, {f})"
+        );
+    }
+    assert!(!paths.tako_dir.join("modules").exists());
+
+    // Strict pack binding helper verifies exact pack@version and rejects mismatch or prefix confusion.
+    verify_minisign_module_pack(&pub_b64, payload, &sig_ok, "cloud-seats", "1.0.0").unwrap();
+    assert!(verify_minisign_module_pack(&pub_b64, payload, &sig_ok, "cloud-seats", "1.0").is_err());
+    assert!(verify_minisign_module_pack(&pub_b64, payload, &sig_ok, "other-pack", "1.0.0").is_err());
+    let (pub_plain, sig_plain) = build_minisign_keypair_and_sign(payload, "timestamp:1767000000");
+    assert!(verify_minisign_module_pack(&pub_plain, payload, &sig_plain, "cloud-seats", "1.0.0").is_err());
+
+    // Cross-version replay rejected by install_signed_module_file when pack: comment present.
+    assert!(install_signed_module_file(
+        &paths,
+        "cloud-seats",
+        "2.0.0",
+        "agy-seat-runtime.mjs",
+        payload,
+        &digest,
+        &sig_ok,
+        &pub_b64,
+    )
+    .is_err());
+
+    // Unsupported integrity algorithm must fail instead of being silently ignored.
+    let sha1_ok = hex::encode(Sha1::digest(payload));
+    assert!(verify_npm_tarball_digests(payload, Some(&sha1_ok), Some("md5-deadbeef")).is_err());
+    assert!(verify_npm_tarball_digests(payload, Some(&sha1_ok), Some("sha256-deadbeef")).is_err());
+}
+
+#[tokio::test]
+async fn bun_on_demand_verifies_shasums256_and_extracts_zip_atomically() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::for_test(tmp.path());
+
+    // Build mock bun zip in memory.
+    let fake_bun_bytes = b"#!/bin/sh\necho bun-1.2.5\n";
+    let mut zip_buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut zip_buf);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file(format!("bun-test/{}", module_bun::bun_binary_name()), opts)
+            .unwrap();
+        std::io::Write::write_all(&mut zw, fake_bun_bytes).unwrap();
+        zw.finish().unwrap();
+    }
+    let zip_bytes = zip_buf.into_inner();
+    let good_sha = sha256_hex(&zip_bytes);
+    let archive_name = "bun-darwin-aarch64.zip";
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let zip_for_srv = zip_bytes.clone();
+    let sha_for_srv = good_sha.clone();
+    let srv = tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener.accept().await else { break };
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let first = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string();
+            let (ct, body): (&str, Vec<u8>) = if first.contains("/bad/SHASUMS256.txt") {
+                ("text/plain", format!("{}  {archive_name}\n", "0".repeat(64)).into_bytes())
+            } else if first.contains("/good/SHASUMS256.txt") {
+                ("text/plain", format!("{sha_for_srv}  {archive_name}\n").into_bytes())
+            } else {
+                ("application/zip", zip_for_srv.clone())
+            };
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(hdr.as_bytes()).await;
+            let _ = stream.write_all(&body).await;
+        }
+    });
+
+    let bad_base = format!("http://127.0.0.1:{port}/bad");
+    let good_base = format!("http://127.0.0.1:{port}/good");
+    // Bad SHA fails and automatically falls back to good mirror!
+    let installed = module_bun::install_bun_from_bases(&paths, &[&bad_base, &good_base], archive_name)
+        .await
+        .unwrap();
+    assert_eq!(installed, module_bun::managed_bun_path(&paths));
+    assert_eq!(fs::read(&installed).unwrap(), fake_bun_bytes);
     srv.abort();
 }

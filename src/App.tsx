@@ -67,12 +67,11 @@ import {
   isAnnouncementRead,
 } from "./components/AnnouncementCenter";
 import { ClientRestartConfirm, ClientSettingsPanel } from "./components/ClientSettingsPanel";
-import { FeedbackModal } from "./components/FeedbackModal";
 import type { ExtensionNavigationGuard } from "./components/extensions/ExtensionPrimitives";
 import type { McpToolKey } from "./components/McpInlineTheater";
 import type { ModelSquareTarget } from "./components/ModelPickerModal";
 import { ModeOnboardingModal } from "./components/ModeOnboardingModal";
-import { maskAccountCode } from "./components/cloud-seat-format";
+import { maskAccountCode, scrubCloudSeatText } from "./components/cloud-seat-format";
 import {
   clearCachedRemoteState,
   getCachedRemoteState,
@@ -98,6 +97,11 @@ import {
 const CliToolDetailPanel = lazy(() =>
   import("./components/CliToolDetailPanel").then((m) => ({
     default: m.CliToolDetailPanel,
+  })),
+);
+const FeedbackModal = lazy(() =>
+  import("./components/FeedbackModal").then((m) => ({
+    default: m.FeedbackModal,
   })),
 );
 const GeneralSettingsPanel = lazy(() =>
@@ -1226,6 +1230,9 @@ export default function App() {
 
   const handleAnnouncementQuickAction = useCallback(
     (action: TakoAnnouncementAction) => {
+      setShowAnnouncementDrawer(false);
+      setAnnouncementDetail(null);
+      setAnnouncementPopup(null);
       const url = action.url?.trim() ?? "";
       if (url && /^https?:\/\//i.test(url)) {
         try {
@@ -1808,12 +1815,12 @@ export default function App() {
       setErrorMsg(null);
       try {
         const msg = await api.launchCloudSeatSession(target, accountCode ?? null);
-        showTransientNote(msg);
+        showTransientNote(scrubCloudSeatText(msg));
         window.setTimeout(() => {
           void refreshCloudSeats();
         }, 1200);
       } catch (err) {
-        setErrorMsg(String(err));
+        setErrorMsg(scrubCloudSeatText(String(err)));
       } finally {
         setBusyCloudSeatKey(null);
       }
@@ -1837,10 +1844,10 @@ export default function App() {
       setErrorMsg(null);
       try {
         const msg = await api.runCloudSeatAction(action, accountCode ?? null);
-        showTransientNote(msg);
+        showTransientNote(scrubCloudSeatText(msg));
         await refreshCloudSeats();
       } catch (err) {
-        setErrorMsg(String(err));
+        setErrorMsg(scrubCloudSeatText(String(err)));
       } finally {
         setBusyCloudSeatKey(null);
       }
@@ -3666,7 +3673,6 @@ export default function App() {
               )
             }
             onOpenModelSquare={() => openModelSquarePage("dsh-tako")}
-            onOpenParetoBoard={() => openModelSquarePage("pareto")}
             onOAuthLogin={() => void handleOAuthLogin()}
             onNotify={showTransientNote}
             cloudSeats={cloudSeats}
@@ -3769,6 +3775,10 @@ export default function App() {
             onLaunchCloudSeat={(target, accountCode) =>
               void handleLaunchCloudSeat(target, accountCode)
             }
+            remoteHubAllowed={remoteHubAllowed}
+            remoteAccountIdentity={remoteAccountIdentity}
+            onOpenRemote={() => navigate("remote")}
+            onRemoteAccessRevoked={handleRemoteHubAccessRevoked}
           />
         )}
 
@@ -4862,11 +4872,15 @@ export default function App() {
         />
       )}
 
-      {/* In-App Problem Feedback Modal */}
-      <FeedbackModal
-        open={showFeedbackModal}
-        onClose={() => setShowFeedbackModal(false)}
-      />
+      {/* In-App Problem Feedback Modal (lazy-loaded on demand) */}
+      {showFeedbackModal && (
+        <Suspense fallback={null}>
+          <FeedbackModal
+            open={showFeedbackModal}
+            onClose={() => setShowFeedbackModal(false)}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

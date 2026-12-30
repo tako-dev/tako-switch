@@ -20,6 +20,12 @@ async function loadChromium() {
 
 async function launchBrowser(chromium) {
   const candidates = [];
+  if (process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH) {
+    candidates.push({
+      headless: true,
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
+    });
+  }
   if (process.env.PLAYWRIGHT_CHROME_PATH) {
     candidates.push({
       headless: true,
@@ -608,22 +614,25 @@ async function runDeveloperModeCollapseCheck(browser, baseUrl) {
 
   await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
 
-  // In developer mode navigate via General Settings -> Remote entry
-  const settingsNav = page.locator('button:has-text("设置"), button[title*="设置"], [data-testid="nav-general"]').first();
-  if (await settingsNav.isVisible().catch(() => false)) {
-    await settingsNav.click();
-  }
-  const openRemoteFromSettings = page.locator('button:has-text("手机远程协同"), [data-testid="simple-open-remote-btn"]').first();
-  if (await openRemoteFromSettings.isVisible().catch(() => false)) {
-    await openRemoteFromSettings.click();
-    await page.locator('[data-testid="remote-sync-panel"]').waitFor({ state: "visible" });
-    // Dev debug meta is collapsed by default and opens on demand
-    assert.equal(await page.locator('[data-testid="remote-dev-meta"]').count(), 0);
-    const devMetaToggle = page.locator('[data-testid="remote-dev-meta-toggle"]');
-    await devMetaToggle.waitFor({ state: "visible" });
-    await devMetaToggle.click();
-    await page.locator('[data-testid="remote-dev-meta"]').waitFor({ state: "visible" });
-  }
+  // Strict 简洁 ⊂ 专业 superset parity: RemoteSyncStrip must also be accessible directly on Developer Overview
+  await page.getByTestId("simple-open-remote-btn").waitFor({ state: "visible" });
+
+  // Also explicitly verify navigation via General Settings -> general-open-remote-btn -> remote-dev-meta-toggle (never skipped!)
+  const settingsBtn = page.getByTestId("topbar-general-settings");
+  await settingsBtn.waitFor({ state: "visible" });
+  await settingsBtn.click();
+
+  const openRemoteFromSettings = page.getByTestId("general-open-remote-btn");
+  await openRemoteFromSettings.waitFor({ state: "visible" });
+  await openRemoteFromSettings.click();
+
+  await page.locator('[data-testid="remote-sync-panel"]').waitFor({ state: "visible" });
+  // Dev debug meta is collapsed by default and opens on demand
+  assert.equal(await page.locator('[data-testid="remote-dev-meta"]').count(), 0);
+  const devMetaToggle = page.locator('[data-testid="remote-dev-meta-toggle"]');
+  await devMetaToggle.waitFor({ state: "visible" });
+  await devMetaToggle.click();
+  await page.locator('[data-testid="remote-dev-meta"]').waitFor({ state: "visible" });
 
   assert.equal(pageErrors.length, 0, `[developer] expected 0 pageerror, got: ${pageErrors.join("; ")}`);
   await page.close();

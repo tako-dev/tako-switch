@@ -20,6 +20,14 @@ async function loadChromium() {
 
 async function launchBrowser(chromium) {
   const candidates = [
+    ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
+      ? [
+          {
+            headless: true,
+            executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
+          },
+        ]
+      : []),
     { headless: true },
     { headless: true, channel: "chrome" },
     {
@@ -570,7 +578,7 @@ function installPage02Mock(config) {
             localGatewayHealthy: true,
             localGatewayUrl: "http://127.0.0.1:18419",
             appVersion: "2.4.38",
-            os: "macos",
+            os: config.os ?? "macos",
             uiPatchPrompts: [],
           });
         case "get_running_states":
@@ -730,11 +738,15 @@ async function assertHeaderGeometry(page, label) {
       document.documentElement.clientWidth;
     const headerOverlap =
       children.length === 3 && children[0].right > children[2].left + 1;
+    const winClose = header.querySelector('[data-testid="win-btn-close"]');
+    const winCloseRight = winClose ? winClose.getBoundingClientRect().right : null;
+    const vw = window.innerWidth;
     const headerText = header.innerText || "";
     return {
       headerOverflow,
       docOverflow,
       headerOverlap,
+      winCloseOverflow: winCloseRight !== null ? winCloseRight - vw : 0,
       hasVersionPill: /\bv\d+\.\d+\.\d+\b/.test(headerText),
       hasWhitelistWord:
         headerText.includes("白名单") || headerText.includes("内测"),
@@ -753,6 +765,10 @@ async function assertHeaderGeometry(page, label) {
   assert.ok(
     report.docOverflow <= 1,
     `[${label}] document horizontal overflow=${report.docOverflow}`,
+  );
+  assert.ok(
+    report.winCloseOverflow <= 1,
+    `[${label}] win-btn-close right edge overflow=${report.winCloseOverflow}`,
   );
   assert.equal(
     report.headerOverlap,
@@ -1246,6 +1262,45 @@ try {
       `Flow (d/e) pageErrors: ${pageErrors.join("; ")}`,
     );
     await context.close();
+  }
+
+  // =========================================================================
+  // Flow (f): 720x560 Minimum-Window Zero-Overflow Audit (Windows & macOS,
+  //           comfortable & compact, Guest+SavedKeys, Personal, Enterprise, Subpage)
+  // =========================================================================
+  for (const os of ["windows", "macos"]) {
+    for (const density of ["comfortable", "compact"]) {
+      for (const scenario of ["guest_with_saved", "personal", "enterprise_unlimited"]) {
+        const { context, page, pageErrors } = await openPage(
+          {
+            os,
+            density,
+            scenario,
+            theme: os === "windows" ? "light" : "dark",
+            uiMode: "developer",
+            readAnnouncementIds: ["ann-1", "ann-2", "ann-3"],
+          },
+          { width: 720, height: 560 },
+        );
+        await page.getByTestId("topbar-mode-switcher").waitFor({ state: "visible" });
+        if (os === "windows") {
+          await page.getByTestId("win-btn-close").waitFor({ state: "visible" });
+        }
+        await assertHeaderGeometry(page, `720-${os}-${density}-${scenario}-home`);
+
+        // Verify subpage truncation & zero overflow at 720x560
+        await page.getByTestId("topbar-general-settings").click();
+        await page.getByTestId("topbar-back-home").waitFor({ state: "visible" });
+        await assertHeaderGeometry(page, `720-${os}-${density}-${scenario}-subpage`);
+
+        assert.deepEqual(
+          pageErrors,
+          [],
+          `Flow (f) 720-${os}-${density}-${scenario} pageErrors: ${pageErrors.join("; ")}`,
+        );
+        await context.close();
+      }
+    }
   }
 
   console.log(

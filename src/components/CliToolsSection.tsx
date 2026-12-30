@@ -4,7 +4,6 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  Copy,
   Download,
   FolderOpen,
   KeyRound,
@@ -24,7 +23,7 @@ import type {
 } from "../lib/api";
 import { copyTextWithFallback } from "../lib/growth";
 import { CliToolIcon } from "./BrandIcons";
-import { formatVersion } from "./UiPrimitives";
+import { formatVersion, isRawInstallScript } from "./UiPrimitives";
 
 interface CliToolsSectionProps {
   snapshot: CliToolsSnapshot | null;
@@ -139,6 +138,10 @@ export function CliToolsSection({
   const checkedCount = cliUpdates ? Object.keys(cliUpdates).length : 0;
 
   const handleCopyCommand = async (key: string, cmd: string, label: string) => {
+    if (isRawInstallScript(cmd)) {
+      onNotify("请安装官方客户端并启用命令行工具后重新检测");
+      return;
+    }
     const ok = await copyTextWithFallback(cmd);
     if (ok) {
       setCopiedId(key);
@@ -569,14 +572,32 @@ export function CliToolsSection({
                           {tool.model}
                         </span>
                       )}
-                      <span
-                        title={tool.installed ? tool.launchCommand : tool.installCommand}
-                        className="text-[11px] text-[var(--text-muted)] truncate min-w-0 flex-1"
-                      >
-                        <span className="font-mono">
-                          $ {tool.installed ? tool.launchCommand : tool.installCommand}
-                        </span>
-                      </span>
+                      {(() => {
+                        const hideRawInstall =
+                          !tool.installed &&
+                          (isRawInstallScript(tool.installCommand) ||
+                            !tool.canOneClickInstall);
+                        const calmManualHint =
+                          "安装官方客户端并启用命令行工具后自动识别";
+                        const shownCmd = tool.installed
+                          ? tool.launchCommand
+                          : tool.installCommand;
+                        return hideRawInstall ? (
+                          <span
+                            title={calmManualHint}
+                            className="text-[11px] text-[var(--text-muted)] truncate min-w-0 flex-1"
+                          >
+                            {calmManualHint}
+                          </span>
+                        ) : (
+                          <span
+                            title={shownCmd}
+                            className="text-[11px] text-[var(--text-muted)] truncate min-w-0 flex-1"
+                          >
+                            <span className="font-mono">$ {shownCmd}</span>
+                          </span>
+                        );
+                      })()}
                     </div>
                   </div>
                 </div>
@@ -619,9 +640,13 @@ export function CliToolsSection({
                           disabled={rowBusy}
                           onClick={() => onInstallCliTool(tool.id)}
                           title={
-                            updateInfoFor(tool.id)?.hasUpdate && updateInfoFor(tool.id)?.latestVersion
-                              ? `升级到 ${formatVersion(updateInfoFor(tool.id)!.latestVersion!)}（执行 ${tool.installCommand}）`
-                              : `执行 ${tool.installCommand} 检查并升级到最新版`
+                            isRawInstallScript(tool.installCommand)
+                              ? updateInfoFor(tool.id)?.hasUpdate && updateInfoFor(tool.id)?.latestVersion
+                                ? `一键升级到 ${formatVersion(updateInfoFor(tool.id)!.latestVersion!)}`
+                                : `检查并一键升级 ${tool.name} 到最新版`
+                              : updateInfoFor(tool.id)?.hasUpdate && updateInfoFor(tool.id)?.latestVersion
+                                ? `升级到 ${formatVersion(updateInfoFor(tool.id)!.latestVersion!)}（执行 ${tool.installCommand}）`
+                                : `执行 ${tool.installCommand} 检查并升级到最新版`
                           }
                           className={`tako-ctrl-h px-2 rounded-[9px] text-[12px] font-medium inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap border ${
                             updateInfoFor(tool.id)?.hasUpdate
@@ -635,6 +660,17 @@ export function CliToolsSection({
                             <ArrowUpCircle className="h-3.5 w-3.5" />
                           )}
                           <span>{installBusy ? "更新中" : "更新"}</span>
+                        </button>
+                      ) : isRawInstallScript(tool.installCommand) ? (
+                        <button
+                          type="button"
+                          data-testid={`cli-update-${tool.id}`}
+                          onClick={() => onOpenCliDetail(tool.id)}
+                          title="查看官方客户端升级说明"
+                          className="tako-ctrl-h px-2 rounded-[9px] border border-[var(--border)] bg-[var(--bg-subtle)]/70 hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1 transition cursor-pointer shrink-0 whitespace-nowrap"
+                        >
+                          <ArrowUpCircle className="h-3.5 w-3.5" />
+                          <span>查看说明</span>
                         </button>
                       ) : (
                         <button
@@ -676,7 +712,7 @@ export function CliToolsSection({
                         <span>启动</span>
                       </button>
                     </>
-                  ) : tool.canOneClickInstall ? (
+                  ) : tool.canOneClickInstall && !isRawInstallScript(tool.installCommand) ? (
                     <button
                       type="button"
                       data-testid={`cli-install-${tool.id}`}
@@ -692,26 +728,31 @@ export function CliToolsSection({
                       )}
                       <span>{installBusy ? "安装中..." : "一键安装"}</span>
                     </button>
+                  ) : tool.canOneClickInstall ? (
+                    <button
+                      type="button"
+                      data-testid={`cli-install-${tool.id}`}
+                      disabled={rowBusy}
+                      onClick={() => onInstallCliTool(tool.id)}
+                      title={`一键安装 ${tool.name}`}
+                      className="tako-ctrl-h px-2.5 rounded-[9px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
+                    >
+                      {installBusy ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Download className="h-3.5 w-3.5" />
+                      )}
+                      <span>{installBusy ? "安装中..." : "一键安装"}</span>
+                    </button>
                   ) : (
                     <button
                       type="button"
-                      data-testid={`cli-copy-install-${tool.id}`}
-                      onClick={() =>
-                        void handleCopyCommand(
-                          `inst-${tool.id}`,
-                          tool.installCommand,
-                          "安装命令",
-                        )
-                      }
-                      title={`复制安装命令：${tool.installCommand}`}
+                      data-testid={`cli-guide-${tool.id}`}
+                      onClick={() => onOpenCliDetail(tool.id)}
+                      title="安装官方客户端并启用命令行工具后自动识别"
                       className="tako-ctrl-h px-2.5 rounded-[9px] border border-[var(--border)] bg-[var(--bg-subtle)]/70 hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1 transition cursor-pointer shrink-0 whitespace-nowrap"
                     >
-                      {copiedId === `inst-${tool.id}` ? (
-                        <Check className="h-3.5 w-3.5 text-[var(--success)]" />
-                      ) : (
-                        <Copy className="h-3.5 w-3.5" />
-                      )}
-                      <span>复制安装</span>
+                      <span>查看说明</span>
                     </button>
                   )}
 
