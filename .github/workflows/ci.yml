@@ -50,6 +50,11 @@ jobs:
       - name: Claude permission mode browser regression
         run: npm run test:claude-permission-ui
 
+      - name: Feedback modal unit & browser regression
+        run: |
+          npm run test:feedback-unit
+          npm run test:feedback-ui
+
       - name: Antigravity startup recovery browser regression
         run: node scripts/test_dual_modes_ui.mjs --agy-recovery-only
 

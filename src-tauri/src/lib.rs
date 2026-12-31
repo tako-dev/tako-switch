@@ -14,6 +14,9 @@ mod context_limits;
 pub mod edgeone;
 pub mod edgeone_sites;
 pub mod extensions;
+pub mod feedback_attachments;
+pub mod feedback_logs;
+pub mod feedback_redact;
 pub mod growth;
 pub mod ide_plugins;
 pub mod installer;
@@ -6032,6 +6035,12 @@ async fn submit_user_feedback(
     let ui_mode = read_switch_state(&paths).ui_mode;
     let category = telemetry::normalize_feedback_category(&input.category);
     let include_diagnostics = input.include_diagnostics;
+    let include_runtime_logs = input.include_runtime_logs
+        || input
+            .log_text
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    let screenshots_count = input.screenshots.len();
     let res = telemetry::submit_feedback(&paths, input).await;
     let elapsed_ms = started_at.elapsed().as_millis() as u64;
     telemetry::track_feedback_submit_done(
@@ -6040,6 +6049,8 @@ async fn submit_user_feedback(
             ok: res.is_ok(),
             category,
             include_diagnostics,
+            include_runtime_logs,
+            screenshots_count,
             ui_mode,
             duration_ms: elapsed_ms,
             error_kind: res.as_ref().err().map(|e| telemetry::classify_feedback_error(e)),
@@ -6054,6 +6065,14 @@ async fn get_sanitized_diagnostics_preview() -> Result<serde_json::Value, String
     tauri::async_runtime::spawn_blocking(move || telemetry::build_sanitized_diagnostics(&paths))
         .await
         .map_err(|e| format!("生成脱敏诊断预览失败: {e}"))
+}
+
+#[tauri::command]
+async fn get_sanitized_runtime_log_preview() -> Result<feedback_logs::RuntimeLogPreview, String> {
+    let paths = AppPaths::detect()?;
+    tauri::async_runtime::spawn_blocking(move || feedback_logs::collect_sanitized_runtime_logs(&paths))
+        .await
+        .map_err(|e| format!("生成脱敏运行日志预览失败: {e}"))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -6505,6 +6524,7 @@ pub fn run() {
             track_frontend_ui_event,
             submit_user_feedback,
             get_sanitized_diagnostics_preview,
+            get_sanitized_runtime_log_preview,
             get_growth_snapshot,
             get_growth_summary,
             bind_referral_inviter,
