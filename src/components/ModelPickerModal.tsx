@@ -73,7 +73,7 @@ import {
   extractServerSimpleIdsByApp,
   isSimpleNoiseModelId,
   resolveSimpleModeUnionIds,
-} from "../lib/simple-roster";
+} from "../lib/model-curated-filter";
 
 export type ModelSquareTarget = AppId | CliDetailRoute | "pareto";
 type ActiveSquareTarget = Exclude<ModelSquareTarget, "pareto">;

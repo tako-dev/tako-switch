@@ -4,8 +4,8 @@ use crate::adapters::{
 };
 use crate::agy_proxy::{
     active_gateway_port, codex_fusion_proxy_base_url, codex_managed_proxy_base_url,
-    ensure_gateway_service, is_proxy_healthy, is_tako_gateway_route_url,
-    stop_gateway_service_if_unused,
+    effective_gateway_api_key_for_app, ensure_gateway_service, is_proxy_healthy,
+    is_tako_gateway_route_url, stop_gateway_service_if_unused,
 };
 use crate::config::{
     backup_file_once, read_backup, read_main_api_key, read_switch_state, write_atomic, AppPaths,
@@ -1191,8 +1191,8 @@ impl DesktopAppAdapter for CodexAdapter {
                 stop_gateway_service_if_unused(paths)
             }
             AppMode::Tako => {
-                let api_key = read_main_api_key(paths)
-                    .ok_or_else(|| "请先登录 Tako 账号或填入 Key，再切换到全 Tako 模式".to_string())?;
+                let api_key = effective_gateway_api_key_for_app(paths, AppId::Codex)
+                    .ok_or_else(|| "请先登录 Tako 账号或绑定第三方算力套餐，再切换到托管模式".to_string())?;
                 let state = read_switch_state(paths);
                 ensure_gateway_service(paths)?;
 
@@ -1249,9 +1249,9 @@ impl DesktopAppAdapter for CodexAdapter {
                 write_atomic(&config_path, doc.to_string().as_bytes(), false)
             }
             AppMode::Fusion => {
-                if read_main_api_key(paths).is_none() {
+                if effective_gateway_api_key_for_app(paths, AppId::Codex).is_none() {
                     return Err(
-                        "请先登录 Tako 账号或填入 Key，再切换到融合模式（Tako 模型需要 Tako 凭证）"
+                        "请先登录 Tako 账号或绑定第三方算力套餐，再切换到融合模式（Tako 路由模型需要算力凭证）"
                             .to_string(),
                     );
                 }

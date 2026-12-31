@@ -5,12 +5,11 @@ use crate::adapters::{
     AppMode, DesktopAppAdapter, DiagnosticResult, InstallInfo,
 };
 use crate::agy_proxy::{
-    active_gateway_port, ensure_gateway_service, is_proxy_healthy, is_local_tako_gateway_url,
-    local_gateway_url, stop_gateway_service_if_unused,
+    active_gateway_port, effective_gateway_api_key_for_app, ensure_gateway_service,
+    is_local_tako_gateway_url, is_proxy_healthy, local_gateway_url,
+    stop_gateway_service_if_unused,
 };
-use crate::config::{
-    backup_file_once, effective_agy_api_key, read_switch_state, write_atomic, AppPaths,
-};
+use crate::config::{backup_file_once, read_switch_state, write_atomic, AppPaths};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fs;
@@ -620,9 +619,11 @@ impl DesktopAppAdapter for AntigravityAdapter {
                 stop_gateway_service_if_unused(paths)
             }
             AppMode::Tako => {
-                let api_key = effective_agy_api_key(paths).ok_or_else(|| {
-                    "请先登录 Tako 账号或配置专用反重力 Key，再切换到全 Tako 模式".to_string()
-                })?;
+                let api_key = effective_gateway_api_key_for_app(paths, AppId::Antigravity)
+                    .ok_or_else(|| {
+                        "请先登录 Tako 账号、配置专用反重力 Key 或绑定第三方算力套餐，再切换到托管模式"
+                            .to_string()
+                    })?;
                 let state = read_switch_state(paths);
                 ensure_gateway_service(paths)?;
                 Self::set_gateway_env(paths, &local_gateway_url(), &api_key)?;

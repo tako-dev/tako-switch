@@ -14,6 +14,8 @@ export type CliDetailRoute = `cli:${CliToolId}`;
 
 export type NavRoute =
   | "overview"
+  | "plans"
+  | "modules"
   | "general"
   | "mcp"
   | "remote"
@@ -25,6 +27,10 @@ export type NavRoute =
   | "cloud-seats"
   | CliDetailRoute
   | AppId;
+
+export function isPrimaryTabRoute(route: NavRoute): route is "overview" | "plans" | "modules" {
+  return route === "overview" || route === "plans" || route === "modules";
+}
 export type ExtensionTab = "mcp" | "skills" | "plugins" | "prompts";
 export type { ThemePref, UiDensity };
 

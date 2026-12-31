@@ -5,12 +5,12 @@ use crate::adapters::{
 };
 use crate::agy_proxy::{
     active_gateway_port, claude_proxy_base_url, decode_claude_wire_model_id,
-    encode_claude_wire_model_id, ensure_gateway_service, is_local_tako_gateway_url,
-    is_proxy_healthy, stop_gateway_service_if_unused, CLAUDE_MODEL_SETTINGS_KEY_CAP,
-    CLAUDE_TAKO_MODEL_WIRE_PREFIX,
+    effective_gateway_api_key_for_app, encode_claude_wire_model_id, ensure_gateway_service,
+    is_local_tako_gateway_url, is_proxy_healthy, stop_gateway_service_if_unused,
+    CLAUDE_MODEL_SETTINGS_KEY_CAP, CLAUDE_TAKO_MODEL_WIRE_PREFIX,
 };
 use crate::config::{
-    backup_file_once, read_backup, read_main_api_key, read_switch_state, write_atomic, AppPaths,
+    backup_file_once, read_backup, read_switch_state, write_atomic, AppPaths,
 };
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
@@ -1106,7 +1106,9 @@ impl ClaudeAdapter {
     /// No-op when Claude is in Official mode or not logged into Tako.
     pub fn ensure_tako_profile_up_to_date(paths: &AppPaths) -> Result<bool, String> {
         let adapter = ClaudeAdapter;
-        if adapter.read_mode(paths) != AppMode::Tako || read_main_api_key(paths).is_none() {
+        if adapter.read_mode(paths) != AppMode::Tako
+            || effective_gateway_api_key_for_app(paths, AppId::Claude).is_none()
+        {
             return Ok(false);
         }
         let state = read_switch_state(paths);
@@ -1469,8 +1471,8 @@ impl DesktopAppAdapter for ClaudeAdapter {
                 stop_gateway_service_if_unused(paths)
             }
             AppMode::Tako => {
-                let api_key = read_main_api_key(paths)
-                    .ok_or_else(|| "请先登录 Tako 账号或填入 Key，再切换到全 Tako 模式".to_string())?;
+                let api_key = effective_gateway_api_key_for_app(paths, AppId::Claude)
+                    .ok_or_else(|| "请先登录 Tako 账号或绑定第三方算力套餐，再切换到托管模式".to_string())?;
                 let state = read_switch_state(paths);
                 ensure_gateway_service(paths)?;
                 let base_url = claude_proxy_base_url();

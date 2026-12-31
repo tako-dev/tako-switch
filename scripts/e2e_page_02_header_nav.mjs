@@ -1028,12 +1028,12 @@ try {
     await page.keyboard.press("Escape");
     await page.getByTestId("topbar-brand-title").waitFor({ state: "visible" });
 
-    // Also verify Simple Mode Cloud Seats quick entry -> breadcrumb -> return home
+    // Also verify Simple Mode Cloud Seats quick entry (unified single component tree) -> breadcrumb -> return home
     await page.getByTestId("topbar-mode-simple").click();
     await page
-      .getByTestId("simple-open-cloud-seats-btn")
+      .getByTestId("open-cloud-seats-panel")
       .waitFor({ state: "visible" });
-    await page.getByTestId("simple-open-cloud-seats-btn").click();
+    await page.getByTestId("open-cloud-seats-panel").click();
     assert.equal(
       await page.getByTestId("topbar-subpage-title").innerText(),
       "云端坐席",

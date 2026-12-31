@@ -109,6 +109,8 @@ function subpageTitle(route: NavRoute, isEnterprise = false): string {
   if (route === "ide-plugins") return "IDE 插件管理";
   if (route === "model-square") return "模型广场";
   if (route === "cloud-seats") return "云端坐席";
+  if (route === "plans") return "算力与账本";
+  if (route === "modules") return "模块箱";
   if (route === "overview") return "首页";
   if (isCliDetailRoute(route)) {
     const cliId = extractCliToolId(route);
@@ -216,7 +218,10 @@ export function TopHeaderBar({
           : "var(--success)"
       : "var(--text-primary)";
 
-  const isSubpage = activeRoute !== "overview";
+  const isSubpage =
+    activeRoute !== "overview" &&
+    activeRoute !== "plans" &&
+    activeRoute !== "modules";
   const useMacTrafficLightsSpace = isMac && isTauri();
   const paddingClass = useMacTrafficLightsSpace
     ? "tako-titlebar-mac pl-[82px] pr-[var(--density-page-px)]"

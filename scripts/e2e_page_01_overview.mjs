@@ -1326,19 +1326,23 @@ try {
       { width: 860, height: 700 },
     );
 
-    await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
-    await page.getByTestId("simple-hero-gemini").waitFor({ state: "visible" });
-    await page.getByTestId("simple-workbuddy-bar").waitFor({ state: "visible" });
-    await page.getByTestId("simple-client-card-dsh-tako").waitFor({ state: "visible" });
-    await page.getByTestId("simple-secondary-claude").waitFor({ state: "visible" });
-    await page.getByTestId("simple-tertiary-gpt").waitFor({ state: "visible" });
+    const overviewRoot = page.getByTestId("overview-panel");
+    await overviewRoot.waitFor({ state: "visible" });
+    assert.equal(await overviewRoot.getAttribute("data-ui-mode"), "simple");
+    await page.getByTestId("overview-client-card-antigravity").waitFor({ state: "visible" });
+    await page.getByTestId("overview-recommended-badge").waitFor({ state: "visible" });
+    await page.getByTestId("overview-client-card-workbuddy").waitFor({ state: "visible" });
+    await page.getByTestId("overview-client-card-dsh-tako").waitFor({ state: "visible" });
+    await page.getByTestId("overview-client-card-claude").waitFor({ state: "visible" });
+    await page.getByTestId("overview-client-card-codex").waitFor({ state: "visible" });
 
-    // Subset verification (`简洁 ⊂ 专业`): no developer tabs, no WebPage/ExtHub clutter, no conflicting "仅科研" badge
-    assert.equal(await page.getByTestId("home-entry-view-switcher").count(), 0);
-    assert.equal(await page.getByTestId("overview-webpage-card").count(), 0);
-    assert.equal(await page.getByTestId("ext-hub-home-section").count(), 0);
+    // Subset verification (`简洁 ⊂ 专业` single DOM tree): pro-only controls hidden via CSS projection
+    assert.equal(await page.getByTestId("home-entry-view-switcher").isVisible(), false);
+    assert.equal(await page.getByTestId("overview-webpage-card").isVisible(), false);
+    assert.equal(await page.getByTestId("ext-hub-home-section").isVisible(), false);
+    assert.equal(await page.getByTestId("open-client-settings-antigravity").isVisible(), false);
 
-    const listText = await page.getByTestId("simple-client-list").innerText();
+    const listText = await page.getByTestId("overview-desktop-section").innerText();
     for (const removedPhrase of [
       "仅科研",
       "全能办公",
@@ -1356,29 +1360,27 @@ try {
     }
     assert.ok(
       listText.includes("推荐") &&
-        listText.includes("Google AI 编程与智能体桌面端") &&
-        listText.includes("Anthropic 官方桌面端") &&
-        listText.includes("OpenAI 官方编码桌面端"),
-      `Simple client list should display clean 推荐 badge and objective client descriptions, got: ${listText}`,
+        listText.includes("Antigravity") &&
+        listText.includes("Claude Desktop") &&
+        listText.includes("Codex"),
+      `Simple client list should display clean 推荐 badge and desktop clients, got: ${listText}`,
     );
 
-    // Simple Cloud Seat strip: clean dual-track masked summary
-    const simpleSeat = page.getByTestId("simple-cloud-seats-card");
+    // Unified Cloud Seat strip: clean dual-track masked summary
+    const simpleSeat = page.getByTestId("cloud-seats-entry-card");
     await simpleSeat.waitFor({ state: "visible" });
     const simpleSeatText = await simpleSeat.innerText();
-    assert.match(simpleSeatText, /在线 · U20-••[0-9A-F]{4}/);
-    assert.ok(simpleSeatText.includes("Gemini + Claude 双轨独立额度"));
-    await page.getByTestId("simple-cloud-seats-launch").click();
+    assert.match(simpleSeatText, /当前在线 U20-••[0-9A-F]{4}/);
+    assert.ok(simpleSeatText.includes("双轨独立额度"));
+    await page.getByTestId("overview-cloud-seats-launch-hub").click();
 
-    // Simple Personal Growth strip
-    const simpleGrowth = page.getByTestId("simple-growth-strip");
+    // Unified Personal Growth strip
+    const simpleGrowth = page.getByTestId("overview-growth-card");
     await simpleGrowth.waitFor({ state: "visible" });
     const simpleGrowthText = await simpleGrowth.innerText();
     assert.ok(
       simpleGrowthText.includes("$1.42") &&
-        simpleGrowthText.includes("永久返利") &&
-        simpleGrowthText.includes("5%") &&
-        simpleGrowthText.includes("邀请好友"),
+        simpleGrowthText.includes("用量与邀请"),
       `Unexpected simple growth strip: ${simpleGrowthText}`,
     );
 
@@ -1387,11 +1389,16 @@ try {
       path: path.join(screenshotDir, "05-simple-overview-personal-light.png"),
     });
 
-    // Launch tier 1 (Gemini / Antigravity) & tier 3 (GPT / Codex) -> auto-switch to tako + launch
-    await page.getByTestId("simple-launch-gemini").click();
-    await page.getByTestId("simple-close-antigravity").waitFor({ state: "visible" });
-    await page.getByTestId("simple-close-antigravity").click();
-    await page.getByTestId("simple-launch-gpt").click();
+    // Launch Antigravity & Codex via unified overview-action-* -> auto-switch to tako + launch
+    await page.getByTestId("overview-action-antigravity").click();
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="overview-action-antigravity"]')
+          ?.innerText.includes("关闭"),
+    );
+    await page.getByTestId("overview-action-antigravity").click();
+    await page.getByTestId("overview-action-codex").click();
 
     const calls = await page.evaluate(() => window.__PAGE01_TEST__.calls);
     assert.ok(
@@ -1430,14 +1437,16 @@ try {
       { width: 820, height: 650 },
     );
 
-    await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
-    assert.equal(await page.getByTestId("simple-cloud-seats-card").count(), 0);
-    const simpleGrowth = page.getByTestId("simple-growth-strip");
+    const overviewRoot = page.getByTestId("overview-panel");
+    await overviewRoot.waitFor({ state: "visible" });
+    assert.equal(await overviewRoot.getAttribute("data-ui-mode"), "simple");
+    assert.equal(await page.getByTestId("cloud-seats-entry-card").count(), 0);
+    const simpleGrowth = page.getByTestId("overview-growth-card");
     await simpleGrowth.waitFor({ state: "visible" });
     assert.equal(await simpleGrowth.getAttribute("data-account-mode"), "enterprise");
     const entStripText = await simpleGrowth.innerText();
     assert.ok(
-      entStripText.includes("企业密钥") &&
+      entStripText.includes("当前密钥用量") &&
         entStripText.includes("$0.62") &&
         entStripText.includes("无限额") &&
         !entStripText.includes("邀请好友") &&
@@ -1497,16 +1506,15 @@ try {
       { width: 820, height: 650 },
     );
 
-    await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
-    const loginBanner = page.getByTestId("simple-login-banner");
+    const overviewRoot = page.getByTestId("overview-panel");
+    await overviewRoot.waitFor({ state: "visible" });
+    assert.equal(await overviewRoot.getAttribute("data-ui-mode"), "simple");
+    const loginBanner = page.getByTestId("overview-guest-login-banner");
     await loginBanner.waitFor({ state: "visible" });
     assert.ok(
       (await loginBanner.innerText()).includes("登录账号后点击「打开」即可自动完成客户端配置"),
     );
-    assert.equal(await page.getByTestId("simple-growth-strip").count(), 0);
-    assert.ok(
-      (await page.getByTestId("simple-launch-gemini").innerText()).includes("登录打开"),
-    );
+    await page.getByTestId("overview-action-antigravity").waitFor({ state: "visible" });
 
     await assertZeroJargonAndCleanLayout(page, "case5b-guest-simple-light-820");
     await page.screenshot({

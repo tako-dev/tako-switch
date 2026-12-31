@@ -169,13 +169,31 @@ def main() -> int:
                 for bad in ("白名单内测", "白名单专享", "可用车舱池"):
                     if bad in txt:
                         leaked.append(f"{ch.name}:{bad}")
-            bundle_ok = len(js_chunks) >= 8 and 0 < entry_kb < 950 and not leaked
+            bundle_ok = (
+                len(js_chunks) >= 8
+                and 0 < entry_kb < 950
+                and not leaked
+                and not (REPO_ROOT / "src" / "components" / "SimpleOverviewPanel.tsx").exists()
+                and not (REPO_ROOT / "src" / "components" / "UpdatePreviewModal.tsx").exists()
+                and not (REPO_ROOT / "src" / "lib" / "simple-roster.ts").exists()
+                and len((REPO_ROOT / "src" / "App.tsx").read_text("utf-8").splitlines()) <= 300
+                and len((REPO_ROOT / "src-tauri" / "src" / "agy_proxy.rs").read_text("utf-8").splitlines()) <= 450
+            )
             summary.append(
                 {
-                    "name": "01b. Lazy-split chunk & zero-beta-leak audit",
+                    "name": "01b. Lazy-split chunk, AppShell<=300L & retired-code audit",
                     "ok": bundle_ok,
                     "detail": f"chunks={len(js_chunks)}, entry={entry_kb}KB, leaks={leaked}",
                 }
+            )
+            summary.append(
+                run_step(
+                    "01c. Static UI/CSP/ASAR 115-gate verifier",
+                    [sys.executable, str(REPO_ROOT / "scripts" / "verify_client_mcp_ui.py")],
+                    REPO_ROOT,
+                    base_env,
+                    timeout=60,
+                )
             )
 
         # 2. Standalone zero-TUI Cloud Seat runtime under plain `node` (zero `tako-cli` installed!)
@@ -364,7 +382,7 @@ const iv = setInterval(() => { if (existsSync(${JSON.stringify(ideStopFile)})) {
             )
         )
 
-        # 3. Rust Microkernel + Orphan Watchdog + Minisign Module Host + v2.4.x Compatibility Tests
+        # 3. Rust Microkernel Waves 1-4 Unit + Integration E2E Suites
         cargo_bin = shutil.which("cargo", path=base_env.get("PATH"))
         if cargo_bin:
             for mod_label, test_filter in [
@@ -373,6 +391,15 @@ const iv = setInterval(() => { if (existsSync(${JSON.stringify(ideStopFile)})) {
                 ("03c. Rust cloud_seats (dual-track & hardware-id.json)", "cloud_seats::"),
                 ("03d. Rust mcp_server (SIGKILL parent orphan <1s exit)", "orphan_mcp_server_exits_quickly"),
                 ("03e. Rust config (v2.4.x live-user lossless compatibility)", "legacy_v24x_"),
+                ("03f. Rust plans & SSRF-safe quota prober", "plans::"),
+                ("03g. Rust usage_ledger (<20MB zero-content SQLite WAL)", "usage_ledger::"),
+                ("03h. Rust migration (v2.4.x -> v3 state.v2.bak.json)", "migration::"),
+                ("03i. Rust 4-stage thin gateway pipeline", "gateway::"),
+                ("03j. Rust doctor_harness (6-tool sandbox & secret handle)", "doctor_harness::"),
+                ("03k. Rust pack_registry (6 dynamic packs & version breaker)", "pack_registry::"),
+                ("03l. Rust Wave 4 A/B silent kernel hotswap & 10s rollback", "kernel_hotswap::"),
+                ("03m. Rust swap_helper & rollout_telemetry", "rollout_telemetry::"),
+                ("03n. Rust multi-Plan concurrent SSE & zero-content E2E", "gateway_e2e_tests::"),
             ]:
                 summary.append(
                     run_step(
@@ -392,16 +419,25 @@ const iv = setInterval(() => { if (existsSync(${JSON.stringify(ideStopFile)})) {
                 }
             )
 
-        # 4. All 12 Per-Page Real Chromium Playwright E2E Suites
+        # 4. All 14 Per-Page Real Chromium Playwright E2E Suites + Single-Tree Dual-Mode Verifier
         chromium_exe = _ensure_playwright_chromium(base_env, REPO_ROOT)
         print(f"Resolved PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH={chromium_exe or '(default)'}", flush=True)
+        summary.append(
+            run_step(
+                "04a. Single-tree Simple subset contract test",
+                ["node", "--test", str(REPO_ROOT / "scripts" / "test_simple_roster.mjs")],
+                REPO_ROOT,
+                base_env,
+                timeout=60,
+            )
+        )
         page_scripts = sorted(glob.glob(str(REPO_ROOT / "scripts" / "e2e_page_*.mjs")))
-        if len(page_scripts) < 12:
+        if len(page_scripts) < 14:
             summary.append(
                 {
                     "name": "04. Per-page Playwright script discovery",
                     "ok": False,
-                    "detail": f"Expected 12 e2e_page_*.mjs scripts, found {len(page_scripts)}",
+                    "detail": f"Expected >= 14 e2e_page_*.mjs scripts, found {len(page_scripts)}",
                 }
             )
         for sp in page_scripts:
@@ -415,7 +451,7 @@ const iv = setInterval(() => { if (existsSync(${JSON.stringify(ideStopFile)})) {
             REPO_ROOT / "src-tauri" / "target",
         ]:
             if search_root.exists():
-                for png in sorted(search_root.rglob("*.png"))[:24]:
+                for png in sorted(search_root.rglob("*.png"))[:32]:
                     dest = lab_out / f"{png.parent.name}_{png.name}"
                     shutil.copy2(png, dest)
                     copied += 1

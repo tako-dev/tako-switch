@@ -1142,6 +1142,20 @@ pre,
   animation: tako-status-ring-once 600ms cubic-bezier(0.2, 0, 0, 1) 1 forwards;
 }
 
+/* Single Component Tree Subset Projection (简洁模式 ⊂ 专业模式) */
+[data-ui-mode="simple"] .tako-pro-only {
+  display: none !important;
+}
+
+[data-ui-mode="simple"] .tako-pro-drilldown {
+  pointer-events: none;
+  cursor: default;
+}
+
+[data-ui-mode="developer"] .tako-simple-hint {
+  display: none !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .tako-live-dot,
   .drawer-enter,

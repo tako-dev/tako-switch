@@ -4,7 +4,61 @@
 use std::io::{IsTerminal, Read};
 
 fn main() {
-    let subcmd = std::env::args().nth(1);
+    let all_args: Vec<String> = std::env::args().collect();
+    let subcmd = all_args.get(1).cloned();
+
+    if matches!(
+        subcmd.as_deref(),
+        Some("--internal-swap-helper") | Some("internal-swap-helper")
+    ) {
+        let helper_args: Vec<String> = all_args.into_iter().skip(2).collect();
+        if let Err(err) = tako_switch_lib::swap_helper::run_internal_swap_helper_cli(&helper_args) {
+            eprintln!("tako-switch internal-swap-helper error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if all_args.iter().any(|a| a == "--post-hotswap-verify") {
+        let exit_after = all_args.iter().any(|a| a == "--exit-after-verify");
+        match tako_switch_lib::config::AppPaths::detect() {
+            Ok(paths) => {
+                let outcome = tako_switch_lib::kernel_hotswap::run_boot_self_check_or_rollback(
+                    &paths,
+                    || {
+                        let _ = tako_switch_lib::config::read_switch_state(&paths);
+                        tako_switch_lib::usage_ledger::self_check(&paths)
+                    },
+                );
+                if exit_after {
+                    match outcome {
+                        Ok(res) => {
+                            let rolled_back = matches!(
+                                res,
+                                tako_switch_lib::kernel_hotswap::BootSelfCheckOutcome::RolledBack { .. }
+                            );
+                            println!(
+                                "{}",
+                                serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_string())
+                            );
+                            std::process::exit(if rolled_back { 2 } else { 0 });
+                        }
+                        Err(err) => {
+                            eprintln!("tako-switch post-hotswap-verify error: {err}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                if exit_after {
+                    eprintln!("tako-switch post-hotswap-verify paths error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+
     if subcmd.as_deref() == Some("mcp-server") {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()

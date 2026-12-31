@@ -1,0 +1,49 @@
+{
+  "packId": "doctor-harness",
+  "version": "1.0.0",
+  "maxTurns": 5,
+  "sandbox": {
+    "allowShell": false,
+    "allowArbitraryFs": false,
+    "sameOriginHttpsOnly": true,
+    "secretHandleIsolation": true
+  },
+  "tools": [
+    {
+      "name": "inspect_doc_snippet",
+      "description": "Parse redacted provider doc/curl snippet to extract base URL, protocol dialect, model hints, and balance endpoint path.",
+      "readOnly": true,
+      "parameters": ["sanitizedDoc"]
+    },
+    {
+      "name": "probe_models_endpoint",
+      "description": "Send a same-origin HTTPS GET request (no redirects, 8s timeout) to list upstream models using a Rust-held secret handle.",
+      "readOnly": true,
+      "parameters": ["baseUrl", "protocol", "secretHandle"]
+    },
+    {
+      "name": "probe_test_completion",
+      "description": "Send a minimal same-origin HTTPS completion probe to verify upstream credentials and protocol compatibility.",
+      "readOnly": true,
+      "parameters": ["baseUrl", "protocol", "model", "secretHandle"]
+    },
+    {
+      "name": "probe_balance_endpoint",
+      "description": "Send a read-only same-origin HTTPS GET request to detect quota/balance fields for HttpProbe tracking.",
+      "readOnly": true,
+      "parameters": ["baseUrl", "endpointPath", "secretHandle"]
+    },
+    {
+      "name": "inspect_client_health",
+      "description": "Inspect local Claude, Codex, and Antigravity config files for JSON/TOML syntax corruption or stale gateway ports.",
+      "readOnly": true,
+      "parameters": ["clientIds"]
+    },
+    {
+      "name": "propose_declarative_fix",
+      "description": "Snapshot target config bytes (0600) and apply a declarative JSON/TOML repair with 1-click undo receipt.",
+      "readOnly": false,
+      "parameters": ["targetFile"]
+    }
+  ]
+}

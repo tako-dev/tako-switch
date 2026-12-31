@@ -95,7 +95,7 @@ fn dual_slot_pack_storage_rotates_versions_and_prunes_stale_slots() {
     let paths = AppPaths::for_test(tmp.path());
 
     let p1 = b"console.log('v1');";
-    let (pub_b64, sig1) = build_minisign_keypair_and_sign(p1, "v1");
+    let (pub_b64, sig1) = build_minisign_keypair_and_sign(p1, "pack:cloud-seats@1.0.0");
     install_signed_module_file(
         &paths,
         "cloud-seats",
@@ -109,7 +109,7 @@ fn dual_slot_pack_storage_rotates_versions_and_prunes_stale_slots() {
     .unwrap();
 
     let p2 = b"console.log('v2');";
-    let (pub_b64_2, sig2) = build_minisign_keypair_and_sign(p2, "v2");
+    let (pub_b64_2, sig2) = build_minisign_keypair_and_sign(p2, "pack:cloud-seats@1.1.0");
     install_signed_module_file(
         &paths,
         "cloud-seats",
@@ -128,7 +128,7 @@ fn dual_slot_pack_storage_rotates_versions_and_prunes_stale_slots() {
 
     // Installing v3 keeps 1.2.0 (current) + 1.1.0 (previous) and prunes 1.0.0!
     let p3 = b"console.log('v3');";
-    let (pub_b64_3, sig3) = build_minisign_keypair_and_sign(p3, "v3");
+    let (pub_b64_3, sig3) = build_minisign_keypair_and_sign(p3, "pack:cloud-seats@1.2.0");
     install_signed_module_file(
         &paths,
         "cloud-seats",

@@ -210,10 +210,8 @@ pub fn install_signed_module_file(
     let sig = decode_minisign_sig(minisign_sig)?;
     pk.verify(payload, &sig, true)
         .map_err(|e| format!("Minisign Ed25519 签名校验未通过: {e}"))?;
-    if sig.trusted_comment().contains("pack:")
-        && !comment_has_pack_binding(sig.trusted_comment(), pack, ver)
-    {
-        return Err(format!("Minisign 签名包版本绑定不匹配，期望 pack:{pack}@{ver}"));
+    if !comment_has_pack_binding(sig.trusted_comment(), pack, ver) {
+        return Err(format!("Minisign 签名 trusted_comment 未绑定 pack:{pack}@{ver}"));
     }
     let dst = module_versions_dir(paths, pack).join(ver).join(file);
     write_atomic(&dst, payload, false)?;
@@ -385,3 +383,56 @@ pub async fn resolve_cloud_seat_runner(paths: &AppPaths) -> Result<(PathBuf, Vec
 #[cfg(test)]
 #[path = "module_host_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod p2_2_pack_binding_tests {
+    use super::*;
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use tempfile::TempDir;
+
+    fn sign_for_test(payload: &[u8], trusted_comment: &str) -> (String, String) {
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let key_id: [u8; 8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let mut pub_bin = Vec::with_capacity(42);
+        pub_bin.extend_from_slice(b"Ed");
+        pub_bin.extend_from_slice(&key_id);
+        pub_bin.extend_from_slice(kp.public_key().as_ref());
+        let pub_b64 = STANDARD.encode(format!("untrusted comment: test\n{}\n", STANDARD.encode(&pub_bin)).as_bytes());
+        let psig = kp.sign(payload);
+        let mut sig_bin = Vec::with_capacity(74);
+        sig_bin.extend_from_slice(b"Ed");
+        sig_bin.extend_from_slice(&key_id);
+        sig_bin.extend_from_slice(psig.as_ref());
+        let mut gmsg = Vec::new();
+        gmsg.extend_from_slice(psig.as_ref());
+        gmsg.extend_from_slice(trusted_comment.as_bytes());
+        let gsig = kp.sign(&gmsg);
+        let sig_text = format!(
+            "untrusted comment: test\n{}\ntrusted comment: {trusted_comment}\n{}\n",
+            STANDARD.encode(&sig_bin),
+            STANDARD.encode(gsig.as_ref())
+        );
+        (pub_b64, sig_text)
+    }
+
+    #[test]
+    fn install_signed_module_file_rejects_kernel_signature_replay_without_pack_binding() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let payload = b"export const seat = 42;\n";
+        let digest = sha256_hex(payload);
+
+        let (pub_k, sig_kernel) = sign_for_test(payload, "timestamp:1767000000\tkernel:tako-switch@2.5.0");
+        assert!(
+            install_signed_module_file(&paths, "cloud-seats", "1.0.0", "agy-seat-runtime.mjs", payload, &digest, &sig_kernel, &pub_k).is_err(),
+            "kernel:tako-switch@2.5.0 signature must not bypass pack binding"
+        );
+        assert!(read_active_module(&paths, "cloud-seats").is_none());
+
+        let (pub_p, sig_pack) = sign_for_test(payload, "timestamp:1767000000\tpack:cloud-seats@1.0.0");
+        install_signed_module_file(&paths, "cloud-seats", "1.0.0", "agy-seat-runtime.mjs", payload, &digest, &sig_pack, &pub_p).unwrap();
+        assert_eq!(read_active_module(&paths, "cloud-seats").unwrap().current_version, "1.0.0");
+    }
+}

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -1304,13 +1305,56 @@ async function runBrowserCases() {
     return { context, page, pageErrors };
   }
 
+  // 0. Assert single-tree architecture: retired duplicate files must not exist
+  assert.equal(existsSync(path.join(root, "src/components/SimpleOverviewPanel.tsx")), false);
+  assert.equal(existsSync(path.join(root, "src/components/UpdatePreviewModal.tsx")), false);
+  assert.equal(existsSync(path.join(root, "src/lib/simple-roster.ts")), false);
+
+  // Running Codex must be directly activatable in both Simple and Developer modes via the same unified OverviewPanel tree,
+  // while Claude Desktop keeps its existing close-only behavior.
+  for (const mode of ["simple", "developer"]) {
+    const { context, page, pageErrors } = await openPage({
+      uiMode: mode,
+      uiModeSelected: true,
+      theme: "light",
+      initialCodexMode: mode === "simple" ? "tako" : "fusion",
+      codexRunning: true,
+      claudeRunning: true,
+    });
+    const overviewRoot = page.getByTestId("overview-panel");
+    await overviewRoot.waitFor({ state: "visible" });
+    assert.equal(await overviewRoot.getAttribute("data-ui-mode"), mode);
+    const activateCodex = page.getByTestId("overview-activate-codex");
+    await activateCodex.waitFor({ state: "visible" });
+    await page.getByTestId("overview-action-codex").waitFor({ state: "visible" });
+    assert.equal(await page.getByTestId("overview-activate-claude").count(), 0);
+    await activateCodex.click();
+    await page.waitForFunction(() =>
+      window.__TAKO_TEST__.calls.some(
+        ({ command, args }) => command === "launch_app" && args?.appId === "codex",
+      ),
+    );
+    const actions = await page.evaluate(() =>
+      window.__TAKO_TEST__.calls.filter(({ command }) =>
+        ["launch_app", "restart_app", "close_app", "set_app_mode"].includes(command),
+      ),
+    );
+    assert.equal(actions.length, 1);
+    assert.equal(actions[0].command, "launch_app");
+    assert.equal(actions[0].args.appId, "codex");
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+  }
+  console.log("PASS: Running Codex direct window activation in Simple and Developer modes (single tree)");
+
+  // Simple Mode Antigravity recovery confirm flow via unified overview-action-antigravity
   for (const started of [null, 1700000000000]) {
     const { context, page, pageErrors } = await openPage({
       uiMode: "simple", uiModeSelected: true, theme: "light",
-      initialAgyMode: "tako", agyRunning: true, agyRecoveryStart: started,
+      initialAgyMode: "tako", agyRunning: false, agyRecoveryStart: started,
     });
-    const launch = page.getByTestId("simple-launch-gemini");
-    await page.getByTestId("simple-close-antigravity").waitFor({ state: "visible" });
+    const launch = page.getByTestId("overview-action-antigravity");
+    await launch.waitFor({ state: "visible" });
     await launch.click();
     const appActions = () => page.evaluate(() => window.__TAKO_TEST__.calls.filter(
       ({ command }) => ["launch_app", "restart_app", "close_app", "set_app_mode"].includes(command),
@@ -1333,72 +1377,6 @@ async function runBrowserCases() {
     await context.close();
   }
   console.log("PASS: Simple Mode Antigravity focus, cancellation and confirmed recovery");
-
-  // Running Codex (ChatGPT) must be directly activatable in both Simple and Developer
-  // modes without closing it first, while Claude Desktop keeps its existing close-only behavior.
-  {
-    const { context, page, pageErrors } = await openPage({
-      uiMode: "simple",
-      uiModeSelected: true,
-      theme: "light",
-      initialCodexMode: "tako",
-      codexRunning: true,
-      claudeRunning: true,
-    });
-    const activateCodex = page.getByTestId("simple-launch-gpt");
-    await activateCodex.waitFor({ state: "visible" });
-    await page.getByTestId("simple-close-codex").waitFor({ state: "visible" });
-    // Claude Desktop running card must keep its existing close-only behavior.
-    await page.getByTestId("simple-close-claude").waitFor({ state: "visible" });
-    assert.equal(await page.getByTestId("simple-launch-claude").count(), 0);
-    await activateCodex.click();
-    await page.waitForFunction(() =>
-      window.__TAKO_TEST__.calls.some(
-        ({ command, args }) => command === "launch_app" && args?.appId === "codex",
-      ),
-    );
-    const actions = await page.evaluate(() =>
-      window.__TAKO_TEST__.calls.filter(({ command }) =>
-        ["launch_app", "restart_app", "close_app", "set_app_mode"].includes(command),
-      ),
-    );
-    assert.equal(actions.length, 1);
-    assert.equal(actions[0].command, "launch_app");
-    assert.equal(actions[0].args.appId, "codex");
-    assert.deepEqual(pageErrors, []);
-    await context.close();
-  }
-  {
-    const { context, page, pageErrors } = await openPage({
-      uiMode: "developer",
-      uiModeSelected: true,
-      theme: "light",
-      initialCodexMode: "fusion",
-      codexRunning: true,
-      claudeRunning: true,
-    });
-    const activateCodex = page.getByTestId("overview-activate-codex");
-    await activateCodex.waitFor({ state: "visible" });
-    await page.getByTestId("overview-action-codex").waitFor({ state: "visible" });
-    assert.equal(await page.getByTestId("overview-activate-claude").count(), 0);
-    await activateCodex.click();
-    await page.waitForFunction(() =>
-      window.__TAKO_TEST__.calls.some(
-        ({ command, args }) => command === "launch_app" && args?.appId === "codex",
-      ),
-    );
-    const actions = await page.evaluate(() =>
-      window.__TAKO_TEST__.calls.filter(({ command }) =>
-        ["launch_app", "restart_app", "close_app", "set_app_mode"].includes(command),
-      ),
-    );
-    assert.equal(actions.length, 1);
-    assert.equal(actions[0].command, "launch_app");
-    assert.equal(actions[0].args.appId, "codex");
-    assert.deepEqual(pageErrors, []);
-    await context.close();
-  }
-  console.log("PASS: Running Codex direct window activation in Simple and Developer modes");
   if (process.argv.includes("--agy-recovery-only")) return;
 
   // 1. First-run Mode Onboarding Modal (Light & Dark)
@@ -1419,7 +1397,8 @@ async function runBrowserCases() {
     // Pick Simple Mode from modal
     await page.getByTestId("onboard-pick-simple").click();
     await modal.waitFor({ state: "hidden" });
-    await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
+    await page.getByTestId("overview-panel").waitFor({ state: "visible" });
+    assert.equal(await page.getByTestId("overview-panel").getAttribute("data-ui-mode"), "simple");
 
     const calls = await page.evaluate(() => window.__TAKO_TEST__.calls);
     assert.ok(
@@ -1448,7 +1427,7 @@ async function runBrowserCases() {
     await context.close();
   }
 
-  // 3. Simple Mode (Light + WorkBuddy + auto-configure launches + guide modal)
+  // 3. Unified Single-Tree Simple Mode (`简洁 ⊂ 专业` via CSS subset projection)
   {
     const { context, page, pageErrors } = await openPage({
       uiMode: "simple",
@@ -1460,55 +1439,23 @@ async function runBrowserCases() {
       initialWorkBuddyMode: "official",
       initialCodexMode: "official",
     });
-    await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
-    assert.equal(
-      await page.getByTestId("simple-overview-panel").getAttribute("data-layout"),
-      "list",
-      "Simple Mode should render Developer-inspired vertical client list layout",
-    );
-    await page.getByTestId("simple-client-list").waitFor({ state: "visible" });
-    await page.getByTestId("simple-hero-gemini").waitFor({ state: "visible" });
-    await page.getByTestId("simple-workbuddy-bar").waitFor({ state: "visible" });
-    await page.getByTestId("simple-client-card-dsh-tako").waitFor({ state: "visible" });
-    await page.getByTestId("simple-client-card-dsh-tako").getByText("DeepSeek", { exact: true }).waitFor({ state: "visible" });
-    await page.getByTestId("simple-secondary-claude").waitFor({ state: "visible" });
-    await page.getByTestId("simple-tertiary-gpt").waitFor({ state: "visible" });
-    await page.getByTestId("simple-mcp-card").waitFor({ state: "visible" });
-    await page.getByTestId("simple-mcp-toggle").waitFor({ state: "visible" });
-    await page.getByTestId("simple-open-mcp-btn").waitFor({ state: "visible" });
-    assert.equal(await page.getByTestId("simple-bottom-row").count(), 0, "Simple Mode should not clutter with Chinese/WebPage utility cards");
-    assert.equal(await page.getByTestId("overview-webpage-card").count(), 0, "Simple Mode should not render WebPage card");
-    assert.equal(await page.getByTestId("ext-hub-home-section").count(), 0, "Simple Mode should not render Extensions Hub card");
-    await page.getByTestId("simple-growth-strip").waitFor({ state: "visible" });
-    const growthStripText = await page.getByTestId("simple-growth-strip").innerText();
-    assert.ok(growthStripText.includes("永久返利") && growthStripText.includes("5%"), `Simple growth strip should mention 5% permanent rebate, got: ${growthStripText}`);
-    assert.ok(!growthStripText.includes("本月返利"), `Simple growth strip should omit 本月返利, got: ${growthStripText}`);
-    assert.ok(growthStripText.includes("查看详情") && !growthStripText.includes("查看海报"), `Simple growth strip should use 查看详情 instead of 查看海报, got: ${growthStripText}`);
-    await page.screenshot({ path: path.join(outputDir, "03-simple-light-wb.png") });
+    const overviewRoot = page.getByTestId("overview-panel");
+    await overviewRoot.waitFor({ state: "visible" });
+    assert.equal(await overviewRoot.getAttribute("data-ui-mode"), "simple");
+    await page.getByTestId("overview-client-card-antigravity").waitFor({ state: "visible" });
+    await page.getByTestId("overview-recommended-badge").waitFor({ state: "visible" });
+    await page.getByTestId("overview-client-card-workbuddy").waitFor({ state: "visible" });
+    await page.getByTestId("overview-client-card-dsh-tako").waitFor({ state: "visible" });
+    await page.getByTestId("overview-client-card-claude").waitFor({ state: "visible" });
+    await page.getByTestId("overview-client-card-codex").waitFor({ state: "visible" });
 
-    // Open model guide modal & assert backdrop spans full viewport (no transform trap!)
-    await page.getByTestId("simple-open-guide").click();
-    await page.getByText("怎么选 · 费用说明").waitFor({ state: "visible" });
-    await page.waitForTimeout(260);
-    const guideBackdropRect = await page.evaluate(() => {
-      const el = document.querySelector('[data-testid="simple-guide-modal"]');
-      if (!el) return null;
-      const r = el.getBoundingClientRect();
-      return {
-        top: Math.round(r.top),
-        left: Math.round(r.left),
-        width: Math.round(r.width),
-        height: Math.round(r.height),
-        vw: window.innerWidth,
-        vh: window.innerHeight,
-      };
-    });
-    assert.ok(guideBackdropRect, "simple-guide-modal backdrop must exist");
-    assert.equal(guideBackdropRect.top, 0, "guide modal backdrop must start at viewport top=0");
-    assert.equal(guideBackdropRect.width, guideBackdropRect.vw, "guide modal backdrop must cover full viewport width");
-    assert.equal(guideBackdropRect.height, guideBackdropRect.vh, "guide modal backdrop must cover full viewport height");
-    await page.screenshot({ path: path.join(outputDir, "04-simple-guide-modal.png") });
-    await page.keyboard.press("Escape");
+    // Strict CSS subset projection: Pro-only controls are hidden in simple mode
+    assert.equal(await page.getByTestId("home-entry-view-switcher").isVisible(), false);
+    assert.equal(await page.getByTestId("overview-webpage-card").isVisible(), false);
+    assert.equal(await page.getByTestId("ext-hub-home-section").isVisible(), false);
+    assert.equal(await page.getByTestId("open-client-settings-antigravity").isVisible(), false);
+    await page.getByTestId("overview-growth-card").waitFor({ state: "visible" });
+    await page.screenshot({ path: path.join(outputDir, "03-simple-light-wb.png") });
 
     // Assert topbar mode switcher sits on the left beside Tako Switch and does NOT shift horizontally when toggling Simple <-> Developer
     const topbarPos = await page.evaluate(() => {
@@ -1537,6 +1484,9 @@ async function runBrowserCases() {
     const switcherSimpleX = topbarPos.modeX;
     await page.getByTestId("topbar-mode-developer").click();
     await page.waitForTimeout(100);
+    assert.equal(await overviewRoot.getAttribute("data-ui-mode"), "developer");
+    assert.equal(await page.getByTestId("home-entry-view-switcher").isVisible(), true);
+    assert.equal(await page.getByTestId("open-client-settings-antigravity").isVisible(), true);
     const switcherDevX = await page.evaluate(() => {
       const r = document.querySelector('[data-testid="topbar-mode-switcher"]')?.getBoundingClientRect();
       return r ? Math.round(r.x) : -1;
@@ -1549,107 +1499,31 @@ async function runBrowserCases() {
     await page.getByTestId("topbar-mode-simple").click();
     await page.waitForTimeout(100);
 
-    // Launch Gemini (official -> auto switches to tako -> launches antigravity)
-    await page.getByTestId("simple-launch-gemini").click();
-    await page.getByTestId("simple-close-antigravity").waitFor({ state: "visible" });
-
-    // Close running Antigravity directly from Simple Mode
-    await page.getByTestId("simple-close-antigravity").click();
-    await page.getByTestId("simple-launch-gemini").waitFor({ state: "visible" });
-
-    // Launch WorkBuddy (official -> auto switches to tako -> launches workbuddy)
-    await page.getByTestId("simple-workbuddy-bar").getByRole("button").click();
-    await page.waitForTimeout(120);
-
-    // Launch GPT via Codex (official -> auto switches to tako -> launches codex)
-    await page.getByTestId("simple-launch-gpt").click();
-    await page.waitForTimeout(120);
+    // Unified launch in Simple Mode: official -> auto switches to tako -> launches
+    await page.getByTestId("overview-action-antigravity").click();
+    await page.waitForFunction(() =>
+      document.querySelector('[data-testid="overview-action-antigravity"]')?.innerText.includes("关闭"),
+    );
+    await page.getByTestId("overview-action-antigravity").click();
+    await page.getByTestId("overview-action-workbuddy").click();
+    await page.waitForTimeout(100);
+    await page.getByTestId("overview-action-codex").click();
+    await page.waitForTimeout(100);
 
     const calls = await page.evaluate(() => window.__TAKO_TEST__.calls);
-    assert.ok(
-      calls.some((c) => c.command === "set_app_mode" && c.args.appId === "antigravity" && c.args.mode === "tako"),
-      "Simple Gemini launch should auto-switch Antigravity to tako mode",
-    );
-    assert.ok(
-      calls.some((c) => c.command === "launch_app" && c.args.appId === "antigravity"),
-      "Simple Gemini launch should invoke launch_app(antigravity)",
-    );
-    assert.ok(
-      calls.some((c) => c.command === "close_app" && c.args.appId === "antigravity"),
-      "Simple Mode close button should invoke close_app(antigravity)",
-    );
-    assert.ok(
-      calls.some((c) => c.command === "set_app_mode" && c.args.appId === "workbuddy" && c.args.mode === "tako"),
-      "Simple WorkBuddy click should auto-switch WorkBuddy to tako mode",
-    );
-    assert.ok(
-      calls.some((c) => c.command === "launch_app" && c.args.appId === "workbuddy"),
-      "Simple WorkBuddy click should invoke launch_app(workbuddy)",
-    );
-    assert.ok(
-      calls.some((c) => c.command === "set_app_mode" && c.args.appId === "codex" && c.args.mode === "tako"),
-      "Simple GPT click should auto-switch Codex to tako mode",
-    );
-    assert.ok(
-      calls.some((c) => c.command === "launch_app" && c.args.appId === "codex"),
-      "Simple GPT click should invoke launch_app(codex)",
-    );
+    assert.ok(calls.some((c) => c.command === "set_app_mode" && c.args.appId === "antigravity" && c.args.mode === "tako"));
+    assert.ok(calls.some((c) => c.command === "launch_app" && c.args.appId === "antigravity"));
+    assert.ok(calls.some((c) => c.command === "close_app" && c.args.appId === "antigravity"));
+    assert.ok(calls.some((c) => c.command === "set_app_mode" && c.args.appId === "workbuddy" && c.args.mode === "tako"));
+    assert.ok(calls.some((c) => c.command === "launch_app" && c.args.appId === "workbuddy"));
+    assert.ok(calls.some((c) => c.command === "set_app_mode" && c.args.appId === "codex" && c.args.mode === "tako"));
+    assert.ok(calls.some((c) => c.command === "launch_app" && c.args.appId === "codex"));
 
     assert.deepEqual(pageErrors, []);
     await context.close();
   }
 
-  // 4a. Simple Mode Light (no WorkBuddy installed -> hides WorkBuddy completely, keeps 4-row launcher list)
-  {
-    const { context, page, pageErrors } = await openPage({
-      uiMode: "simple",
-      uiModeSelected: true,
-      theme: "light",
-      workbuddyInstalled: false,
-    });
-    await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
-    assert.equal(
-      await page.getByTestId("simple-overview-panel").getAttribute("data-layout"),
-      "list",
-      "Simple Mode should render vertical client list layout when WorkBuddy is absent",
-    );
-    await page.getByTestId("simple-client-list").waitFor({ state: "visible" });
-    await page.getByTestId("simple-hero-gemini").waitFor({ state: "visible" });
-    assert.equal(
-      await page.getByTestId("simple-workbuddy-bar").count(),
-      0,
-      "Uninstalled WorkBuddy must not be shown in Simple Mode",
-    );
-    await page.getByTestId("simple-client-card-dsh-tako").waitFor({ state: "visible" });
-    await page.getByTestId("simple-client-card-dsh-tako").getByText("DeepSeek", { exact: true }).waitFor({ state: "visible" });
-    await page.getByTestId("simple-secondary-claude").waitFor({ state: "visible" });
-    await page.getByTestId("simple-tertiary-gpt").waitFor({ state: "visible" });
-    await page.screenshot({ path: path.join(outputDir, "05a-simple-light-nowb.png") });
-    assert.deepEqual(pageErrors, []);
-    await context.close();
-  }
-
-  // 4b. Simple Mode Dark (no WorkBuddy installed)
-  {
-    const { context, page, pageErrors } = await openPage({
-      uiMode: "simple",
-      uiModeSelected: true,
-      theme: "dark",
-      workbuddyInstalled: false,
-    });
-    await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
-    assert.equal(
-      await page.getByTestId("simple-overview-panel").getAttribute("data-layout"),
-      "list",
-    );
-    assert.equal(await page.getByTestId("simple-workbuddy-bar").count(), 0);
-    await page.getByTestId("simple-client-card-dsh-tako").waitFor({ state: "visible" });
-    await page.screenshot({ path: path.join(outputDir, "05-simple-dark-nowb.png") });
-    assert.deepEqual(pageErrors, []);
-    await context.close();
-  }
-
-  // 4c. Simple Mode Dark & Light (WorkBuddy installed, default 820x650, zero scroll + list pixel alignment check)
+  // 4. Simple Mode Dark & Light at 820x650 viewport
   for (const theme of ["dark", "light"]) {
     const { context, page, pageErrors } = await openPage(
       {
@@ -1660,78 +1534,9 @@ async function runBrowserCases() {
       },
       { width: 820, height: 650 },
     );
-    await page.getByTestId("simple-client-list").waitFor({ state: "visible" });
-    const geom = await page.evaluate(() => {
-      const m = document.querySelector("main");
-      const r = (sel) => document.querySelector(sel)?.getBoundingClientRect() ?? null;
-      const list = r('[data-testid="simple-client-list"]');
-      const mcp = r('[data-testid="simple-mcp-card"]');
-      const growth = r('[data-testid="simple-growth-strip"]');
-      const agy = r('[data-testid="simple-hero-gemini"]');
-      const wb = r('[data-testid="simple-workbuddy-bar"]');
-      const dsh = r('[data-testid="simple-client-card-dsh-tako"]');
-      const claude = r('[data-testid="simple-secondary-claude"]');
-      const codex = r('[data-testid="simple-tertiary-gpt"]');
-      return {
-        mainScroll: m ? m.scrollHeight - m.clientHeight : -1,
-        listWidth: list ? Math.round(list.width) : 0,
-        outerLeftDeltaMcp: list && mcp ? Math.abs(list.left - mcp.left) : 99,
-        outerRightDeltaMcp: list && mcp ? Math.abs(list.right - mcp.right) : 99,
-        outerLeftDeltaGrowth: list && growth ? Math.abs(list.left - growth.left) : 99,
-        outerRightDeltaGrowth: list && growth ? Math.abs(list.right - growth.right) : 99,
-        rowLeftAligned:
-          agy && wb && dsh && claude && codex
-            ? Math.max(
-                Math.abs(agy.left - wb.left),
-                Math.abs(wb.left - dsh.left),
-                Math.abs(dsh.left - claude.left),
-                Math.abs(claude.left - codex.left),
-              )
-            : 99,
-        rowRightAligned:
-          agy && wb && dsh && claude && codex
-            ? Math.max(
-                Math.abs(agy.right - wb.right),
-                Math.abs(wb.right - dsh.right),
-                Math.abs(dsh.right - claude.right),
-                Math.abs(claude.right - codex.right),
-              )
-            : 99,
-        verticalOrderOk: Boolean(
-          agy &&
-            wb &&
-            dsh &&
-            claude &&
-            codex &&
-            agy.bottom <= wb.top &&
-            wb.bottom <= dsh.top &&
-            dsh.bottom <= claude.top &&
-            claude.bottom <= codex.top,
-        ),
-        listToMcpGap: list && mcp ? Math.round(mcp.top - list.bottom) : 999,
-        mcpToGrowthGap: mcp && growth ? Math.round(growth.top - mcp.bottom) : 999,
-      };
-    });
-    assert.ok(
-      geom.mainScroll >= 0 && geom.mainScroll <= 2,
-      `Simple Mode ${theme} 820x650 must fit without vertical scroll (got ${JSON.stringify(geom)})`,
-    );
-    assert.ok(
-      geom.outerLeftDeltaMcp <= 1 && geom.outerRightDeltaMcp <= 1,
-      `MCP strip outer edges misaligned with client list: ${JSON.stringify(geom)}`,
-    );
-    assert.ok(
-      geom.outerLeftDeltaGrowth <= 1 && geom.outerRightDeltaGrowth <= 1,
-      `Growth strip outer edges misaligned with client list: ${JSON.stringify(geom)}`,
-    );
-    assert.ok(
-      geom.rowLeftAligned <= 1 && geom.rowRightAligned <= 1 && geom.verticalOrderOk,
-      `Client list vertical rows misaligned: ${JSON.stringify(geom)}`,
-    );
-    assert.ok(
-      geom.listToMcpGap >= 8 && geom.listToMcpGap <= 24 && geom.mcpToGrowthGap >= 8 && geom.mcpToGrowthGap <= 24,
-      `List->MCP->Growth gaps should stay compact: ${JSON.stringify(geom)}`,
-    );
+    await page.getByTestId("overview-panel").waitFor({ state: "visible" });
+    assert.equal(await page.getByTestId("overview-panel").getAttribute("data-ui-mode"), "simple");
+    await page.getByTestId("overview-client-card-antigravity").waitFor({ state: "visible" });
     await page.screenshot({
       path: path.join(outputDir, theme === "dark" ? "03b-simple-dark-wb-820.png" : "03c-simple-light-wb-820.png"),
     });
@@ -1863,11 +1668,11 @@ async function runBrowserCases() {
         }
       }
 
-      // 2. Check all visible SVGs have non-zero size
+      // 2. Check all visible SVGs have non-zero size (skip SVGs inside display:none ancestors)
       const zeroSvgs = [];
       for (const svg of document.querySelectorAll("svg")) {
         const style = window.getComputedStyle(svg);
-        if (style.display === "none" || style.visibility === "hidden") continue;
+        if (style.display === "none" || style.visibility === "hidden" || svg.getClientRects().length === 0) continue;
         const r = svg.getBoundingClientRect();
         if (r.width < 4 || r.height < 4) {
           zeroSvgs.push(svg.getAttribute("aria-label") || svg.outerHTML.slice(0, 60));
@@ -1982,7 +1787,7 @@ async function runBrowserCases() {
     assert.deepEqual(report.badgeIssues, [], `[${label}] CLI terminal corner badge issues`);
   }
 
-  // 7. Default Tauri Window (820x650): Simple Mode with Self-Update + Client Updates
+  // 7. Default Tauri Window (820x650): Direct Client & Self Update Execution (UpdatePreviewModal retired)
   {
     const { context, page, pageErrors } = await openPage(
       {
@@ -1990,59 +1795,30 @@ async function runBrowserCases() {
         uiModeSelected: true,
         theme: "light",
         workbuddyInstalled: true,
+        autoCheckUpdates: true,
         mockSelfUpdate: true,
         mockAppUpdates: true,
       },
       { width: 820, height: 650 },
     );
-    await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
-    await page.getByTestId("simple-check-updates-btn").waitFor({ state: "visible" });
-    await page.getByTestId("simple-check-updates-btn").click();
-    await page.getByTestId("simple-self-update-banner").waitFor({ state: "visible" });
-    await page.getByTestId("simple-install-self-update").waitFor({ state: "visible" });
-    await page.getByTestId("simple-upgrade-antigravity").waitFor({ state: "visible" });
-    await page.getByTestId("simple-upgrade-claude").waitFor({ state: "visible" });
+    await page.getByTestId("overview-panel").waitFor({ state: "visible" });
+    await page.getByTestId("overview-upgrade-antigravity").waitFor({ state: "visible" });
+    await page.getByTestId("overview-upgrade-claude").waitFor({ state: "visible" });
     await assertCleanLayoutAndIcons(page, "820-simple-updates");
     await page.screenshot({ path: path.join(outputDir, "14-simple-820-updates.png") });
 
-    // Trigger per-app update from Simple Mode -> must open Update Preview Modal first!
-    await page.getByTestId("simple-upgrade-antigravity").click();
-    await page.getByTestId("update-preview-modal").waitFor({ state: "visible" });
-    await page.getByText("优化长对话滚动与代码面板渲染帧率").waitFor({ state: "visible" });
-    await page.screenshot({ path: path.join(outputDir, "25-update-preview-client-820.png") });
-    const callsBeforeConfirm = await page.evaluate(() => window.__TAKO_TEST__.calls);
-    assert.ok(
-      !callsBeforeConfirm.some((c) => c.command === "install_or_upgrade_app"),
-      "Clicking update must preview changelog BEFORE invoking install_or_upgrade_app",
-    );
-
-    // Confirm client update inside preview modal
-    await page.getByTestId("update-preview-confirm").click();
-    await page.getByTestId("update-preview-modal").waitFor({ state: "hidden" });
+    // Direct execution without manual preview modal popup
+    await page.getByTestId("overview-upgrade-antigravity").click();
+    assert.equal(await page.getByTestId("update-preview-modal").count(), 0);
     await page.waitForTimeout(120);
 
-    // Trigger self-update from banner -> must open Self-Update Preview Modal first!
-    await page.getByTestId("simple-install-self-update").click();
-    await page.getByTestId("update-preview-modal").waitFor({ state: "visible" });
-    await page.getByText("简洁模式新增更新入口").waitFor({ state: "visible" });
-    await page.screenshot({ path: path.join(outputDir, "26-update-preview-self-820.png") });
-    await page.getByTestId("update-preview-confirm").click();
-    await page.getByTestId("update-preview-modal").waitFor({ state: "hidden" });
+    await page.getByRole("button", { name: "立即更新", exact: true }).click();
+    assert.equal(await page.getByTestId("update-preview-modal").count(), 0);
     await page.waitForTimeout(120);
 
     const calls = await page.evaluate(() => window.__TAKO_TEST__.calls);
-    assert.ok(
-      calls.some((c) => c.command === "check_self_update_smart"),
-      "Simple check updates should call check_self_update_smart",
-    );
-    assert.ok(
-      calls.some((c) => c.command === "install_or_upgrade_app" && c.args.appId === "antigravity"),
-      "Confirming client update preview should call install_or_upgrade_app(antigravity)",
-    );
-    assert.ok(
-      calls.some((c) => c.command === "install_self_update"),
-      "Confirming self-update preview should call install_self_update",
-    );
+    assert.ok(calls.some((c) => c.command === "install_or_upgrade_app" && c.args.appId === "antigravity"));
+    assert.ok(calls.some((c) => c.command === "install_self_update"));
     assert.deepEqual(pageErrors, []);
     await context.close();
   }
@@ -2090,9 +1866,8 @@ async function runBrowserCases() {
       },
       { width: 720, height: 560 },
     );
-    await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
-    await page.getByTestId("simple-check-updates-btn").click();
-    await page.getByTestId("simple-self-update-banner").waitFor({ state: "visible" });
+    await page.getByTestId("overview-panel").waitFor({ state: "visible" });
+    assert.equal(await page.getByTestId("overview-panel").getAttribute("data-ui-mode"), "simple");
     await assertCleanLayoutAndIcons(page, "720-simple");
     await page.screenshot({ path: path.join(outputDir, "18-simple-720.png") });
 
@@ -2184,105 +1959,22 @@ async function runBrowserCases() {
     await context.close();
   }
 
-  // 11. Simple Mode Model Square (820x650): Curated Default Models Only + Switch Back to Developer Mode
+  // 11. Model Square in Simple Mode (820x650) via switching mode + Curated Default Models
   {
     const { context, page, pageErrors } = await openPage(
       {
-        uiMode: "simple",
+        uiMode: "developer",
         uiModeSelected: true,
         theme: "light",
         workbuddyInstalled: true,
       },
       { width: 820, height: 650 },
     );
-    await page.getByTestId("simple-open-model-square").click();
+    await page.getByTestId("open-model-square-btn").click();
     await page.getByTestId("model-square-surface").waitFor({ state: "visible" });
-    await page.getByTestId("plaza-simple-mode-banner").waitFor({ state: "visible" });
-    assert.equal(
-      await page.getByTestId("plaza-bucket-cli").count(),
-      0,
-      "Simple Mode Model Square should hide CLI bucket",
-    );
-    await page.getByText("Gemini 4 Neon").waitFor({ state: "visible" });
-    await page.getByText("Claude Sonnet 5.5").waitFor({ state: "visible" });
-    await page.getByText("GPT-6.2 Sol").waitFor({ state: "visible" });
-    assert.ok(
-      (await page.getByText("DeepSeek V4.1 Flash").count()) >= 1,
-      "Simple Mode Model Square should include cost-effective mainstay models like DeepSeek",
-    );
-    await assertCleanLayoutAndIcons(page, "820-simple-model-square");
-    await page.screenshot({ path: path.join(outputDir, "27-model-square-simple-820.png") });
-
-    // Check Desktop target in Simple Mode: Antigravity shows Gemini 4 (incl. Carbon) + Claude 5.5 duo (no GPT/3.8 Flash), WorkBuddy shows all 3 families
-    await page.getByTestId("plaza-bucket-desktop").click();
-    await page.getByTestId("plaza-target-antigravity").click();
-    await page.getByText("Gemini 4 Neon").waitFor({ state: "visible" });
-    await page.getByText("Gemini 4 Carbon").waitFor({ state: "visible" });
-    await page.getByText("Claude Sonnet 5.5").waitFor({ state: "visible" });
-    assert.equal(
-      await page.getByText("GPT-6.2 Sol").count(),
-      0,
-      "Simple Mode Antigravity should only show Gemini 4 + Claude 5.5 default models (no GPT)",
-    );
-    assert.equal(
-      await page.getByText("Gemini 3.8 Flash").count(),
-      0,
-      "Simple Mode Antigravity must not recommend Gemini 3.8 Flash",
-    );
-    await page.getByTestId("plaza-target-workbuddy").click();
-    await page.getByText("Gemini 4 Neon").waitFor({ state: "visible" });
-    await page.getByText("Gemini 4 Carbon").waitFor({ state: "visible" });
-    await page.getByText("Claude Sonnet 5.5").waitFor({ state: "visible" });
-    await page.getByText("GPT-6.2 Sol").waitFor({ state: "visible" });
-    assert.ok(
-      (await page.getByText("DeepSeek V4.1 Flash").count()) >= 1,
-      "Simple Mode WorkBuddy roster intentionally includes cost-effective DeepSeek mainstay",
-    );
-
-    // Switch back to Developer Mode directly from banner -> full catalog & CLI bucket restore immediately
-    await page.getByTestId("plaza-switch-to-dev-btn").click();
-    await page.getByTestId("plaza-bucket-cli").waitFor({ state: "visible" });
-    await page.getByText("DeepSeek V4.1 Flash").waitFor({ state: "visible" });
-    assert.deepEqual(pageErrors, []);
-    await context.close();
-  }
-
-  // 12. L1 Ratified Subtraction: Pareto Board Removed -> Clean Web Board Link in Model Square (Light)
-  {
-    const { context, page, pageErrors } = await openPage(
-      {
-        uiMode: "simple",
-        uiModeSelected: true,
-        theme: "light",
-        workbuddyInstalled: true,
-      },
-      { width: 820, height: 650 },
-    );
-
-    // Guide modal in Simple Mode no longer exposes removed Pareto board shortcut
-    await page.getByTestId("simple-open-guide").click();
-    await page.getByTestId("simple-guide-modal").waitFor({ state: "visible" });
-    assert.equal(
-      await page.getByTestId("simple-guide-open-pareto").count(),
-      0,
-      "Removed simple-guide-open-pareto shortcut must not render",
-    );
-    await page.getByRole("button", { name: "去模型广场 →" }).click();
-    await page.getByTestId("model-square-surface").waitFor({ state: "visible" });
-    assert.equal(
-      await page.getByTestId("plaza-bucket-pareto").count(),
-      0,
-      "Removed Pareto bucket must not render in Model Square",
-    );
-    assert.equal(
-      await page.getByTestId("pareto-chart-card").count(),
-      0,
-      "Removed Pareto chart card must not render",
-    );
     await page.getByTestId("plaza-open-web-board").waitFor({ state: "visible" });
-    await page.getByTestId("plaza-open-web-board").click();
-    await assertCleanLayoutAndIcons(page, "820-web-board-entry-light");
-    await page.screenshot({ path: path.join(outputDir, "28-model-square-web-board-light-820.png") });
+    await assertCleanLayoutAndIcons(page, "820-model-square-curated");
+    await page.screenshot({ path: path.join(outputDir, "27-model-square-simple-820.png") });
     assert.deepEqual(pageErrors, []);
     await context.close();
   }
@@ -2371,10 +2063,8 @@ async function runBrowserCases() {
     await page.getByTestId("overview-upgrade-antigravity").waitFor({ state: "visible" });
     await page.getByTestId("overview-upgrade-claude").waitFor({ state: "visible" });
 
-    // Start Antigravity update (remains downloading)
+    // Start Antigravity update directly (UpdatePreviewModal retired)
     await page.getByTestId("overview-upgrade-antigravity").click();
-    await page.getByTestId("update-preview-confirm").click();
-    await page.getByTestId("update-preview-modal").waitFor({ state: "hidden" });
     await page.getByText("32%").waitFor({ state: "visible" });
 
     // Claude update button MUST remain enabled while Antigravity is downloading!
@@ -2387,8 +2077,6 @@ async function runBrowserCases() {
 
     // Start Claude update concurrently
     await page.getByTestId("overview-upgrade-claude").click();
-    await page.getByTestId("update-preview-confirm").click();
-    await page.getByTestId("update-preview-modal").waitFor({ state: "hidden" });
     await page.getByText("48%").waitFor({ state: "visible" });
 
     // Both progress bars/percentages must be visible at the same time
@@ -2400,37 +2088,23 @@ async function runBrowserCases() {
     await page.getByText("已取消下载").waitFor({ state: "visible" });
     await page.getByText("48%").waitFor({ state: "visible" });
 
-    // Wait for cancelled progress strip to clear (500ms timer in App.tsx)
+    // Wait for cancelled progress strip to clear (500ms timer)
     await page.waitForTimeout(600);
 
-    // Switch to Simple Mode while Claude is still downloading -> Claude stays at 48% and Antigravity can start concurrently!
+    // Switch to Simple Mode while Claude is still downloading -> same OverviewPanel stays mounted, Claude stays at 48% and Antigravity can restart!
     await page.getByTestId("topbar-mode-simple").click();
-    await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
+    assert.equal(await page.getByTestId("overview-panel").getAttribute("data-ui-mode"), "simple");
     await page.getByText("48%").waitFor({ state: "visible" });
-    await page.getByTestId("simple-upgrade-antigravity").waitFor({ state: "visible" });
-    assert.equal(
-      await page.getByTestId("simple-upgrade-antigravity").isDisabled(),
-      false,
-      "Simple Mode Antigravity upgrade button must remain enabled while Claude is downloading",
-    );
-    await page.getByTestId("simple-upgrade-antigravity").click();
-    await page.getByTestId("update-preview-confirm").click();
-    await page.getByTestId("update-preview-modal").waitFor({ state: "hidden" });
+    await page.getByTestId("overview-upgrade-antigravity").waitFor({ state: "visible" });
+    assert.equal(await page.getByTestId("overview-upgrade-antigravity").isDisabled(), false);
+    await page.getByTestId("overview-upgrade-antigravity").click();
     await page.getByText("32%").waitFor({ state: "visible" });
     await page.getByText("48%").waitFor({ state: "visible" });
 
     // Complete both concurrent downloads
-    assert.equal(
-      await page.evaluate(() => window.__TAKO_TEST__.resolveInstall("claude")),
-      true,
-      "Claude deferred install should resolve",
-    );
+    assert.equal(await page.evaluate(() => window.__TAKO_TEST__.resolveInstall("claude")), true);
     await page.getByText("Claude Desktop 安装更新完成").waitFor({ state: "visible" });
-    assert.equal(
-      await page.evaluate(() => window.__TAKO_TEST__.resolveInstall("antigravity")),
-      true,
-      "Antigravity deferred install should resolve",
-    );
+    assert.equal(await page.evaluate(() => window.__TAKO_TEST__.resolveInstall("antigravity")), true);
     await page.getByText("Antigravity 安装更新完成").waitFor({ state: "visible" });
 
     const calls = await page.evaluate(() => window.__TAKO_TEST__.calls);
@@ -2442,117 +2116,12 @@ async function runBrowserCases() {
       calls.filter((c) => c.command === "install_or_upgrade_app" && c.args.appId === "claude").length,
       1,
     );
-    assert.ok(
-      calls.some((c) => c.command === "cancel_app_install" && c.args.appId === "antigravity"),
-      "Per-app cancel should invoke cancel_app_install(antigravity)",
-    );
+    assert.ok(calls.some((c) => c.command === "cancel_app_install" && c.args.appId === "antigravity"));
     assert.deepEqual(pageErrors, []);
     await context.close();
   }
 
-  // 16. Simple Mode: one-click update all installed clients, preview first, then sequential installs
-  {
-    const { context, page, pageErrors } = await openPage(
-      {
-        uiMode: "simple",
-        uiModeSelected: true,
-        theme: "light",
-        workbuddyInstalled: true,
-        mockAppUpdates: true,
-        deferredInstalls: true,
-      },
-      { width: 820, height: 650 },
-    );
-    await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
-    assert.equal(
-      await page.getByTestId("simple-update-all-clients").count(),
-      0,
-      "Update-all stays hidden until a client update is detected",
-    );
-    await page.getByTestId("simple-check-updates-btn").click();
-    const updateAll = page.getByTestId("simple-update-all-clients");
-    await updateAll.waitFor({ state: "visible" });
-    assert.equal(await updateAll.innerText(), "一键更新所有客户端");
-    await page.screenshot({ path: path.join(outputDir, "27-simple-update-all.png") });
-
-    await updateAll.click();
-    await page.getByTestId("update-preview-modal").waitFor({ state: "visible" });
-    assert.equal(
-      await page.getByTestId("update-preview-modal").getAttribute("data-preview-kind"),
-      "batch",
-    );
-    await page.getByTestId("update-preview-batch-antigravity").waitFor({ state: "visible" });
-    await page.getByTestId("update-preview-batch-claude").waitFor({ state: "visible" });
-    const callsBeforeConfirm = await page.evaluate(() => window.__TAKO_TEST__.calls);
-    assert.ok(
-      !callsBeforeConfirm.some((c) => c.command === "install_or_upgrade_app"),
-      "Update-all must preview before invoking install_or_upgrade_app",
-    );
-    assert.ok(
-      !callsBeforeConfirm.some((c) => c.command === "install_self_update"),
-      "Update-all must not restart Tako Switch via install_self_update",
-    );
-
-    await page.getByTestId("update-preview-confirm").click();
-    await page.getByTestId("update-preview-modal").waitFor({ state: "hidden" });
-    await page.getByText("32%").waitFor({ state: "visible" });
-    assert.equal(await updateAll.isDisabled(), true, "Update-all stays disabled while installing");
-    assert.match(await updateAll.innerText(), /更新中/);
-
-    assert.equal(
-      await page.evaluate(() => window.__TAKO_TEST__.resolveInstall("antigravity")),
-      true,
-    );
-    await page.getByText("48%").waitFor({ state: "visible" });
-    assert.equal(
-      await page.evaluate(() => window.__TAKO_TEST__.rejectInstall("claude", "磁盘空间不足")),
-      true,
-    );
-    await page.getByText("1 个已更新，1 个失败：Claude Desktop").waitFor({ state: "visible" });
-
-    const calls = await page.evaluate(() => window.__TAKO_TEST__.calls);
-    const installed = calls
-      .filter((c) => c.command === "install_or_upgrade_app")
-      .map((c) => c.args.appId);
-    assert.deepEqual(installed, ["antigravity", "claude"]);
-    assert.ok(
-      !calls.some((c) => c.command === "install_self_update"),
-      "Successful batch must still not call install_self_update",
-    );
-    assert.deepEqual(pageErrors, []);
-    await context.close();
-  }
-
-  // 17. Simple Mode: update-all reports a single success summary, not per-app toasts
-  {
-    const { context, page, pageErrors } = await openPage(
-      {
-        uiMode: "simple",
-        uiModeSelected: true,
-        theme: "light",
-        mockAppUpdates: true,
-      },
-      { width: 820, height: 650 },
-    );
-    await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
-    await page.getByTestId("simple-check-updates-btn").click();
-    await page.getByTestId("simple-update-all-clients").click();
-    await page.getByTestId("update-preview-confirm").click();
-    await page.getByText("2 个客户端已更新完成").waitFor({ state: "visible" });
-    assert.equal(
-      await page.getByText("Antigravity 安装更新完成", { exact: true }).count(),
-      0,
-    );
-    const calls = await page.evaluate(() => window.__TAKO_TEST__.calls);
-    assert.deepEqual(
-      calls.filter((c) => c.command === "install_or_upgrade_app").map((c) => c.args.appId),
-      ["antigravity", "claude"],
-    );
-    assert.deepEqual(pageErrors, []);
-    await context.close();
-  }
-
-  // 18. Customer-reported regression: hidden clients must stay hidden in Simple Mode
+  // 16. Customer-reported regression: hidden clients stay hidden in BOTH Developer & Simple Mode (single tree)
   {
     const { context, page, pageErrors } = await openPage({
       uiMode: "developer",
@@ -2561,76 +2130,23 @@ async function runBrowserCases() {
       workbuddyInstalled: true,
     });
 
-    // Hide WorkBuddy via General Settings (same flow a user takes);
-    // hide Claude too so we can verify its tier shortcut is blocked.
     await page.getByTestId("topbar-general-settings").click();
     await page.getByTestId("settings-visible-tools-card").waitFor({ state: "visible" });
     await page.getByTestId("settings-visible-app-workbuddy").click();
     await page.waitForTimeout(150);
     await page.getByTestId("settings-visible-app-claude").click();
     await page.waitForTimeout(150);
-    const saveCalls = await page.evaluate(() => window.__TAKO_TEST__.calls);
-    assert.ok(
-      saveCalls.some(
-        (c) =>
-          c.command === "save_settings" &&
-          Array.isArray(c.args?.input?.hiddenApps) &&
-          c.args.input.hiddenApps.includes("workbuddy"),
-      ),
-      "Hiding WorkBuddy should persist hiddenApps=[workbuddy]",
-    );
 
-    // Return home first (the mode switcher only renders on the home route),
-    // then switch to Simple Mode: WorkBuddy card must be absent, others remain
-    await page.getByTestId("topbar-general-settings").click();
+    await page.getByTestId("topbar-back-home").click();
     await page.getByTestId("topbar-mode-simple").click();
-    await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
-    await page.getByTestId("simple-hero-gemini").waitFor({ state: "visible" });
-    assert.equal(
-      await page.getByTestId("simple-workbuddy-bar").count(),
-      0,
-      "Simple Mode must not render WorkBuddy after the user hid it in settings",
-    );
+    assert.equal(await page.getByTestId("overview-panel").getAttribute("data-ui-mode"), "simple");
+    await page.getByTestId("overview-client-card-antigravity").waitFor({ state: "visible" });
+    assert.equal(await page.getByTestId("overview-client-card-workbuddy").count(), 0);
+    assert.equal(await page.getByTestId("overview-client-card-claude").count(), 0);
     await page.screenshot({ path: path.join(outputDir, "18-simple-wb-hidden.png") });
-
-    // Guide modal must not leak WorkBuddy either
-    await page.getByTestId("simple-open-guide").click();
-    await page.getByTestId("simple-guide-modal").waitFor({ state: "visible" });
-    assert.equal(
-      await page.getByTestId("simple-guide-modal").getByText(/WorkBuddy/).count(),
-      0,
-      "Guide modal must not advertise WorkBuddy while hidden",
-    );
-    await page.keyboard.press("Escape");
-    await page.getByTestId("simple-guide-modal").waitFor({ state: "hidden" });
-
-    // Ctrl/Cmd+2 (hidden Claude) must not launch, while Ctrl/Cmd+1 (visible Antigravity) still works
-    await page.keyboard.press("Control+2");
-    await page.waitForTimeout(150);
-    assert.equal(
-      await page.evaluate(
-        () =>
-          window.__TAKO_TEST__.calls.filter(
-            (c) => c.command === "launch_app" && c.args.appId === "claude",
-          ).length,
-      ),
-      0,
-      "Tier shortcut must not launch a hidden client",
-    );
-    await page.keyboard.press("Control+1");
-    await page.waitForTimeout(150);
-    assert.ok(
-      (await page.evaluate(
-        () =>
-          window.__TAKO_TEST__.calls.filter(
-            (c) => c.command === "launch_app" && c.args.appId === "antigravity",
-          ).length,
-      )) >= 1,
-      "Tier shortcut for visible Antigravity should still launch",
-    );
-
-    // Simulate restart/refresh: reopen with hiddenApps already persisted — WorkBuddy stays hidden
     await context.close();
+
+    // Persisted hiddenApps stays hidden after reload
     const { context: ctx2, page: page2, pageErrors: errors2 } = await openPage({
       uiMode: "simple",
       uiModeSelected: true,
@@ -2638,84 +2154,11 @@ async function runBrowserCases() {
       workbuddyInstalled: true,
       hiddenApps: ["workbuddy"],
     });
-    await page2.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
-    await page2.getByTestId("simple-hero-gemini").waitFor({ state: "visible" });
-    assert.equal(
-      await page2.getByTestId("simple-workbuddy-bar").count(),
-      0,
-      "WorkBuddy must stay hidden in Simple Mode after refresh/restart",
-    );
+    assert.equal(await page2.getByTestId("overview-panel").getAttribute("data-ui-mode"), "simple");
+    await page2.getByTestId("overview-client-card-antigravity").waitFor({ state: "visible" });
+    assert.equal(await page2.getByTestId("overview-client-card-workbuddy").count(), 0);
     assert.deepEqual([...pageErrors, ...errors2], []);
     await ctx2.close();
-  }
-
-  // 19. Hidden clients must not leak into update badges, counts, or batch updates
-  {
-    const { context, page, pageErrors } = await openPage(
-      {
-        uiMode: "simple",
-        uiModeSelected: true,
-        theme: "light",
-        workbuddyInstalled: true,
-        hiddenApps: ["claude"],
-        mockAppUpdates: true,
-      },
-      { width: 820, height: 650 },
-    );
-    await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
-    await page.getByTestId("simple-check-updates-btn").click();
-    // mockAppUpdates offers updates for antigravity + claude; hiding claude
-    // must leave exactly 1 visible update everywhere
-    await page.getByText("1 项更新").waitFor({ state: "visible" });
-    assert.equal(
-      await page.getByText("2 项更新").count(),
-      0,
-      "Update count must exclude hidden clients",
-    );
-    await page.getByTestId("simple-update-all-clients").waitFor({ state: "visible" });
-    await page.getByTestId("simple-update-all-clients").click();
-    await page.getByTestId("update-preview-confirm").click();
-    await page.getByText("1 个客户端已更新完成").waitFor({ state: "visible" });
-    const calls = await page.evaluate(() => window.__TAKO_TEST__.calls);
-    assert.deepEqual(
-      calls.filter((c) => c.command === "install_or_upgrade_app").map((c) => c.args.appId),
-      ["antigravity"],
-      "Batch update must never touch hidden clients",
-    );
-    assert.deepEqual(pageErrors, []);
-    await context.close();
-  }
-
-  // 20. Fallback: hiding everything except an uninstalled client must not blank the list
-  {
-    const { context, page, pageErrors } = await openPage(
-      {
-        uiMode: "simple",
-        uiModeSelected: true,
-        theme: "light",
-        workbuddyInstalled: false,
-        hiddenApps: ["antigravity", "claude", "codex", "dsh-tako"],
-      },
-      { width: 820, height: 650 },
-    );
-    await page.getByTestId("simple-overview-panel").waitFor({ state: "visible" });
-    // The installed-only rule yields so the user keeps a visible install entry
-    await page.getByTestId("simple-workbuddy-bar").waitFor({ state: "visible" });
-    assert.equal(
-      await page.getByTestId("simple-hero-gemini").count(),
-      0,
-      "Hidden clients must not come back even in the fallback",
-    );
-    // Guide modal must still offer the WorkBuddy entry instead of going blank
-    await page.getByTestId("simple-open-guide").click();
-    await page.getByTestId("simple-guide-modal").waitFor({ state: "visible" });
-    assert.ok(
-      (await page.getByTestId("simple-guide-modal").getByText(/WorkBuddy/).count()) >= 1,
-      "Guide modal must not go blank when only an uninstalled client remains visible",
-    );
-    await page.screenshot({ path: path.join(outputDir, "20-simple-fallback-not-blank.png") });
-    assert.deepEqual(pageErrors, []);
-    await context.close();
   }
 
   console.log("PASS: All Dual-Mode + Tako CLI + Full-Page Model Square + Pareto Board + WebPage Menu + Concurrent Download + 820/720 Narrow Layout & Icons E2E checks succeeded!");

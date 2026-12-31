@@ -4,12 +4,13 @@ use crate::adapters::{
     DiagnosticResult, InstallInfo, EDGEONE_MCP_SERVER_KEY,
 };
 use crate::agy_proxy::{
-    active_gateway_port, ensure_gateway_service, is_local_tako_gateway_url, is_proxy_healthy,
-    is_tako_gateway_route_url, load_workbuddy_model_catalog, stop_gateway_service_if_unused,
-    workbuddy_chat_completions_url, workbuddy_proxy_base_url,
+    active_gateway_port, effective_gateway_api_key_for_app, ensure_gateway_service,
+    is_local_tako_gateway_url, is_proxy_healthy, is_tako_gateway_route_url,
+    load_workbuddy_model_catalog, stop_gateway_service_if_unused, workbuddy_chat_completions_url,
+    workbuddy_proxy_base_url,
 };
 use crate::config::{
-    backup_file_once, read_backup, read_main_api_key, read_switch_state, write_atomic, AppPaths,
+    backup_file_once, read_backup, read_switch_state, write_atomic, AppPaths,
     ClientModelFilter, ModelFilterMode,
 };
 use base64::Engine as _;
@@ -1274,9 +1275,10 @@ impl DesktopAppAdapter for WorkBuddyAdapter {
 
         match mode {
             AppMode::Tako => {
-                if read_main_api_key(paths).is_none() {
+                if effective_gateway_api_key_for_app(paths, AppId::WorkBuddy).is_none() {
                     return Err(
-                        "请先在顶部登录 Tako 账号，再将 WorkBuddy 接入 Tako 网关".to_string()
+                        "请先在顶部登录 Tako 账号或绑定第三方算力套餐，再将 WorkBuddy 接入本地网关"
+                            .to_string(),
                     );
                 }
 

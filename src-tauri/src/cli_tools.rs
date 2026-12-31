@@ -29,6 +29,95 @@ fn traex_local_base_url() -> String {
     gateway_route_url("/v1")
 }
 
+fn cli_tool_bound_third_party_plan(paths: &AppPaths, tool_id: CliToolId) -> bool {
+    if !crate::plans::plans_registry_path(paths).exists() {
+        return false;
+    }
+    let reg = crate::plans::load_plan_registry(paths);
+    let target_id = reg
+        .cli_bindings
+        .get(tool_id.as_str())
+        .map(String::as_str)
+        .unwrap_or(reg.default_plan_id.as_str());
+    reg.plans.iter().any(|p| {
+        p.id == target_id
+            && p.enabled
+            && p.kind == crate::plan_types::PlanKind::ThirdPartyTokenPlan
+    })
+}
+
+pub fn cli_tool_local_gateway_base_url(paths: &AppPaths, tool_id: CliToolId) -> String {
+    let bound_3p = cli_tool_bound_third_party_plan(paths, tool_id);
+    match tool_id {
+        CliToolId::ClaudeCli => {
+            if bound_3p {
+                gateway_route_url("/cli/claude-cli")
+            } else {
+                claude_code_proxy_base_url()
+            }
+        }
+        CliToolId::Traex => {
+            if bound_3p {
+                gateway_route_url("/cli/traex/v1")
+            } else {
+                traex_local_base_url()
+            }
+        }
+        CliToolId::AgyCli => gateway_route_url("/cli/agy-cli"),
+        _ => gateway_route_url(&format!("/cli/{}/v1", tool_id.as_str())),
+    }
+}
+
+fn cli_tool_third_party_session_envs(
+    paths: &AppPaths,
+    tool_id: CliToolId,
+    mode: AppMode,
+) -> Vec<(&'static str, String)> {
+    if mode == AppMode::Official || !cli_tool_bound_third_party_plan(paths, tool_id) {
+        return Vec::new();
+    }
+    let placeholder = crate::agy_proxy::LOCAL_PLAN_ROUTER_PLACEHOLDER_KEY.to_string();
+    match tool_id {
+        CliToolId::CodexCli => vec![
+            (
+                "OPENAI_BASE_URL",
+                cli_tool_local_gateway_base_url(paths, CliToolId::CodexCli),
+            ),
+            ("OPENAI_API_KEY", placeholder),
+        ],
+        CliToolId::AgyCli => vec![
+            (
+                "GOOGLE_GEMINI_BASE_URL",
+                cli_tool_local_gateway_base_url(paths, CliToolId::AgyCli),
+            ),
+            ("GEMINI_API_KEY", placeholder),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn format_session_env_prefix(envs: &[(&str, String)]) -> String {
+    if envs.is_empty() {
+        return String::new();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut out = String::new();
+        for (k, v) in envs {
+            out.push_str(&format!("$env:{k}='{}'; ", v.replace('\'', "''")));
+        }
+        out
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut out = String::new();
+        for (k, v) in envs {
+            out.push_str(&format!("{k}={} ", sh_single_quote(v)));
+        }
+        out
+    }
+}
+
 const TAKO_CLI_INSTALL_CMD: &str = "npm install -g tako-cli@latest";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -491,7 +580,7 @@ fn read_claude_cli_model(paths: &AppPaths) -> Option<String> {
         .map(str::to_string)
 }
 
-fn write_tako_provider_into_doc(doc: &mut DocumentMut, model: &str, effort: &str) {
+fn write_tako_provider_into_doc(doc: &mut DocumentMut, model: &str, effort: &str, base_url: &str) {
     doc["model"] = toml_edit::value(model);
     doc["model_provider"] = toml_edit::value("tako");
     doc["model_reasoning_effort"] = toml_edit::value(effort);
@@ -508,7 +597,7 @@ fn write_tako_provider_into_doc(doc: &mut DocumentMut, model: &str, effort: &str
             .cloned()
             .unwrap_or_else(Table::new);
         tako_tbl["name"] = toml_edit::value("Tako");
-        tako_tbl["base_url"] = toml_edit::value(traex_local_base_url());
+        tako_tbl["base_url"] = toml_edit::value(base_url);
         tako_tbl["wire_api"] = toml_edit::value("responses");
         providers["tako"] = Item::Table(tako_tbl);
     }
@@ -1015,6 +1104,7 @@ fn build_tako_cli_tool_preview(
     model: &str,
     launch_cmd: &str,
     install_cmd: &str,
+    third_party_route: Option<&str>,
 ) -> String {
     let client_id = tool_id.tako_client_id().unwrap_or(tool_id.binary_name());
     if mode == AppMode::Official {
@@ -1023,8 +1113,17 @@ fn build_tako_cli_tool_preview(
             tool_id.binary_name()
         );
     }
+    let header = match (tool_id, third_party_route) {
+        (CliToolId::CodexCli, Some(route)) => format!(
+            "# 第三方算力套餐独立路由（会话级环境变量注入 {route}，不修改桌面端 ~/.codex/config.toml）"
+        ),
+        (CliToolId::AgyCli, Some(route)) => format!(
+            "# 第三方算力套餐独立路由（会话级环境变量注入 {route}，与桌面端 Antigravity 完全隔离）"
+        ),
+        _ => "# Tako CLI 托管模式（凭证与服务商读取 ~/.tako/config.json）".to_string(),
+    };
     [
-        "# Tako CLI 托管模式（凭证与服务商读取 ~/.tako/config.json）",
+        header.as_str(),
         &format!("# 默认模型: {model}"),
         &format!("$ {launch_cmd}"),
         "",
@@ -1331,7 +1430,8 @@ pub fn get_cli_tools_snapshot_for_paths(paths: &AppPaths) -> CliToolsSnapshot {
 
         // Tako-CLI managed tools: CodexCli, AgyCli, PiCli, GrokCli
         let tako_client_id = tool_id.tako_client_id().unwrap_or(tool_id.binary_name());
-        let mode = pref.mode.unwrap_or(if tako_cli.installed {
+        let bound_3p = cli_tool_bound_third_party_plan(paths, tool_id);
+        let mode = pref.mode.unwrap_or(if tako_cli.installed || bound_3p {
             AppMode::Tako
         } else {
             AppMode::Official
@@ -1341,13 +1441,21 @@ pub fn get_cli_tools_snapshot_for_paths(paths: &AppPaths) -> CliToolsSnapshot {
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| tool_id.default_model().to_string());
-        let launch_command = build_launch_command(
+        let session_envs = cli_tool_third_party_session_envs(paths, tool_id, mode);
+        let base_launch_command = build_launch_command(
             tool_id,
             mode,
             &model,
             pref.skip_permissions,
-            tako_cli.installed,
+            tako_cli.installed && session_envs.is_empty(),
         );
+        let env_prefix = format_session_env_prefix(&session_envs);
+        let launch_command = format!("{env_prefix}{base_launch_command}");
+        let third_party_route = if !session_envs.is_empty() {
+            Some(cli_tool_local_gateway_base_url(paths, tool_id))
+        } else {
+            None
+        };
         let install_command = if tool_id == CliToolId::AgyCli && installed {
             "tako update agy".to_string()
         } else {
@@ -1361,7 +1469,7 @@ pub fn get_cli_tools_snapshot_for_paths(paths: &AppPaths) -> CliToolsSnapshot {
         } else {
             (None, None)
         };
-        let notes = match tool_id {
+        let mut notes = match tool_id {
             CliToolId::CodexCli => vec![
                 "通过 Tako CLI 独立安装于 ~/.tako/tools/codex，与系统全局包完全隔离".to_string(),
                 "支持在详情页直接点选任意模型，启动时自动通过 tako --codex --model 注入".to_string(),
@@ -1380,6 +1488,23 @@ pub fn get_cli_tools_snapshot_for_paths(paths: &AppPaths) -> CliToolsSnapshot {
             ],
             _ => Vec::new(),
         };
+        if let Some(route) = third_party_route.as_deref() {
+            match tool_id {
+                CliToolId::CodexCli => notes.insert(
+                    0,
+                    format!(
+                        "已绑定第三方算力套餐：会话级注入 OPENAI_BASE_URL={route}，不覆盖桌面端 ~/.codex/config.toml"
+                    ),
+                ),
+                CliToolId::AgyCli => notes.insert(
+                    0,
+                    format!(
+                        "已绑定第三方算力套餐：会话级注入 GOOGLE_GEMINI_BASE_URL={route}，独立于桌面端 Antigravity 路由"
+                    ),
+                ),
+                _ => {}
+            }
+        }
 
         tools.push(CliToolSnapshot {
             id: tool_id,
@@ -1412,6 +1537,7 @@ pub fn get_cli_tools_snapshot_for_paths(paths: &AppPaths) -> CliToolsSnapshot {
                 &model,
                 &launch_command,
                 &install_command,
+                third_party_route.as_deref(),
             ),
             has_backup: false,
             notes,
@@ -1434,8 +1560,9 @@ pub fn set_cli_tool_mode_for_paths(
     tool_id: CliToolId,
     mode: AppMode,
 ) -> Result<CliActionOutcome, String> {
-    if mode != AppMode::Official && read_main_api_key(paths).is_none() {
-        return Err("请先登录 Tako 账号，再切换 CLI 工具至 Tako 通道".to_string());
+    let bound_3p = cli_tool_bound_third_party_plan(paths, tool_id);
+    if mode != AppMode::Official && read_main_api_key(paths).is_none() && !bound_3p {
+        return Err("请先登录 Tako 账号或绑定第三方算力套餐，再切换 CLI 工具至托管通道".to_string());
     }
 
     match tool_id {
@@ -1449,6 +1576,7 @@ pub fn set_cli_tool_mode_for_paths(
             };
             let base_path = traex_base_config_path(paths);
             let profile_path = traex_tako_profile_path(paths);
+            let target_base_url = cli_tool_local_gateway_base_url(paths, CliToolId::Traex);
 
             match mode {
                 AppMode::Fusion => {
@@ -1458,7 +1586,7 @@ pub fn set_cli_tool_mode_for_paths(
                     restore_traex_base_from_backup(paths)?;
                     let mut pdoc =
                         read_toml_doc(&profile_path).unwrap_or_else(|_| DocumentMut::new());
-                    write_tako_provider_into_doc(&mut pdoc, &effective_model, &effort);
+                    write_tako_provider_into_doc(&mut pdoc, &effective_model, &effort, &target_base_url);
                     write_atomic(&profile_path, pdoc.to_string().as_bytes(), false)?;
                 }
                 AppMode::Tako => {
@@ -1469,7 +1597,7 @@ pub fn set_cli_tool_mode_for_paths(
                         backup_file_once(paths, "traex", "traecli.toml", &base_path)?;
                     }
                     let mut doc = read_toml_doc(&base_path)?;
-                    write_tako_provider_into_doc(&mut doc, &effective_model, &effort);
+                    write_tako_provider_into_doc(&mut doc, &effective_model, &effort, &target_base_url);
                     write_atomic(&base_path, doc.to_string().as_bytes(), false)?;
                     if profile_path.exists() {
                         let _ = fs::remove_file(&profile_path);
@@ -1537,14 +1665,21 @@ pub fn set_cli_tool_mode_for_paths(
                     if !env_val.is_object() {
                         *env_val = Value::Object(Map::new());
                     }
+                    let claude_cli_base_url =
+                        cli_tool_local_gateway_base_url(paths, CliToolId::ClaudeCli);
+                    let claude_cli_token = if bound_3p && read_main_api_key(paths).is_none() {
+                        crate::agy_proxy::LOCAL_PLAN_ROUTER_PLACEHOLDER_KEY
+                    } else {
+                        CLAUDE_CODE_LOCAL_PLACEHOLDER_TOKEN
+                    };
                     if let Some(env) = env_val.as_object_mut() {
                         env.insert(
                             "ANTHROPIC_BASE_URL".to_string(),
-                            Value::String(claude_code_proxy_base_url()),
+                            Value::String(claude_cli_base_url),
                         );
                         env.insert(
                             "ANTHROPIC_AUTH_TOKEN".to_string(),
-                            Value::String(CLAUDE_CODE_LOCAL_PLACEHOLDER_TOKEN.to_string()),
+                            Value::String(claude_cli_token.to_string()),
                         );
                         env.insert(
                             "ANTHROPIC_MODEL".to_string(),
@@ -1614,8 +1749,13 @@ pub fn set_cli_tool_mode_for_paths(
             pref.mode = Some(mode);
             save_switch_state(paths, &state)?;
 
-            if mode == AppMode::Tako && find_tako_cli_binary(paths).is_some() {
-                let _ = sync_tako_cli_auth_for_paths(paths);
+            if mode == AppMode::Tako {
+                if !paths.is_test && bound_3p {
+                    let _ = ensure_gateway_service(paths);
+                }
+                if find_tako_cli_binary(paths).is_some() {
+                    let _ = sync_tako_cli_auth_for_paths(paths);
+                }
             }
 
             let label = if mode == AppMode::Tako {
@@ -1668,7 +1808,8 @@ pub fn update_cli_tool_config_for_paths(
                 doc["model"] = toml_edit::value(next_model.as_str());
                 doc["model_reasoning_effort"] = toml_edit::value(next_effort.as_str());
             } else {
-                write_tako_provider_into_doc(&mut doc, &next_model, &next_effort);
+                let target_base_url = cli_tool_local_gateway_base_url(paths, CliToolId::Traex);
+                write_tako_provider_into_doc(&mut doc, &next_model, &next_effort, &target_base_url);
             }
             write_atomic(&target, doc.to_string().as_bytes(), false)?;
 
@@ -1947,7 +2088,7 @@ fn expand_work_dir(paths: &AppPaths, raw: Option<&str>) -> PathBuf {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "windows"))]
 fn sh_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\"'\"'"))
 }
@@ -2030,7 +2171,10 @@ pub fn launch_cli_in_terminal_for_paths(
         {
             let _ = sync_tako_cli_auth_for_paths(paths);
         }
-        if tool_id == CliToolId::Traex || tool_id == CliToolId::ClaudeCli {
+        if tool_id == CliToolId::Traex
+            || tool_id == CliToolId::ClaudeCli
+            || cli_tool_bound_third_party_plan(paths, tool_id)
+        {
             let _ = ensure_gateway_service(paths);
         }
         if tool_id == CliToolId::ClaudeCli {
@@ -2930,5 +3074,45 @@ trust_level = "trusted"
             result.updated_count + result.skipped_count,
             result.entries.len() as u32
         );
+    }
+
+    #[test]
+    fn third_party_plan_binding_injects_isolated_session_envs_for_codex_and_agy_cli() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        crate::plans::upsert_plan(
+            &paths,
+            crate::plans::UpsertPlanInput {
+                id: Some("plan-3p-cli".to_string()),
+                name: "3P CLI Plan".to_string(),
+                kind: crate::plan_types::PlanKind::ThirdPartyTokenPlan,
+                protocol: crate::plan_types::ProtocolDialect::OpenAiChat,
+                base_url: "https://api.example.invalid".to_string(),
+                raw_api_key: Some("sk-3p-test-key".to_string()),
+                enabled: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crate::plans::bind_client_plan(&paths, "codex-cli", true, Some("plan-3p-cli")).unwrap();
+        crate::plans::bind_client_plan(&paths, "agy-cli", true, Some("plan-3p-cli")).unwrap();
+
+        let snap = get_cli_tools_snapshot_for_paths(&paths);
+        let codex = snap.tools.iter().find(|t| t.id == CliToolId::CodexCli).unwrap();
+        let agy = snap.tools.iter().find(|t| t.id == CliToolId::AgyCli).unwrap();
+
+        assert_eq!(codex.mode, AppMode::Tako);
+        assert!(codex.launch_command.contains("OPENAI_BASE_URL"));
+        assert!(codex.launch_command.contains("/cli/codex-cli/v1"));
+        assert!(codex.launch_command.contains("sk-tako-local-plan-router"));
+        assert!(codex.notes.iter().any(|n| n.contains("/cli/codex-cli/v1")));
+        assert!(codex.config_preview.contains("~/.codex/config.toml"));
+
+        assert_eq!(agy.mode, AppMode::Tako);
+        assert!(agy.launch_command.contains("GOOGLE_GEMINI_BASE_URL"));
+        assert!(agy.launch_command.contains("/cli/agy-cli"));
+        assert!(agy.launch_command.contains("GEMINI_API_KEY"));
+        assert!(agy.launch_command.contains("sk-tako-local-plan-router"));
+        assert!(agy.notes.iter().any(|n| n.contains("/cli/agy-cli")));
     }
 }

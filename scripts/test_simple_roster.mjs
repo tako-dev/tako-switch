@@ -1,19 +1,47 @@
 import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { foldCodexSeries } from "../src/lib/codex-series.ts";
 import { resolveSimpleLaunchTargetMode } from "../src/lib/install-progress.ts";
 import { traexEfforts, traexModelPatch } from "../src/lib/traex-efforts.ts";
 import {
   SIMPLE_MODE_MODELS_BY_APP,
-  buildSimpleDynamicSubtitles,
-  buildSimpleModelGuideItems,
   extractServerSimpleIdsByApp,
   isSimpleNoiseModelId,
-  isSimpleTierLaunchable,
-  resolveEffectiveHiddenApps,
-  resolveVisibleSimpleAppIds,
   resolveSimpleModeUnionIds,
-} from "../src/lib/simple-roster.ts";
+} from "../src/lib/model-curated-filter.ts";
+
+const root = fileURLToPath(new URL("../", import.meta.url));
+
+test("retired duplicate SimpleOverviewPanel, UpdatePreviewModal, and simple-roster files are deleted", () => {
+  assert.equal(
+    existsSync(path.join(root, "src/components/SimpleOverviewPanel.tsx")),
+    false,
+    "SimpleOverviewPanel.tsx must be deleted (single unified OverviewPanel tree)",
+  );
+  assert.equal(
+    existsSync(path.join(root, "src/components/UpdatePreviewModal.tsx")),
+    false,
+    "UpdatePreviewModal.tsx must be deleted (replaced by direct execution / silent hot-swap)",
+  );
+  assert.equal(
+    existsSync(path.join(root, "src/lib/simple-roster.ts")),
+    false,
+    "simple-roster.ts must be deleted (curated filter lives in model-curated-filter.ts)",
+  );
+
+  const overviewSrc = readFileSync(path.join(root, "src/components/OverviewPanel.tsx"), "utf8");
+  assert.ok(
+    overviewSrc.includes('data-ui-mode={uiMode}'),
+    "OverviewPanel must expose data-ui-mode for single-tree CSS subset projection",
+  );
+  assert.ok(
+    overviewSrc.includes("tako-pro-only"),
+    "OverviewPanel must mark pro-only controls with tako-pro-only",
+  );
+});
 
 test("unknown Codex generations fold numerically without hiding model variants", () => {
   const result = foldCodexSeries(["gpt-9.2-orbit", "gpt-9.10-orbit", "gpt-10-mini", "gpt-9.2-orbit-pro"]);
@@ -22,7 +50,12 @@ test("unknown Codex generations fold numerically without hiding model variants",
 });
 
 test("TraeX follows newly published levels, defaults and withdrawal", () => {
-  const model = { id: "future-traex", reasoningDeclared: true, effortLevels: ["off", "none", "minimal", "high", "max"], defaultReasoningLevel: "minimal" };
+  const model = {
+    id: "future-traex",
+    reasoningDeclared: true,
+    effortLevels: ["off", "none", "minimal", "high", "max"],
+    defaultReasoningLevel: "minimal",
+  };
   assert.deepEqual(traexEfforts(model).map((option) => option.id), ["none", "minimal", "high", "max"]);
   assert.deepEqual(traexModelPatch(model, "medium"), { model: model.id, effort: "minimal" });
   assert.deepEqual(traexEfforts({ ...model, effortLevels: [] }), []);
@@ -104,7 +137,6 @@ test("extractServerSimpleIdsByApp prioritizes server recommended_models over fea
   const result = extractServerSimpleIdsByApp(presets);
   assert.ok(result);
 
-  // Antigravity retains Gemini 3.8 Flash and filters TTS noise
   assert.deepEqual(result.antigravity, [
     "gemini-4-neon",
     "gemini-4-hydrogen",
@@ -114,8 +146,6 @@ test("extractServerSimpleIdsByApp prioritizes server recommended_models over fea
     "claude-opus-5-5",
     "claude-sonnet-5-5",
   ]);
-
-  // Claude keeps native family order (Claude -> GPT -> Gemini -> cost-effective in server order) and strips noise
   assert.deepEqual(result.claude, [
     "claude-opus-5-5",
     "claude-sonnet-5-5",
@@ -129,8 +159,6 @@ test("extractServerSimpleIdsByApp prioritizes server recommended_models over fea
     "minimax-m4",
     "kimi-k3.1-pro",
   ]);
-
-  // Codex preserves #84 series folding (gpt-6.2-astra folded behind gpt-6.3-astra) while keeping budget models
   assert.deepEqual(result.codex, [
     "gpt-6.3-astra",
     "gpt-6.2-sol",
@@ -141,8 +169,6 @@ test("extractServerSimpleIdsByApp prioritizes server recommended_models over fea
     "glm-5.4",
     "minimax-m4",
   ]);
-
-  // WorkBuddy keeps Gemini -> GPT -> Claude -> cost-effective in server order
   assert.deepEqual(result.workbuddy, [
     "gemini-4-neon",
     "gpt-6.3-astra",
@@ -192,109 +218,4 @@ test("offline SIMPLE_MODE_MODELS_BY_APP retains DeepSeek Flash and Gemini 3.8 Fl
   assert.equal(isSimpleNoiseModelId("jev-preview"), true);
   assert.equal(isSimpleNoiseModelId("deepseek-v4.1-flash"), false);
   assert.equal(isSimpleNoiseModelId("glm-5.4"), false);
-});
-
-test("buildSimpleDynamicSubtitles and buildSimpleModelGuideItems keep objective role copy without hardcoded model stuffing", () => {
-  const labels = {
-    antigravity: ["Gemini 4 Neon", "Gemini 4 Hydrogen", "Gemini 4 Carbon", "Gemini Helium", "Gemini 3.8 Flash", "Claude Opus 5.5"],
-    workbuddy: ["Gemini 4 Neon", "GPT-6.3 Astra", "Claude Opus 5.5", "DeepSeek V4.1 Flash", "GLM 5.4"],
-    claude: ["Claude Opus 5.5", "Claude Sonnet 5.5", "DeepSeek V4.1 Flash", "GLM 5.4"],
-    codex: ["GPT-6.3 Astra", "GPT-6.2 Sol", "DeepSeek V4.1 Flash"],
-  };
-
-  const subtitles = buildSimpleDynamicSubtitles(labels);
-  for (const val of Object.values(subtitles).filter(Boolean)) {
-    assert.ok(!val.includes("另含"), `Subtitle must not splice '另含 ...': ${val}`);
-    assert.ok(!val.includes("内置 Gemini"), `Subtitle must not claim '内置 Gemini ...': ${val}`);
-    assert.ok(!val.includes("硬核数学推导"), `Subtitle must not contain opinionated blurb: ${val}`);
-  }
-
-  const guide = buildSimpleModelGuideItems(labels);
-  const agy = guide.find((item) => item.appId === "antigravity");
-  const wb = guide.find((item) => item.appId === "workbuddy");
-  const claude = guide.find((item) => item.appId === "claude");
-  const codex = guide.find((item) => item.appId === "codex");
-
-  assert.equal(agy?.models.includes("Gemini 3.8 Flash"), true);
-  assert.equal(agy?.models.includes("Gemini Helium"), true);
-  assert.equal(wb?.models.includes("DeepSeek V4.1 Flash"), true);
-  assert.equal(wb?.models.includes("GLM 5.4"), true);
-  assert.equal(claude?.models.includes("DeepSeek V4.1 Flash"), true);
-  assert.equal(codex?.models.includes("DeepSeek V4.1 Flash"), true);
-  for (const item of guide) {
-    assert.ok(!item.title.includes("仅科研"), `Guide title must not say '仅科研': ${item.title}`);
-    assert.ok(!item.price.includes("约 ¥0."), `Guide price must not fabricate per-turn price: ${item.price}`);
-  }
-
-  // Offline empty labels preserve version-agnostic fallbacks without throwing
-  const offlineSubtitles = buildSimpleDynamicSubtitles({});
-  assert.deepEqual(offlineSubtitles, {});
-  const offlineGuide = buildSimpleModelGuideItems({});
-  assert.equal(
-    offlineGuide.find((item) => item.appId === "workbuddy")?.models.includes("DeepSeek V4.1 Flash"),
-    true,
-  );
-});
-
-test("resolveEffectiveHiddenApps mirrors the never-hide-everything normalization", () => {
-  const all = ["antigravity", "workbuddy", "dsh-tako", "claude", "codex"];
-  assert.deepEqual([...resolveEffectiveHiddenApps(undefined, all)], []);
-  assert.deepEqual([...resolveEffectiveHiddenApps(null, all)], []);
-  assert.deepEqual([...resolveEffectiveHiddenApps(["workbuddy"], all)], ["workbuddy"]);
-  // Hiding every present client is treated as "nothing hidden" (blank home is worse)
-  assert.deepEqual([...resolveEffectiveHiddenApps(all, all)], []);
-  // A subset of present clients still applies normally
-  assert.deepEqual(
-    [...resolveEffectiveHiddenApps(["workbuddy", "claude"], all)],
-    ["workbuddy", "claude"],
-  );
-  // Unknown ids in hiddenApps must not trick the guard: when every present
-  // client is hidden the normalization still fires regardless of stale entries
-  assert.deepEqual(
-    [...resolveEffectiveHiddenApps(["workbuddy", "bogus"], ["workbuddy"])],
-    [],
-  );
-});
-
-test("resolveVisibleSimpleAppIds honors hiddenApps and never returns an empty list", () => {
-  const rows = ["antigravity", "workbuddy", "dsh-tako", "claude", "codex"];
-  const hidden = (ids) => new Set(ids);
-
-  // Normal case: hidden apps drop out, others stay in row order
-  assert.deepEqual(
-    resolveVisibleSimpleAppIds(rows, hidden(["workbuddy", "claude"]), true),
-    ["antigravity", "dsh-tako", "codex"],
-  );
-  // Regression: hidden WorkBuddy must not reappear even when installed
-  assert.equal(
-    resolveVisibleSimpleAppIds(rows, hidden(["workbuddy"]), true).includes("workbuddy"),
-    false,
-  );
-  // Uninstalled WorkBuddy drops out of a non-empty list
-  assert.deepEqual(
-    resolveVisibleSimpleAppIds(rows, hidden([]), false),
-    ["antigravity", "dsh-tako", "claude", "codex"],
-  );
-  // Edge: hiding everything except an uninstalled WorkBuddy must not blank the
-  // list — the installed-only rule yields and the install card stays as a way forward
-  assert.deepEqual(
-    resolveVisibleSimpleAppIds(rows, hidden(["antigravity", "dsh-tako", "claude", "codex"]), false),
-    ["workbuddy"],
-  );
-  // All-hidden input normalized upstream still renders the full list
-  assert.deepEqual(
-    resolveVisibleSimpleAppIds(rows, new Set(), true),
-    rows,
-  );
-});
-
-test("isSimpleTierLaunchable blocks shortcuts for hidden clients only", () => {
-  assert.equal(isSimpleTierLaunchable("gemini", new Set(["antigravity"])), false);
-  assert.equal(isSimpleTierLaunchable("gemini", new Set()), true);
-  assert.equal(isSimpleTierLaunchable("claude", new Set(["claude"])), false);
-  assert.equal(isSimpleTierLaunchable("gpt", new Set(["codex"])), false);
-  // Hiding an unrelated client (or WorkBuddy, which has no tier) never blocks tiers
-  assert.equal(isSimpleTierLaunchable("gemini", new Set(["workbuddy", "claude"])), true);
-  assert.equal(isSimpleTierLaunchable("gpt", new Set(["workbuddy"])), true);
-  assert.equal(isSimpleTierLaunchable("claude", new Set()), true);
 });

@@ -24,6 +24,19 @@ pub mod mcp_bridge;
 pub mod mcp_server;
 pub mod module_host;
 pub mod network;
+pub mod doctor_harness;
+pub mod gateway;
+#[cfg(test)]
+mod gateway_e2e_tests;
+pub mod ipc_wave234;
+pub mod kernel_hotswap;
+pub mod migration;
+pub mod pack_registry;
+pub mod plan_types;
+pub mod plans;
+pub mod rollout_telemetry;
+pub mod swap_helper;
+pub mod usage_ledger;
 pub mod remote_bridge;
 pub mod remote_control;
 pub mod session_mesh;
@@ -3729,6 +3742,20 @@ fn execute_ui_patch_action_for_paths(
     action: &str,
     auto_restart: bool,
 ) -> Result<adapters::UiPatchInfo, String> {
+    if action == "patch" {
+        if pack_registry::is_pack_explicitly_disabled(paths, pack_registry::PackId::ClientHarness) {
+            return Err(
+                "外部客户端 Harness 增强包（ClientHarness）已卸载或禁用，请先在「模块盒」中重新启用后再执行界面汉化"
+                    .to_string(),
+            );
+        }
+        let detected_ver = get_adapter(app_id).detect_install(paths).version;
+        pack_registry::check_client_harness_if_recipes_configured(
+            paths,
+            app_id.as_str(),
+            detected_ver.as_deref(),
+        )?;
+    }
     let _op_guard = acquire_ui_patch_op_lock(std::time::Duration::from_secs(
         UI_PATCH_LOCK_WAIT_TIMEOUT_SECS,
     ))?;
@@ -3798,7 +3825,9 @@ where
     F: FnMut(UiPatchProgressEvent),
 {
     let mut report = AutoUiSyncReport::default();
-    if !read_switch_state(paths).prefer_chinese_ui {
+    if !read_switch_state(paths).prefer_chinese_ui
+        || !pack_registry::is_pack_enabled(paths, pack_registry::PackId::ClientHarness)
+    {
         return report;
     }
     let _guard = if wait_for_lock {
@@ -3827,6 +3856,15 @@ where
         }
         if !paths.is_test && get_adapter(app_id).is_running(paths) {
             report.deferred_running.push(app_id);
+            continue;
+        }
+        let detected_ver = get_adapter(app_id).detect_install(paths).version;
+        if let Err(err) = pack_registry::check_client_harness_if_recipes_configured(
+            paths,
+            app_id.as_str(),
+            detected_ver.as_deref(),
+        ) {
+            report.failed.push((app_id, err));
             continue;
         }
         pending_targets.push(app_id);
@@ -3982,7 +4020,9 @@ async fn run_background_ui_patch_auto_sync(app: &AppHandle, fetch_remote_packs: 
     let Ok(paths) = AppPaths::detect() else {
         return;
     };
-    if !read_switch_state(&paths).prefer_chinese_ui {
+    if !read_switch_state(&paths).prefer_chinese_ui
+        || !pack_registry::is_pack_enabled(&paths, pack_registry::PackId::ClientHarness)
+    {
         return;
     }
     let fetched_packs = if fetch_remote_packs {
@@ -5459,8 +5499,10 @@ pub fn resync_gateway_client_configs_to_active_port(paths: &AppPaths) {
     }
 
     let traex_mode = cli_tools::read_traex_mode(paths);
+    let expected_traex =
+        cli_tools::cli_tool_local_gateway_base_url(paths, cli_tools::CliToolId::Traex);
     if traex_mode != AppMode::Official
-        && !cli_tools::traex_endpoint_is_current(paths, &agy_proxy::gateway_route_url("/v1"))
+        && !cli_tools::traex_endpoint_is_current(paths, &expected_traex)
     {
         let _ = cli_tools::set_cli_tool_mode_for_paths(
             paths,
@@ -5468,8 +5510,10 @@ pub fn resync_gateway_client_configs_to_active_port(paths: &AppPaths) {
             traex_mode,
         );
     }
+    let expected_claude_cli =
+        cli_tools::cli_tool_local_gateway_base_url(paths, cli_tools::CliToolId::ClaudeCli);
     if cli_tools::read_claude_cli_mode(paths) == AppMode::Tako
-        && !cli_tools::claude_cli_endpoint_is_current(paths, &expected_cc)
+        && !cli_tools::claude_cli_endpoint_is_current(paths, &expected_claude_cli)
     {
         let _ = cli_tools::set_cli_tool_mode_for_paths(
             paths,
@@ -5478,11 +5522,12 @@ pub fn resync_gateway_client_configs_to_active_port(paths: &AppPaths) {
         );
     }
 
-    // Claude Desktop's patched asar bakes the mirror port; re-patch when the marker's
+    // Claude Desktop's patched bundle bakes the mirror port; re-patch when the marker's
     // baked port differs from the active gateway port (even if patch version is current).
     let claude_adapter = get_adapter(AppId::Claude);
     if claude_adapter.read_mode(paths) == AppMode::Tako
         && claude_adapter.detect_install(paths).installed
+        && !pack_registry::is_pack_explicitly_disabled(paths, pack_registry::PackId::ClientHarness)
     {
         if let Err(err) = adapters::patch_claude_ui_for_paths(paths) {
             eprintln!("tako-switch claude mirror port resync skipped: {err}");
@@ -6139,7 +6184,27 @@ pub fn run() {
             None,
         ))
         .setup(|app| {
+            let silent_post_hotswap = std::env::args().any(|a| a == "--post-hotswap-verify");
+            if silent_post_hotswap {
+                window_lifecycle::mark_main_window_hidden();
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            }
             let paths = AppPaths::detect().map_err(std::io::Error::other)?;
+            // L3 Boot Self-Check Watchdog + Idempotent v2.4.x -> v3.0 Migration
+            let _ = kernel_hotswap::run_boot_self_check_or_rollback(&paths, || {
+                let _ = config::read_switch_state(&paths);
+                usage_ledger::self_check(&paths)
+            });
+            if let Ok(mig_report) = migration::run_v2_to_v3_migration(&paths) {
+                if !mig_report.detected_active_packs.is_empty() {
+                    let _ = pack_registry::activate_migrated_packs(
+                        &paths,
+                        &mig_report.detected_active_packs,
+                    );
+                }
+            }
             {
                 // Reconcile the OS-level autostart registration with the persisted
                 // preference on every GUI startup (default-on for first-time users,
@@ -6276,18 +6341,7 @@ pub fn run() {
             builder.build(app)?;
             update_tray(app.handle(), &paths, false);
 
-            let any_gateway = AppId::all()
-                .iter()
-                .copied()
-                .filter(|id| id.requires_local_gateway())
-                .any(|id| {
-                    matches!(
-                        get_adapter(id).read_mode(&paths),
-                        AppMode::Tako | AppMode::Fusion
-                    )
-                })
-                || ide_plugins::any_ide_plugin_uses_local_gateway(&paths)
-                || cli_tools::any_cli_tool_uses_local_gateway(&paths);
+            let any_gateway = agy_proxy::any_client_uses_local_gateway(&paths);
             if any_gateway {
                 let gw_paths = paths.clone();
                 tauri::async_runtime::spawn_blocking(move || {
@@ -6369,6 +6423,12 @@ pub fn run() {
                             if let Ok(res) = perform_self_update_check(&upd_handle).await {
                                 let _ = upd_handle.emit("self-update-status", &res);
                             }
+                            let _ = kernel_hotswap::check_and_stage_kernel_manifest_from_env_or_url(
+                                &upd_paths,
+                                env!("CARGO_PKG_VERSION"),
+                                None,
+                            )
+                            .await;
                             run_background_ui_patch_auto_sync(&upd_handle, true).await;
                         }
                     }
@@ -6385,10 +6445,10 @@ pub fn run() {
             let i18n_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
-                if AppPaths::detect()
-                    .ok()
-                    .is_some_and(|p| read_switch_state(&p).prefer_chinese_ui)
-                {
+                if AppPaths::detect().ok().is_some_and(|p| {
+                    read_switch_state(&p).prefer_chinese_ui
+                        && pack_registry::is_pack_enabled(&p, pack_registry::PackId::ClientHarness)
+                }) {
                     run_background_ui_patch_auto_sync(&i18n_handle, true).await;
                 }
                 loop {
@@ -6396,10 +6456,13 @@ pub fn run() {
                         UI_PATCH_IDLE_SYNC_INTERVAL_SECS,
                     ))
                     .await;
-                    if AppPaths::detect()
-                        .ok()
-                        .is_some_and(|p| read_switch_state(&p).prefer_chinese_ui)
-                    {
+                    if AppPaths::detect().ok().is_some_and(|p| {
+                        read_switch_state(&p).prefer_chinese_ui
+                            && pack_registry::is_pack_enabled(
+                                &p,
+                                pack_registry::PackId::ClientHarness,
+                            )
+                    }) {
                         run_background_ui_patch_auto_sync(&i18n_handle, false).await;
                     }
                 }
@@ -6416,15 +6479,112 @@ pub fn run() {
                 .await;
             });
 
-            // Initialize Tako Mobile <-> Switch remote bridge (outbound WSS & controlled local doc sync).
+            // Initialize Tako Mobile <-> Switch remote bridge (outbound WSS & controlled local doc sync),
+            // gated on `PackId::RemoteAndHub` so uninstalling it prevents auto-start.
             tauri::async_runtime::spawn(async move {
                 if let Ok(rb_paths) = AppPaths::detect() {
-                    remote_bridge::init_remote_bridge(rb_paths).await;
+                    if !pack_registry::is_pack_explicitly_disabled(
+                        &rb_paths,
+                        pack_registry::PackId::RemoteAndHub,
+                    ) {
+                        remote_bridge::init_remote_bridge(rb_paths).await;
+                    }
                 }
             });
 
+            // L3 Background Silent Hot-Swap Idle Check Loop (30s interval, 0 network traffic
+            // unless a staged verified kernel already exists in `kernel/state.json`).
+            {
+                let hotswap_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                        let Ok(hs_paths) = AppPaths::detect() else {
+                            continue;
+                        };
+                        let has_staged = matches!(
+                            kernel_hotswap::read_kernel_slot_state(&hs_paths),
+                            Some(kernel_hotswap::KernelSlotState::Staged { .. })
+                        );
+                        if !has_staged {
+                            continue;
+                        }
+                        let webview_destroyed =
+                            !window_lifecycle::is_main_window_visible(&hotswap_handle)
+                                && hotswap_handle.get_webview_window("main").is_none();
+                        let paths_probe = hs_paths.clone();
+                        let daemon_activity = tauri::async_runtime::spawn_blocking(move || {
+                            agy_proxy::query_gateway_daemon_activity(&paths_probe)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        let local_in_flight = gateway::router::in_flight_stream_count();
+                        let local_idle_secs = gateway::router::gateway_idle_duration().as_secs();
+                        let (combined_in_flight, combined_idle_secs) = match daemon_activity {
+                            Some((daemon_in_flight, daemon_idle_ms)) => (
+                                local_in_flight.saturating_add(daemon_in_flight),
+                                local_idle_secs.min(daemon_idle_ms / 1000),
+                            ),
+                            None => (local_in_flight, local_idle_secs),
+                        };
+                        let idle_snap = kernel_hotswap::capture_live_idle_snapshot(
+                            webview_destroyed,
+                            combined_in_flight,
+                            combined_idle_secs,
+                        );
+                        if kernel_hotswap::can_execute_silent_hotswap(&idle_snap).is_ok() {
+                            if let Ok(target_exe) = std::env::current_exe() {
+                                #[cfg(target_os = "windows")]
+                                {
+                                    let paths_swap = hs_paths.clone();
+                                    let swapped = tauri::async_runtime::spawn_blocking(move || {
+                                        kernel_hotswap::spawn_windows_out_of_process_hotswap(
+                                            &paths_swap,
+                                            env!("CARGO_PKG_VERSION"),
+                                            &target_exe,
+                                            &idle_snap,
+                                        )
+                                    })
+                                    .await
+                                    .ok()
+                                    .and_then(Result::ok)
+                                    .unwrap_or(false);
+                                    if swapped {
+                                        window_lifecycle::mark_explicit_quit();
+                                        keep_awake::release_keep_awake();
+                                        hotswap_handle.exit(0);
+                                        break;
+                                    }
+                                }
+                                #[cfg(not(target_os = "windows"))]
+                                {
+                                    let paths_swap = hs_paths.clone();
+                                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                                        let _ = kernel_hotswap::apply_staged_hotswap_if_idle_with_verify(
+                                            &paths_swap,
+                                            env!("CARGO_PKG_VERSION"),
+                                            &target_exe,
+                                            &idle_snap,
+                                            true,
+                                        );
+                                    })
+                                    .await;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+
             window_lifecycle::arm_tray_host();
-            if let Some(win) = app.get_webview_window("main") {
+            if silent_post_hotswap {
+                window_lifecycle::mark_main_window_hidden();
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                    let _ = win.destroy();
+                }
+            } else if let Some(win) = app.get_webview_window("main") {
                 window_lifecycle::attach_main_window_handlers(app.handle(), &win);
             }
 
@@ -6591,6 +6751,24 @@ pub fn run() {
             remote_control::remote_get_control_status,
             remote_control::remote_set_control_prefs,
             remote_control::remote_emergency_disconnect,
+            ipc_wave234::get_plan_registry,
+            ipc_wave234::upsert_compute_plan,
+            ipc_wave234::remove_compute_plan,
+            ipc_wave234::set_default_compute_plan,
+            ipc_wave234::bind_client_compute_plan,
+            ipc_wave234::probe_plan_quota,
+            ipc_wave234::get_usage_ledger_summary,
+            ipc_wave234::get_usage_recent_events,
+            ipc_wave234::clear_usage_ledger,
+            ipc_wave234::doctor_analyze_plan_doc,
+            ipc_wave234::doctor_diagnose_clients,
+            ipc_wave234::doctor_repair_client_config,
+            ipc_wave234::doctor_list_undo_snapshots,
+            ipc_wave234::doctor_undo_repair,
+            ipc_wave234::list_dynamic_packs,
+            ipc_wave234::enable_dynamic_pack,
+            ipc_wave234::uninstall_dynamic_pack,
+            ipc_wave234::get_kernel_hotswap_status,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Tako Switch");
