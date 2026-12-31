@@ -1349,27 +1349,28 @@ export function GeneralSettingsPanel({
             </div>
 
             <div className="pt-2 border-t border-[var(--border)] flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-4 text-[12px]">
+              <div className="flex flex-wrap items-center gap-3 text-[12px]">
                 <button
                   type="button"
+                  data-testid="general-open-feedback-btn"
                   onClick={onOpenFeedback}
-                  className="inline-flex items-center gap-1.5 text-[var(--accent)] hover:underline font-medium cursor-pointer"
+                  className="h-7 px-2.5 rounded-[7px] bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent)] hover:opacity-90 inline-flex items-center gap-1.5 font-medium cursor-pointer"
                 >
                   <MessageSquare className="h-3.5 w-3.5" />
-                  <span>应用内问题反馈</span>
+                  <span>提交站内工单（推荐）</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => void api.openUrl(TAKO_FEEDBACK_URL)}
-                  className="inline-flex items-center gap-1.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                  className="inline-flex items-center gap-1.5 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                 >
                   <ExternalLink className="h-3.5 w-3.5" />
-                  <span>GitHub Issues</span>
+                  <span>GitHub Issues（公开外链）</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => void api.openUrl(TAKO_RELEASES_URL)}
-                  className="inline-flex items-center gap-1.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                  className="inline-flex items-center gap-1.5 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                 >
                   <ExternalLink className="h-3.5 w-3.5" />
                   <span>下载页 Releases</span>

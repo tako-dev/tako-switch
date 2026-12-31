@@ -4721,6 +4721,7 @@ export default function App() {
       <FeedbackModal
         open={showFeedbackModal}
         onClose={() => setShowFeedbackModal(false)}
+        account={dashboard?.account ?? null}
       />
     </div>
   );

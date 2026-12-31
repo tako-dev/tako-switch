@@ -348,6 +348,14 @@ pub fn take_last_gateway_failure() -> Option<GatewayFailureDiagnosis> {
         .and_then(|mut guard| guard.take())
 }
 
+pub fn peek_last_gateway_failure() -> Option<GatewayFailureDiagnosis> {
+    LAST_GATEWAY_FAILURE
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
+
 fn clear_last_gateway_failure() {
     if let Ok(mut guard) = LAST_GATEWAY_FAILURE
         .get_or_init(|| std::sync::Mutex::new(None))
@@ -359,6 +367,11 @@ fn clear_last_gateway_failure() {
 
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 fn record_last_gateway_failure(diag: GatewayFailureDiagnosis) {
+    crate::feedback_logs::record_runtime_event(
+        "local_gateway",
+        "ERROR",
+        &format!("reason={} detail={}", diag.reason, diag.detail),
+    );
     if let Ok(mut guard) = LAST_GATEWAY_FAILURE
         .get_or_init(|| std::sync::Mutex::new(None))
         .lock()
@@ -368,6 +381,13 @@ fn record_last_gateway_failure(diag: GatewayFailureDiagnosis) {
 }
 
 fn set_last_in_process_start_error(diag: Option<GatewayFailureDiagnosis>) {
+    if let Some(ref d) = diag {
+        crate::feedback_logs::record_runtime_event(
+            "local_gateway",
+            "ERROR",
+            &format!("in_process_start reason={} detail={}", d.reason, d.detail),
+        );
+    }
     if let Ok(mut guard) = LAST_IN_PROCESS_START_ERROR
         .get_or_init(|| std::sync::Mutex::new(None))
         .lock()
@@ -378,6 +398,14 @@ fn set_last_in_process_start_error(diag: Option<GatewayFailureDiagnosis>) {
 
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 fn peek_last_in_process_start_error() -> Option<GatewayFailureDiagnosis> {
+    LAST_IN_PROCESS_START_ERROR
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
+
+pub fn peek_last_in_process_start_error_public() -> Option<GatewayFailureDiagnosis> {
     LAST_IN_PROCESS_START_ERROR
         .get_or_init(|| std::sync::Mutex::new(None))
         .lock()

@@ -955,6 +955,7 @@ export const DEFAULT_CANARY_MANIFEST_URL =
 export const DEFAULT_FALLBACK_CANARY_MANIFEST_URL =
   "https://raw.githubusercontent.com/tako-dev/tako-switch/main/manifest/manifest-canary.json";
 export const TAKO_FEEDBACK_URL = "https://github.com/tako-dev/tako-switch/issues";
+export const TAKO_SUPPORT_URL = "https://tako.shiroha.tech/support";
 export const TAKO_RELEASES_URL = "https://github.com/tako-dev/tako-switch/releases/latest";
 
 export interface InstallProgressEvent {
@@ -1243,17 +1244,41 @@ export type FeedbackCategory =
   | "feature"
   | "other";
 
+export interface FeedbackScreenshotInput {
+  filename: string;
+  mimeType: string;
+  contentBase64: string;
+}
+
 export interface FeedbackSubmission {
   category: FeedbackCategory;
   title?: string;
   description: string;
   contact?: string;
   includeDiagnostics: boolean;
+  includeRuntimeLogs?: boolean;
+  screenshots?: FeedbackScreenshotInput[];
+  logText?: string;
+  logFilename?: string;
 }
 
 export interface FeedbackReceipt {
   ok: boolean;
   id: number;
+  ticketSyncStatus?: "synced" | "pending" | "skipped" | "failed" | string | null;
+  ticketNo?: string | null;
+  ticketUrl?: string | null;
+  attachmentsCount?: number | null;
+}
+
+export interface RuntimeLogPreview {
+  filename: string;
+  content: string;
+  byteSize: number;
+  lineCount: number;
+  sourceCount: number;
+  sources: string[];
+  truncated: boolean;
 }
 
 export interface LiveDemoRequest {
@@ -2011,6 +2036,8 @@ export const api = {
     invoke<FeedbackReceipt>("submit_user_feedback", { input }),
   getSanitizedDiagnosticsPreview: () =>
     invoke<Record<string, unknown>>("get_sanitized_diagnostics_preview"),
+  getSanitizedRuntimeLogPreview: () =>
+    invoke<RuntimeLogPreview>("get_sanitized_runtime_log_preview"),
   runNetworkDiagnostics: () =>
     invoke<NetworkDiagnosticsReport>("run_network_diagnostics"),
   getNetworkRuntimeStatus: () =>

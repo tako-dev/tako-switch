@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_IDENTICAL_ERROR_REPORTS_PER_SESSION: u32 = 5;
 const TELEMETRY_HTTP_TIMEOUT_SECS: u64 = 5;
-const FEEDBACK_HTTP_TIMEOUT_SECS: u64 = 12;
+const FEEDBACK_HTTP_TIMEOUT_SECS: u64 = 40;
 const SHANGHAI_UTC_OFFSET_SECS: i64 = 8 * 3600;
 const SELF_UPDATE_TELEMETRY_STATE_FILE: &str = "telemetry-self-update-state.json";
 
@@ -119,6 +119,8 @@ pub struct FeedbackSubmitTelemetry<'a> {
     pub ok: bool,
     pub category: &'a str,
     pub include_diagnostics: bool,
+    pub include_runtime_logs: bool,
+    pub screenshots_count: usize,
     pub ui_mode: config::UiMode,
     pub duration_ms: u64,
     pub error_kind: Option<&'a str>,
@@ -135,13 +137,37 @@ pub struct FeedbackSubmission {
     pub contact: String,
     #[serde(default = "default_true")]
     pub include_diagnostics: bool,
+    #[serde(default)]
+    pub include_runtime_logs: bool,
+    #[serde(default)]
+    pub screenshots: Vec<crate::feedback_attachments::FeedbackScreenshotInput>,
+    #[serde(default)]
+    pub log_text: Option<String>,
+    #[serde(default)]
+    pub log_filename: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct FeedbackReceipt {
     pub ok: bool,
     pub id: i64,
+    #[serde(
+        default,
+        alias = "ticket_sync_status",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ticket_sync_status: Option<String>,
+    #[serde(default, alias = "ticket_no", skip_serializing_if = "Option::is_none")]
+    pub ticket_no: Option<String>,
+    #[serde(default, alias = "ticket_url", skip_serializing_if = "Option::is_none")]
+    pub ticket_url: Option<String>,
+    #[serde(
+        default,
+        alias = "attachments_count",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub attachments_count: Option<u32>,
 }
 
 fn default_true() -> bool {
@@ -378,6 +404,22 @@ fn redact_kv_secrets(input: &str) -> String {
     out
 }
 
+/// Applies standard telemetry secret/JWT/path/email redaction without capping length.
+pub(crate) fn sanitize_text_preserve_len(input: &str) -> String {
+    let mut s = redact_bearer_tokens(input);
+    s = redact_jwts(&s);
+    s = replace_prefixed_token(&s, "sk-", 8, "<redacted-key>");
+    s = replace_prefixed_token(&s, "cr_", 8, "<redacted-key>");
+    s = replace_prefixed_token(&s, "eo_", 6, "<redacted-key>");
+    s = replace_prefixed_token(&s, "ghp_", 10, "<redacted-key>");
+    s = replace_prefixed_token(&s, "github_pat_", 10, "<redacted-key>");
+    s = redact_kv_secrets(&s);
+    s = redact_unix_home(&s, "/Users/", "/Users/<redacted>");
+    s = redact_unix_home(&s, "/home/", "/home/<redacted>");
+    s = redact_windows_home(&s);
+    redact_emails(&s)
+}
+
 pub fn sanitize_text(input: &str, max_len: usize) -> String {
     let trimmed = input.trim();
     if trimmed.is_empty() || max_len == 0 {
@@ -597,6 +639,12 @@ pub fn classify_feedback_error(err: &str) -> &'static str {
     let lower = err.to_ascii_lowercase();
     if err.contains("请填写问题描述") {
         return "empty_description";
+    }
+    if err.contains("截图") || err.contains("运行日志") || err.contains("附件") {
+        return "attachment_invalid";
+    }
+    if err.contains("过于频繁") || lower.contains("rate_limited") || err.contains("HTTP 429") {
+        return "rate_limited";
     }
     if err.contains("HTTP 4") {
         return "http_4xx";
@@ -824,6 +872,8 @@ pub fn build_feedback_submit_done_props(event: &FeedbackSubmitTelemetry<'_>) -> 
         "ok": event.ok,
         "category": normalize_feedback_category(event.category),
         "include_diagnostics": event.include_diagnostics,
+        "include_runtime_logs": event.include_runtime_logs,
+        "screenshots_count": event.screenshots_count,
         "ui_mode": ui_mode_analytics_label(event.ui_mode),
         "error_kind": error_kind,
     })
@@ -1512,6 +1562,17 @@ fn build_error_envelope(paths: &AppPaths, report: &ErrorReport<'_>) -> serde_jso
 }
 
 pub fn report_error(paths: &AppPaths, report: ErrorReport<'_>) {
+    crate::feedback_logs::record_runtime_event(
+        report.source,
+        "ERROR",
+        &format!(
+            "{} ({}) [{}]: {}",
+            report.error_type.trim(),
+            report.category.trim(),
+            report.location.trim(),
+            report.message.trim()
+        ),
+    );
     if !telemetry_allowed(paths) {
         return;
     }
@@ -1628,15 +1689,93 @@ pub async fn submit_feedback(
     submit_feedback_to_url(paths, &base, input).await
 }
 
-pub(crate) async fn submit_feedback_to_url(
+fn normalize_feedback_receipt(mut receipt: FeedbackReceipt) -> FeedbackReceipt {
+    receipt.ticket_sync_status = receipt
+        .ticket_sync_status
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    receipt.ticket_no = receipt
+        .ticket_no
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    receipt.ticket_url = receipt
+        .ticket_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| crate::feedback_attachments::is_safe_http_url(s));
+    receipt
+}
+
+fn format_feedback_http_error(status: reqwest::StatusCode, body_text: &str) -> String {
+    let parsed_err = serde_json::from_str::<serde_json::Value>(body_text)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .or_else(|| v.get("message"))
+                .and_then(|e| e.as_str())
+                .map(|s| s.trim().to_string())
+        })
+        .filter(|s| !s.is_empty());
+
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || parsed_err.as_deref() == Some("rate_limited")
+    {
+        return "提交过于频繁，请稍后再试 (HTTP 429)".to_string();
+    }
+    let detail = parsed_err.unwrap_or_else(|| body_text.to_string());
+    format!(
+        "提交反馈失败 (HTTP {}): {}",
+        status.as_u16(),
+        sanitize_text(&detail, 200)
+    )
+}
+
+struct PreparedFeedbackRequest {
+    payload: serde_json::Value,
+    screenshots: Vec<crate::feedback_attachments::ValidatedScreenshot>,
+    log_attachment: Option<(String, String)>,
+    auth_key: Option<String>,
+}
+
+fn prepare_feedback_request(
     paths: &AppPaths,
-    base_url: &str,
+    url: &str,
     input: FeedbackSubmission,
-) -> Result<FeedbackReceipt, String> {
+) -> Result<PreparedFeedbackRequest, String> {
     let desc = sanitize_text(&input.description, 4000);
     if desc.is_empty() {
         return Err("请填写问题描述后再提交".to_string());
     }
+    let validated_screenshots =
+        crate::feedback_attachments::validate_screenshots(&input.screenshots)?;
+    let log_attachment: Option<(String, String)> = match input
+        .log_text
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(raw_log) => Some(crate::feedback_attachments::validate_and_sanitize_log_text(
+            raw_log,
+            input.log_filename.as_deref(),
+        )?),
+        None if input.include_runtime_logs => {
+            let preview = crate::feedback_logs::collect_sanitized_runtime_logs(paths);
+            if preview.content.is_empty() {
+                None
+            } else {
+                Some((preview.filename, preview.content))
+            }
+        }
+        None => None,
+    };
+
+    let total_att_bytes: usize = validated_screenshots
+        .iter()
+        .map(|s| s.bytes.len())
+        .sum::<usize>()
+        .saturating_add(log_attachment.as_ref().map_or(0, |(_, t)| t.len()));
+    if total_att_bytes > crate::feedback_attachments::MAX_FEEDBACK_TOTAL_ATTACHMENTS_BYTES {
+        return Err("附件总大小超出 15 MB 限制，请减少截图数量或压缩图片".to_string());
+    }
+
     let category = normalize_feedback_category(&input.category);
     let diagnostics = if input.include_diagnostics {
         build_sanitized_diagnostics(paths)
@@ -1644,8 +1783,9 @@ pub(crate) async fn submit_feedback_to_url(
         serde_json::json!({})
     };
 
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "device_id": config::read_or_create_device_id(paths),
+        "app_name": "tako-switch",
         "app_version": env!("CARGO_PKG_VERSION"),
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
@@ -1655,16 +1795,74 @@ pub(crate) async fn submit_feedback_to_url(
         "contact": sanitize_text(&input.contact, 120),
         "diagnostics": diagnostics,
     });
+    let uid_hash = compute_user_id_hash(paths);
+    if !uid_hash.is_empty() {
+        payload["user_id_hash"] = serde_json::Value::String(uid_hash);
+    }
 
+    let auth_key = if crate::feedback_attachments::can_attach_user_token(url) {
+        config::read_main_api_key(paths)
+    } else {
+        None
+    };
+
+    Ok(PreparedFeedbackRequest {
+        payload,
+        screenshots: validated_screenshots,
+        log_attachment,
+        auth_key,
+    })
+}
+
+pub(crate) async fn submit_feedback_to_url(
+    paths: &AppPaths,
+    base_url: &str,
+    input: FeedbackSubmission,
+) -> Result<FeedbackReceipt, String> {
     let url = format!("{}/v1/feedback", base_url.trim_end_matches('/'));
+    let paths_owned = paths.clone();
+    let url_for_prep = url.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        prepare_feedback_request(&paths_owned, &url_for_prep, input)
+    })
+    .await
+    .map_err(|e| format!("准备反馈附件失败: {e}"))??;
+
     let builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(FEEDBACK_HTTP_TIMEOUT_SECS.min(4)))
+        .connect_timeout(Duration::from_secs(FEEDBACK_HTTP_TIMEOUT_SECS.min(8)))
         .timeout(Duration::from_secs(FEEDBACK_HTTP_TIMEOUT_SECS))
         .user_agent(concat!("tako-switch/", env!("CARGO_PKG_VERSION")));
     let client = crate::network::build_http_client_for_paths(paths, builder, &url).await?;
-    let resp = client
-        .post(&url)
-        .json(&payload)
+
+    let mut req = client.post(&url);
+    if let Some(api_key) = prepared.auth_key {
+        req = req.header("Authorization", format!("Bearer {api_key}"));
+    }
+
+    let req = if prepared.screenshots.is_empty() && prepared.log_attachment.is_none() {
+        req.json(&prepared.payload)
+    } else {
+        let payload_json = serde_json::to_string(&prepared.payload)
+            .map_err(|e| format!("序列化反馈内容失败: {e}"))?;
+        let mut form = reqwest::multipart::Form::new().text("payload", payload_json);
+        for shot in prepared.screenshots {
+            let part = reqwest::multipart::Part::bytes(shot.bytes)
+                .file_name(shot.filename)
+                .mime_str(shot.mime_type)
+                .map_err(|e| format!("组装截图附件失败: {e}"))?;
+            form = form.part("screenshots", part);
+        }
+        if let Some((log_name, log_content)) = prepared.log_attachment {
+            let part = reqwest::multipart::Part::bytes(log_content.into_bytes())
+                .file_name(log_name)
+                .mime_str("text/plain; charset=utf-8")
+                .map_err(|e| format!("组装日志附件失败: {e}"))?;
+            form = form.part("log_file", part);
+        }
+        req.multipart(form)
+    };
+
+    let resp = req
         .send()
         .await
         .map_err(|e| format!("无法连接反馈服务，请稍后重试或前往 GitHub Issues ({e})"))?;
@@ -1672,16 +1870,12 @@ pub(crate) async fn submit_feedback_to_url(
     let status = resp.status();
     let body_text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(format!(
-            "提交反馈失败 (HTTP {}): {}",
-            status.as_u16(),
-            sanitize_text(&body_text, 200)
-        ));
+        return Err(format_feedback_http_error(status, &body_text));
     }
 
     let parsed: FeedbackReceipt = serde_json::from_str(&body_text)
         .map_err(|e| format!("解析反馈回执失败: {e}"))?;
-    Ok(parsed)
+    Ok(normalize_feedback_receipt(parsed))
 }
 
 #[cfg(test)]
@@ -1727,6 +1921,7 @@ pub(crate) async fn post_error_to_url(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine;
     use tempfile::TempDir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -1866,15 +2061,21 @@ mod tests {
                 description: "路径 /Users/bob/app 未汉化".into(),
                 contact: "qq:10001".into(),
                 include_diagnostics: true,
+                include_runtime_logs: false,
+                screenshots: vec![],
+                log_text: None,
+                log_filename: None,
             },
         )
         .await
         .unwrap();
         assert!(receipt.ok);
         assert_eq!(receipt.id, 77);
+        assert!(receipt.ticket_no.is_none());
         let fb_req = fb_rx.await.unwrap();
         assert!(fb_req.starts_with("POST /v1/feedback "));
         assert!(!fb_req.contains("/Users/bob"));
+        assert!(!fb_req.to_ascii_lowercase().contains("authorization:"));
     }
 
     #[test]
@@ -2296,7 +2497,15 @@ mod tests {
         );
         assert_eq!(
             classify_feedback_error("提交反馈失败 (HTTP 429): rate limited for alice@example.com"),
+            "rate_limited"
+        );
+        assert_eq!(
+            classify_feedback_error("提交反馈失败 (HTTP 400): bad request"),
             "http_4xx"
+        );
+        assert_eq!(
+            classify_feedback_error("单张截图不能超过 5 MB"),
+            "attachment_invalid"
         );
         assert_eq!(
             classify_feedback_error("提交反馈失败 (HTTP 502): bad gateway"),
@@ -2319,6 +2528,8 @@ mod tests {
             ok: true,
             category: "BUG",
             include_diagnostics: true,
+            include_runtime_logs: true,
+            screenshots_count: 2,
             ui_mode: config::UiMode::Simple,
             duration_ms: 350,
             error_kind: None,
@@ -2326,6 +2537,8 @@ mod tests {
         assert_eq!(ok_props["ok"], serde_json::json!(true));
         assert_eq!(ok_props["category"], serde_json::json!("bug"));
         assert_eq!(ok_props["include_diagnostics"], serde_json::json!(true));
+        assert_eq!(ok_props["include_runtime_logs"], serde_json::json!(true));
+        assert_eq!(ok_props["screenshots_count"], serde_json::json!(2));
         assert_eq!(ok_props["ui_mode"], serde_json::json!("simple"));
         assert_eq!(ok_props["error_kind"], serde_json::Value::Null);
         assert!(ok_props.get("description").is_none());
@@ -2336,6 +2549,8 @@ mod tests {
             ok: false,
             category: "unknown_custom_text",
             include_diagnostics: false,
+            include_runtime_logs: false,
+            screenshots_count: 0,
             ui_mode: config::UiMode::Developer,
             duration_ms: 1200,
             error_kind: Some("http_5xx"),
@@ -2398,6 +2613,8 @@ mod tests {
             ok: false,
             category: "install",
             include_diagnostics: true,
+            include_runtime_logs: false,
+            screenshots_count: 0,
             ui_mode: config::UiMode::Simple,
             duration_ms: 910,
             error_kind: Some(classify_feedback_error(
@@ -2483,5 +2700,176 @@ mod tests {
             elapsed < Duration::from_millis(1200),
             "blocking flush exceeded bounded timeout: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn feedback_receipt_deserializes_v2_snake_case_and_sanitizes_unsafe_ticket_url() {
+        let synced: FeedbackReceipt = serde_json::from_str(
+            r#"{
+                "ok": true,
+                "id": 123,
+                "ticket_sync_status": "synced",
+                "ticket_no": "TK-20261231-ABC123",
+                "ticket_url": "https://tako.shiroha.tech/support/TK-20261231-ABC123",
+                "attachments_count": 2
+            }"#,
+        )
+        .unwrap();
+        let synced = normalize_feedback_receipt(synced);
+        assert_eq!(synced.id, 123);
+        assert_eq!(synced.ticket_sync_status.as_deref(), Some("synced"));
+        assert_eq!(synced.ticket_no.as_deref(), Some("TK-20261231-ABC123"));
+        assert_eq!(
+            synced.ticket_url.as_deref(),
+            Some("https://tako.shiroha.tech/support/TK-20261231-ABC123")
+        );
+        assert_eq!(synced.attachments_count, Some(2));
+
+        let pending: FeedbackReceipt = serde_json::from_str(
+            r#"{"ok": true, "id": 124, "ticket_sync_status": "pending", "attachments_count": 1}"#,
+        )
+        .unwrap();
+        let pending = normalize_feedback_receipt(pending);
+        assert_eq!(pending.ticket_sync_status.as_deref(), Some("pending"));
+        assert!(pending.ticket_no.is_none());
+        assert!(pending.ticket_url.is_none());
+
+        let unsafe_url: FeedbackReceipt = serde_json::from_str(
+            r#"{"ok": true, "id": 125, "ticket_sync_status": "synced", "ticket_no": "TK-1", "ticket_url": "javascript:alert(1)"}"#,
+        )
+        .unwrap();
+        let unsafe_url = normalize_feedback_receipt(unsafe_url);
+        assert!(unsafe_url.ticket_url.is_none());
+    }
+
+    async fn spawn_full_capture_server(
+        status_line: &'static str,
+        response_body: &'static str,
+    ) -> (String, tokio::sync::oneshot::Receiver<Vec<u8>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut data = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    let n = match tokio::time::timeout(Duration::from_secs(2), sock.read(&mut chunk)).await {
+                        Ok(Ok(n)) if n > 0 => n,
+                        _ => break,
+                    };
+                    data.extend_from_slice(&chunk[..n]);
+                    if expected_total.is_none() {
+                        if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr = String::from_utf8_lossy(&data[..pos]).to_ascii_lowercase();
+                            let cl = hdr
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            expected_total = Some(pos + 4 + cl);
+                        }
+                    }
+                    if let Some(total) = expected_total {
+                        if data.len() >= total {
+                            break;
+                        }
+                    }
+                }
+                let _ = tx.send(data);
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                    response_body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}"), rx)
+    }
+
+    #[tokio::test]
+    async fn feedback_v2_multipart_attaches_auth_bearer_png_and_redacted_runtime_logs() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+
+        config::save_switch_auth(
+            &paths,
+            Some("cr_live_user_bearer_token_424242"),
+            Some("777"),
+            Some("oauth"),
+        )
+        .unwrap();
+
+        let switch_logs = paths.switch_dir().join("logs");
+        std::fs::create_dir_all(&switch_logs).unwrap();
+        std::fs::write(
+            switch_logs.join("gateway.log"),
+            "ERROR upstream failed with Bearer sk-logsecret987654321 at /Users/dev_local/work\n",
+        )
+        .unwrap();
+
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&320u32.to_be_bytes());
+        png.extend_from_slice(&200u32.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+
+        let (fb_url, fb_rx) = spawn_full_capture_server(
+            "201 Created",
+            r#"{"ok":true,"id":88,"ticket_sync_status":"synced","ticket_no":"TK-20270101-XYZ999","ticket_url":"https://tako.shiroha.tech/support/TK-20270101-XYZ999","attachments_count":2}"#,
+        )
+        .await;
+
+        let receipt = submit_feedback_to_url(
+            &paths,
+            &fb_url,
+            FeedbackSubmission {
+                category: "bug".into(),
+                title: "本地网关异常".into(),
+                description: "切换模式后无法连接".into(),
+                contact: "".into(),
+                include_diagnostics: true,
+                include_runtime_logs: true,
+                screenshots: vec![crate::feedback_attachments::FeedbackScreenshotInput {
+                    filename: "shot1.png".into(),
+                    mime_type: "image/png".into(),
+                    content_base64: format!("data:image/png;base64,{png_b64}"),
+                }],
+                log_text: None,
+                log_filename: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(receipt.ok);
+        assert_eq!(receipt.id, 88);
+        assert_eq!(receipt.ticket_sync_status.as_deref(), Some("synced"));
+        assert_eq!(receipt.ticket_no.as_deref(), Some("TK-20270101-XYZ999"));
+        assert_eq!(
+            receipt.ticket_url.as_deref(),
+            Some("https://tako.shiroha.tech/support/TK-20270101-XYZ999")
+        );
+        assert_eq!(receipt.attachments_count, Some(2));
+
+        let raw_req = fb_rx.await.unwrap();
+        let req_text = String::from_utf8_lossy(&raw_req);
+        assert!(req_text.starts_with("POST /v1/feedback "));
+        let req_lower = req_text.to_ascii_lowercase();
+        assert!(req_lower.contains("content-type: multipart/form-data;"));
+        assert!(req_text.contains("Bearer cr_live_user_bearer_token_424242"));
+        assert!(req_text.contains("name=\"payload\""));
+        assert!(req_text.contains("\"app_name\":\"tako-switch\""));
+        assert!(req_text.contains("\"user_id_hash\""));
+        assert!(req_text.contains("name=\"screenshots\""));
+        assert!(req_text.contains("filename=\"shot1.png\""));
+        assert!(req_text.contains("name=\"log_file\""));
+        assert!(req_text.contains("filename=\"tako-switch-runtime.log\""));
+        assert!(!req_text.contains("sk-logsecret987654321"));
+        assert!(!req_text.contains("/Users/dev_local"));
     }
 }
