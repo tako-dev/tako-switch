@@ -484,7 +484,7 @@ function installDualModesMock(config) {
       {
         id: "agy-cli",
         name: "Antigravity CLI",
-        subtitle: "Google Antigravity 命令行 Agent，主力推荐搭配 Gemini 4",
+        subtitle: "Google Antigravity 命令行编码 Agent，支持本地网关与云端坐席",
         binary: "agy",
         takoClientId: "agy",
         managedByTakoCli: true,

@@ -316,35 +316,15 @@ export function valueModelLabels(labels: string[] | undefined): string[] {
 export function buildSimpleDynamicSubtitles(
   labels: SimpleModelLabelMap,
 ): Partial<Record<AppId, string>> {
-  const first = (appId: AppId, family: SimpleModelTier) =>
-    familyLabels(labels[appId], family)[0];
-  const gemini = first("antigravity", "gemini") ?? first("workbuddy", "gemini");
-  const claude = first("claude", "claude") ?? first("antigravity", "claude");
-  const gpt = first("codex", "gpt") ?? first("claude", "gpt");
-  const wbValue = valueModelLabels(labels.workbuddy)[0];
-  const claudeValue = valueModelLabels(labels.claude)[0];
-  const codexValue = valueModelLabels(labels.codex)[0];
-
-  const out: Partial<Record<AppId, string>> = {};
-  if (gemini && claude) {
-    out.antigravity = `日常聊天、读长文档与写代码首选 · 内置 ${gemini} / ${claude}`;
-  }
-  if (gemini && claude && gpt) {
-    out.workbuddy = wbValue
-      ? `旗舰与高性价比一站切换 · 默认 ${gemini} / ${claude} / ${gpt} 等，含 ${wbValue}`
-      : `三家顶尖模型一站切换 · 默认 ${gemini} / ${claude} / ${gpt}`;
-  }
-  if (claude) {
-    out.claude = claudeValue
-      ? `Anthropic 原生桌面端 · 默认 ${claude}，另含 ${claudeValue} 等高性价比档`
-      : `Anthropic 原生桌面端 · 细腻写作与长文分析 · 默认 ${claude}`;
-  }
-  if (gpt) {
-    out.codex = codexValue
-      ? `硬核数学推导与论文复现 · 默认 ${gpt}，另含 ${codexValue} 等高性价比档`
-      : `硬核数学推导与论文复现 · 默认 ${gpt}`;
-  }
-  return out;
+  const hasAny = Object.values(labels).some((arr) => (arr?.length ?? 0) > 0);
+  if (!hasAny) return {};
+  return {
+    antigravity: "Google AI 编程与智能体桌面端 · 支持云端坐席与多系模型",
+    workbuddy: "多模型综合桌面工作台 · 同一窗口按需切换主流模型",
+    dsh_tako: undefined,
+    claude: "Anthropic 官方桌面端 · 对话写作、长文分析与本地编码",
+    codex: "OpenAI 官方编码桌面端 · 多任务代码开发、调试与审查",
+  } as Partial<Record<AppId, string>>;
 }
 
 export function buildSimpleModelGuideItems(
@@ -353,26 +333,26 @@ export function buildSimpleModelGuideItems(
   const fallback = (list: string[], defaults: string[]) =>
     list.length > 0 ? list : defaults;
   const agyGemini = fallback(familyLabels(labels.antigravity, "gemini"), [
-    "Gemini 最新主力",
+    "Gemini 系列",
     "Gemini 3.8 Flash",
   ]);
   const agyClaude = fallback(familyLabels(labels.antigravity, "claude"), [
-    "Claude 最新主力",
+    "Claude 系列",
   ]);
   const wbGemini = fallback(familyLabels(labels.workbuddy, "gemini"), [
-    "Gemini 最新主力",
+    "Gemini 系列",
   ]);
   const wbClaude = fallback(familyLabels(labels.workbuddy, "claude"), [
-    "Claude 最新主力",
+    "Claude 系列",
   ]);
   const wbGpt = fallback(familyLabels(labels.workbuddy, "gpt"), [
-    "GPT 最新主力",
+    "GPT 系列",
   ]);
   const wbValue = fallback(valueModelLabels(labels.workbuddy), [
     "DeepSeek V4.1 Flash",
   ]);
   const claudeOwn = fallback(familyLabels(labels.claude, "claude"), [
-    "Claude 最新主力",
+    "Claude 系列",
   ]);
   const claudeValue = fallback(valueModelLabels(labels.claude), [
     "DeepSeek V4.1 Flash",
@@ -381,7 +361,7 @@ export function buildSimpleModelGuideItems(
     familyLabels(labels.codex, "gpt").length > 0
       ? familyLabels(labels.codex, "gpt")
       : familyLabels(labels.claude, "gpt"),
-    ["GPT 最新主力"],
+    ["GPT 系列"],
   );
   const codexValue = fallback(valueModelLabels(labels.codex), [
     "DeepSeek V4.1 Flash",
@@ -391,60 +371,57 @@ export function buildSimpleModelGuideItems(
     {
       id: "gemini",
       appId: "antigravity",
-      title: "主力首选 · Google Antigravity",
+      title: "Google Antigravity",
       models: [
-        `${agyGemini[0]}（默认）`,
-        ...agyGemini.slice(1, 5),
+        ...agyGemini.slice(0, 5),
         ...agyClaude.slice(0, 2),
       ],
-      desc: "已同时内置 Gemini 旗舰/轻量 Flash 与 Claude 主力模型；日常办公、读 PDF 长文档、看图与常规编程直接用它就够了。",
-      price: "约 ¥0.02 / 次",
+      desc: "Google 出品的 AI 编程与智能体桌面客户端，可同时调用 Gemini 与 Claude 系列模型，也支持一键接入云端坐席。",
+      price: "按实际 Token 计费 / 支持云端坐席",
       recommended: true,
-    },
-    {
-      id: "workbuddy",
-      appId: "workbuddy",
-      title: "旗舰与省钱全能 · WorkBuddy",
-      models: [
-        `${wbGemini[0]}（默认）`,
-        ...wbClaude.slice(0, 2),
-        ...wbGpt.slice(0, 2),
-        ...wbValue.slice(0, 3),
-      ],
-      desc: "同一工作台无缝切换 Gemini / Claude / GPT 旗舰及 DeepSeek / GLM / MiniMax 等高性价比主力模型，适合多任务办公与控成本日常使用。",
-      price: "按所选模型计费",
-    },
-    {
-      id: "deepseek",
-      appId: "dsh-tako",
-      title: "轻量原生 · DeepSeek（原 DSH Tako）",
-      models: ["DeepSeek V4.1 Flash", "全量 Tako 模型", "内置联网"],
-      desc: "原生集成 Tako 账号与多模型对话能力，无需本地代理网关，安装后自动同步账号即可使用。",
-      price: "按所选模型计费",
     },
     {
       id: "claude",
       appId: "claude",
-      title: "独立桌面端 · Claude Desktop",
+      title: "Claude Desktop",
       models: [
-        `${claudeOwn[0]}（默认）`,
-        ...claudeOwn.slice(1, 3),
+        ...claudeOwn.slice(0, 3),
         ...claudeValue.slice(0, 3),
       ],
-      desc: "Antigravity 已可直接调用 Claude 主力模型；独立桌面端同样默认包含 DeepSeek 等高性价比日常档，按需切换省钱。",
-      price: "约 ¥0.08 / 次",
+      desc: "Anthropic 官方桌面客户端，适合日常对话写作、长文档分析、Artifacts 预览与本地项目编码协作。",
+      price: "按所选模型 Token 计费",
     },
     {
       id: "gpt",
       appId: "codex",
-      title: "仅科研考虑 · Codex（GPT）",
+      title: "Codex",
       models: [
-        `${gptOwn[0]}（默认）`,
-        ...gptOwn.slice(1, 3),
+        ...gptOwn.slice(0, 3),
         ...codexValue.slice(0, 2),
       ],
-      desc: "硬核数学推导、理论验证与论文复现等特定科研场景，同时保留 DeepSeek 等高性价比日常档；其余日常场景优先用 Antigravity。",
-      price: "约 ¥0.10 / 次",
+      desc: "OpenAI 官方编码桌面客户端，支持多线程并行开发、代码重构、代码审查与本地终端任务执行。",
+      price: "按所选模型 Token 计费",
+    },
+    {
+      id: "workbuddy",
+      appId: "workbuddy",
+      title: "WorkBuddy",
+      models: [
+        ...wbGemini.slice(0, 2),
+        ...wbClaude.slice(0, 2),
+        ...wbGpt.slice(0, 2),
+        ...wbValue.slice(0, 3),
+      ],
+      desc: "多模型综合桌面工作台，可在同一界面切换 Gemini、Claude、GPT 与国产模型，适合多任务日常办公。",
+      price: "按所选模型 Token 计费",
+    },
+    {
+      id: "deepseek",
+      appId: "dsh-tako",
+      title: "DeepSeek",
+      models: ["DeepSeek 系列", "全量 Tako 模型", "内置联网"],
+      desc: "轻量原生对话客户端，直接同步 Tako 账号与多模型列表，无需经本地代理网关转发。",
+      price: "按所选模型 Token 计费",
     },
   ];
 }

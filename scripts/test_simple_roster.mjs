@@ -194,7 +194,7 @@ test("offline SIMPLE_MODE_MODELS_BY_APP retains DeepSeek Flash and Gemini 3.8 Fl
   assert.equal(isSimpleNoiseModelId("glm-5.4"), false);
 });
 
-test("buildSimpleDynamicSubtitles and buildSimpleModelGuideItems surface flagship and cost-effective models", () => {
+test("buildSimpleDynamicSubtitles and buildSimpleModelGuideItems keep objective role copy without hardcoded model stuffing", () => {
   const labels = {
     antigravity: ["Gemini 4 Neon", "Gemini 4 Hydrogen", "Gemini 4 Carbon", "Gemini Helium", "Gemini 3.8 Flash", "Claude Opus 5.5"],
     workbuddy: ["Gemini 4 Neon", "GPT-6.3 Astra", "Claude Opus 5.5", "DeepSeek V4.1 Flash", "GLM 5.4"],
@@ -203,9 +203,11 @@ test("buildSimpleDynamicSubtitles and buildSimpleModelGuideItems surface flagshi
   };
 
   const subtitles = buildSimpleDynamicSubtitles(labels);
-  assert.match(subtitles.workbuddy ?? "", /DeepSeek V4\.1 Flash/);
-  assert.match(subtitles.claude ?? "", /DeepSeek V4\.1 Flash/);
-  assert.match(subtitles.codex ?? "", /DeepSeek V4\.1 Flash/);
+  for (const val of Object.values(subtitles).filter(Boolean)) {
+    assert.ok(!val.includes("另含"), `Subtitle must not splice '另含 ...': ${val}`);
+    assert.ok(!val.includes("内置 Gemini"), `Subtitle must not claim '内置 Gemini ...': ${val}`);
+    assert.ok(!val.includes("硬核数学推导"), `Subtitle must not contain opinionated blurb: ${val}`);
+  }
 
   const guide = buildSimpleModelGuideItems(labels);
   const agy = guide.find((item) => item.appId === "antigravity");
@@ -219,6 +221,10 @@ test("buildSimpleDynamicSubtitles and buildSimpleModelGuideItems surface flagshi
   assert.equal(wb?.models.includes("GLM 5.4"), true);
   assert.equal(claude?.models.includes("DeepSeek V4.1 Flash"), true);
   assert.equal(codex?.models.includes("DeepSeek V4.1 Flash"), true);
+  for (const item of guide) {
+    assert.ok(!item.title.includes("仅科研"), `Guide title must not say '仅科研': ${item.title}`);
+    assert.ok(!item.price.includes("约 ¥0."), `Guide price must not fabricate per-turn price: ${item.price}`);
+  }
 
   // Offline empty labels preserve version-agnostic fallbacks without throwing
   const offlineSubtitles = buildSimpleDynamicSubtitles({});

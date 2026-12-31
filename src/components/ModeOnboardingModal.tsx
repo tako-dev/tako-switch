@@ -119,7 +119,7 @@ export function ModeOnboardingModal({
                 </span>
               </div>
               <p className="mt-1 text-[12px] leading-[18px] text-[var(--text-secondary)]">
-                推荐 · 首选 Gemini，点一下自动配好并打开最合适的客户端
+                聚焦常用桌面客户端，点一下自动完成配置并直接启动
               </p>
             </div>
           </button>
@@ -174,7 +174,7 @@ export function ModeOnboardingModal({
                 )}
               </div>
               <p className="mt-1 text-[12px] leading-[18px] text-[var(--text-secondary)]">
-                桌面端、TraeX CLI、IDE 插件、网站托管与扩展中心全功能管理
+                桌面客户端、终端 CLI、IDE 插件与扩展工具完整管理
               </p>
             </div>
           </button>

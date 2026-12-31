@@ -47,7 +47,6 @@ import { resolveActiveSeatTag, resolvePurchasedSeats } from "./cloud-seat-format
 import { RemoteSyncStrip } from "./RemoteSyncStrip";
 import type { McpToolKey } from "./McpInlineTheater";
 import {
-  buildSimpleDynamicSubtitles,
   buildSimpleModelGuideItems,
   isSimpleTierLaunchable,
   resolveEffectiveHiddenApps,
@@ -137,7 +136,7 @@ const SIMPLE_CLIENT_ROWS: SimpleClientRowMeta[] = [
   {
     appId: "antigravity",
     badge: { text: "推荐", tone: "accent" },
-    subtitle: "内置 Gemini / Claude 主力模型",
+    subtitle: "Google AI 编程与智能体桌面端 · 支持云端坐席与多系模型",
     tier: "gemini",
     cardTestId: "simple-hero-gemini",
     launchTestId: "simple-launch-gemini",
@@ -146,19 +145,19 @@ const SIMPLE_CLIENT_ROWS: SimpleClientRowMeta[] = [
   },
   {
     appId: "workbuddy",
-    subtitle: "默认 Gemini / Claude / GPT 与 DeepSeek 模型",
+    subtitle: "多模型综合桌面工作台 · 同一窗口按需切换主流模型",
     cardTestId: "simple-workbuddy-bar",
     launchTestId: "simple-launch-workbuddy",
   },
   {
     appId: "dsh-tako",
-    subtitle: "内置联网与 DeepSeek 全系模型",
+    subtitle: "轻量对话桌面端 · 免本地代理直连同步账号",
     cardTestId: "simple-client-card-dsh-tako",
     launchTestId: "simple-launch-dsh-tako",
   },
   {
     appId: "claude",
-    subtitle: "默认 Claude 主力模型",
+    subtitle: "Anthropic 官方桌面端 · 对话写作、长文分析与本地编码",
     tier: "claude",
     cardTestId: "simple-secondary-claude",
     launchTestId: "simple-launch-claude",
@@ -166,20 +165,13 @@ const SIMPLE_CLIENT_ROWS: SimpleClientRowMeta[] = [
   },
   {
     appId: "codex",
-    subtitle: "默认 GPT 主力模型",
+    subtitle: "OpenAI 官方编码桌面端 · 多任务代码开发、调试与审查",
     tier: "gpt",
     cardTestId: "simple-tertiary-gpt",
     launchTestId: "simple-launch-gpt",
     shortcut: "3",
   },
 ];
-
-function conciseSimpleSubtitle(dynamic: string | undefined, fallback: string): string {
-  if (!dynamic) return fallback;
-  const tail = dynamic.split(" · ").at(-1)?.trim();
-  if (!tail) return fallback;
-  return tail.replace(/等高性价比档$/, "").trim() || fallback;
-}
 
 const PREVIEW_MODEL_LABELS: SimpleModelLabelMap = {
   antigravity: [
@@ -284,9 +276,9 @@ export function SimpleOverviewPanel({
   const [showGuide, setShowGuide] = useState(false);
   const [modelLabels, setModelLabels] = useState<SimpleModelLabelMap>({});
 
-  // Subtitles and the model guide follow the live cloud catalog so Simple Mode
-  // never advertises a stale version after the server ships a new flagship.
+  // Lazy-fetch live visible model tags ONLY when the user opens the "怎么选" guide modal.
   useEffect(() => {
+    if (!showGuide) return;
     if (!dashboard?.account.loggedIn) {
       setModelLabels(isPreviewMode() ? PREVIEW_MODEL_LABELS : {});
       return;
@@ -319,15 +311,12 @@ export function SimpleOverviewPanel({
       cancelled = true;
     };
   }, [
+    showGuide,
     dashboard?.account.loggedIn,
     dashboard?.account.activeKeyId,
     dashboard?.state.uiMode,
   ]);
 
-  const dynamicSubtitles = useMemo(
-    () => buildSimpleDynamicSubtitles(modelLabels),
-    [modelLabels],
-  );
   const guideItems = useMemo(
     () => buildSimpleModelGuideItems(modelLabels),
     [modelLabels],
@@ -753,6 +742,11 @@ export function SimpleOverviewPanel({
                         <h2 className="text-[14px] font-semibold tracking-[-0.01em] text-[var(--text-primary)] truncate">
                           {displayName}
                         </h2>
+                        {versionText && (
+                          <span className="text-[11px] text-[var(--text-muted)] tabular-nums shrink-0">
+                            {versionText}
+                          </span>
+                        )}
                         {meta.badge && (
                           <span
                             className={`inline-flex items-center gap-0.5 text-[10.5px] font-semibold px-1.5 py-0.5 rounded shrink-0 ${
@@ -796,7 +790,7 @@ export function SimpleOverviewPanel({
                         )}
                       </div>
                       <p className="text-[11.5px] text-[var(--text-secondary)] truncate mt-0.5">
-                        {conciseSimpleSubtitle(dynamicSubtitles[app.id], meta.subtitle)}
+                        {meta.subtitle}
                       </p>
                     </div>
                   </div>

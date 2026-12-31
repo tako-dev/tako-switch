@@ -1345,6 +1345,9 @@ try {
       "轻量原生",
       "硬核数学推导",
       "日常聊天、读长文档",
+      "另含",
+      "内置 Gemini",
+      "SWE-2.1",
     ]) {
       assert.ok(
         !listText.includes(removedPhrase),
@@ -1352,8 +1355,11 @@ try {
       );
     }
     assert.ok(
-      listText.includes("推荐") && listText.includes("内置 Gemini 4 Neon / Claude Sonnet 5.5"),
-      `Simple Antigravity hero should display clean 推荐 badge and live model roster, got: ${listText}`,
+      listText.includes("推荐") &&
+        listText.includes("Google AI 编程与智能体桌面端") &&
+        listText.includes("Anthropic 官方桌面端") &&
+        listText.includes("OpenAI 官方编码桌面端"),
+      `Simple client list should display clean 推荐 badge and objective client descriptions, got: ${listText}`,
     );
 
     // Simple Cloud Seat strip: clean dual-track masked summary

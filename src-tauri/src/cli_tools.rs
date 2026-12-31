@@ -78,12 +78,12 @@ impl CliToolId {
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            Self::ClaudeCli => "Anthropic 官方终端编码 Agent，支持 1M 上下文与超级 MCP",
-            Self::CodexCli => "OpenAI 终端编码 Agent，支持搜索、沙盒审批与多模型切换",
-            Self::AgyCli => "Google Antigravity 命令行 Agent，主力推荐搭配 Gemini 4",
+            Self::ClaudeCli => "Anthropic 官方终端编码 Agent，支持本地文件编辑与 MCP 工具",
+            Self::CodexCli => "OpenAI 官方终端编码 Agent，支持沙盒执行与多模型切换",
+            Self::AgyCli => "Google Antigravity 命令行编码 Agent，支持本地网关与云端坐席",
             Self::Traex => "字节 TRAE 命令行 Agent，支持独立融合 Profile 与全托管",
             Self::PiCli => "轻量多模型终端编程助手，支持一键启动浏览器 Pi Web 界面",
-            Self::GrokCli => "xAI Grok Build 终端编码工具，适合高速探索与代码构建",
+            Self::GrokCli => "xAI 官方终端编码工具，支持接入 Tako 本地网关",
         }
     }
 
@@ -1368,7 +1368,7 @@ pub fn get_cli_tools_snapshot_for_paths(paths: &AppPaths) -> CliToolsSnapshot {
             ],
             CliToolId::AgyCli => vec![
                 "通过 Tako 托管渠道一键安装与更新（tako install agy / tako update agy）".to_string(),
-                "启动时自动注入 Tako MCP 与状态栏配置，首选 Gemini 4 系列模型".to_string(),
+                "启动时自动注入 Tako 本地网关、MCP 与状态栏配置".to_string(),
             ],
             CliToolId::PiCli => vec![
                 "轻量级多模型编码 Agent，除终端外还支持一键启动浏览器版 Pi Web".to_string(),
