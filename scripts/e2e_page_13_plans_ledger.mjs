@@ -457,10 +457,24 @@ try {
     await page.getByTestId("plans-and-ledger-panel").waitFor({ state: "visible" });
     assert.equal(await page.getByTestId("primary-tab-plans").getAttribute("data-active"), "true");
 
-    // 2. Verify built-in Official / Tako / Cloud Seats plans
+    // 2. Verify built-in Official / Tako / Cloud Seats plans + brand icons
     await page.getByTestId("plan-card-official").waitFor({ state: "visible" });
     await page.getByTestId("plan-card-tako-payg").waitFor({ state: "visible" });
     await page.getByTestId("plan-card-cloud-seats").waitFor({ state: "visible" });
+    const iconAudit = await page.evaluate(() => {
+      const planCards = ["official", "tako-payg", "cloud-seats"].every((id) =>
+        Boolean(document.querySelector(`[data-testid="plan-card-${id}"] svg, [data-testid="plan-card-${id}"] img`)),
+      );
+      const routingCards = ["antigravity", "claude", "codex", "workbuddy", "claude-cli", "codex-cli", "agy-cli"].every(
+        (id) =>
+          Boolean(
+            document.querySelector(`[data-testid="routing-card-${id}"] svg, [data-testid="routing-card-${id}"] img`),
+          ),
+      );
+      return { planCards, routingCards };
+    });
+    assert.equal(iconAudit.planCards, true, "All plan cards must render brand/semantic icons");
+    assert.equal(iconAudit.routingCards, true, "All client routing cards must render brand icons");
 
     // 3. Import a 3rd-party token plan with model mappings & HTTP quota probe
     await page.getByTestId("open-add-plan-modal").click();

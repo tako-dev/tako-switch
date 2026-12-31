@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle,
-  Box,
+  Blocks,
   Cpu,
   HardDrive,
   Play,
   RefreshCw,
   ShieldCheck,
+  Sparkles,
   Trash2,
 } from "lucide-react";
 import {
@@ -16,6 +17,10 @@ import {
   type PackStatusSnapshot,
 } from "../../lib/planLedgerApi";
 import { useHostSdk } from "../../sdk/hostSdk";
+import {
+  DynamicPackIconTile,
+  PackEcosystemBadges,
+} from "../plans/PlanAndClientIcons";
 
 export interface ModulesBoxPanelProps {
   onOpenPackSurface?: (surface: string, packId: PackId) => void;
@@ -141,7 +146,9 @@ export function ModulesBoxPanel({
         className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] px-[var(--density-card-px)] py-3 flex flex-wrap items-center justify-between gap-2.5 min-w-0"
       >
         <div className="flex flex-wrap items-center gap-2 min-w-0">
-          <Cpu className="h-4 w-4 text-[var(--accent)] shrink-0" />
+          <span className="h-7 w-7 rounded-[8px] bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent)] inline-flex items-center justify-center shrink-0">
+            <Cpu className="h-3.5 w-3.5" />
+          </span>
           <span className="text-[13px] font-semibold text-[var(--text-primary)]">
             微内核状态
           </span>
@@ -151,7 +158,7 @@ export function ModulesBoxPanel({
           <span className="inline-flex items-center gap-1 text-[10.5px] font-medium px-2 py-0.5 rounded-full border border-[var(--success-border)] bg-[var(--success-soft)] text-[var(--success)]">
             <ShieldCheck className="h-3 w-3 shrink-0" />
             <span>
-              A/B 校验：{kernel?.stage ?? "idle"}
+              A/B 守护：{kernel?.stage ?? "idle"}
               {kernel?.lastVerifiedVersion
                 ? ` · 已验证 v${kernel.lastVerifiedVersion}`
                 : ""}
@@ -160,7 +167,10 @@ export function ModulesBoxPanel({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 text-[11px] text-[var(--text-muted)] shrink-0">
-          <span>闲置零流静默换核 · 10秒自检自动回滚保护</span>
+          <span className="inline-flex items-center gap-1">
+            <Sparkles className="h-3 w-3 text-[var(--accent)]" />
+            <span>闲置无感静默更新 · 10秒自检自动回滚保护</span>
+          </span>
           {kernel && (
             <span className="tabular-nums font-mono">
               热换 {kernel.totalSwapCount} / 回滚 {kernel.rollbackCount}
@@ -187,8 +197,10 @@ export function ModulesBoxPanel({
       {/* Dynamic Packs Header & Grid */}
       <section className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] px-[var(--density-card-px)] py-3.5 flex flex-col gap-3 min-w-0">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Box className="h-4 w-4 text-[var(--accent)] shrink-0" />
+          <div className="flex items-center gap-2.5">
+            <span className="h-7 w-7 rounded-[8px] bg-[var(--coral-soft)] text-[var(--coral)] inline-flex items-center justify-center shrink-0">
+              <Blocks className="h-3.5 w-3.5" />
+            </span>
             <h1 className="text-[14px] font-semibold text-[var(--text-primary)]">
               按需能力模块箱
             </h1>
@@ -209,11 +221,17 @@ export function ModulesBoxPanel({
                 data-testid={`pack-card-${pack.id}`}
                 className="rounded-[12px] border border-[var(--border)] bg-[var(--bg-subtle)] p-3 flex flex-col justify-between gap-2.5 min-w-0"
               >
-                <div className="flex flex-col gap-1.5 min-w-0">
-                  <div className="flex flex-wrap items-center justify-between gap-1.5">
-                    <h2 className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
-                      {pack.title}
-                    </h2>
+                <div className="flex flex-col gap-2 min-w-0">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <DynamicPackIconTile packId={pack.id} />
+                      <div className="flex flex-col gap-1 min-w-0">
+                        <h2 className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
+                          {pack.title}
+                        </h2>
+                        <PackEcosystemBadges packId={pack.id} />
+                      </div>
+                    </div>
                     <span
                       className={`text-[10.5px] font-semibold px-2 py-0.5 rounded-full border shrink-0 ${
                         isActive
@@ -242,7 +260,7 @@ export function ModulesBoxPanel({
                         className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[5px] border border-[var(--success-border)] bg-[var(--success-soft)] text-[var(--success)] text-[10px] font-mono"
                       >
                         <ShieldCheck className="h-3 w-3 shrink-0" />
-                        <span>SHA-256 已验</span>
+                        <span>完整性已校验</span>
                       </span>
                     )}
                   </div>

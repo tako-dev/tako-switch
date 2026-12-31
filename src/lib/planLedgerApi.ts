@@ -146,6 +146,7 @@ export interface DoctorStepTrace {
 }
 
 export interface ProposedPlanDraft {
+  existingPlanId?: string | null;
   name: string;
   baseUrl: string;
   protocol: ProtocolDialect;
@@ -174,6 +175,50 @@ export interface DoctorUndoReceipt {
   createdAtMs: number;
   summary: string;
   filesBackedUp: string[];
+}
+
+export interface DoctorChatTurnMessage {
+  role: "user" | "assistant";
+  text: string;
+}
+
+export interface DoctorChatTurnInput {
+  userMessage: string;
+  history?: DoctorChatTurnMessage[];
+  allowAutoFix?: boolean;
+}
+
+export type DoctorActionKind =
+  | "repaired_config"
+  | "restarted_gateway"
+  | "healthy_check"
+  | "created_plan"
+  | "bound_client"
+  | "restored_official"
+  | "quota_report"
+  | "undone_change";
+
+export interface DoctorActionCard {
+  kind: DoctorActionKind;
+  title: string;
+  detail: string;
+  clientId?: string | null;
+  planId?: string | null;
+  planKind?: PlanKind | null;
+  protocol?: ProtocolDialect | null;
+  baseUrl?: string | null;
+  undoSnapshotId?: string | null;
+  ok: boolean;
+}
+
+export interface DoctorChatReply {
+  maskedUserText: string;
+  hadSecretRedacted: boolean;
+  replyText: string;
+  actions: DoctorActionCard[];
+  createdPlan?: ComputePlan | null;
+  pendingPlanDraft?: ProposedPlanDraft | null;
+  suggestedReplies: string[];
 }
 
 export type PackId =
@@ -268,6 +313,8 @@ export const planLedgerApi = {
     invoke<DoctorUndoReceipt[]>("doctor_list_undo_snapshots"),
   doctorUndoRepair: (snapshotId: string) =>
     invoke<void>("doctor_undo_repair", { snapshotId }),
+  doctorChatTurn: (input: DoctorChatTurnInput) =>
+    invoke<DoctorChatReply>("doctor_chat_turn", { input }),
 
   listDynamicPacks: () => invoke<PackStatusSnapshot[]>("list_dynamic_packs"),
   enableDynamicPack: (packId: PackId) =>

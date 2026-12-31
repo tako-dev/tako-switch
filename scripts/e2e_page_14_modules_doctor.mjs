@@ -312,6 +312,108 @@ function installModulesDoctorTauriMock(config) {
           );
           return clone(packs.find((p) => p.id === args.packId));
         }
+        case "doctor_chat_turn": {
+          const rawMsg = String(args.input?.userMessage ?? "");
+          const masked = rawMsg.replace(/\bsk-[A-Za-z0-9_-]+/g, (m) => `${m.slice(0, 6)}•••${m.slice(-4)}`);
+          const hadSecretRedacted = masked !== rawMsg;
+          if (rawMsg.includes("https://") || rawMsg.includes("http://")) {
+            const createdPlan = {
+              id: "plan-moonshot-kimi",
+              name: "Moonshot Kimi Token Plan",
+              kind: "third_party_token_plan",
+              protocol: "open_ai_chat",
+              baseUrl: "https://api.moonshot.cn",
+              secretHandle: "vault://draft-moonshot-01",
+              maskedKey: "sk-ms-•••4321",
+              modelMappings: { "claude-*": "kimi-k2-thinking" },
+              defaultUpstreamModel: "kimi-k2-thinking",
+              extraHeaders: {},
+              quotaTracker: { mode: "none" },
+              enabled: true,
+              updatedAtMs: Date.now(),
+            };
+            registry.plans = [...registry.plans.filter((p) => p.id !== createdPlan.id), createdPlan];
+            registry.clientBindings.claude = createdPlan.id;
+            return {
+              maskedUserText: masked,
+              hadSecretRedacted,
+              replyText: "搞定！已经帮你把 Moonshot Kimi Token Plan 测通保存，并直接绑定给 Claude Desktop 使用啦。",
+              actions: [
+                {
+                  kind: "created_plan",
+                  title: "已配好「Moonshot Kimi Token Plan」",
+                  detail: "接口已测通，自动发现 3 个可用模型。",
+                  clientId: null,
+                  planId: createdPlan.id,
+                  planKind: "third_party_token_plan",
+                  protocol: "open_ai_chat",
+                  baseUrl: "https://api.moonshot.cn",
+                  undoSnapshotId: null,
+                  ok: true,
+                },
+                {
+                  kind: "bound_client",
+                  title: "已将 Claude Desktop 切换到「Moonshot Kimi Token Plan」",
+                  detail: "现在打开该软件即可直接使用这套算力。",
+                  clientId: "claude",
+                  planId: createdPlan.id,
+                  planKind: "third_party_token_plan",
+                  protocol: "open_ai_chat",
+                  baseUrl: null,
+                  undoSnapshotId: null,
+                  ok: true,
+                },
+              ],
+              createdPlan,
+              pendingPlanDraft: {
+                existingPlanId: createdPlan.id,
+                name: "Moonshot Kimi Token Plan",
+                baseUrl: "https://api.moonshot.cn",
+                protocol: "open_ai_chat",
+                secretHandle: "vault://draft-moonshot-01",
+                maskedKey: "sk-ms-•••4321",
+                discoveredModels: ["kimi-k2-thinking", "kimi-k2-turbo", "moonshot-v1-128k"],
+                recommendedMappings: { "claude-*": "kimi-k2-thinking" },
+                quotaTracker: { mode: "none" },
+                probeVerified: true,
+                probeLatencyMs: 184,
+                warnings: [],
+                toolTrace: [],
+              },
+              suggestedReplies: ["看看我现在还剩多少额度"],
+            };
+          }
+          const snap = {
+            snapshotId: "snap-claude-001",
+            createdAtMs: Date.now(),
+            summary: "自动备份 Claude Desktop 配置",
+            filesBackedUp: ["settings.json"],
+          };
+          snapshots = [snap, ...snapshots];
+          findings = [];
+          return {
+            maskedUserText: masked,
+            hadSecretRedacted: false,
+            replyText: "查到原因并帮你修好啦（共修复 1 处配置问题），修改前已经自动存好了备份。",
+            actions: [
+              {
+                kind: "repaired_config",
+                title: "已自动修复 Claude Desktop 配置",
+                detail: "检测到 Claude Desktop 的本地设置文件格式异常，已自动修复并留好原文件备份。",
+                clientId: "claude",
+                planId: null,
+                planKind: null,
+                protocol: null,
+                baseUrl: null,
+                undoSnapshotId: "snap-claude-001",
+                ok: true,
+              },
+            ],
+            createdPlan: null,
+            pendingPlanDraft: null,
+            suggestedReplies: ["撤销刚才的修改", "看看我现在还剩多少额度"],
+          };
+        }
         case "doctor_analyze_plan_doc":
           return {
             name: "Moonshot Kimi Token Plan",
@@ -403,7 +505,17 @@ async function assertZeroJargonAndCleanLayout(page, label) {
     const vw = window.innerWidth;
     const docOverflow = document.documentElement.scrollWidth - vw;
     const bodyText = document.body.innerText || "";
-    const hasForbidden = ["白名单", "内测", "车舱"].some((w) => bodyText.includes(w));
+    const hasForbidden = [
+      "白名单",
+      "内测",
+      "车舱",
+      "InspectDocSnippet",
+      "Rust 句柄",
+      "同源只读",
+      "MALFORMED_JSON_TRAIL",
+      "corrupted_json",
+      "vault_seal_secret",
+    ].some((w) => bodyText.includes(w));
     return { docOverflow, hasForbidden };
   });
   assert.ok(report.docOverflow <= 1, `[${label}] horizontal overflow=${report.docOverflow}`);
@@ -453,6 +565,10 @@ try {
       "remote-and-hub",
     ]) {
       await page.getByTestId(`pack-card-${packId}`).waitFor({ state: "visible" });
+      const hasPackIcon = await page
+        .getByTestId(`pack-card-${packId}`)
+        .evaluate((el) => Boolean(el.querySelector("svg, img")));
+      assert.equal(hasPackIcon, true, `pack-card-${packId} must render visual icon tile`);
     }
     const harnessText = await page.getByTestId("pack-card-client-harness").innerText();
     assert.ok(
@@ -476,20 +592,31 @@ try {
     await page.getByTestId("topbar-back-home").click();
     await page.getByTestId("primary-tab-modules").waitFor({ state: "visible" });
 
-    // 6. Open DoctorHarnessDrawer -> Tab 1 paste provider doc/curl -> 6-tool trace -> apply draft to PlansAndLedgerPanel
+    // 6. Open conversational DoctorHarnessDrawer -> 1-click plain-language check & auto-repair -> 1-click inline undo!
     await page.getByTestId("open-doctor-drawer-btn").click();
     await page.getByTestId("doctor-harness-drawer").waitFor({ state: "visible" });
-    await page.getByTestId("doctor-doc-textarea").fill(
-      "curl https://api.moonshot.cn/v1/chat/completions -H 'Authorization: Bearer $KEY' -d '{\"model\":\"kimi-k2-thinking\"}'",
-    );
-    await page.getByTestId("doctor-apikey-input").fill("sk-ms-1122334455664321");
-    await page.getByTestId("doctor-run-analyze-btn").click();
+    await page.getByTestId("doctor-quick-check").click();
+    await page.getByTestId("doctor-undo-btn-snap-claude-001").waitFor({ state: "visible" });
+    await assertZeroJargonAndCleanLayout(page, `${shotPrefix}-doctor-chat-repaired`);
+    await page.screenshot({ path: path.join(screenshotDir, `${shotPrefix}-02-doctor-chat-repaired.png`) });
 
-    await page.getByText("受控诊断执行轨迹（6 步）").waitFor({ state: "visible" });
-    await page.getByText("vault_seal_secret").waitFor({ state: "visible" });
-    await page.screenshot({ path: path.join(screenshotDir, `${shotPrefix}-02-doctor-import.png`) });
+    await page.getByTestId("doctor-undo-btn-snap-claude-001").click();
+    await page.getByText("已经帮你撤销刚才的修改，恢复到修改前的原样啦。").waitFor({ state: "visible" });
 
-    // Apply draft -> automatically navigates to 算力与账本 and opens pre-filled PlanEditorModal!
+    // 7. Conversational 1-sentence 3rd-party URL + API key setup -> masks key immediately -> fine-tune draft in PlanEditorModal!
+    const rawSecret = "sk-ms-1122334455664321";
+    await page
+      .getByTestId("doctor-chat-input")
+      .fill(`帮我把这个配给 Claude 用 https://api.moonshot.cn/v1 ${rawSecret}`);
+    await page.getByTestId("doctor-chat-send").click();
+    await page.getByText("sk-ms-•••4321").first().waitFor({ state: "visible" });
+    await page.getByTestId("doctor-apply-draft-btn").waitFor({ state: "visible" });
+
+    const bodySnapshot = await page.evaluate(() => document.body.innerText || "");
+    assert.equal(bodySnapshot.includes(rawSecret), false, "Raw API key must NEVER appear in chat DOM");
+    await assertZeroJargonAndCleanLayout(page, `${shotPrefix}-doctor-chat-thirdparty`);
+    await page.screenshot({ path: path.join(screenshotDir, `${shotPrefix}-03-doctor-chat-thirdparty.png`) });
+
     await page.getByTestId("doctor-apply-draft-btn").click();
     await page.getByTestId("doctor-harness-drawer").waitFor({ state: "hidden" });
     await page.getByTestId("plans-and-ledger-panel").waitFor({ state: "visible" });
@@ -499,31 +626,12 @@ try {
     await page.getByRole("button", { name: "取消", exact: true }).click();
     await page.getByTestId("plan-editor-modal").waitFor({ state: "hidden" });
 
-    // 7. Re-open DoctorHarnessDrawer -> Tab 2 client health diagnosis -> 1-click snapshot repair -> 1-click snapshot undo!
-    await page.getByTestId("open-doctor-drawer-btn").click();
-    await page.getByTestId("doctor-tab-health").click();
-    await page.getByTestId("doctor-findings-list").getByText("MALFORMED_JSON_TRAIL").waitFor({ state: "visible" });
-    await page.getByTestId("doctor-repair-btn-0").click();
-    await page.getByTestId("doctor-undo-btn-snap-claude-001").waitFor({ state: "visible" });
-    await page.screenshot({ path: path.join(screenshotDir, `${shotPrefix}-03-doctor-health-repaired.png`) });
-
-    await page.getByTestId("doctor-undo-btn-snap-claude-001").click();
-    await page.getByTestId("doctor-findings-list").getByText("MALFORMED_JSON_TRAIL").waitFor({ state: "visible" });
-
     const calls = await page.evaluate(() => window.__MODULES_E2E__.calls);
     assert.ok(calls.some((c) => c.command === "get_kernel_hotswap_status"));
     assert.ok(calls.some((c) => c.command === "list_dynamic_packs"));
     assert.ok(calls.some((c) => c.command === "uninstall_dynamic_pack" && c.args.packId === "cloud-seats"));
     assert.ok(calls.some((c) => c.command === "enable_dynamic_pack" && c.args.packId === "web-deploy"));
-    assert.ok(calls.some((c) => c.command === "doctor_analyze_plan_doc"));
-    assert.ok(calls.some((c) => c.command === "doctor_diagnose_clients"));
-    assert.ok(
-      calls.some(
-        (c) =>
-          c.command === "doctor_repair_client_config" &&
-          c.args.targetPath === "~/.config/Claude/claude_desktop_config.json",
-      ),
-    );
+    assert.ok(calls.some((c) => c.command === "doctor_chat_turn"));
     assert.ok(calls.some((c) => c.command === "doctor_undo_repair" && c.args.snapshotId === "snap-claude-001"));
     assert.deepEqual(pageErrors, [], `[${shotPrefix}] pageErrors: ${pageErrors.join("; ")}`);
     await context.close();

@@ -5,6 +5,7 @@ import {
   formatResetShort,
   maskAccountCode,
 } from "./cloud-seat-format";
+import { ModelFamilyIcon } from "./ModelIcons";
 import type {
   CloudSeatAssignedAccount,
   CloudSeatBoundDevice,
@@ -64,6 +65,19 @@ function DualTrackBarRow({
   );
 }
 
+function is5hCappedByWeekly(
+  pct5h: number | null | undefined,
+  pct7d: number | null | undefined,
+  raw5hIso: string | undefined,
+  raw7dIso: string | undefined,
+): boolean {
+  if (typeof pct5h !== "number" || typeof pct7d !== "number" || pct7d >= 99.5) return false;
+  if (Math.abs(pct5h - pct7d) > 0.2 || !raw5hIso || !raw7dIso) return false;
+  if (raw5hIso.trim() !== raw7dIso.trim()) return false;
+  const ms = Date.parse(raw5hIso);
+  return Number.isFinite(ms) && ms - Date.now() > 6 * 3600 * 1000;
+}
+
 export function DualTrackQuotaGrid({
   combinedQuota,
   fallback5hPct,
@@ -77,20 +91,34 @@ export function DualTrackQuotaGrid({
     combinedQuota?.geminiUsable5hPct ?? combinedQuota?.myUsable5hPct ?? fallback5hPct;
   const gemini7dPct =
     combinedQuota?.geminiUsable7dPct ?? combinedQuota?.myUsable7dPct ?? fallback7dPct;
-  const gemini5hReset = formatResetShort(combinedQuota?.next5hResetAt);
+  const rawGem5hReset = formatResetShort(combinedQuota?.next5hResetAt);
   const gemini7dReset = formatResetShort(combinedQuota?.next7dResetAt);
+  const gemini5hCapped = is5hCappedByWeekly(
+    gemini5hPct,
+    gemini7dPct,
+    combinedQuota?.next5hResetAt,
+    combinedQuota?.next7dResetAt,
+  );
+  const gemini5hReset =
+    gemini5hCapped && rawGem5hReset ? `受本周余量封顶 · ${rawGem5hReset}` : rawGem5hReset;
 
   const hasClaude5h =
     combinedQuota?.claudeUsable5hPct != null && combinedQuota.claudeUsable5hPct >= 0;
   const hasClaude7d =
     combinedQuota?.claudeUsable7dPct != null && combinedQuota.claudeUsable7dPct >= 0;
   const hasClaudeQuota = Boolean(combinedQuota?.quotaKnown && (hasClaude5h || hasClaude7d));
-  const claude5hReset = formatResetShort(
-    combinedQuota?.claude5hResetAt ?? combinedQuota?.next5hResetAt,
+  const rawCla5hIso = combinedQuota?.claude5hResetAt || combinedQuota?.next5hResetAt;
+  const rawCla7dIso = combinedQuota?.claude7dResetAt || combinedQuota?.next7dResetAt;
+  const rawCla5hReset = formatResetShort(rawCla5hIso);
+  const claude7dReset = formatResetShort(rawCla7dIso);
+  const claude5hCapped = is5hCappedByWeekly(
+    combinedQuota?.claudeUsable5hPct,
+    combinedQuota?.claudeUsable7dPct,
+    rawCla5hIso,
+    rawCla7dIso,
   );
-  const claude7dReset = formatResetShort(
-    combinedQuota?.claude7dResetAt ?? combinedQuota?.next7dResetAt,
-  );
+  const claude5hReset =
+    claude5hCapped && rawCla5hReset ? `受本周余量封顶 · ${rawCla5hReset}` : rawCla5hReset;
 
   return (
     <section className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -101,7 +129,7 @@ export function DualTrackQuotaGrid({
       >
         <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--border)]">
           <div className="flex items-center gap-2">
-            <span className="h-2.5 w-2.5 rounded-full bg-[var(--success)] shrink-0" />
+            <ModelFamilyIcon family="Gemini" size="sm" />
             <span className="text-[13px] font-semibold text-[var(--text-primary)]">Gemini 轨</span>
             <span className="text-[11px] text-[var(--text-muted)]">Gemini 4 · Neon · Helium</span>
           </div>
@@ -141,10 +169,7 @@ export function DualTrackQuotaGrid({
       >
         <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--border)]">
           <div className="flex items-center gap-2">
-            <span
-              className="h-2.5 w-2.5 rounded-full shrink-0"
-              style={{ backgroundColor: "#8B5CF6" }}
-            />
+            <ModelFamilyIcon family="Claude" size="sm" />
             <span className="text-[13px] font-semibold text-[var(--text-primary)]">
               Claude 独立轨 (3P)
             </span>

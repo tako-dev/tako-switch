@@ -61,8 +61,8 @@ impl PackId {
         match self {
             PackId::CloudSeats => "云端坐席",
             PackId::TakoCli => "终端 CLI 托管",
-            PackId::ClientHarness => "外部客户端 Harness 增强",
-            PackId::DoctorHarness => "智能配号与排障微插件",
+            PackId::ClientHarness => "客户端汉化与 IDE 增强",
+            PackId::DoctorHarness => "智能配号与排障助手",
             PackId::WebDeploy => "EdgeOne 网站一键托管",
             PackId::RemoteAndHub => "手机远控桥与扩展市场",
         }
@@ -72,12 +72,8 @@ impl PackId {
         match self {
             PackId::CloudSeats => "双轨独立计量 Antigravity IDE / Hub 零侵入云端坐席引擎",
             PackId::TakoCli => "按需私有沙盒安装 tako-cli 与受管运行时，零全局 PATH 污染",
-            PackId::ClientHarness => {
-                "客户端界面汉化、One-Go 全局准则、Stop Guard 护栏与 IDE 伴侣插件（按客户端精确版本熔断保护）"
-            }
-            PackId::DoctorHarness => {
-                "受控 6 工具沙盒微智能体：粘贴文档自动配置第三方套餐 + 客户端配置损坏一键自愈与撤销"
-            }
+            PackId::ClientHarness => "客户端界面汉化、高效回复增强与 VS Code / Cursor / Trae 插件同步（含客户端版本兼容保护）",
+            PackId::DoctorHarness => "有问题直接说话：自动检查修复软件连接异常，或粘贴地址与密钥一句话配好第三方算力（自动备份可随时撤销）",
             PackId::WebDeploy => "本地静态站点与前端产物一键打包发布托管",
             PackId::RemoteAndHub => "手机远程协同 WSS 桥接守护与 MCP / Skills / Plugins / Prompts 市场",
         }
@@ -148,54 +144,27 @@ impl ClientHarnessRecipeGate {
     }
 }
 
-fn normalize_version(raw: &str) -> String {
-    raw.trim().trim_start_matches(['v', 'V']).to_string()
-}
+fn normalize_version(raw: &str) -> String { raw.trim().trim_start_matches(['v', 'V']).to_string() }
 
 fn version_matches_prefix(detected: &str, raw_prefix: &str) -> bool {
     let prefix = normalize_version(raw_prefix);
-    if prefix.is_empty() {
-        return false;
-    }
-    detected == prefix
-        || detected
-            .strip_prefix(&prefix)
-            .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('-'))
+    !prefix.is_empty() && (detected == prefix || detected.strip_prefix(&prefix).is_some_and(|r| r.starts_with('.') || r.starts_with('-')))
 }
 
-fn packs_state_path(paths: &AppPaths) -> PathBuf {
-    paths.switch_dir().join("packs_state.json")
-}
-
+fn packs_state_path(paths: &AppPaths) -> PathBuf { paths.switch_dir().join("packs_state.json") }
 fn read_packs_state(paths: &AppPaths) -> PacksPersistedState {
-    fs::read_to_string(packs_state_path(paths))
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+    fs::read_to_string(packs_state_path(paths)).ok().and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default()
 }
-
 fn save_packs_state(paths: &AppPaths, state: &PacksPersistedState) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(state).map_err(|e| format!("序列化 Pack 状态失败: {e}"))?;
     write_atomic(&packs_state_path(paths), &bytes, false)
 }
 
 fn dir_size_bytes(path: &Path) -> u64 {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return 0;
-    };
-    if meta.file_type().is_symlink() {
-        return 0;
-    }
-    if meta.is_file() {
-        return meta.len();
-    }
-    let mut total = 0u64;
-    if let Ok(entries) = fs::read_dir(path) {
-        for entry in entries.flatten() {
-            total = total.saturating_add(dir_size_bytes(&entry.path()));
-        }
-    }
-    total
+    let Ok(meta) = fs::symlink_metadata(path) else { return 0; };
+    if meta.file_type().is_symlink() { return 0; }
+    if meta.is_file() { return meta.len(); }
+    fs::read_dir(path).into_iter().flatten().flatten().fold(0u64, |acc, e| acc.saturating_add(dir_size_bytes(&e.path())))
 }
 
 fn embedded_cloud_seats_runtime_path() -> Option<PathBuf> {

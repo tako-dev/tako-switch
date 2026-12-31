@@ -1,24 +1,19 @@
-import { useCallback, useEffect, useState } from "react";
-import {
-  AlertTriangle,
-  CheckCircle2,
-  History,
-  RefreshCw,
-  RotateCcw,
-  ShieldCheck,
-  Sparkles,
-  Stethoscope,
-  Wrench,
-  X,
-  XCircle,
-} from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { History, RotateCcw, Send, X } from "lucide-react";
 import {
   planLedgerApi,
-  type ClientHealthFinding,
+  type DoctorChatTurnMessage,
   type DoctorUndoReceipt,
   type ProposedPlanDraft,
 } from "../../lib/planLedgerApi";
 import { useHostSdk, type DoctorDrawerTab } from "../../sdk/hostSdk";
+import { TakoBrandMark } from "../BrandIcons";
+import {
+  DoctorMessageBubble,
+  DoctorWelcomeCard,
+  maskSecretsClientSide,
+  type DoctorChatItem,
+} from "./DoctorChatWidgets";
 
 export interface DoctorHarnessDrawerProps {
   open: boolean;
@@ -37,7 +32,7 @@ function fmtSnapshotTime(tsMs: number): string {
 
 export function DoctorHarnessDrawer({
   open,
-  initialTab = "import-doc",
+  initialTab = "client-doctor",
   onClose,
   onApplyPlanDraft,
   onNotify,
@@ -45,318 +40,292 @@ export function DoctorHarnessDrawer({
   const hostSdk = useHostSdk();
   const notify = onNotify ?? hostSdk.notify;
 
-  const [activeTab, setActiveTab] = useState<DoctorDrawerTab>(initialTab);
-  const [docText, setDocText] = useState("");
-  const [apiKey, setApiKey] = useState("");
-  const [analyzing, setAnalyzing] = useState(false);
-  const [analyzeError, setAnalyzeError] = useState<string | null>(null);
-  const [draft, setDraft] = useState<ProposedPlanDraft | null>(null);
-
-  const [findings, setFindings] = useState<ClientHealthFinding[]>([]);
+  const [messages, setMessages] = useState<DoctorChatItem[]>([]);
+  const [inputText, setInputText] = useState("");
+  const [sending, setSending] = useState(false);
   const [snapshots, setSnapshots] = useState<DoctorUndoReceipt[]>([]);
-  const [diagnosing, setDiagnosing] = useState(false);
-  const [repairBusyPath, setRepairBusyPath] = useState<string | null>(null);
+  const [showBackups, setShowBackups] = useState(false);
+  const [undoneIds, setUndoneIds] = useState<Record<string, boolean>>({});
   const [undoBusyId, setUndoBusyId] = useState<string | null>(null);
-  const [healthError, setHealthError] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (open) setActiveTab(initialTab);
-  }, [open, initialTab]);
+  const scrollEndRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
 
-  const loadHealthData = useCallback(async () => {
-    setDiagnosing(true);
-    setHealthError(null);
+  const refreshSnapshots = useCallback(async () => {
     try {
-      const [found, snaps] = await Promise.all([
-        planLedgerApi.doctorDiagnoseClients(),
-        planLedgerApi.doctorListUndoSnapshots(),
-      ]);
-      setFindings(found);
-      setSnapshots(snaps);
-    } catch (err) {
-      setHealthError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setDiagnosing(false);
+      setSnapshots(await planLedgerApi.doctorListUndoSnapshots());
+    } catch {
+      // ignore non-critical snapshot list error in preview
     }
   }, []);
 
   useEffect(() => {
-    if (open && activeTab === "client-doctor") void loadHealthData();
-  }, [open, activeTab, loadHealthData]);
+    if (!open) return;
+    void refreshSnapshots();
+    window.setTimeout(() => inputRef.current?.focus(), 60);
+  }, [open, refreshSnapshots]);
+
+  useEffect(() => {
+    scrollEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [messages, sending]);
 
   if (!open) return null;
 
-  const handleAnalyzeDoc = async () => {
-    if (!docText.trim()) { setAnalyzeError("请先粘贴供应商 API 文档或 curl 调用示例"); return; }
-    setAnalyzing(true);
-    setAnalyzeError(null);
-    try {
-      const res = await planLedgerApi.doctorAnalyzePlanDoc(docText, apiKey.trim() || null, true);
-      setDraft(res);
-      notify("文档解析与只读连通性探针已完成");
-    } catch (err) {
-      setAnalyzeError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setAnalyzing(false);
+  const dispatchPlansUpdated = () => {
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("tako:plans-updated"));
     }
   };
 
-  const handleRepair = async (finding: ClientHealthFinding) => {
-    setRepairBusyPath(finding.targetPath);
+  const sendUserMessage = async (rawContent: string) => {
+    const trimmed = rawContent.trim();
+    if (!trimmed || sending) return;
+    const { masked, redacted } = maskSecretsClientSide(trimmed);
+    const userMsgId = `u-${Date.now()}`;
+    const historyPayload: DoctorChatTurnMessage[] = messages.slice(-8).map((m) => ({
+      role: m.role,
+      text: m.text,
+    }));
+
+    setInputText("");
+    setMessages((prev) => [
+      ...prev,
+      { id: userMsgId, role: "user", text: masked, hadSecretRedacted: redacted },
+    ]);
+    setSending(true);
+
     try {
-      const receipt = await planLedgerApi.doctorRepairClientConfig(finding.targetPath);
-      notify(`已完成修复并留存快照：${receipt.snapshotId}`);
-      await loadHealthData();
+      const reply = await planLedgerApi.doctorChatTurn({
+        userMessage: trimmed,
+        history: historyPayload,
+        allowAutoFix: true,
+      });
+      setMessages((prev) => [
+        ...prev.map((m) =>
+          m.id === userMsgId
+            ? {
+                ...m,
+                text: reply.maskedUserText || m.text,
+                hadSecretRedacted: Boolean(m.hadSecretRedacted || reply.hadSecretRedacted),
+              }
+            : m,
+        ),
+        {
+          id: `a-${Date.now()}`,
+          role: "assistant",
+          text: reply.replyText,
+          actions: reply.actions,
+          createdPlan: reply.createdPlan ?? null,
+          pendingPlanDraft: reply.pendingPlanDraft ?? null,
+          suggestedReplies: reply.suggestedReplies,
+        },
+      ]);
+      if (
+        reply.createdPlan ||
+        reply.actions.some((a) =>
+          ["created_plan", "bound_client", "restored_official"].includes(a.kind),
+        )
+      ) {
+        dispatchPlansUpdated();
+      }
+      await refreshSnapshots();
     } catch (err) {
-      notify(`自动修复失败：${err instanceof Error ? err.message : String(err)}`);
+      const msg = err instanceof Error ? err.message : String(err);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `a-err-${Date.now()}`,
+          role: "assistant",
+          text: `抱歉，刚才处理时遇到一点问题：${msg}。你可以换个说法再发一次，或直接把接口地址和密钥发给我。`,
+        },
+      ]);
     } finally {
-      setRepairBusyPath(null);
+      setSending(false);
     }
   };
 
-  const handleUndo = async (snap: DoctorUndoReceipt) => {
-    setUndoBusyId(snap.snapshotId);
+  const handleUndoSnapshot = async (snapshotId: string) => {
+    setUndoBusyId(snapshotId);
     try {
-      await planLedgerApi.doctorUndoRepair(snap.snapshotId);
-      notify("已撤销修改并恢复原始配置文件");
-      await loadHealthData();
+      await planLedgerApi.doctorUndoRepair(snapshotId);
+      setUndoneIds((prev) => ({ ...prev, [snapshotId]: true }));
+      notify("已撤销刚才的修改并恢复原配置");
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `a-undo-${Date.now()}`,
+          role: "assistant",
+          text: "已经帮你撤销刚才的修改，恢复到修改前的原样啦。",
+        },
+      ]);
+      await refreshSnapshots();
     } catch (err) {
-      notify(`撤销恢复失败：${err instanceof Error ? err.message : String(err)}`);
+      notify(`撤回失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setUndoBusyId(null);
     }
   };
 
-  const tabBtnCls = (active: boolean) =>
-    `h-[30px] px-3 rounded-[8px] text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition ${
-      active
-        ? "border border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]"
-        : "border border-[var(--border)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-    }`;
+  const handlePrefillThirdParty = () => {
+    if (!inputText.trim()) setInputText("帮我把这个配给 Claude 用：");
+    inputRef.current?.focus();
+  };
+
+  const greeting =
+    initialTab === "import-doc"
+      ? "嗨！直接把第三方的接口地址（https://...）和密钥（sk-...）一起发给我，顺带说一句「给 Claude 用」或「给 Codex 用」，我就能自动测通并帮你一步配好！"
+      : "嗨！不管是软件打不开、连不上，还是想配第三方密钥、切回官方原版，直接用大白话告诉我就行，我来帮你自动搞定。";
 
   return (
-    <div data-testid="doctor-harness-drawer" className="fixed inset-0 z-50 flex justify-end bg-[var(--backdrop)]" role="dialog" aria-modal="true">
-      <div className="w-full max-w-[540px] h-full bg-[var(--bg-card)] border-l border-[var(--border)] shadow-[var(--shadow-modal)] flex flex-col overflow-hidden">
-        <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--border)]">
-          <div className="flex items-center gap-2">
-            <Stethoscope className="h-4 w-4 text-[var(--accent)]" />
-            <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">智能配号与配置医生</h2>
-          </div>
-          <button type="button" onClick={onClose} className="h-7 w-7 rounded-[7px] inline-flex items-center justify-center text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] cursor-pointer">
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-
-        <div className="px-4 pt-3 pb-2 border-b border-[var(--border)] flex flex-wrap items-center gap-2">
-          <button type="button" data-testid="doctor-tab-import" onClick={() => setActiveTab("import-doc")} className={tabBtnCls(activeTab === "import-doc")}>
-            <Sparkles className="h-3.5 w-3.5" /><span>✨ 粘贴文档自动配置</span>
-          </button>
-          <button type="button" data-testid="doctor-tab-health" onClick={() => setActiveTab("client-doctor")} className={tabBtnCls(activeTab === "client-doctor")}>
-            <Wrench className="h-3.5 w-3.5" /><span>🩺 客户端配置自检修复</span>
-          </button>
-        </div>
-
-        <div className="flex-1 overflow-y-auto px-4 py-3.5 flex flex-col gap-3">
-          {activeTab === "import-doc" ? (
-            <>
-              <div className="rounded-[9px] border border-[var(--success-border)] bg-[var(--success-soft)] px-3 py-2 text-[11.5px] text-[var(--success)] flex items-start gap-2">
-                <ShieldCheck className="h-4 w-4 shrink-0 mt-0.5" />
-                <span>密钥由本地 Rust 句柄隔离代持（零明文进大模型上下文），仅发起同源只读 HTTPS 探针</span>
+    <div
+      data-testid="doctor-harness-drawer"
+      className="fixed inset-0 z-50 flex justify-end bg-[var(--backdrop)]"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Tako 智能助手"
+    >
+      <div className="w-full max-w-[520px] h-full bg-[var(--bg-card)] border-l border-[var(--border)] shadow-[var(--shadow-modal)] flex flex-col overflow-hidden">
+        <div className="flex items-center justify-between gap-2 px-4 py-3 border-b border-[var(--border)] shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span className="relative shrink-0 inline-flex">
+              <TakoBrandMark className="h-8 w-8 rounded-[9px]" />
+              <span className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full bg-[var(--success)] ring-2 ring-[var(--bg-card)]" />
+            </span>
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5">
+                <h2 className="text-[14px] font-semibold text-[var(--text-primary)] truncate">
+                  Tako 智能助手
+                </h2>
+                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)]">
+                  直接对话
+                </span>
               </div>
+              <p className="text-[11px] text-[var(--text-muted)] truncate">
+                遇到问题直接说 · 自动查修可撤回 · 一句话配好第三方密钥
+              </p>
+            </div>
+          </div>
 
-              <label className="flex flex-col gap-1">
-                <span className="text-[12px] font-medium text-[var(--text-secondary)]">粘贴供应商 API 文档或 curl 示例</span>
-                <textarea
-                  data-testid="doctor-doc-textarea"
-                  rows={6}
-                  value={docText}
-                  onChange={(e) => setDocText(e.target.value)}
-                  placeholder="直接粘贴服务商接入说明、Base URL、模型列表或 curl 命令..."
-                  className="w-full rounded-[9px] border border-[var(--border)] bg-[var(--bg-canvas)] p-2.5 text-[12px] font-mono text-[var(--text-primary)] outline-none focus:border-[var(--accent)] resize-y"
-                />
-              </label>
-
-              <label className="flex flex-col gap-1">
-                <span className="text-[12px] font-medium text-[var(--text-secondary)]">API Key（可选，用于只读连通性实测）</span>
-                <input
-                  type="password"
-                  data-testid="doctor-apikey-input"
-                  value={apiKey}
-                  onChange={(e) => setApiKey(e.target.value)}
-                  placeholder="sk-..."
-                  className="h-[34px] rounded-[8px] border border-[var(--border)] bg-[var(--bg-canvas)] px-2.5 text-[12px] font-mono text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
-                />
-              </label>
-
-              {analyzeError && (
-                <div className="rounded-[8px] border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3 py-2 text-[12px] text-[var(--danger)]">{analyzeError}</div>
-              )}
-
+          <div className="flex items-center gap-1.5 shrink-0">
+            {snapshots.length > 0 && (
               <button
                 type="button"
-                data-testid="doctor-run-analyze-btn"
-                disabled={analyzing}
-                onClick={() => void handleAnalyzeDoc()}
-                className="tako-btn-press h-[34px] px-4 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--on-accent)] text-[12.5px] font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                data-testid="doctor-toggle-backups"
+                onClick={() => setShowBackups((v) => !v)}
+                className="h-7 px-2 rounded-[7px] border border-[var(--border)] bg-[var(--bg-subtle)] hover:border-[var(--accent-border)] text-[11px] font-medium text-[var(--text-secondary)] inline-flex items-center gap-1 cursor-pointer"
               >
-                <Sparkles className="h-3.5 w-3.5" />
-                <span>{analyzing ? "正在解析并执行只读探针..." : "智能解析并实测连通性"}</span>
+                <History className="h-3.5 w-3.5 text-[var(--accent)]" />
+                <span>备份 ({snapshots.length})</span>
               </button>
+            )}
+            <button
+              type="button"
+              aria-label="关闭智能助手"
+              onClick={onClose}
+              className="h-7 w-7 rounded-[7px] inline-flex items-center justify-center text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
 
-              {draft && (
-                <div className="rounded-[12px] border border-[var(--border)] bg-[var(--bg-subtle)] p-3 flex flex-col gap-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="text-[13px] font-semibold text-[var(--text-primary)]">{draft.name}</div>
-                      <div className="text-[11px] font-mono text-[var(--text-muted)] break-all">{draft.baseUrl} · {draft.protocol}</div>
-                    </div>
-                    <span className={`text-[10.5px] font-semibold px-2 py-0.5 rounded-full border ${
-                      draft.probeVerified
-                        ? "border-[var(--success-border)] bg-[var(--success-soft)] text-[var(--success)]"
-                        : "border-[var(--warning-border)] bg-[var(--warning-soft)] text-[var(--warning)]"
-                    }`}>
-                      {draft.probeVerified
-                        ? `连通已验证${typeof draft.probeLatencyMs === "number" ? ` · ${draft.probeLatencyMs}ms` : ""}`
-                        : "未实测连通"}
-                    </span>
-                  </div>
-
-                  {draft.discoveredModels.length > 0 && (
-                    <div className="flex flex-col gap-1">
-                      <span className="text-[11px] text-[var(--text-muted)]">已发现上游模型（{draft.discoveredModels.length}）</span>
-                      <div className="flex flex-wrap gap-1">
-                        {draft.discoveredModels.slice(0, 12).map((m) => (
-                          <span key={m} className="px-1.5 py-0.5 rounded-[5px] border border-[var(--border)] bg-[var(--bg-card)] text-[10.5px] font-mono text-[var(--text-secondary)]">{m}</span>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {draft.warnings.length > 0 && (
-                    <div className="rounded-[8px] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-2.5 py-2 flex flex-col gap-1">
-                      {draft.warnings.map((w, i) => (
-                        <div key={i} className="text-[11px] text-[var(--warning)] flex items-start gap-1.5">
-                          <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" /><span>{w}</span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  {draft.toolTrace.length > 0 && (
-                    <div className="flex flex-col gap-1 pt-1 border-t border-[var(--border)]">
-                      <span className="text-[11px] font-medium text-[var(--text-secondary)]">受控诊断执行轨迹（{draft.toolTrace.length} 步）</span>
-                      {draft.toolTrace.map((step, idx) => (
-                        <div key={`${step.tool}-${idx}`} className="rounded-[7px] border border-[var(--border)] bg-[var(--bg-card)] px-2.5 py-1.5 flex items-start gap-2 text-[11px]">
-                          {step.ok
-                            ? <CheckCircle2 className="h-3.5 w-3.5 text-[var(--success)] shrink-0 mt-0.5" />
-                            : <XCircle className="h-3.5 w-3.5 text-[var(--danger)] shrink-0 mt-0.5" />}
-                          <div className="min-w-0">
-                            <span className="font-mono font-semibold text-[var(--text-primary)]">{step.tool}</span>
-                            <span className="text-[var(--text-secondary)]"> — {step.summary}</span>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  <button
-                    type="button"
-                    data-testid="doctor-apply-draft-btn"
-                    onClick={() => { onApplyPlanDraft?.(draft); onClose(); }}
-                    className="tako-btn-press h-[32px] px-3.5 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--on-accent)] text-[12px] font-semibold cursor-pointer"
-                  >
-                    一键导入为算力套餐
-                  </button>
-                </div>
-              )}
-            </>
-          ) : (
-            <>
-              <div className="flex items-center justify-between">
-                <span className="text-[12px] font-semibold text-[var(--text-primary)]">本机客户端配置体检结果</span>
-                <button type="button" disabled={diagnosing} onClick={() => void loadHealthData()} className="h-[26px] px-2.5 rounded-[7px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[11.5px] text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50">
-                  <RefreshCw className={`h-3 w-3 ${diagnosing ? "animate-spin" : ""}`} /><span>重新体检</span>
+        {showBackups && snapshots.length > 0 && (
+          <div className="px-4 py-2.5 border-b border-[var(--border)] bg-[var(--bg-subtle)] flex flex-col gap-1.5 max-h-[150px] overflow-y-auto shrink-0">
+            <div className="text-[11px] font-semibold text-[var(--text-secondary)]">
+              最近自动备份（可随时一键还原）
+            </div>
+            {snapshots.map((snap) => (
+              <div
+                key={snap.snapshotId}
+                className="rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] px-2.5 py-1.5 flex items-center justify-between gap-2"
+              >
+                <span className="text-[11px] text-[var(--text-primary)] truncate">
+                  {fmtSnapshotTime(snap.createdAtMs)} 自动配置备份
+                </span>
+                <button
+                  type="button"
+                  disabled={undoBusyId === snap.snapshotId}
+                  onClick={() => void handleUndoSnapshot(snap.snapshotId)}
+                  className="h-[24px] px-2 rounded-[6px] border border-[var(--border)] bg-[var(--bg-subtle)] hover:text-[var(--accent)] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer shrink-0"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span>撤回此修改</span>
                 </button>
               </div>
+            ))}
+          </div>
+        )}
 
-              {healthError && (
-                <div className="rounded-[8px] border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3 py-2 text-[12px] text-[var(--danger)]">体检失败：{healthError}</div>
-              )}
+        <div
+          data-testid="doctor-chat-messages"
+          className="flex-1 overflow-y-auto subtle-scroll px-4 py-3.5 flex flex-col gap-3"
+        >
+          <DoctorWelcomeCard
+            greeting={greeting}
+            sending={sending}
+            onSendPrompt={(t) => void sendUserMessage(t)}
+            onPrefillThirdParty={handlePrefillThirdParty}
+          />
 
-              <div data-testid="doctor-findings-list" className="flex flex-col gap-2">
-                {findings.length === 0 ? (
-                  <div className="rounded-[10px] border border-[var(--success-border)] bg-[var(--success-soft)] px-3 py-3 text-[12px] text-[var(--success)] flex items-center gap-2">
-                    <CheckCircle2 className="h-4 w-4 shrink-0" />
-                    <span>{diagnosing ? "正在扫描客户端配置..." : "未发现异常，所有客户端配置状态健康"}</span>
-                  </div>
-                ) : (
-                  findings.map((finding, idx) => {
-                    const sevCls = finding.severity === "error"
-                      ? "border-[var(--danger-border)] bg-[var(--danger-soft)] text-[var(--danger)]"
-                      : finding.severity === "warn"
-                        ? "border-[var(--warning-border)] bg-[var(--warning-soft)] text-[var(--warning)]"
-                        : "border-[var(--border)] bg-[var(--bg-card)] text-[var(--text-secondary)]";
-                    return (
-                      <div key={`${finding.clientId}-${finding.issueCode}-${idx}`} className="rounded-[10px] border border-[var(--border)] bg-[var(--bg-subtle)] p-3 flex flex-col gap-1.5">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-1.5">
-                            <span className="text-[12px] font-semibold text-[var(--text-primary)]">{finding.clientId}</span>
-                            <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-full border ${sevCls}`}>{finding.issueCode}</span>
-                          </div>
-                          {finding.canAutoRepair && (
-                            <button
-                              type="button"
-                              data-testid={`doctor-repair-btn-${idx}`}
-                              disabled={repairBusyPath === finding.targetPath}
-                              onClick={() => void handleRepair(finding)}
-                              className="tako-btn-press h-[26px] px-2.5 rounded-[7px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--on-accent)] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                            >
-                              <Wrench className="h-3 w-3" />
-                              <span>{repairBusyPath === finding.targetPath ? "修复中..." : "自动修复（留存快照）"}</span>
-                            </button>
-                          )}
-                        </div>
-                        <p className="text-[11.5px] text-[var(--text-secondary)]">{finding.summary}</p>
-                        <div className="text-[10.5px] font-mono text-[var(--text-muted)] break-all">{finding.targetPath}</div>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
+          {messages.map((msg) => (
+            <DoctorMessageBubble
+              key={msg.id}
+              msg={msg}
+              sending={sending}
+              undoneIds={undoneIds}
+              undoBusyId={undoBusyId}
+              onUndoSnapshot={(id) => void handleUndoSnapshot(id)}
+              onApplyDraft={(draft) => {
+                onApplyPlanDraft?.(draft);
+                onClose();
+              }}
+              onSendPrompt={(t) => void sendUserMessage(t)}
+            />
+          ))}
 
-              <div className="pt-2 border-t border-[var(--border)] flex flex-col gap-2">
-                <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
-                  <History className="h-3.5 w-3.5 text-[var(--accent)]" />
-                  <span>修复快照回滚（{snapshots.length}）</span>
-                </div>
-                {snapshots.length === 0 ? (
-                  <div className="text-[11.5px] text-[var(--text-muted)]">暂无历史修复快照。执行自动修复前会自动备份原配置文件。</div>
-                ) : (
-                  snapshots.map((snap) => (
-                    <div key={snap.snapshotId} className="rounded-[9px] border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-2 flex flex-wrap items-center justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="text-[11.5px] font-medium text-[var(--text-primary)]">{snap.summary}</div>
-                        <div className="text-[10.5px] text-[var(--text-muted)] font-mono">
-                          {fmtSnapshotTime(snap.createdAtMs)} · 备份 {snap.filesBackedUp.length} 个文件
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        data-testid={`doctor-undo-btn-${snap.snapshotId}`}
-                        disabled={undoBusyId === snap.snapshotId}
-                        onClick={() => void handleUndo(snap)}
-                        className="h-[26px] px-2.5 rounded-[7px] border border-[var(--border)] bg-[var(--bg-card)] hover:border-[var(--accent-border)] hover:text-[var(--accent)] text-[11px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                      >
-                        <RotateCcw className="h-3 w-3" />
-                        <span>{undoBusyId === snap.snapshotId ? "恢复中..." : "撤销恢复原文件"}</span>
-                      </button>
-                    </div>
-                  ))
-                )}
-              </div>
-            </>
+          {sending && (
+            <div className="flex items-center gap-2.5 text-[12px] text-[var(--text-muted)]">
+              <TakoBrandMark className="h-6 w-6 rounded-[7px] shrink-0 animate-pulse" />
+              <span>正在帮你检查处理中...</span>
+            </div>
           )}
+          <div ref={scrollEndRef} />
         </div>
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void sendUserMessage(inputText);
+          }}
+          className="p-3 border-t border-[var(--border)] bg-[var(--bg-canvas)]/70 flex flex-col gap-2 shrink-0"
+        >
+          <div className="flex items-end gap-2">
+            <textarea
+              ref={inputRef}
+              data-testid="doctor-chat-input"
+              rows={2}
+              value={inputText}
+              onChange={(e) => setInputText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  void sendUserMessage(inputText);
+                }
+              }}
+              placeholder="直接说说遇到什么问题，或粘贴第三方地址与 sk-... 密钥（回车发送）"
+              className="flex-1 rounded-[10px] border border-[var(--border)] bg-[var(--bg-card)] px-3 py-2 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)] resize-none leading-snug"
+            />
+            <button
+              type="submit"
+              data-testid="doctor-chat-send"
+              disabled={sending || !inputText.trim()}
+              className="tako-btn-press h-[38px] px-3.5 rounded-[10px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--on-accent)] text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-45"
+            >
+              <Send className="h-3.5 w-3.5" />
+              <span>发送</span>
+            </button>
+          </div>
+        </form>
       </div>
     </div>
   );

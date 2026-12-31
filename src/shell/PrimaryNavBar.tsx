@@ -1,4 +1,5 @@
-import { Box, Layers, Rocket, Stethoscope } from "lucide-react";
+import { Blocks, Rocket, Sparkles, Wallet } from "lucide-react";
+import { TakoBrandMark } from "../components/BrandIcons";
 import type { NavRoute } from "../components/UiPrimitives";
 import type { DoctorDrawerTab } from "../sdk/hostSdk";
 
@@ -15,8 +16,8 @@ const PRIMARY_TABS: ReadonlyArray<{
   Icon: typeof Rocket;
 }> = [
   { route: "overview", testId: "primary-tab-clients", label: "启动台", Icon: Rocket },
-  { route: "plans", testId: "primary-tab-plans", label: "算力与账本", Icon: Layers },
-  { route: "modules", testId: "primary-tab-modules", label: "模块箱", Icon: Box },
+  { route: "plans", testId: "primary-tab-plans", label: "算力与账本", Icon: Wallet },
+  { route: "modules", testId: "primary-tab-modules", label: "模块箱", Icon: Blocks },
 ];
 
 export function PrimaryNavBar({
@@ -60,12 +61,13 @@ export function PrimaryNavBar({
         <button
           type="button"
           data-testid="open-doctor-drawer-btn"
-          onClick={() => onOpenDoctorDrawer("import-doc")}
-          title="粘贴供应商文档自动配号或诊断修复客户端配置"
+          onClick={() => onOpenDoctorDrawer("client-doctor")}
+          title="直接对话排障、自动修复软件或一句话配好第三方密钥"
           className="tako-btn-press h-[28px] px-2.5 rounded-[8px] border border-[var(--accent-border)] bg-[var(--accent-soft)] hover:brightness-95 text-[11.5px] font-semibold text-[var(--accent)] inline-flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap"
         >
-          <Stethoscope className="h-3.5 w-3.5 shrink-0" />
-          <span>🩺 智能排障</span>
+          <TakoBrandMark className="h-4 w-4 rounded-[4px] shrink-0" />
+          <Sparkles className="h-3 w-3 shrink-0" />
+          <span>智能助手</span>
         </button>
       </div>
     </nav>

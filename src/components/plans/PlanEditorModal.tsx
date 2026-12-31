@@ -1,5 +1,19 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { AlertTriangle, Eye, EyeOff, Plus, ShieldCheck, Sparkles, Trash2, X } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowLeftRight,
+  Eye,
+  EyeOff,
+  Gauge,
+  Globe,
+  KeyRound,
+  Plus,
+  ShieldCheck,
+  Tag,
+  Trash2,
+  Workflow,
+  X,
+} from "lucide-react";
 import {
   planLedgerApi,
   type BudgetWindowKind,
@@ -10,6 +24,7 @@ import {
   type UpsertPlanInput,
 } from "../../lib/planLedgerApi";
 import { useHostSdk } from "../../sdk/hostSdk";
+import { ComputePlanBrandIcon } from "./PlanAndClientIcons";
 
 export interface PlanEditorModalProps {
   open: boolean;
@@ -29,10 +44,10 @@ const SMALL_INPUT_CLS =
   "h-[30px] rounded-[7px] border border-[var(--border)] bg-[var(--bg-card)] px-2 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]";
 
 const PROTOCOL_OPTIONS: { value: ProtocolDialect; label: string }[] = [
-  { value: "open_ai_chat", label: "OpenAI Chat (/chat/completions)" },
+  { value: "open_ai_chat", label: "OpenAI 通用对话 (/chat/completions)" },
   { value: "open_ai_responses", label: "OpenAI Responses (/responses)" },
-  { value: "anthropic_messages", label: "Anthropic Messages (/messages)" },
-  { value: "gemini_native", label: "Gemini Native" },
+  { value: "anthropic_messages", label: "Anthropic Claude 协议 (/messages)" },
+  { value: "gemini_native", label: "Google Gemini 原生协议" },
 ];
 
 const BUDGET_WINDOWS: { value: BudgetWindowKind; label: string }[] = [
@@ -56,13 +71,13 @@ function getBaseUrlHint(raw: string): { text: string; suggested: string } | null
   const endpointRe = /(\/v1)?\/(chat\/completions|responses|messages|models)\/?$/i;
   if (endpointRe.test(trimmed)) {
     return {
-      text: "检测到完整接口路径后缀，建议保留根地址，具体路径由协议方言自动拼接。",
+      text: "检测到末尾带有具体接口路径，建议只保留根地址，后续路径会自动补齐。",
       suggested: trimmed.replace(endpointRe, "").replace(/\/+$/, ""),
     };
   }
   if (/\/v1\/?$/i.test(trimmed)) {
     return {
-      text: "检测到末尾含 /v1，若网关自动补齐版本段可一键移除避免重复拼接。",
+      text: "检测到末尾含 /v1，可一键移除避免路径重复拼接。",
       suggested: trimmed.replace(/\/v1\/?$/i, "").replace(/\/+$/, ""),
     };
   }
@@ -162,7 +177,7 @@ export function PlanEditorModal({
     const cleanName = name.trim();
     const cleanUrl = baseUrl.trim();
     if (!cleanName) { setError("请填写套餐名称"); return; }
-    if (!/^https?:\/\//i.test(cleanUrl)) { setError("Base URL 必须以 https:// 或 http:// 开头"); return; }
+    if (!/^https?:\/\//i.test(cleanUrl)) { setError("接口地址必须以 https:// 或 http:// 开头"); return; }
 
     const modelMappings: Record<string, string> = {};
     for (const r of rows) {
@@ -172,7 +187,7 @@ export function PlanEditorModal({
     let quotaTracker: QuotaTrackerSpec = { mode: "none" };
     if (quotaMode === "http_probe") {
       if (!probeEndpoint.trim() || !probeRemainPath.trim()) {
-        setError("HTTPS 探针模式需要填写探针路径与余量 JSON 路径");
+        setError("自动余额查询模式需要填写余额接口路径与字段路径");
         return;
       }
       quotaTracker = {
@@ -194,7 +209,7 @@ export function PlanEditorModal({
     }
 
     const input: UpsertPlanInput = {
-      id: editingPlan?.id ?? null,
+      id: editingPlan?.id ?? draft?.existingPlanId ?? null,
       name: cleanName,
       kind: editingPlan?.kind ?? "third_party_token_plan",
       protocol,
@@ -225,10 +240,22 @@ export function PlanEditorModal({
     <div data-testid="plan-editor-modal" className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--backdrop)] p-3" role="dialog" aria-modal="true">
       <div className="w-full max-w-[580px] max-h-[90vh] flex flex-col rounded-[14px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-modal)] overflow-hidden">
         <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--border)]">
-          <div className="flex items-center gap-2">
-            <Sparkles className="h-4 w-4 text-[var(--accent)]" />
+          <div className="flex items-center gap-2.5">
+            <ComputePlanBrandIcon
+              kind={editingPlan?.kind ?? "third_party_token_plan"}
+              protocol={protocol}
+              name={name}
+              baseUrl={baseUrl}
+              size="md"
+            />
             <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">
-              {editingPlan ? `编辑套餐 · ${editingPlan.name}` : draft ? "确认导入解析的第三方套餐" : "导入第三方 Token Plan"}
+              {editingPlan
+                ? `编辑套餐 · ${editingPlan.name}`
+                : draft?.existingPlanId
+                  ? `微调套餐 · ${draft.name}`
+                  : draft
+                    ? "确认导入第三方算力套餐"
+                    : "导入第三方算力套餐"}
             </h2>
           </div>
           <button type="button" onClick={onClose} className="h-7 w-7 rounded-[7px] inline-flex items-center justify-center text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] cursor-pointer">
@@ -239,8 +266,8 @@ export function PlanEditorModal({
         <form onSubmit={(e) => void handleSubmit(e)} className="flex-1 overflow-y-auto px-4 py-3.5 flex flex-col gap-3">
           {draft && (
             <div className="rounded-[9px] border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-2 text-[11.5px] text-[var(--accent)] flex flex-wrap items-center justify-between gap-2">
-              <span>已从文档自动预填参数{draft.probeVerified ? "（连通性已实测通过）" : ""}</span>
-              {draft.discoveredModels.length > 0 && <span className="text-[11px]">发现 {draft.discoveredModels.length} 个上游模型</span>}
+              <span>已由智能助手自动填好参数{draft.probeVerified ? "（接口已测通）" : ""}</span>
+              {draft.discoveredModels.length > 0 && <span className="text-[11px]">发现 {draft.discoveredModels.length} 个可用模型</span>}
             </div>
           )}
 
@@ -250,11 +277,17 @@ export function PlanEditorModal({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <label className="flex flex-col gap-1">
-              <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">套餐名称</span>
+              <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
+                <Tag className="h-3.5 w-3.5 text-[var(--accent)]" />
+                <span>套餐名称</span>
+              </span>
               <input type="text" data-testid="plan-input-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="如：DeepSeek 包月 / OpenRouter" className={FIELD_CLS} />
             </label>
             <label className="flex flex-col gap-1">
-              <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">上游协议方言</span>
+              <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
+                <Workflow className="h-3.5 w-3.5 text-[var(--accent)]" />
+                <span>接口协议类型</span>
+              </span>
               <select data-testid="plan-select-protocol" value={protocol} onChange={(e) => setProtocol(e.target.value as ProtocolDialect)} className={FIELD_CLS}>
                 {PROTOCOL_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
               </select>
@@ -262,7 +295,10 @@ export function PlanEditorModal({
           </div>
 
           <div className="flex flex-col gap-1">
-            <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">上游 Base URL</span>
+            <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
+              <Globe className="h-3.5 w-3.5 text-[var(--accent)]" />
+              <span>服务商接口地址 (Base URL)</span>
+            </span>
             <input type="text" data-testid="plan-input-baseurl" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="https://api.example.com" className={`${FIELD_CLS} font-mono`} />
             {urlHint && (
               <div className="mt-1 rounded-[7px] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-2.5 py-1.5 text-[11px] text-[var(--warning)] flex flex-wrap items-center justify-between gap-2">
@@ -276,10 +312,13 @@ export function PlanEditorModal({
 
           <div className="flex flex-col gap-1">
             <div className="flex items-center justify-between">
-              <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">API Key（仅经本地 Rust 安全句柄托管）</span>
+              <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
+                <KeyRound className="h-3.5 w-3.5 text-[var(--accent)]" />
+                <span>API Key（仅安全保存在本机）</span>
+              </span>
               {existingSecretHandle && (
                 <span className="inline-flex items-center gap-1 text-[10.5px] text-[var(--success)] font-mono">
-                  <ShieldCheck className="h-3 w-3" />已托管 {maskedKeyPreview || "****"}
+                  <ShieldCheck className="h-3 w-3" />已保存 {maskedKeyPreview || "****"}
                 </span>
               )}
             </div>
@@ -289,7 +328,7 @@ export function PlanEditorModal({
                 data-testid="plan-input-apikey"
                 value={rawApiKey}
                 onChange={(e) => setRawApiKey(e.target.value)}
-                placeholder={existingSecretHandle ? "留空则继续沿用当前托管密钥，填入新值将覆盖" : "sk-..."}
+                placeholder={existingSecretHandle ? "留空则继续使用已保存的密钥，填入新值将覆盖" : "sk-..."}
                 className={`${FIELD_CLS} w-full pr-9 font-mono`}
               />
               <button type="button" onClick={() => setShowKey((s) => !s)} className="absolute right-2 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer" aria-label="切换密钥可见性">
@@ -301,7 +340,10 @@ export function PlanEditorModal({
           {/* Model Mapping Table */}
           <div data-testid="plan-model-mappings" className="rounded-[10px] border border-[var(--border)] bg-[var(--bg-subtle)] p-3 flex flex-col gap-2">
             <div className="flex items-center justify-between">
-              <span className="text-[12px] font-semibold text-[var(--text-primary)]">模型映射与兜底重写（配置驱动）</span>
+              <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
+                <ArrowLeftRight className="h-3.5 w-3.5 text-[var(--accent)]" />
+                <span>模型名称映射（可选）</span>
+              </span>
               <button
                 type="button"
                 onClick={() => setRows((prev) => [...prev, { id: `row-${Date.now()}-${prev.length}`, pattern: "", upstream: "" }])}
@@ -311,7 +353,7 @@ export function PlanEditorModal({
               </button>
             </div>
             {rows.length === 0 ? (
-              <div className="text-[11px] text-[var(--text-muted)]">未配置时直接透传客户端请求模型名；支持通配符如 <code className="font-mono">claude-*</code>。</div>
+              <div className="text-[11px] text-[var(--text-muted)]">不填则直接按客户端请求的模型名发送；支持通配符如 <code className="font-mono">claude-*</code>。</div>
             ) : (
               <div className="flex flex-col gap-1.5">
                 {rows.map((row) => (
@@ -338,28 +380,31 @@ export function PlanEditorModal({
               </div>
             )}
             <label className="flex flex-col gap-1 pt-1">
-              <span className="text-[11px] text-[var(--text-muted)]">默认兜底上游模型（可选）</span>
-              <input type="text" value={defaultUpstreamModel} onChange={(e) => setDefaultUpstreamModel(e.target.value)} placeholder="未命中映射时改写到此模型 ID，留空则透传" className={`${SMALL_INPUT_CLS} font-mono`} />
+              <span className="text-[11px] text-[var(--text-muted)]">默认兜底模型（可选）</span>
+              <input type="text" value={defaultUpstreamModel} onChange={(e) => setDefaultUpstreamModel(e.target.value)} placeholder="未命中映射时统一改写到此模型，留空则原样发送" className={`${SMALL_INPUT_CLS} font-mono`} />
             </label>
           </div>
 
           {/* Dual-mode Quota Tracker */}
           <div className="rounded-[10px] border border-[var(--border)] bg-[var(--bg-subtle)] p-3 flex flex-col gap-2">
             <label className="flex flex-col gap-1">
-              <span className="text-[12px] font-semibold text-[var(--text-primary)]">双模余量追踪器</span>
+              <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
+                <Gauge className="h-3.5 w-3.5 text-[var(--accent)]" />
+                <span>剩余额度显示方式</span>
+              </span>
               <select data-testid="plan-quota-mode" value={quotaMode} onChange={(e) => setQuotaMode(e.target.value as QuotaMode)} className={`${SMALL_INPUT_CLS} h-[32px]`}>
-                <option value="none">不启用余量追踪</option>
-                <option value="http_probe">同源只读 HTTPS 探针</option>
-                <option value="local_budget">本地周期预算池扣减</option>
+                <option value="none">不追踪剩余额度</option>
+                <option value="http_probe">自动从服务商接口查询余额</option>
+                <option value="local_budget">按本地周期预算上限估算</option>
               </select>
             </label>
 
             {quotaMode === "http_probe" && (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <input type="text" value={probeEndpoint} onChange={(e) => setProbeEndpoint(e.target.value)} placeholder="探针路径 (如 /v1/dashboard/billing)" className={`${SMALL_INPUT_CLS} font-mono`} />
-                <input type="text" value={probeRemainPath} onChange={(e) => setProbeRemainPath(e.target.value)} placeholder="余量 JSON 路径 (如 data.remain)" className={`${SMALL_INPUT_CLS} font-mono`} />
-                <input type="text" value={probeTotalPath} onChange={(e) => setProbeTotalPath(e.target.value)} placeholder="总额 JSON 路径 (可选)" className={`${SMALL_INPUT_CLS} font-mono`} />
-                <input type="text" value={probeCurrency} onChange={(e) => setProbeCurrency(e.target.value)} placeholder="单位标签 (如 USD / 积分)" className={SMALL_INPUT_CLS} />
+                <input type="text" value={probeEndpoint} onChange={(e) => setProbeEndpoint(e.target.value)} placeholder="余额接口路径 (如 /v1/dashboard/billing)" className={`${SMALL_INPUT_CLS} font-mono`} />
+                <input type="text" value={probeRemainPath} onChange={(e) => setProbeRemainPath(e.target.value)} placeholder="余额字段 (如 data.remain)" className={`${SMALL_INPUT_CLS} font-mono`} />
+                <input type="text" value={probeTotalPath} onChange={(e) => setProbeTotalPath(e.target.value)} placeholder="总额字段 (可选)" className={`${SMALL_INPUT_CLS} font-mono`} />
+                <input type="text" value={probeCurrency} onChange={(e) => setProbeCurrency(e.target.value)} placeholder="单位 (如 USD / CNY / 积分)" className={SMALL_INPUT_CLS} />
               </div>
             )}
 

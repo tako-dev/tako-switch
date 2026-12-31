@@ -3,6 +3,7 @@
 
 use crate::adapters::{AppId, AppMode};
 use crate::config::AppPaths;
+use crate::doctor_chat::{run_doctor_chat_turn, DoctorChatReply, DoctorChatTurnInput};
 use crate::doctor_harness::{
     analyze_and_probe_third_party_doc, apply_declarative_client_repair, diagnose_local_clients,
     list_doctor_undo_snapshots, undo_doctor_repair, ClientHealthFinding, DoctorUndoReceipt,
@@ -34,7 +35,7 @@ fn now_epoch_ms_u64() -> u64 {
         .unwrap_or(0)
 }
 
-async fn reconcile_gateway_for_plans(paths: AppPaths) {
+pub(crate) async fn reconcile_gateway_for_plans(paths: AppPaths) {
     let _ = tokio::task::spawn_blocking(move || {
         if crate::agy_proxy::any_client_uses_local_gateway(&paths) {
             let _ = crate::agy_proxy::ensure_gateway_service(&paths);
@@ -140,7 +141,7 @@ pub async fn remove_compute_plan(plan_id: String) -> Result<PlanRegistry, String
     Ok(reg)
 }
 
-fn sync_desktop_adapter_for_plan_binding(paths: &AppPaths, reg: &PlanRegistry, app_id: AppId) {
+pub(crate) fn sync_desktop_adapter_for_plan_binding(paths: &AppPaths, reg: &PlanRegistry, app_id: AppId) {
     if app_id == AppId::DshTako {
         return;
     }
@@ -353,6 +354,13 @@ pub fn doctor_undo_repair(snapshot_id: String) -> Result<(), String> {
     let _tx_guard = SwitchTxGuard::acquire();
     let paths = AppPaths::detect()?;
     undo_doctor_repair(&paths, &snapshot_id)
+}
+
+#[tauri::command]
+pub async fn doctor_chat_turn(input: DoctorChatTurnInput) -> Result<DoctorChatReply, String> {
+    let _tx_guard = input.allow_auto_fix.then(SwitchTxGuard::acquire);
+    let paths = AppPaths::detect()?;
+    run_doctor_chat_turn(&paths, input).await
 }
 
 #[tauri::command]

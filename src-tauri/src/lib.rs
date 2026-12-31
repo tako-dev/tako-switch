@@ -24,6 +24,8 @@ pub mod mcp_bridge;
 pub mod mcp_server;
 pub mod module_host;
 pub mod network;
+pub mod doctor_chat;
+pub(crate) mod doctor_chat_handlers;
 pub mod doctor_harness;
 pub mod gateway;
 #[cfg(test)]
@@ -6765,6 +6767,7 @@ pub fn run() {
             ipc_wave234::doctor_repair_client_config,
             ipc_wave234::doctor_list_undo_snapshots,
             ipc_wave234::doctor_undo_repair,
+            ipc_wave234::doctor_chat_turn,
             ipc_wave234::list_dynamic_packs,
             ipc_wave234::enable_dynamic_pack,
             ipc_wave234::uninstall_dynamic_pack,

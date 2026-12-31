@@ -1,5 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Activity, Clock, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
+import {
+  Activity,
+  ArrowDownLeft,
+  ArrowUpRight,
+  BarChart3,
+  RefreshCw,
+  ShieldCheck,
+  Trash2,
+  Zap,
+} from "lucide-react";
 import {
   planLedgerApi,
   type ComputePlan,
@@ -7,6 +16,12 @@ import {
   type UsageEventRecord,
 } from "../../lib/planLedgerApi";
 import { useHostSdk } from "../../sdk/hostSdk";
+import {
+  ClientTargetIcon,
+  ComputePlanBrandIcon,
+  friendlyClientLabel,
+  ModelNameIcon,
+} from "./PlanAndClientIcons";
 
 export interface UsageLedgerViewProps {
   plans: ComputePlan[];
@@ -23,10 +38,10 @@ const WINDOW_OPTIONS = [
 
 const KNOWN_CLIENTS = [
   { id: "antigravity", label: "Antigravity" },
-  { id: "claude", label: "Claude" },
+  { id: "claude", label: "Claude Desktop" },
   { id: "codex", label: "Codex" },
   { id: "workbuddy", label: "WorkBuddy" },
-  { id: "claude-cli", label: "Claude CLI" },
+  { id: "claude-cli", label: "Claude Code CLI" },
   { id: "codex-cli", label: "Codex CLI" },
   { id: "agy-cli", label: "AGY CLI" },
 ];
@@ -35,7 +50,7 @@ const PAGE_SIZE = 12;
 const SELECT_CLS =
   "h-[28px] max-w-[175px] rounded-[7px] border border-[var(--border)] bg-[var(--bg-card)] px-2 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]";
 const KPI_CARD_CLS =
-  "rounded-[10px] border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-2.5";
+  "rounded-[10px] border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-2.5 flex items-start justify-between gap-2";
 
 function fmtCompact(v: number): string {
   if (!Number.isFinite(v) || v <= 0) return "0";
@@ -70,6 +85,8 @@ export function UsageLedgerView({
   const [error, setError] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [clearing, setClearing] = useState(false);
+
+  const plansById = useMemo(() => new Map(plans.map((p) => [p.id, p])), [plans]);
 
   const loadLedger = useCallback(async () => {
     setLoading(true);
@@ -129,7 +146,7 @@ export function UsageLedgerView({
   const clientOptions = useMemo(() => {
     const map = new Map<string, string>(KNOWN_CLIENTS.map((c) => [c.id, c.label]));
     for (const c of summary?.byClient ?? []) {
-      if (!map.has(c.clientId)) map.set(c.clientId, c.clientId);
+      if (!map.has(c.clientId)) map.set(c.clientId, friendlyClientLabel(c.clientId));
     }
     return Array.from(map.entries());
   }, [summary]);
@@ -178,7 +195,9 @@ export function UsageLedgerView({
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2 min-w-0">
-          <Activity className="h-4 w-4 text-[var(--accent)] shrink-0" />
+          <span className="h-7 w-7 rounded-[8px] bg-[var(--coral-soft)] text-[var(--coral)] inline-flex items-center justify-center shrink-0">
+            <BarChart3 className="h-3.5 w-3.5" />
+          </span>
           <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)]">本地用量账本</h2>
           <span className="inline-flex items-center gap-1 text-[10.5px] font-medium px-2 py-0.5 rounded-full border border-[var(--success-border)] bg-[var(--success-soft)] text-[var(--success)]">
             <ShieldCheck className="h-3 w-3 shrink-0" />
@@ -262,36 +281,58 @@ export function UsageLedgerView({
         </div>
       )}
 
-      {/* 4 KPI Cards */}
+      {/* 4 KPI Cards with Tinted Icon Tiles */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 tabular-nums">
         <div className={KPI_CARD_CLS}>
-          <div className="text-[11px] text-[var(--text-muted)]">总请求 / 成功率</div>
-          <div className="mt-1 flex items-baseline gap-1.5">
-            <span className="text-[16px] font-bold text-[var(--text-primary)]">{summary?.totalRequests ?? 0}</span>
-            <span className="text-[11px] font-medium text-[var(--success)]">{successRate ? `${successRate}%` : "--"}</span>
+          <div>
+            <div className="text-[11px] text-[var(--text-muted)]">总请求 / 成功率</div>
+            <div className="mt-1 flex items-baseline gap-1.5">
+              <span className="text-[16px] font-bold text-[var(--text-primary)]">{summary?.totalRequests ?? 0}</span>
+              <span className="text-[11px] font-medium text-[var(--success)]">{successRate ? `${successRate}%` : "--"}</span>
+            </div>
           </div>
+          <span className="h-7 w-7 rounded-[8px] bg-[var(--success-soft)] text-[var(--success)] inline-flex items-center justify-center shrink-0">
+            <Activity className="h-3.5 w-3.5" />
+          </span>
         </div>
+
         <div className={KPI_CARD_CLS}>
-          <div className="text-[11px] text-[var(--text-muted)]">输入 Tokens (含缓存命中)</div>
-          <div className="mt-1 flex items-baseline gap-1.5 flex-wrap">
-            <span className="text-[16px] font-bold text-[var(--text-primary)]">{fmtCompact(summary?.inputTokens ?? 0)}</span>
-            <span className="text-[10.5px] text-[var(--accent)]">缓存 {fmtCompact(summary?.cacheReadTokens ?? 0)}</span>
+          <div className="min-w-0">
+            <div className="text-[11px] text-[var(--text-muted)] truncate">输入 Tokens</div>
+            <div className="mt-1 flex items-baseline gap-1.5 flex-wrap">
+              <span className="text-[16px] font-bold text-[var(--text-primary)]">{fmtCompact(summary?.inputTokens ?? 0)}</span>
+              <span className="text-[10.5px] text-[var(--accent)]">缓存 {fmtCompact(summary?.cacheReadTokens ?? 0)}</span>
+            </div>
           </div>
+          <span className="h-7 w-7 rounded-[8px] bg-[var(--accent-soft)] text-[var(--accent)] inline-flex items-center justify-center shrink-0">
+            <ArrowDownLeft className="h-3.5 w-3.5" />
+          </span>
         </div>
+
         <div className={KPI_CARD_CLS}>
-          <div className="text-[11px] text-[var(--text-muted)]">输出 Tokens</div>
-          <div className="mt-1 text-[16px] font-bold text-[var(--text-primary)]">{fmtCompact(summary?.outputTokens ?? 0)}</div>
-        </div>
-        <div className={KPI_CARD_CLS}>
-          <div className="text-[11px] text-[var(--text-muted)]">平均首字延迟 TTFT</div>
-          <div className="mt-1 flex items-center gap-1 text-[16px] font-bold text-[var(--text-primary)]">
-            <Clock className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-            <span>{typeof summary?.avgTtftMs === "number" ? `${Math.round(summary.avgTtftMs)} ms` : "--"}</span>
+          <div>
+            <div className="text-[11px] text-[var(--text-muted)]">输出 Tokens</div>
+            <div className="mt-1 text-[16px] font-bold text-[var(--text-primary)]">{fmtCompact(summary?.outputTokens ?? 0)}</div>
           </div>
+          <span className="h-7 w-7 rounded-[8px] bg-[var(--coral-soft)] text-[var(--coral)] inline-flex items-center justify-center shrink-0">
+            <ArrowUpRight className="h-3.5 w-3.5" />
+          </span>
+        </div>
+
+        <div className={KPI_CARD_CLS}>
+          <div>
+            <div className="text-[11px] text-[var(--text-muted)]">平均首字响应</div>
+            <div className="mt-1 text-[16px] font-bold text-[var(--text-primary)]">
+              {typeof summary?.avgTtftMs === "number" ? `${Math.round(summary.avgTtftMs)} ms` : "--"}
+            </div>
+          </div>
+          <span className="h-7 w-7 rounded-[8px] bg-[var(--warning-soft)] text-[var(--warning)] inline-flex items-center justify-center shrink-0">
+            <Zap className="h-3.5 w-3.5" />
+          </span>
         </div>
       </div>
 
-      {/* Inline SVG Trend Chart + Per-Plan Chips */}
+      {/* Inline SVG Trend Chart + Per-Plan & Per-Client Brand Chips */}
       <div className="rounded-[10px] border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-2.5 flex flex-col gap-2">
         <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
           <span>消耗趋势（输入 + 缓存 + 输出 Tokens）</span>
@@ -331,20 +372,31 @@ export function UsageLedgerView({
           )}
         </svg>
 
-        {summary && summary.byPlan.length > 0 && (
+        {summary && (summary.byPlan.length > 0 || summary.byClient.length > 0) && (
           <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-[var(--border)]">
-            {summary.byPlan.map((item) => (
-              <span key={item.planId} className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[var(--bg-card)] border border-[var(--border)] text-[11px] text-[var(--text-secondary)] tabular-nums">
-                <span className="font-medium text-[var(--text-primary)]">{item.planName || item.planId}</span>
-                <span>{item.requests} 次</span>
-                <span className="text-[var(--accent)]">{fmtCompact(item.inputTokens + item.outputTokens)} tok</span>
+            {summary.byPlan.map((item) => {
+              const p = plansById.get(item.planId);
+              return (
+                <span key={`p-${item.planId}`} className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[var(--bg-card)] border border-[var(--border)] text-[11px] text-[var(--text-secondary)] tabular-nums">
+                  <ComputePlanBrandIcon kind={p?.kind} protocol={p?.protocol} name={item.planName || item.planId} baseUrl={p?.baseUrl} size="xs" />
+                  <span className="font-medium text-[var(--text-primary)]">{item.planName || item.planId}</span>
+                  <span>{item.requests} 次</span>
+                  <span className="text-[var(--accent)]">{fmtCompact(item.inputTokens + item.outputTokens)} tok</span>
+                </span>
+              );
+            })}
+            {summary.byClient.map((c) => (
+              <span key={`c-${c.clientId}`} className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[var(--bg-card)] border border-[var(--border)] text-[11px] text-[var(--text-secondary)] tabular-nums">
+                <ClientTargetIcon clientId={c.clientId} size="xs" />
+                <span className="font-medium text-[var(--text-primary)]">{friendlyClientLabel(c.clientId)}</span>
+                <span>{c.requests} 次</span>
               </span>
             ))}
           </div>
         )}
       </div>
 
-      {/* Recent Call Events Table */}
+      {/* Recent Call Events Table with Brand & Model Icons */}
       <div className="overflow-x-auto rounded-[10px] border border-[var(--border)]">
         <table data-testid="ledger-events-table" className="w-full border-collapse text-left text-[11.5px] tabular-nums">
           <thead>
@@ -374,12 +426,34 @@ export function UsageLedgerView({
                   : isErr
                     ? "border-[var(--danger-border)] bg-[var(--danger-soft)] text-[var(--danger)]"
                     : "border-[var(--warning-border)] bg-[var(--warning-soft)] text-[var(--warning)]";
+                const matchedPlan = plansById.get(ev.planId);
                 return (
                   <tr key={`${ev.tsMs}-${ev.clientId}-${idx}`} className="border-b last:border-b-0 border-[var(--border)] hover:bg-[var(--bg-subtle)]">
                     <td className="py-1.5 px-2.5 text-[var(--text-muted)] whitespace-nowrap font-mono text-[11px]">{fmtEventTime(ev.tsMs)}</td>
-                    <td className="py-1.5 px-2 text-[var(--text-primary)] whitespace-nowrap">{ev.clientId}</td>
-                    <td className="py-1.5 px-2 text-[var(--text-secondary)] max-w-[120px] truncate">{ev.planName || ev.planId}</td>
-                    <td className="py-1.5 px-2 text-[var(--text-primary)] font-mono text-[11px] max-w-[135px] truncate">{ev.model}</td>
+                    <td className="py-1.5 px-2 text-[var(--text-primary)] whitespace-nowrap">
+                      <span className="inline-flex items-center gap-1.5">
+                        <ClientTargetIcon clientId={ev.clientId} size="xs" />
+                        <span>{friendlyClientLabel(ev.clientId)}</span>
+                      </span>
+                    </td>
+                    <td className="py-1.5 px-2 text-[var(--text-secondary)] max-w-[140px]">
+                      <span className="inline-flex items-center gap-1.5 max-w-full">
+                        <ComputePlanBrandIcon
+                          kind={matchedPlan?.kind}
+                          protocol={matchedPlan?.protocol}
+                          name={ev.planName || ev.planId}
+                          baseUrl={matchedPlan?.baseUrl}
+                          size="xs"
+                        />
+                        <span className="truncate">{ev.planName || ev.planId}</span>
+                      </span>
+                    </td>
+                    <td className="py-1.5 px-2 text-[var(--text-primary)] font-mono text-[11px] max-w-[165px]">
+                      <span className="inline-flex items-center gap-1.5 max-w-full">
+                        <ModelNameIcon model={ev.model} size="sm" />
+                        <span className="truncate">{ev.model}</span>
+                      </span>
+                    </td>
                     <td className="py-1.5 px-2 text-right text-[var(--text-secondary)] whitespace-nowrap">
                       {fmtCompact(ev.inputTokens)} / <span className="text-[var(--accent)]">{fmtCompact(ev.cacheReadTokens)}</span> / {fmtCompact(ev.outputTokens)}
                     </td>
