@@ -632,6 +632,7 @@ try {
       enterprise: false,
     });
 
+    await page.getByTestId("topbar-gear-menu").click();
     await page.getByTestId("topbar-general-settings").click();
     await page.getByTestId("settings-account-keys-card").waitFor({ state: "visible" });
 
@@ -778,6 +779,7 @@ try {
       enterprise: false,
     });
 
+    await page.getByTestId("topbar-gear-menu").click();
     await page.getByTestId("topbar-general-settings").click();
     await page.getByTestId("settings-account-keys-card").waitFor({ state: "visible" });
     assert.equal(
@@ -877,6 +879,7 @@ try {
     await assertNoHorizontalOverflow(page, "growth-enterprise-dark");
     await snap(page, "08-growth-enterprise-dark.png");
 
+    await page.getByTestId("topbar-gear-menu").click();
     await page.getByTestId("topbar-general-settings").click();
     await page.getByTestId("settings-enterprise-quota").waitFor({ state: "visible" });
     const entSettingsText = await page.getByTestId("settings-account-keys-card").innerText();

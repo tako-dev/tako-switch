@@ -583,14 +583,14 @@ try {
     await assertZeroJargonAndCleanLayout(page, `${shotPrefix}-modules-box`);
     await page.screenshot({ path: path.join(screenshotDir, `${shotPrefix}-01-modules-box.png`), fullPage: true });
 
-    // 4. Uninstall cloud-seats pack -> becomes 未安装 & 未占空间
-    await page.getByTestId("pack-uninstall-cloud-seats").click();
+    // 4. Turn OFF cloud-seats sliding switch -> invokes uninstall_dynamic_pack & becomes 未启用
+    await page.getByTestId("pack-toggle-cloud-seats").click();
     await page.waitForFunction(() => {
       const text = document.querySelector('[data-testid="pack-card-cloud-seats"]')?.innerText ?? "";
-      return text.includes("未安装") && text.includes("未占空间");
+      return text.includes("未启用");
     });
 
-    // 5. Enable uninstalled web-deploy pack -> invokes enable_dynamic_pack & navigates to webpage
+    // 5. Turn ON uninstalled web-deploy pack & open -> invokes enable_dynamic_pack & navigates to webpage
     await page.getByTestId("pack-open-or-enable-web-deploy").click();
     await page.getByTestId("topbar-back-home").waitFor({ state: "visible" });
     assert.equal(await page.getByTestId("topbar-subpage-title").innerText(), "网站托管");
@@ -627,6 +627,7 @@ try {
     await page.getByTestId("plans-and-ledger-panel").waitFor({ state: "visible" });
     await page.getByTestId("plan-editor-modal").waitFor({ state: "visible" });
     assert.equal(await page.getByTestId("plan-input-name").inputValue(), "Moonshot Kimi Token Plan");
+    await page.getByTestId("plan-edit-baseurl-btn").click();
     assert.equal(await page.getByTestId("plan-input-baseurl").inputValue(), "https://api.moonshot.cn");
     await page.getByRole("button", { name: "取消", exact: true }).click();
     await page.getByTestId("plan-editor-modal").waitFor({ state: "hidden" });

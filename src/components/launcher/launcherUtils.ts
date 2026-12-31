@@ -38,6 +38,7 @@ export interface SelfUpdateSummary {
 
 export interface OverviewPanelProps {
   uiMode?: UiMode;
+  onExpandFullView?: () => void;
   dashboard: DashboardPayload | null;
   loading: boolean;
   onOAuthLogin?: () => void;

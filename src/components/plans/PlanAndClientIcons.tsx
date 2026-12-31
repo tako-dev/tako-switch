@@ -220,38 +220,38 @@ export function ComputePlanBrandIcon({
 export function DynamicPackIconTile({ packId }: { packId: PackId }) {
   switch (packId) {
     case "cloud-seats":
-      return <CloudSeatBrandMark className="h-9 w-9 shrink-0 rounded-[10px]" />;
+      return <CloudSeatBrandMark className="h-7 w-7 shrink-0 rounded-[7px]" />;
     case "tako-cli":
       return (
-        <span className="h-9 w-9 rounded-[10px] shrink-0 inline-flex items-center justify-center bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent)]">
-          <Terminal className="h-4.5 w-4.5" />
+        <span className="h-7 w-7 rounded-[7px] shrink-0 inline-flex items-center justify-center bg-[var(--accent-soft)] text-[var(--accent)]">
+          <Terminal className="h-4 w-4" />
         </span>
       );
     case "client-harness":
       return (
-        <span className="h-9 w-9 rounded-[10px] shrink-0 inline-flex items-center justify-center bg-[var(--coral-soft)] border border-[var(--coral)]/25 text-[var(--coral)]">
-          <Languages className="h-4.5 w-4.5" />
+        <span className="h-7 w-7 rounded-[7px] shrink-0 inline-flex items-center justify-center bg-[var(--coral-soft)] text-[var(--coral)]">
+          <Languages className="h-4 w-4" />
         </span>
       );
     case "doctor-harness":
       return (
-        <span className="relative h-9 w-9 shrink-0 inline-flex">
-          <TakoBrandMark className="h-9 w-9 rounded-[10px]" />
-          <span className="absolute -bottom-1 -right-1 h-4 w-4 rounded-full bg-[var(--accent)] text-[var(--on-accent)] ring-2 ring-[var(--bg-subtle)] inline-flex items-center justify-center">
-            <Sparkles className="h-2.5 w-2.5" />
+        <span className="relative h-7 w-7 shrink-0 inline-flex">
+          <TakoBrandMark className="h-7 w-7 rounded-[7px]" />
+          <span className="absolute -bottom-0.5 -right-0.5 h-3.5 w-3.5 rounded-full bg-[var(--accent)] text-[var(--on-accent)] ring-1 ring-[var(--bg-card)] inline-flex items-center justify-center">
+            <Sparkles className="h-2 w-2" />
           </span>
         </span>
       );
     case "web-deploy":
       return (
-        <span className="h-9 w-9 rounded-[10px] shrink-0 inline-flex items-center justify-center bg-[var(--note-tone-4-soft)] border border-[var(--note-tone-4-border)] text-[var(--note-tone-4)]">
-          <Globe className="h-4.5 w-4.5" />
+        <span className="h-7 w-7 rounded-[7px] shrink-0 inline-flex items-center justify-center bg-[var(--note-tone-4-soft)] text-[var(--note-tone-4)]">
+          <Globe className="h-4 w-4" />
         </span>
       );
     case "remote-and-hub":
       return (
-        <span className="h-9 w-9 rounded-[10px] shrink-0 inline-flex items-center justify-center bg-[var(--warning-soft)] border border-[var(--warning-border)] text-[var(--warning)]">
-          <Smartphone className="h-4.5 w-4.5" />
+        <span className="h-7 w-7 rounded-[7px] shrink-0 inline-flex items-center justify-center bg-[var(--warning-soft)] text-[var(--warning)]">
+          <Smartphone className="h-4 w-4" />
         </span>
       );
   }

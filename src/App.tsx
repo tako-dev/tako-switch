@@ -7,9 +7,7 @@ import {
 } from "./components/AnnouncementCenter";
 import { InviteWelcomeStrip } from "./components/InviteWelcomeStrip";
 import { TopHeaderBar } from "./components/TopHeaderBar";
-import { isPrimaryTabRoute } from "./components/UiPrimitives";
 import { WindowResizeHandles } from "./components/WindowChrome";
-import { PrimaryNavBar } from "./shell/PrimaryNavBar";
 import { RouteViewport } from "./shell/RouteViewport";
 import { ShellOverlays, ShellStatusBar } from "./shell/ShellOverlays";
 import { useSwitchController } from "./shell/useSwitchController";
@@ -35,6 +33,8 @@ export default function App() {
         activeRoute={activeRoute}
         uiMode={uiMode}
         onChangeUiMode={(mode) => ctrl.handleChangeUiMode(mode)}
+        onSelectPrimaryTab={(tab) => ctrl.navigate(tab)}
+        onOpenDoctorDrawer={ctrl.openDoctorDrawer}
         onReopenModeGuide={() => ctrl.setShowModeGuide(true)}
         account={dashboard?.account}
         growthSummary={ctrl.growthSummary}
@@ -67,14 +67,6 @@ export default function App() {
           void api.showWindowSystemMenu().catch(() => {});
         }}
       />
-
-      {isPrimaryTabRoute(activeRoute) && (
-        <PrimaryNavBar
-          activeRoute={activeRoute}
-          onSelectTab={(tab) => ctrl.navigate(tab)}
-          onOpenDoctorDrawer={ctrl.openDoctorDrawer}
-        />
-      )}
 
       <main
         ref={ctrl.mainScrollRef}

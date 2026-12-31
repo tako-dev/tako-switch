@@ -17,6 +17,7 @@ import {
   ModulesBoxPanel,
   PlansAndLedgerPanel,
   RemoteSyncPanel,
+  UsageLedgerView,
   WebPagePanel,
 } from "./lazyPanels";
 import type { SwitchController } from "./useSwitchController";
@@ -37,7 +38,7 @@ function RoutePanelFallback() {
 }
 
 const KNOWN_PACK_ROUTES = new Set<string>([
-  "plans", "modules", "general", "remote", "mcp", "webpage",
+  "plans", "usage", "modules", "general", "remote", "mcp", "webpage",
   "extensions", "growth", "ide-plugins", "model-square", "cloud-seats",
 ]);
 
@@ -48,6 +49,7 @@ export function RouteViewport({ ctrl }: { ctrl: SwitchController }) {
     return (
       <OverviewPanel
         uiMode={ctrl.uiMode}
+        onExpandFullView={() => ctrl.handleChangeUiMode("developer")}
         dashboard={dashboard}
         loading={ctrl.loading}
         onOAuthLogin={() => void ctrl.handleOAuthLogin()}
@@ -170,6 +172,18 @@ export function RouteViewport({ ctrl }: { ctrl: SwitchController }) {
             onOpenDoctorImport={() => ctrl.openDoctorDrawer("import-doc")}
             incomingDraft={ctrl.incomingPlanDraft}
             onConsumeIncomingDraft={ctrl.consumeIncomingPlanDraft}
+            onNotify={ctrl.showTransientNote}
+          />
+        )}
+
+        {activeRoute === "usage" && (
+          <UsageLedgerView
+            account={dashboard?.account}
+            growthSummary={ctrl.growthSummary}
+            cloudSeats={ctrl.cloudSeats}
+            onOpenCloudSeats={
+              ctrl.cloudSeats?.allowed ? () => ctrl.navigate("cloud-seats") : undefined
+            }
             onNotify={ctrl.showTransientNote}
           />
         )}

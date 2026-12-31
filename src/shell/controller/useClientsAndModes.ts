@@ -343,6 +343,12 @@ export function useClientsAndModes({
     (nextMode: UiMode, note?: string) => {
       setShowModeGuide(false);
       setDismissedInitialGuide(true);
+      if (
+        nextMode === "simple" &&
+        (activeRoute === "plans" || activeRoute === "usage" || activeRoute === "modules")
+      ) {
+        setActiveRoute("overview");
+      }
       if (mainScrollRef.current) mainScrollRef.current.scrollTop = 0;
       handleSaveLayoutPatch(
         {
@@ -353,7 +359,7 @@ export function useClientsAndModes({
         note,
       );
     },
-    [handleSaveLayoutPatch, mainScrollRef],
+    [activeRoute, handleSaveLayoutPatch, mainScrollRef, setActiveRoute],
   );
 
   const handleDismissModeGuide = useCallback(() => {

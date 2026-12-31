@@ -383,7 +383,7 @@ export function AnnouncementBell({
       onClick={onClick}
       title={unreadCount > 0 ? `${unreadCount} 条未读公告` : "站内公告"}
       aria-label={unreadCount > 0 ? `${unreadCount} 条未读公告` : "站内公告"}
-      className="tako-btn-press relative h-8 w-8 shrink-0 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center transition cursor-pointer"
+      className="tako-btn-press relative h-7 w-7 shrink-0 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center transition cursor-pointer"
     >
       <Bell className="h-3.5 w-3.5" />
       {unreadCount > 0 && (

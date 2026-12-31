@@ -15,6 +15,7 @@ export type CliDetailRoute = `cli:${CliToolId}`;
 export type NavRoute =
   | "overview"
   | "plans"
+  | "usage"
   | "modules"
   | "general"
   | "mcp"
@@ -28,8 +29,15 @@ export type NavRoute =
   | CliDetailRoute
   | AppId;
 
-export function isPrimaryTabRoute(route: NavRoute): route is "overview" | "plans" | "modules" {
-  return route === "overview" || route === "plans" || route === "modules";
+export type PrimaryTabRoute = "overview" | "plans" | "usage" | "modules";
+
+export function isPrimaryTabRoute(route: NavRoute): route is PrimaryTabRoute {
+  return (
+    route === "overview" ||
+    route === "plans" ||
+    route === "usage" ||
+    route === "modules"
+  );
 }
 export type ExtensionTab = "mcp" | "skills" | "plugins" | "prompts";
 export type { ThemePref, UiDensity };
@@ -271,13 +279,13 @@ export function ToggleSwitch({
       data-testid={dataTestId ?? testId}
       disabled={disabled}
       onClick={() => onChange(!checked)}
-      className={`relative inline-flex h-[21px] w-[36px] shrink-0 items-center rounded-full transition-colors duration-150 cursor-pointer disabled:opacity-50 ${
-        checked ? "bg-[var(--accent)]" : "bg-[var(--border-strong)]"
+      className={`relative inline-flex h-[22px] w-[38px] shrink-0 items-center rounded-full transition-colors duration-150 cursor-pointer disabled:opacity-50 ${
+        checked ? "bg-[var(--switch-on-bg)]" : "bg-[var(--border-strong)]"
       }`}
     >
       <span
-        className={`inline-block h-[17px] w-[17px] rounded-full bg-white shadow-sm transition-transform duration-150 ${
-          checked ? "translate-x-[17px]" : "translate-x-[2px]"
+        className={`inline-block h-[18px] w-[18px] rounded-full bg-white shadow-sm transition-transform duration-150 ${
+          checked ? "translate-x-[18px]" : "translate-x-[2px]"
         }`}
       />
     </button>

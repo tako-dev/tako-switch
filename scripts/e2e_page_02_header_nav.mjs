@@ -847,7 +847,9 @@ try {
     });
 
     await page.getByTestId("topbar-brand-title").waitFor({ state: "visible" });
-    await page.getByTestId("topbar-mode-switcher").waitFor({ state: "visible" });
+    // Option A: pure brand lockup on top-left (no top-left mode switcher pill clutter)
+    assert.equal(await page.getByTestId("topbar-mode-switcher").count(), 0);
+    assert.equal(await page.getByTestId("primary-nav-tabs").count(), 0);
     await page.getByTestId("topbar-key-login").waitFor({ state: "visible" });
     await page.getByTestId("header-register").waitFor({ state: "visible" });
     await page.getByTestId("topbar-oauth-login").waitFor({ state: "visible" });
@@ -896,28 +898,20 @@ try {
     await page.getByTestId("topbar-brand-title").waitFor({ state: "visible" });
     await assertHeaderGeometry(page, "personal-simple-light");
 
-    // Verify mode switcher horizontal stability Simple <-> Developer
-    const simpleModeX = await page.evaluate(() =>
-      Math.round(
-        document
-          .querySelector('[data-testid="topbar-mode-switcher"]')
-          .getBoundingClientRect().x,
-      ),
-    );
-    await page.getByTestId("topbar-mode-developer").click();
-    await page.waitForTimeout(100);
-    const devModeX = await page.evaluate(() =>
-      Math.round(
-        document
-          .querySelector('[data-testid="topbar-mode-switcher"]')
-          .getBoundingClientRect().x,
-      ),
-    );
-    assert.equal(
-      simpleModeX,
-      devModeX,
-      "topbar-mode-switcher must not shift horizontally when toggling modes",
-    );
+    // Option A: Simple View hides center 4-tab nav; bottom link or Gear popover toggles Simple <-> Full view
+    assert.equal(await page.getByTestId("primary-nav-tabs").count(), 0);
+    await page.getByTestId("simple-expand-full-view").click();
+    await page.getByTestId("primary-nav-tabs").waitFor({ state: "visible" });
+    await assertHeaderGeometry(page, "personal-full-light");
+
+    // Toggle back to Simple View via Gear popover switch, then back to Full View
+    await page.getByTestId("topbar-gear-menu").click();
+    await page.getByTestId("topbar-mode-switcher").waitFor({ state: "visible" });
+    await page.getByTestId("gear-simple-view-switch").click();
+    assert.equal(await page.getByTestId("primary-nav-tabs").count(), 0);
+    await page.getByTestId("gear-simple-view-switch").click();
+    await page.getByTestId("primary-nav-tabs").waitFor({ state: "visible" });
+    await page.keyboard.press("Escape");
 
     // Recharge button opens /wallet
     await page.getByTestId("topbar-recharge").click();
@@ -1000,9 +994,9 @@ try {
       .waitFor({ state: "visible" });
     assert.equal(
       await page.getByTestId("topbar-subpage-title").innerText(),
-      "通用设置",
+      "偏好设置",
     );
-    assert.equal(await page.getByTestId("topbar-mode-switcher").count(), 0);
+    assert.equal(await page.getByTestId("primary-nav-tabs").count(), 0);
     await assertHeaderGeometry(page, "subpage-settings-light");
     await capture(page, "03-subpage-breadcrumb-settings-light.png");
 
@@ -1029,7 +1023,9 @@ try {
     await page.getByTestId("topbar-brand-title").waitFor({ state: "visible" });
 
     // Also verify Simple Mode Cloud Seats quick entry (unified single component tree) -> breadcrumb -> return home
-    await page.getByTestId("topbar-mode-simple").click();
+    await page.getByTestId("topbar-gear-menu").click();
+    await page.getByTestId("gear-simple-view-switch").click();
+    await page.keyboard.press("Escape");
     await page
       .getByTestId("open-cloud-seats-panel")
       .waitFor({ state: "visible" });
@@ -1282,13 +1278,14 @@ try {
           },
           { width: 720, height: 560 },
         );
-        await page.getByTestId("topbar-mode-switcher").waitFor({ state: "visible" });
+        await page.getByTestId("primary-nav-tabs").waitFor({ state: "visible" });
         if (os === "windows") {
           await page.getByTestId("win-btn-close").waitFor({ state: "visible" });
         }
         await assertHeaderGeometry(page, `720-${os}-${density}-${scenario}-home`);
 
-        // Verify subpage truncation & zero overflow at 720x560
+        // Verify subpage truncation & zero overflow at 720x560 via Gear -> Preferences
+        await page.getByTestId("topbar-gear-menu").click();
         await page.getByTestId("topbar-general-settings").click();
         await page.getByTestId("topbar-back-home").waitFor({ state: "visible" });
         await assertHeaderGeometry(page, `720-${os}-${density}-${scenario}-subpage`);

@@ -28,6 +28,7 @@ export const FOCUS_RECHECK_THRESHOLD_MS = 10 * 60 * 1000;
 export const NON_CLIENT_ROUTES = new Set<string>([
   "overview",
   "plans",
+  "usage",
   "modules",
   "general",
   "remote",

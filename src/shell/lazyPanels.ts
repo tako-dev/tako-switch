@@ -5,6 +5,11 @@ export const PlansAndLedgerPanel = lazy(() =>
     default: m.PlansAndLedgerPanel,
   })),
 );
+export const UsageLedgerView = lazy(() =>
+  import("../components/plans/UsageLedgerView").then((m) => ({
+    default: m.UsageLedgerView,
+  })),
+);
 export const ModulesBoxPanel = lazy(() =>
   import("../components/modules/ModulesBoxPanel").then((m) => ({
     default: m.ModulesBoxPanel,

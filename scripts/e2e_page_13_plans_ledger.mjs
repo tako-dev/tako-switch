@@ -279,7 +279,7 @@ function installPlansLedgerTauriMock(config) {
         ? ["10:00", "11:00", "12:00", "13:00", "14:00"]
         : windowHours <= 24
           ? ["00:00", "04:00", "08:00", "12:00", "16:00", "20:00"]
-          : ["D-6", "D-5", "D-4", "D-3", "D-2", "D-1", "今天"];
+          : ["12月10日", "12月14日", "12月18日", "12月22日", "12月26日", "12月29日", "今天"];
 
     const series =
       filtered.length === 0
@@ -343,7 +343,21 @@ function installPlansLedgerTauriMock(config) {
         case "get_growth_summary":
           return { supported: false, accountKey: null, fetchedAtUnix: 0, stale: false, usage: null, referral: null, error: null };
         case "get_cloud_seats_snapshot":
-          return { allowed: true, gatewayUrl: "https://seat.shiroha.tech", seatsWebUrl: "https://tako.shiroha.tech/seats", takoCliInstalled: true, seatRuntimeReady: true, activeLeases: [], vehicles: [], activeSubscriptions: [] };
+          return {
+            allowed: true,
+            gatewayUrl: "https://seat.shiroha.tech",
+            seatsWebUrl: "https://tako.shiroha.tech/seats",
+            takoCliInstalled: true,
+            seatRuntimeReady: true,
+            activeLeases: [],
+            vehicles: [],
+            activeSubscriptions: [],
+            mySummary: {
+              totalSeats: 35,
+              usable7dPct: 48,
+              combinedQuota: { geminiUsable7dPct: 48, claudeUsable7dPct: 29 },
+            },
+          };
         case "get_plan_registry":
           return clone(registry);
         case "upsert_compute_plan": {
@@ -458,80 +472,82 @@ try {
     await page.addInitScript(installPlansLedgerTauriMock, { theme, uiMode: "developer" });
     await page.goto(url, { waitUntil: "networkidle" });
 
-    // 1. 3-Tab primary navigation: 启动台 -> 算力与账本
+    // 1. Unified 4-Tab Header Nav: 启动台 -> 供应商
     await page.getByTestId("primary-nav-tabs").waitFor({ state: "visible" });
     assert.equal(await page.getByTestId("primary-tab-clients").getAttribute("data-active"), "true");
     await page.getByTestId("primary-tab-plans").click();
     await page.getByTestId("plans-and-ledger-panel").waitFor({ state: "visible" });
     assert.equal(await page.getByTestId("primary-tab-plans").getAttribute("data-active"), "true");
 
-    // 2. Verify built-in Official / Tako / Cloud Seats plans + brand icons
-    await page.getByTestId("plan-card-official").waitFor({ state: "visible" });
+    // 2. Verify Magpie-style single white card list rows + crisp vector icons
     await page.getByTestId("plan-card-tako-payg").waitFor({ state: "visible" });
     await page.getByTestId("plan-card-cloud-seats").waitFor({ state: "visible" });
-    const iconAudit = await page.evaluate(() => {
-      const planCards = ["official", "tako-payg", "cloud-seats"].every((id) =>
-        Boolean(document.querySelector(`[data-testid="plan-card-${id}"] svg, [data-testid="plan-card-${id}"] img`)),
-      );
-      const routingCards = ["antigravity", "claude", "codex", "workbuddy", "claude-cli", "codex-cli", "agy-cli"].every(
-        (id) =>
-          Boolean(
-            document.querySelector(`[data-testid="routing-card-${id}"] svg, [data-testid="routing-card-${id}"] img`),
+    await page.getByTestId("plan-card-official").waitFor({ state: "visible" });
+    const iconAudit = await page.evaluate(() =>
+      ["official", "tako-payg", "cloud-seats"].every((id) =>
+        Boolean(
+          document.querySelector(
+            `[data-testid="plan-card-${id}"] svg, [data-testid="plan-card-${id}"] img`,
           ),
-      );
-      return { planCards, routingCards };
-    });
-    assert.equal(iconAudit.planCards, true, "All plan cards must render brand/semantic icons");
-    assert.equal(iconAudit.routingCards, true, "All client routing cards must render brand icons");
+        ),
+      ),
+    );
+    assert.equal(iconAudit, true, "All provider list rows must render crisp vector brand icons");
 
-    // 3. Import a 3rd-party token plan with 3 simple fields + collapsible advanced options
+    // 3. Click "+ 添加供应商" -> Vendor Preset Wall -> click DeepSeek preset -> 1-step Key + 给谁用 app chips!
     await page.getByTestId("open-add-plan-modal").click();
+    await page.getByTestId("provider-preset-wall").waitFor({ state: "visible" });
+    await page.screenshot({ path: path.join(screenshotDir, `${shotPrefix}-01-preset-wall.png`) });
+
+    await page.getByTestId("preset-vendor-deepseek").click();
     await page.getByTestId("plan-editor-modal").waitFor({ state: "visible" });
-    await page.getByTestId("plan-input-name").fill("DeepSeek Token 包月");
-    await page.getByTestId("plan-input-baseurl").fill("https://api.deepseek-plan.example");
+    assert.equal(await page.getByTestId("plan-input-name").inputValue(), "DeepSeek");
     await page.getByTestId("plan-input-apikey").fill("sk-ds-9988776655443322");
 
+    // Assign directly to Claude & Codex CLI via clickable app chips (replaces 7-dropdown matrix!)
+    await page.getByTestId("plan-assign-chip-claude").click();
+    await page.getByTestId("plan-assign-chip-codex-cli").click();
+
+    // Optional advanced mapping & quota probe
     await page.getByTestId("plan-toggle-advanced").click();
     await page.getByTestId("plan-select-protocol").selectOption("anthropic_messages");
     await page.getByTestId("plan-model-mappings").getByRole("button", { name: "添加映射" }).click();
     await page.locator('input[placeholder="入站匹配 (如 claude-*)"]').fill("claude-*");
     await page.locator('input[placeholder="上游真实模型 ID"]').fill("deepseek-reasoner");
-
     await page.getByTestId("plan-quota-mode").selectOption("http_probe");
-    await page.screenshot({ path: path.join(screenshotDir, `${shotPrefix}-01-plan-editor.png`) });
+
+    await page.screenshot({ path: path.join(screenshotDir, `${shotPrefix}-02-plan-editor.png`) });
     await page.getByTestId("plan-save-submit").click();
     await page.getByTestId("plan-editor-modal").waitFor({ state: "hidden" });
 
-    const newCard = page.getByTestId("plan-card-plan-deepseek-token");
-    await newCard.waitFor({ state: "visible" });
+    const newRow = page.getByTestId("plan-card-plan-deepseek-token");
+    await newRow.waitFor({ state: "visible" });
 
-    // 4. Bind claude & codex-cli independently in client-plan-routing-matrix
-    await page.getByTestId("client-plan-routing-matrix").waitFor({ state: "visible" });
-    await page.getByTestId("bind-client-plan-claude").selectOption("plan-deepseek-token");
-    await page.getByTestId("bind-client-plan-codex-cli").selectOption("plan-deepseek-token");
-
-    // 5. Probe quota on the newly imported plan
+    // 4. Probe quota directly on the DeepSeek row
     await page.getByTestId("probe-plan-quota-plan-deepseek-token").click();
-    await newCard.getByText("42.75 / 100 USD").waitFor({ state: "visible" });
+    await newRow.getByText("42.75 / 100 USD").waitFor({ state: "visible" });
+    await assertZeroJargonAndCleanLayout(page, `${shotPrefix}-providers-list`);
+    await page.screenshot({ path: path.join(screenshotDir, `${shotPrefix}-03-providers-list.png`) });
 
-    // 6. Usage Ledger: privacy badge, window switching (5h / 24h / 7天 / 30天), SVG trend chart, call table
+    // 5. Switch to dedicated "用量" tab -> 3 balance cards + 4-cell KPI strip + stacked bar chart + collapsible call table
+    await page.getByTestId("primary-tab-usage").click();
     const ledgerSection = page.getByTestId("usage-ledger-section");
     await ledgerSection.waitFor({ state: "visible" });
     assert.ok(
-      (await ledgerSection.innerText()).includes("仅在本地统计次数与字数，不记录任何聊天内容"),
-      "Usage ledger must show human-readable local privacy guarantee badge",
+      (await ledgerSection.innerText()).includes("仅在本机统计次数与字数，不记录任何聊天内容"),
+      "Usage page must show human-readable local privacy guarantee",
     );
     await page.getByTestId("ledger-trend-svg").waitFor({ state: "visible" });
-    await page.getByTestId("ledger-events-table").getByText("claude-sonnet-5-5").waitFor({ state: "visible" });
-
-    for (const h of [5, 168, 720, 24]) {
+    for (const h of [24, 168, 5, 720]) {
       await page.getByTestId(`ledger-window-${h}`).click();
     }
+    await assertZeroJargonAndCleanLayout(page, `${shotPrefix}-usage-page`);
+    await page.screenshot({ path: path.join(screenshotDir, `${shotPrefix}-04-usage-page.png`) });
 
-    await assertZeroJargonAndCleanLayout(page, `${shotPrefix}-plans-ledger`);
-    await page.screenshot({ path: path.join(screenshotDir, `${shotPrefix}-02-plans-ledger.png`), fullPage: true });
+    // Expand collapsible call events table & test two-click clear
+    await page.getByTestId("toggle-ledger-events-btn").click();
+    await page.getByTestId("ledger-events-table").getByText("claude-sonnet-5-5").waitFor({ state: "visible" });
 
-    // 7. Two-click clear ledger safety flow
     const clearBtn = page.getByTestId("ledger-clear-btn");
     await clearBtn.click();
     assert.ok((await clearBtn.innerText()).includes("再次点击确认清空"));
@@ -539,7 +555,7 @@ try {
     await page.getByTestId("ledger-events-table").getByText("暂无调用明细记录").waitFor({ state: "visible" });
 
     const calls = await page.evaluate(() => window.__PLANS_E2E__.calls);
-    assert.ok(calls.some((c) => c.command === "upsert_compute_plan" && c.args.input.name === "DeepSeek Token 包月"));
+    assert.ok(calls.some((c) => c.command === "upsert_compute_plan" && c.args.input.name === "DeepSeek"));
     assert.ok(
       calls.some(
         (c) =>
@@ -568,7 +584,7 @@ try {
   await runScenario("dark", { width: 960, height: 760 }, "02-dark-960");
   await runScenario("light", { width: 720, height: 560 }, "03-light-720-min");
 
-  console.log(`PASS: Page 13 Plans & Ledger E2E suite passed (3 viewports/themes, screenshots in ${screenshotDir})`);
+  console.log(`PASS: Page 13 Providers & Usage E2E suite passed (3 viewports/themes, screenshots in ${screenshotDir})`);
 } finally {
   if (browser) await browser.close();
   await server.close();

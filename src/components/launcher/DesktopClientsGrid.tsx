@@ -9,6 +9,7 @@ import type {
   InstallProgressEvent,
   UiPatchProgressEvent,
 } from "../../lib/api";
+import type { PlanRegistry } from "../../lib/planLedgerApi";
 import { APP_DISPLAY_NAMES, type NavRoute } from "../UiPrimitives";
 import { DesktopClientCard } from "./DesktopClientCard";
 
@@ -39,6 +40,8 @@ interface DesktopClientsGridProps {
   onCloseApp: (appId: AppId) => void;
   onInstallOrUpgrade: (appId: AppId) => void;
   onCancelInstall: (appId: AppId) => void;
+  planRegistry?: PlanRegistry | null;
+  onBindAppPlan?: (app: AppSnapshot, planId: string) => void;
 }
 
 export function DesktopClientsGrid({
@@ -68,6 +71,8 @@ export function DesktopClientsGrid({
   onCloseApp,
   onInstallOrUpgrade,
   onCancelInstall,
+  planRegistry = null,
+  onBindAppPlan,
 }: DesktopClientsGridProps) {
   const [draggingDesktopId, setDraggingDesktopId] = useState<AppId | null>(null);
   const [dragOverDesktopId, setDragOverDesktopId] = useState<AppId | null>(null);
@@ -273,11 +278,11 @@ export function DesktopClientsGrid({
       )}
 
       {loading ? (
-        <div className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] p-6 text-center text-[13px] text-[var(--text-secondary)]">
+        <div className="rounded-[14px] border border-[var(--border)] bg-[var(--bg-card)] p-6 text-center text-[13px] text-[var(--text-secondary)]">
           正在读取本机客户端与配置...
         </div>
       ) : (
-        <div className="flex flex-col tako-list-stack tako-stagger-list">
+        <div className="rounded-[14px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] divide-y divide-[var(--border)] overflow-hidden">
           {orderedApps.map((app, appIndex) => (
             <DesktopClientCard
               key={app.id}
@@ -296,6 +301,8 @@ export function DesktopClientsGrid({
               isBusy={Boolean(busyApps[app.id])}
               isCancelling={Boolean(cancellingApps[app.id])}
               restartRequired={Boolean(needsRestart[app.id])}
+              planRegistry={planRegistry}
+              onBindAppPlan={onBindAppPlan}
               onDragStart={handleDragStart}
               onDragOver={handleDragOver}
               onDrop={handleDrop}

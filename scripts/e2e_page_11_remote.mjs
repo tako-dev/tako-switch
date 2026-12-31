@@ -617,7 +617,8 @@ async function runDeveloperModeCollapseCheck(browser, baseUrl) {
   // Strict 简洁 ⊂ 专业 superset parity: RemoteSyncStrip must also be accessible directly on Developer Overview
   await page.getByTestId("simple-open-remote-btn").waitFor({ state: "visible" });
 
-  // Also explicitly verify navigation via General Settings -> general-open-remote-btn -> remote-dev-meta-toggle (never skipped!)
+  // Also explicitly verify navigation via Gear Menu -> General Settings -> general-open-remote-btn -> remote-dev-meta-toggle (never skipped!)
+  await page.getByTestId("topbar-gear-menu").click();
   const settingsBtn = page.getByTestId("topbar-general-settings");
   await settingsBtn.waitFor({ state: "visible" });
   await settingsBtn.click();

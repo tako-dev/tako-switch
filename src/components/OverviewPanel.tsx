@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { LayoutGrid } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { ChevronRight, LayoutGrid } from "lucide-react";
 import type {
   AppId,
   AppSnapshot,
@@ -9,6 +9,7 @@ import type {
   IdePluginId,
   IdePluginSnapshot,
 } from "../lib/api";
+import { planLedgerApi, type PlanRegistry } from "../lib/planLedgerApi";
 import { CliToolsSection } from "./CliToolsSection";
 import { RemoteSyncStrip } from "./RemoteSyncStrip";
 import { CLIENT_ORDER, IDE_PLUGIN_ORDER } from "./UiPrimitives";
@@ -30,6 +31,7 @@ import {
 
 export function OverviewPanel({
   uiMode = "developer",
+  onExpandFullView,
   dashboard,
   loading,
   onOAuthLogin,
@@ -134,6 +136,46 @@ export function OverviewPanel({
   const activeIdeTakoCount = orderedIdePlugins.filter((p) => p.mode !== "official").length;
 
   const [editingOrder, setEditingOrder] = useState(false);
+  const [planRegistry, setPlanRegistry] = useState<PlanRegistry | null>(null);
+
+  const refreshPlanRegistry = useCallback(async () => {
+    try {
+      const reg = await planLedgerApi.getPlanRegistry();
+      if (reg && Array.isArray(reg.plans)) setPlanRegistry(reg);
+    } catch {
+      // optional in legacy mocks
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshPlanRegistry();
+    const onPlansUpdated = () => void refreshPlanRegistry();
+    window.addEventListener("tako:plans-updated", onPlansUpdated);
+    return () => window.removeEventListener("tako:plans-updated", onPlansUpdated);
+  }, [refreshPlanRegistry]);
+
+  const handleBindAppPlan = async (app: AppSnapshot, nextPlanId: string) => {
+    if (nextPlanId === "__official__") {
+      onSetMode(app, "official");
+      return;
+    }
+    try {
+      const updated = await planLedgerApi.bindClientComputePlan(
+        app.id,
+        false,
+        nextPlanId === "__default__" ? null : nextPlanId,
+      );
+      if (updated) setPlanRegistry(updated);
+      if (app.mode === "official") {
+        onSetMode(app, app.id === "codex" ? "fusion" : "tako");
+      } else {
+        onNotify?.(`已切换 ${app.name} 使用的供应商`);
+      }
+      window.dispatchEvent(new CustomEvent("tako:plans-updated"));
+    } catch (err) {
+      onNotify?.(`切换供应商失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
 
   const handleSetView = (nextView: HomeEntryView) => {
     if (nextView === homeEntryView) return;
@@ -258,6 +300,8 @@ export function OverviewPanel({
           onCloseApp={onCloseApp}
           onInstallOrUpgrade={onInstallOrUpgrade}
           onCancelInstall={onCancelInstall}
+          planRegistry={planRegistry}
+          onBindAppPlan={(app, planId) => void handleBindAppPlan(app, planId)}
         />
       )}
 
@@ -441,6 +485,31 @@ export function OverviewPanel({
         onOpenGrowth={onOpenGrowth}
         onNotify={onNotify}
       />
+
+      {/* Option A Simple View Footer: Calm status + lightweight entry into Full View */}
+      {onExpandFullView && (
+        <div className="tako-simple-hint flex items-center justify-between gap-2 px-1 pt-1 text-[11.5px] text-[var(--text-muted)]">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-1.5 w-1.5 rounded-full bg-[var(--success)] shrink-0" />
+            <span>
+              {cloudSeats?.mySummary?.totalSeats
+                ? `${cloudSeats.mySummary.totalSeats}x 云端坐席已就绪`
+                : dashboard?.localGatewayHealthy
+                  ? "本地加速网关已就绪"
+                  : "点右侧按钮即可直接打开软件"}
+            </span>
+          </span>
+          <button
+            type="button"
+            data-testid="simple-expand-full-view"
+            onClick={onExpandFullView}
+            className="inline-flex items-center gap-0.5 text-[11.5px] font-medium text-[var(--accent)] hover:underline cursor-pointer"
+          >
+            <span>展开供应商、用量与扩展</span>
+            <ChevronRight className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
     </div>
   );
 }
