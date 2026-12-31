@@ -16,8 +16,8 @@ const PRIMARY_TABS: ReadonlyArray<{
   Icon: typeof Rocket;
 }> = [
   { route: "overview", testId: "primary-tab-clients", label: "启动台", Icon: Rocket },
-  { route: "plans", testId: "primary-tab-plans", label: "算力与账本", Icon: Wallet },
-  { route: "modules", testId: "primary-tab-modules", label: "模块箱", Icon: Blocks },
+  { route: "plans", testId: "primary-tab-plans", label: "账号与用量", Icon: Wallet },
+  { route: "modules", testId: "primary-tab-modules", label: "扩展功能", Icon: Blocks },
 ];
 
 export function PrimaryNavBar({

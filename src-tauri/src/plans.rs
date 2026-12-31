@@ -102,9 +102,9 @@ pub fn build_default_plan_registry(paths: &AppPaths) -> PlanRegistry {
     PlanRegistry {
         schema_version: 1, default_plan_id, client_bindings, cli_bindings: BTreeMap::new(),
         plans: vec![
-            seed_plan(PLAN_ID_OFFICIAL, "官方直连", PlanKind::Official, ProtocolDialect::OpenAiChat, String::new(), String::new(), now),
-            seed_plan(PLAN_ID_TAKO_DEFAULT, "Tako 按量算力", PlanKind::TakoPayg, ProtocolDialect::OpenAiChat, state.normalized_base_url(), main_key.as_deref().map(mask_api_key).unwrap_or_default(), now),
-            seed_plan(PLAN_ID_CLOUD_SEATS, "Tako 云端坐席", PlanKind::CloudSeats, ProtocolDialect::GeminiNative, CLOUD_SEATS_BASE_URL.into(), String::new(), now),
+            seed_plan(PLAN_ID_TAKO_DEFAULT, "Tako 账号", PlanKind::TakoPayg, ProtocolDialect::OpenAiChat, state.normalized_base_url(), main_key.as_deref().map(mask_api_key).unwrap_or_default(), now),
+            seed_plan(PLAN_ID_CLOUD_SEATS, "云端包月坐席", PlanKind::CloudSeats, ProtocolDialect::GeminiNative, CLOUD_SEATS_BASE_URL.into(), String::new(), now),
+            seed_plan(PLAN_ID_OFFICIAL, "软件官方原版", PlanKind::Official, ProtocolDialect::OpenAiChat, String::new(), String::new(), now),
         ],
     }
 }

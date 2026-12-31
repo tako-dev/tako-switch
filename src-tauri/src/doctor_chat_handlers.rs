@@ -293,8 +293,8 @@ pub(crate) async fn handle_quota_inquiry(paths: &AppPaths, masked_user_text: Str
 
     Ok(simple_reply(
         masked_user_text, had_secret_redacted,
-        format!("帮你查好啦：{detail}。你可以随时在上方「算力与账本」里查看按软件拆分的趋势明细。"),
-        vec![make_card(DoctorActionKind::QuotaReport, "当前算力与近 24 小时用量".into(), detail, None, Some(default_plan_id), None)],
+        format!("帮你查好啦：{detail}。你可以随时在上方「账号与用量」里查看详细记录。"),
+        vec![make_card(DoctorActionKind::QuotaReport, "当前账号与近 24 小时用量".into(), detail, None, Some(default_plan_id), None)],
         vec!["软件连不上，帮我全面检查修好".into(), "我有第三方接口和 Key，帮我配好".into()],
     ))
 }

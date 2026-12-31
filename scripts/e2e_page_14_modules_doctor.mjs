@@ -515,6 +515,10 @@ async function assertZeroJargonAndCleanLayout(page, label) {
       "MALFORMED_JSON_TRAIL",
       "corrupted_json",
       "vault_seal_secret",
+      "微内核状态",
+      "A/B 守护",
+      "按需能力模块箱",
+      "零内存常驻",
     ].some((w) => bodyText.includes(w));
     return { docOverflow, hasForbidden };
   });
@@ -549,11 +553,11 @@ try {
     await page.getByTestId("modules-box-panel").waitFor({ state: "visible" });
     assert.equal(await page.getByTestId("primary-tab-modules").getAttribute("data-active"), "true");
 
-    // 2. Microkernel A/B silent hot-swap status strip
+    // 2. Subtle human-friendly version footer (zero microkernel jargon)
     const strip = page.getByTestId("kernel-hotswap-strip");
     await strip.waitFor({ state: "visible" });
     const stripText = await strip.innerText();
-    assert.ok(stripText.includes("v2.4.38") && stripText.includes("热换 3 / 回滚 0"));
+    assert.ok(stripText.includes("v2.4.38") && stripText.includes("后台自动无感更新已开启"));
 
     // 3. All 6 external dynamic packs + circuit-breaker banner on client-harness
     for (const packId of [
@@ -572,18 +576,19 @@ try {
     }
     const harnessText = await page.getByTestId("pack-card-client-harness").innerText();
     assert.ok(
-      harnessText.includes("已触发熔断保护") && harnessText.includes("连续 2 次自检超时"),
-      `client-harness should show circuit-breaker banner, got: ${harnessText}`,
+      harnessText.includes("因版本更新已自动暂停保护") && harnessText.includes("连续 2 次自检超时"),
+      `client-harness should show friendly protection banner, got: ${harnessText}`,
     );
 
     await assertZeroJargonAndCleanLayout(page, `${shotPrefix}-modules-box`);
     await page.screenshot({ path: path.join(screenshotDir, `${shotPrefix}-01-modules-box.png`), fullPage: true });
 
-    // 4. Uninstall cloud-seats pack -> disk bytes drop to 0 B
+    // 4. Uninstall cloud-seats pack -> becomes 未安装 & 未占空间
     await page.getByTestId("pack-uninstall-cloud-seats").click();
-    await page.waitForFunction(() =>
-      document.querySelector('[data-testid="pack-card-cloud-seats"]')?.innerText.includes("磁盘占用 0 B"),
-    );
+    await page.waitForFunction(() => {
+      const text = document.querySelector('[data-testid="pack-card-cloud-seats"]')?.innerText ?? "";
+      return text.includes("未安装") && text.includes("未占空间");
+    });
 
     // 5. Enable uninstalled web-deploy pack -> invokes enable_dynamic_pack & navigates to webpage
     await page.getByTestId("pack-open-or-enable-web-deploy").click();

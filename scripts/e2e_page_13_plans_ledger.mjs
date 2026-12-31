@@ -420,7 +420,15 @@ async function assertZeroJargonAndCleanLayout(page, label) {
     const nav = document.querySelector('[data-testid="primary-nav-tabs"]');
     const navOverflow = nav ? nav.scrollWidth - nav.clientWidth : 0;
     const bodyText = document.body.innerText || "";
-    const hasForbidden = ["白名单", "内测", "车舱"].some((w) => bodyText.includes(w));
+    const hasForbidden = [
+      "白名单",
+      "内测",
+      "车舱",
+      "零正文环形账本",
+      "算力卡包",
+      "独立分流矩阵",
+      "TTFT",
+    ].some((w) => bodyText.includes(w));
     return { docOverflow, navOverflow, hasForbidden };
   });
   assert.ok(report.docOverflow <= 1, `[${label}] horizontal overflow=${report.docOverflow}`);
@@ -476,14 +484,15 @@ try {
     assert.equal(iconAudit.planCards, true, "All plan cards must render brand/semantic icons");
     assert.equal(iconAudit.routingCards, true, "All client routing cards must render brand icons");
 
-    // 3. Import a 3rd-party token plan with model mappings & HTTP quota probe
+    // 3. Import a 3rd-party token plan with 3 simple fields + collapsible advanced options
     await page.getByTestId("open-add-plan-modal").click();
     await page.getByTestId("plan-editor-modal").waitFor({ state: "visible" });
     await page.getByTestId("plan-input-name").fill("DeepSeek Token 包月");
-    await page.getByTestId("plan-select-protocol").selectOption("anthropic_messages");
     await page.getByTestId("plan-input-baseurl").fill("https://api.deepseek-plan.example");
     await page.getByTestId("plan-input-apikey").fill("sk-ds-9988776655443322");
 
+    await page.getByTestId("plan-toggle-advanced").click();
+    await page.getByTestId("plan-select-protocol").selectOption("anthropic_messages");
     await page.getByTestId("plan-model-mappings").getByRole("button", { name: "添加映射" }).click();
     await page.locator('input[placeholder="入站匹配 (如 claude-*)"]').fill("claude-*");
     await page.locator('input[placeholder="上游真实模型 ID"]').fill("deepseek-reasoner");
@@ -509,8 +518,8 @@ try {
     const ledgerSection = page.getByTestId("usage-ledger-section");
     await ledgerSection.waitFor({ state: "visible" });
     assert.ok(
-      (await ledgerSection.innerText()).includes("零正文环形账本 · 绝不落盘任何 Prompt 或代码"),
-      "Usage ledger must show zero-content privacy guarantee badge",
+      (await ledgerSection.innerText()).includes("仅在本地统计次数与字数，不记录任何聊天内容"),
+      "Usage ledger must show human-readable local privacy guarantee badge",
     );
     await page.getByTestId("ledger-trend-svg").waitFor({ state: "visible" });
     await page.getByTestId("ledger-events-table").getByText("claude-sonnet-5-5").waitFor({ state: "visible" });

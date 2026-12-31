@@ -59,23 +59,23 @@ impl PackId {
 
     pub fn title(&self) -> &'static str {
         match self {
-            PackId::CloudSeats => "云端坐席",
-            PackId::TakoCli => "终端 CLI 托管",
-            PackId::ClientHarness => "客户端汉化与 IDE 增强",
-            PackId::DoctorHarness => "智能配号与排障助手",
-            PackId::WebDeploy => "EdgeOne 网站一键托管",
-            PackId::RemoteAndHub => "手机远控桥与扩展市场",
+            PackId::CloudSeats => "云端包月坐席",
+            PackId::TakoCli => "命令行工具管理",
+            PackId::ClientHarness => "软件汉化与编辑器插件",
+            PackId::DoctorHarness => "智能排障与配号助手",
+            PackId::WebDeploy => "一键发网站",
+            PackId::RemoteAndHub => "手机远程与技能扩展",
         }
     }
 
     pub fn subtitle(&self) -> &'static str {
         match self {
-            PackId::CloudSeats => "双轨独立计量 Antigravity IDE / Hub 零侵入云端坐席引擎",
-            PackId::TakoCli => "按需私有沙盒安装 tako-cli 与受管运行时，零全局 PATH 污染",
-            PackId::ClientHarness => "客户端界面汉化、高效回复增强与 VS Code / Cursor / Trae 插件同步（含客户端版本兼容保护）",
-            PackId::DoctorHarness => "有问题直接说话：自动检查修复软件连接异常，或粘贴地址与密钥一句话配好第三方算力（自动备份可随时撤销）",
-            PackId::WebDeploy => "本地静态站点与前端产物一键打包发布托管",
-            PackId::RemoteAndHub => "手机远程协同 WSS 桥接守护与 MCP / Skills / Plugins / Prompts 市场",
+            PackId::CloudSeats => "开通后包月畅用 Claude 与 Gemini 专属席位，不用按次扣钱包余额。",
+            PackId::TakoCli => "一键安装和启动 Claude Code、Codex CLI 等终端编程工具。",
+            PackId::ClientHarness => "把 Claude、Antigravity 界面变成中文，或给 VS Code、Cursor 安装插件。",
+            PackId::DoctorHarness => "软件连不上、报错，或者想配自己的第三方 Key，直接跟它说话就能自动搞定。",
+            PackId::WebDeploy => "把本地做好的网页一键发布成别人能直接打开的在线网址。",
+            PackId::RemoteAndHub => "用手机随时查看电脑上的 AI 任务，或给 AI 安装联网、画图等新技能。",
         }
     }
 }

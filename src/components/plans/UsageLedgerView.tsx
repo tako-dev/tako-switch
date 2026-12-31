@@ -25,23 +25,24 @@ import {
 
 export interface UsageLedgerViewProps {
   plans: ComputePlan[];
+  loadingParent?: boolean;
   refreshSignal?: number;
   onNotify?: (msg: string) => void;
 }
 
 const WINDOW_OPTIONS = [
-  { hours: 5, label: "5h" },
-  { hours: 24, label: "24h" },
-  { hours: 168, label: "7天" },
-  { hours: 720, label: "30天" },
+  { hours: 5, label: "近 5 小时" },
+  { hours: 24, label: "今天 (24h)" },
+  { hours: 168, label: "近 7 天" },
+  { hours: 720, label: "近 30 天" },
 ] as const;
 
 const KNOWN_CLIENTS = [
   { id: "antigravity", label: "Antigravity" },
-  { id: "claude", label: "Claude Desktop" },
+  { id: "claude", label: "Claude" },
   { id: "codex", label: "Codex" },
   { id: "workbuddy", label: "WorkBuddy" },
-  { id: "claude-cli", label: "Claude Code CLI" },
+  { id: "claude-cli", label: "Claude Code" },
   { id: "codex-cli", label: "Codex CLI" },
   { id: "agy-cli", label: "AGY CLI" },
 ];
@@ -59,11 +60,25 @@ function fmtCompact(v: number): string {
   return String(Math.round(v));
 }
 
+function fmtLatency(ms?: number | null): string {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return "--";
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)} 秒`;
+  return `${Math.round(ms)} 毫秒`;
+}
+
 function fmtEventTime(tsMs: number): string {
   if (!tsMs) return "--";
   const d = new Date(tsMs);
   const p = (n: number) => String(n).padStart(2, "0");
-  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function friendlyPlanLabel(p?: ComputePlan, fallback?: string): string {
+  if (!p) return fallback || "Tako 账号";
+  if (p.kind === "tako_payg") return "Tako 账号";
+  if (p.kind === "cloud_seats") return "云端包月坐席";
+  if (p.kind === "official") return "软件官方原版";
+  return p.name;
 }
 
 export function UsageLedgerView({
@@ -93,17 +108,8 @@ export function UsageLedgerView({
     setError(null);
     try {
       const [sumRes, evRes] = await Promise.all([
-        planLedgerApi.getUsageLedgerSummary(
-          windowHours,
-          planFilter || null,
-          clientFilter || null,
-        ),
-        planLedgerApi.getUsageRecentEvents(
-          PAGE_SIZE,
-          page * PAGE_SIZE,
-          planFilter || null,
-          clientFilter || null,
-        ),
+        planLedgerApi.getUsageLedgerSummary(windowHours, planFilter || null, clientFilter || null),
+        planLedgerApi.getUsageRecentEvents(PAGE_SIZE, page * PAGE_SIZE, planFilter || null, clientFilter || null),
       ]);
       setSummary(sumRes);
       setEvents(evRes);
@@ -125,19 +131,16 @@ export function UsageLedgerView({
   }, [confirmClear]);
 
   const handleClear = async () => {
-    if (!confirmClear) {
-      setConfirmClear(true);
-      return;
-    }
+    if (!confirmClear) { setConfirmClear(true); return; }
     setClearing(true);
     try {
       await planLedgerApi.clearUsageLedger();
       setConfirmClear(false);
       setPage(0);
-      notify("本地用量账本已清空");
+      notify("已清空使用记录");
       await loadLedger();
     } catch (err) {
-      notify(`清空账本失败：${err instanceof Error ? err.message : String(err)}`);
+      notify(`清空失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setClearing(false);
     }
@@ -151,11 +154,6 @@ export function UsageLedgerView({
     return Array.from(map.entries());
   }, [summary]);
 
-  const successRate = useMemo(() => {
-    if (!summary || summary.totalRequests <= 0) return null;
-    return ((summary.successRequests / summary.totalRequests) * 100).toFixed(1);
-  }, [summary]);
-
   const series = summary?.series ?? [];
   const maxSeriesTokens = useMemo(() => {
     let maxVal = 1;
@@ -167,7 +165,7 @@ export function UsageLedgerView({
   }, [series]);
 
   const svgW = 640;
-  const svgH = 110;
+  const svgH = 104;
   const padX = 12;
   const padTop = 10;
   const plotW = svgW - padX * 2;
@@ -198,10 +196,10 @@ export function UsageLedgerView({
           <span className="h-7 w-7 rounded-[8px] bg-[var(--coral-soft)] text-[var(--coral)] inline-flex items-center justify-center shrink-0">
             <BarChart3 className="h-3.5 w-3.5" />
           </span>
-          <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)]">本地用量账本</h2>
+          <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)]">使用统计</h2>
           <span className="inline-flex items-center gap-1 text-[10.5px] font-medium px-2 py-0.5 rounded-full border border-[var(--success-border)] bg-[var(--success-soft)] text-[var(--success)]">
             <ShieldCheck className="h-3 w-3 shrink-0" />
-            <span>零正文环形账本 · 绝不落盘任何 Prompt 或代码 · 封顶 &lt; 20 MB</span>
+            <span>仅在本地统计次数与字数，不记录任何聊天内容</span>
           </span>
         </div>
 
@@ -228,7 +226,7 @@ export function UsageLedgerView({
             }`}
           >
             <Trash2 className="h-3 w-3" />
-            <span>{confirmClear ? "再次点击确认清空" : "清空账本"}</span>
+            <span>{confirmClear ? "再次点击确认清空" : "清空记录"}</span>
           </button>
         </div>
       </div>
@@ -260,8 +258,8 @@ export function UsageLedgerView({
             onChange={(e) => { setPlanFilter(e.target.value); setPage(0); }}
             className={SELECT_CLS}
           >
-            <option value="">全部套餐</option>
-            {plans.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+            <option value="">全部账号</option>
+            {plans.map((p) => <option key={p.id} value={p.id}>{friendlyPlanLabel(p)}</option>)}
           </select>
           <select
             data-testid="ledger-filter-client"
@@ -269,7 +267,7 @@ export function UsageLedgerView({
             onChange={(e) => { setClientFilter(e.target.value); setPage(0); }}
             className={SELECT_CLS}
           >
-            <option value="">全部客户端</option>
+            <option value="">全部软件</option>
             {clientOptions.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
           </select>
         </div>
@@ -277,18 +275,17 @@ export function UsageLedgerView({
 
       {error && (
         <div className="rounded-[8px] border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3 py-2 text-[12px] text-[var(--danger)]">
-          账本读取失败：{error}
+          读取失败：{error}
         </div>
       )}
 
-      {/* 4 KPI Cards with Tinted Icon Tiles */}
+      {/* 4 Human-Friendly KPI Cards */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 tabular-nums">
         <div className={KPI_CARD_CLS}>
           <div>
-            <div className="text-[11px] text-[var(--text-muted)]">总请求 / 成功率</div>
-            <div className="mt-1 flex items-baseline gap-1.5">
-              <span className="text-[16px] font-bold text-[var(--text-primary)]">{summary?.totalRequests ?? 0}</span>
-              <span className="text-[11px] font-medium text-[var(--success)]">{successRate ? `${successRate}%` : "--"}</span>
+            <div className="text-[11px] text-[var(--text-muted)]">对话次数</div>
+            <div className="mt-1 text-[16px] font-bold text-[var(--text-primary)]">
+              {summary?.totalRequests ?? 0} 次
             </div>
           </div>
           <span className="h-7 w-7 rounded-[8px] bg-[var(--success-soft)] text-[var(--success)] inline-flex items-center justify-center shrink-0">
@@ -298,10 +295,12 @@ export function UsageLedgerView({
 
         <div className={KPI_CARD_CLS}>
           <div className="min-w-0">
-            <div className="text-[11px] text-[var(--text-muted)] truncate">输入 Tokens</div>
+            <div className="text-[11px] text-[var(--text-muted)] truncate">提问字数 (Tokens)</div>
             <div className="mt-1 flex items-baseline gap-1.5 flex-wrap">
               <span className="text-[16px] font-bold text-[var(--text-primary)]">{fmtCompact(summary?.inputTokens ?? 0)}</span>
-              <span className="text-[10.5px] text-[var(--accent)]">缓存 {fmtCompact(summary?.cacheReadTokens ?? 0)}</span>
+              {(summary?.cacheReadTokens ?? 0) > 0 && (
+                <span className="text-[10.5px] text-[var(--accent)]">省流 {fmtCompact(summary?.cacheReadTokens ?? 0)}</span>
+              )}
             </div>
           </div>
           <span className="h-7 w-7 rounded-[8px] bg-[var(--accent-soft)] text-[var(--accent)] inline-flex items-center justify-center shrink-0">
@@ -311,7 +310,7 @@ export function UsageLedgerView({
 
         <div className={KPI_CARD_CLS}>
           <div>
-            <div className="text-[11px] text-[var(--text-muted)]">输出 Tokens</div>
+            <div className="text-[11px] text-[var(--text-muted)]">回答字数 (Tokens)</div>
             <div className="mt-1 text-[16px] font-bold text-[var(--text-primary)]">{fmtCompact(summary?.outputTokens ?? 0)}</div>
           </div>
           <span className="h-7 w-7 rounded-[8px] bg-[var(--coral-soft)] text-[var(--coral)] inline-flex items-center justify-center shrink-0">
@@ -321,9 +320,9 @@ export function UsageLedgerView({
 
         <div className={KPI_CARD_CLS}>
           <div>
-            <div className="text-[11px] text-[var(--text-muted)]">平均首字响应</div>
+            <div className="text-[11px] text-[var(--text-muted)]">平均响应速度</div>
             <div className="mt-1 text-[16px] font-bold text-[var(--text-primary)]">
-              {typeof summary?.avgTtftMs === "number" ? `${Math.round(summary.avgTtftMs)} ms` : "--"}
+              {fmtLatency(summary?.avgTtftMs)}
             </div>
           </div>
           <span className="h-7 w-7 rounded-[8px] bg-[var(--warning-soft)] text-[var(--warning)] inline-flex items-center justify-center shrink-0">
@@ -332,14 +331,14 @@ export function UsageLedgerView({
         </div>
       </div>
 
-      {/* Inline SVG Trend Chart + Per-Plan & Per-Client Brand Chips */}
+      {/* Trend Chart + Per-App Chips */}
       <div className="rounded-[10px] border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-2.5 flex flex-col gap-2">
         <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
-          <span>消耗趋势（输入 + 缓存 + 输出 Tokens）</span>
-          <span>峰值 {fmtCompact(maxSeriesTokens)}</span>
+          <span>使用量趋势</span>
+          {(summary?.totalRequests ?? 0) > 0 && <span>最高 {fmtCompact(maxSeriesTokens)}</span>}
         </div>
 
-        <svg data-testid="ledger-trend-svg" viewBox={`0 0 ${svgW} ${svgH}`} className="w-full h-[110px] block" role="img" aria-label="算力消耗趋势图">
+        <svg data-testid="ledger-trend-svg" viewBox={`0 0 ${svgW} ${svgH}`} className="w-full h-[104px] block" role="img" aria-label="使用量趋势图">
           <line x1={padX} y1={padTop + plotH} x2={svgW - padX} y2={padTop + plotH} stroke="var(--border)" strokeWidth="1" />
           {series.length > 0 ? (
             <>
@@ -354,7 +353,7 @@ export function UsageLedgerView({
                 return (
                   <g key={`${b.bucketTsMs}-${idx}`}>
                     <rect x={x} y={padTop + plotH - barH} width={barW} height={barH} rx="2" fill="var(--accent)" fillOpacity="0.82">
-                      <title>{`${b.label} · ${b.requests} 次 · ${fmtCompact(total)} tokens`}</title>
+                      <title>{`${b.label} · ${b.requests} 次`}</title>
                     </rect>
                     {showLabel && (
                       <text x={x + barW / 2} y={svgH - 6} textAnchor="middle" fontSize="9.5" fill="var(--text-muted)">
@@ -367,7 +366,7 @@ export function UsageLedgerView({
             </>
           ) : (
             <text x={svgW / 2} y={svgH / 2} textAnchor="middle" fontSize="11.5" fill="var(--text-muted)">
-              当前时间窗口内暂无调用记录
+              这段时间内还没有使用记录
             </text>
           )}
         </svg>
@@ -379,9 +378,8 @@ export function UsageLedgerView({
               return (
                 <span key={`p-${item.planId}`} className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[var(--bg-card)] border border-[var(--border)] text-[11px] text-[var(--text-secondary)] tabular-nums">
                   <ComputePlanBrandIcon kind={p?.kind} protocol={p?.protocol} name={item.planName || item.planId} baseUrl={p?.baseUrl} size="xs" />
-                  <span className="font-medium text-[var(--text-primary)]">{item.planName || item.planId}</span>
+                  <span className="font-medium text-[var(--text-primary)]">{friendlyPlanLabel(p, item.planName)}</span>
                   <span>{item.requests} 次</span>
-                  <span className="text-[var(--accent)]">{fmtCompact(item.inputTokens + item.outputTokens)} tok</span>
                 </span>
               );
             })}
@@ -396,25 +394,25 @@ export function UsageLedgerView({
         )}
       </div>
 
-      {/* Recent Call Events Table with Brand & Model Icons */}
+      {/* Recent Call Events Table */}
       <div className="overflow-x-auto rounded-[10px] border border-[var(--border)]">
         <table data-testid="ledger-events-table" className="w-full border-collapse text-left text-[11.5px] tabular-nums">
           <thead>
             <tr className="bg-[var(--bg-subtle)] text-[var(--text-muted)] border-b border-[var(--border)]">
               <th className="py-2 px-2.5 font-medium whitespace-nowrap">时间</th>
-              <th className="py-2 px-2 font-medium whitespace-nowrap">客户端</th>
-              <th className="py-2 px-2 font-medium whitespace-nowrap">套餐</th>
+              <th className="py-2 px-2 font-medium whitespace-nowrap">软件</th>
+              <th className="py-2 px-2 font-medium whitespace-nowrap">使用账号</th>
               <th className="py-2 px-2 font-medium whitespace-nowrap">模型</th>
-              <th className="py-2 px-2 font-medium text-right whitespace-nowrap">输入 / 缓存 / 输出</th>
-              <th className="py-2 px-2 font-medium text-right whitespace-nowrap">TTFT</th>
-              <th className="py-2 px-2.5 font-medium text-right whitespace-nowrap">状态</th>
+              <th className="py-2 px-2 font-medium text-right whitespace-nowrap">提问 / 回答</th>
+              <th className="py-2 px-2 font-medium text-right whitespace-nowrap">响应速度</th>
+              <th className="py-2 px-2.5 font-medium text-right whitespace-nowrap">结果</th>
             </tr>
           </thead>
           <tbody>
             {events.length === 0 ? (
               <tr>
                 <td colSpan={7} className="py-6 text-center text-[12px] text-[var(--text-muted)]">
-                  {loading ? "正在加载账本明细..." : "暂无调用明细记录"}
+                  {loading ? "正在读取记录..." : "暂无调用明细记录"}
                 </td>
               </tr>
             ) : (
@@ -438,14 +436,8 @@ export function UsageLedgerView({
                     </td>
                     <td className="py-1.5 px-2 text-[var(--text-secondary)] max-w-[140px]">
                       <span className="inline-flex items-center gap-1.5 max-w-full">
-                        <ComputePlanBrandIcon
-                          kind={matchedPlan?.kind}
-                          protocol={matchedPlan?.protocol}
-                          name={ev.planName || ev.planId}
-                          baseUrl={matchedPlan?.baseUrl}
-                          size="xs"
-                        />
-                        <span className="truncate">{ev.planName || ev.planId}</span>
+                        <ComputePlanBrandIcon kind={matchedPlan?.kind} protocol={matchedPlan?.protocol} name={ev.planName || ev.planId} baseUrl={matchedPlan?.baseUrl} size="xs" />
+                        <span className="truncate">{friendlyPlanLabel(matchedPlan, ev.planName)}</span>
                       </span>
                     </td>
                     <td className="py-1.5 px-2 text-[var(--text-primary)] font-mono text-[11px] max-w-[165px]">
@@ -455,14 +447,14 @@ export function UsageLedgerView({
                       </span>
                     </td>
                     <td className="py-1.5 px-2 text-right text-[var(--text-secondary)] whitespace-nowrap">
-                      {fmtCompact(ev.inputTokens)} / <span className="text-[var(--accent)]">{fmtCompact(ev.cacheReadTokens)}</span> / {fmtCompact(ev.outputTokens)}
+                      {fmtCompact(ev.inputTokens)} / {fmtCompact(ev.outputTokens)}
                     </td>
                     <td className="py-1.5 px-2 text-right text-[var(--text-secondary)] whitespace-nowrap">
-                      {typeof ev.ttftMs === "number" ? `${ev.ttftMs} ms` : "--"}
+                      {fmtLatency(ev.ttftMs)}
                     </td>
                     <td className="py-1.5 px-2.5 text-right whitespace-nowrap">
                       <span className={`inline-block px-1.5 py-0.5 rounded-[5px] text-[10.5px] font-semibold border ${badgeCls}`}>
-                        {ev.statusCode}
+                        {isOk ? "成功" : `失败 (${ev.statusCode})`}
                       </span>
                     </td>
                   </tr>
@@ -473,28 +465,29 @@ export function UsageLedgerView({
         </table>
       </div>
 
-      {/* Pagination */}
-      <div className="flex items-center justify-between text-[11.5px] text-[var(--text-muted)]">
-        <span>第 {page + 1} 页（每页 {PAGE_SIZE} 条）</span>
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            disabled={page === 0 || loading}
-            onClick={() => setPage((p) => Math.max(0, p - 1))}
-            className="h-[26px] px-2.5 rounded-[6px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] disabled:opacity-40 cursor-pointer"
-          >
-            上一页
-          </button>
-          <button
-            type="button"
-            disabled={events.length < PAGE_SIZE || loading}
-            onClick={() => setPage((p) => p + 1)}
-            className="h-[26px] px-2.5 rounded-[6px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] disabled:opacity-40 cursor-pointer"
-          >
-            下一页
-          </button>
+      {events.length >= PAGE_SIZE || page > 0 ? (
+        <div className="flex items-center justify-between text-[11.5px] text-[var(--text-muted)]">
+          <span>第 {page + 1} 页</span>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={page === 0 || loading}
+              onClick={() => setPage((p) => Math.max(0, p - 1))}
+              className="h-[26px] px-2.5 rounded-[6px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] disabled:opacity-40 cursor-pointer"
+            >
+              上一页
+            </button>
+            <button
+              type="button"
+              disabled={events.length < PAGE_SIZE || loading}
+              onClick={() => setPage((p) => p + 1)}
+              className="h-[26px] px-2.5 rounded-[6px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] disabled:opacity-40 cursor-pointer"
+            >
+              下一页
+            </button>
+          </div>
         </div>
-      </div>
+      ) : null}
     </section>
   );
 }
