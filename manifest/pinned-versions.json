@@ -9,7 +9,7 @@
     ],
     "notes": "所有桌面客户端与受控 CLI 工具（如 agy）版本由此锁文件统一管控。上线新版前须先拉取官方 changelog 分析并通过对应门禁验收（Desktop 三门禁 + Win-Lab；agy 须先在隔离测试台完成全平台真实 SHA-512 校验，并实测现役 Tako 网关模式与云端坐席代理模式），再由人工 promote 更新此文件并渲染 manifest/manifest.json 与 manifest/agy-cli/manifests/*.json。旧自研 agy-gateway 已退役，不再作为 agy 验收前置。"
   },
-  "updatedAt": "2026-12-31T07:11:39Z",
+  "updatedAt": "2026-12-31T18:57:18Z",
   "apps": {
     "dsh-tako": {
       "displayName": "DeepSeek",
@@ -111,10 +111,10 @@
     },
     "claude": {
       "displayName": "Claude Desktop",
-      "version": "20.10192.1",
+      "version": "20.12914.0",
       "status": "approved",
-      "approvedAt": "2026-12-30T07:28:22Z",
-      "changelogSummary": "Claude Desktop 20.10192.1（补丁更新 20.10192.0→20.10192.1，内嵌 Claude Code CLI 仍为 2.1.358，与 20.10192.0 一致，companionArtifacts 无需变更）。上游 RELEASES 无正文，无高危风险词命中。macOS/Windows 双平台沙盒三门禁与真汉化实测通过（TestBench run-20261230-014 / run-20261230-025，2026-12-30T07:12Z–07:22Z，exit 0，cleaned=true，双端 i18n 覆盖 2599/2601=99.92%，ion-dist.asar 6350 chunk 白名单通过，realPatch.ok=true，patchVersion=5.561df7ec，macOS codesign=True，Windows Claude.exe fuse=True / integrity_slot=False，injection 五项 3P 契约完整）。双端跨版本解包差分（20.10192.0→20.10192.1，run-20261230-026 / run-20261230-027，哈希核验 run-20261230-028 / run-20261230-029）：managedConfigSchemas.js 逐字节一致（537071 bytes，sha256 a30f1170…，1893 条字符串零增删）；en-US.json 2601→2601 键（+2/-2 常规文案替换，sha256 aef3983e…）；内嵌 claude-code 保持 2.1.358 不变；macOS Info.plist 除版本字段外零差异；Windows net45 exe 清单与 claude.exe 251089232 bytes 体积完全一致；全部 28 组 auth/region/MCP/config 风险字面量零增删，无新增登录/地区限制或 3P 注入破坏。",
+      "approvedAt": "2026-12-31T18:57:18Z",
+      "changelogSummary": "Claude Desktop 20.12914.0（minor 跨度 20.10192.1→20.12914.0，内嵌 Claude Code CLI 保持 2.1.358 不变，companionArtifacts 无需变更）。上游 RELEASES 无正文，无高危风险词命中。macOS/Windows 双平台沙盒三门禁与真汉化实测通过（TestBench run-20261231-018 / run-20261231-019，2026-12-31T18:27Z–18:42Z，exit 0，cleaned=true，双端 i18n 覆盖 2640/2644=99.85%，4 条未译，ion-dist.asar 6396 chunk 白名单通过，realPatch.ok=true，patchVersion=5.561df7ec，macOS codesign=True，Windows Claude.exe fuse=True / integrity_slot=False，injection 五项 3P 契约完整）。双端跨版本解包差分（20.10192.1→20.12914.0，run-20261231-020 / run-20261231-021，哈希核验 run-20261231-022 / run-20261231-023，风险字面量复核 run-20261231-024 / run-20261231-025，均 passed 且 cleaned=true）：安装包 sha256 macOS d96a2f6ca50aa10a2ebdb256f4d3b0de1b1e66a35552de24b405daafa516d5ba / 434457561 bytes、Windows 43422c80d611bb8fa12d1c97259d80d1616a68e31f3cd290785e19385ed6d70d / 292432544 bytes；managedConfigSchemas.js 537071→541580 bytes（sha256 3b7c99aac6548b64ab0bda9380ce817ddc366566b649d9ebc0d2e97bb492a118，1893→1910 条字符串，差异为 session host→relay 文案重构并新增 sshConfigs / selfHostedSessions 配置项，3P 注入五项契约锚点完整）；en-US.json 2601→2644 键（新增 43、移除 0、改动 0，sha256 7b3f8897c74352ad9e8d936a1daa51dc361cd421e61e1503f38f51f53cf4e4ab）；内嵌 claude-code 保持 2.1.358 不变；macOS Info.plist 除版本字段外 bundleId/urlSchemes/keys/entitlements/minSystem/loginItems/frameworkHelpers 零差异；Windows net45 可执行文件清单体积完全一致（claude.exe 251089232 bytes 不变，nupkg 更名为 20.12914.0）；风险字面量差分仅为压缩代码重命名、host→relay 文案重构与常规界面文案，无新增登录/地区限制或 3P 注入破坏。",
       "gates": {
         "localization": "pass",
         "injection": "pass",
@@ -123,33 +123,33 @@
         "dualPlatform": true,
         "macosStatus": "pass",
         "windowsStatus": "pass",
-        "macosI18nCoveragePct": 99.92,
-        "windowsI18nCoveragePct": 99.92
+        "macosI18nCoveragePct": 99.85,
+        "windowsI18nCoveragePct": 99.85
       },
       "platforms": {
         "macos-universal": {
-          "url": "https://downloads.claude.ai/releases/darwin/universal/20.10192.1/Claude-b81958af7ad0348194b33c2aca8125a96c00cdf9.zip",
-          "version": "20.10192.1",
+          "url": "https://downloads.claude.ai/releases/darwin/universal/20.12914.0/Claude-c0a659259ee1fa5e00247be63d1a97ab0588ab31.zip",
+          "version": "20.12914.0",
           "installType": "zip",
           "appBundleName": "Claude.app",
-          "size": 432804700,
-          "sha256": "7df1e1d02a05d8170906b8cc479861b04e3c0a70118644b841f3d96f7281f3c7"
+          "size": 434457561,
+          "sha256": "d96a2f6ca50aa10a2ebdb256f4d3b0de1b1e66a35552de24b405daafa516d5ba"
         },
         "windows-x64": {
-          "url": "https://downloads.claude.ai/releases/win32/x64/20.10192.1/Claude-b81958af7ad0348194b33c2aca8125a96c00cdf9.exe",
-          "version": "20.10192.1",
+          "url": "https://downloads.claude.ai/releases/win32/x64/20.12914.0/Claude-c0a659259ee1fa5e00247be63d1a97ab0588ab31.exe",
+          "version": "20.12914.0",
           "installType": "exe",
           "silentArgs": [
             "--silent"
           ],
-          "size": 291499680,
-          "sha256": "5c9afc1ed8cc10c408a4d74c08f9b3ceb5fb13972fdb9407063a077d1789f6c7"
+          "size": 292432544,
+          "sha256": "43422c80d611bb8fa12d1c97259d80d1616a68e31f3cd290785e19385ed6d70d"
         }
       },
       "companionArtifacts": {
         "claude-code": {
           "version": "2.1.358",
-          "notes": "Claude Desktop 20.10192.1 Code 模式内嵌要求的 Claude Code CLI 保持 2.1.358（与 20.10192.0 一致，无需变更）。macOS 在 hostPolicy 未开启时走 <platform>/claude.app.tar.zst（bundle 校验和），Windows 走 win32-x64/claude.exe.zst。sha256/size 取自安装包内嵌 claude-code-releases 清单（commit f6d7097ae9a8616c0119112997c410bb12a086dc，buildDate 2026-12-24T02:08:49Z，baseUrl https://downloads.claude.ai/claude-code-releases）；darwin 用 bundle 口径，win32 用 binary 口径。",
+          "notes": "Claude Desktop 20.12914.0 Code 模式内嵌要求的 Claude Code CLI 保持 2.1.358（与 20.10192.1 一致，无需变更）。macOS 在 hostPolicy 未开启时走 <platform>/claude.app.tar.zst（bundle 校验和），Windows 走 win32-x64/claude.exe.zst。sha256/size 取自安装包内嵌 claude-code-releases 清单（commit f6d7097ae9a8616c0119112997c410bb12a086dc，buildDate 2026-12-24T02:08:49Z，baseUrl https://downloads.claude.ai/claude-code-releases）；darwin 用 bundle 口径，win32 用 binary 口径。",
           "platforms": {
             "darwin-arm64": {
               "url": "https://downloads.claude.ai/claude-code-releases/2.1.358/darwin-arm64/claude.app.tar.zst",
@@ -169,17 +169,17 @@
           }
         }
       },
-      "gateNotes": "双平台三门禁全 pass（仅 anomalyAudit warn）：macOS run-20261230-014 汉化 2599/2601=99.92%（2 条未译）、ion-dist.asar 6350 chunk 通过、真汉化 realPatch.ok=true（patchVersion=5.561df7ec，codesign=True）；Windows run-20261230-025 同口径通过（Claude.exe fuse=True, integrity_slot=False）。injection 五项 3P 契约字段完整，内嵌 claude-code 保持 2.1.358（与 20.10192.0 一致，companionArtifacts 无需变更）。macOS anomalyAudit warn 为 claudeCodeVersion 2.1.335（基线）→2.1.358 预期变化；Windows warn 仅因尚无 claude.windows.json 基线档案。win11 Hyper-V 母盘未就位期间 Gate 4 冷启动按既定口径不阻塞。双端跨版本解包差分（20.10192.0→20.10192.1，run-20261230-026 macOS / run-20261230-027 Windows，哈希核验 run-20261230-028 / run-20261230-029）：managedConfigSchemas.js 逐字节一致（537071 bytes，sha256 a30f1170d95b41751bf46c0cae0f626388801593f8e1e26fb500b99463e0cb14）；en-US.json 2601→2601 键（+2/-2 常规文案键替换，sha256 aef3983e9caf1e9445547c70d0e4f93bc98979146c95d1bc6039dad95527f0ac）；macOS Info.plist 仅版本号变化，bundleId/urlSchemes/loginItems/entitlements/keys/minSystem/frameworkHelpers 零差异；Windows net45 可执行文件清单集合与 claude.exe 251089232 bytes 完全一致；全部 28 组风险字面量零增删，无新增登录地区限制或 3P 注入破坏。伴随包 companionArtifacts 保持 2.1.358 无需变更，桌面安装包国内加速镜像待合入后由 mirror-pinned 流水线补齐。",
-      "releaseNotes": "Claude Desktop 20.10192.1：同步官方最新稳定补丁版本，优化稳定性与界面细节，完整兼容 Tako 服务与简体中文界面。",
+      "gateNotes": "双平台三门禁全 pass（仅 anomalyAudit warn）：macOS run-20261231-018 汉化 2640/2644=99.85%（4 条未译）、ion-dist.asar 6396 chunk 通过、真汉化 realPatch.ok=true（patchVersion=5.561df7ec，codesign=True）；Windows run-20261231-019 同口径通过（Claude.exe fuse=True, integrity_slot=False）。injection 五项 3P 契约字段完整，内嵌 claude-code 保持 2.1.358（与 20.10192.1 一致，companionArtifacts 无需变更）。macOS anomalyAudit warn 为 claudeCodeVersion 2.1.335（基线）→2.1.358 预期变化；Windows warn 仅因尚无 claude.windows.json 基线档案。win11 Hyper-V 母盘未就位期间 Gate 4 冷启动按既定口径不阻塞。双端跨版本解包差分（20.10192.1→20.12914.0，run-20261231-020 macOS / run-20261231-021 Windows，哈希核验 run-20261231-022 / run-20261231-023，风险字面量复核 run-20261231-024 / run-20261231-025）：managedConfigSchemas.js 537071→541580 bytes（sha256 3b7c99aac6548b64ab0bda9380ce817ddc366566b649d9ebc0d2e97bb492a118，1893→1910 条字符串，差异为 session host→relay 文案重构并新增 sshConfigs / selfHostedSessions 配置项）；en-US.json 2601→2644 键（新增 43、移除 0、改动 0，sha256 7b3f8897c74352ad9e8d936a1daa51dc361cd421e61e1503f38f51f53cf4e4ab）；内嵌 claude-code 保持 2.1.358 不变；macOS Info.plist 仅版本号变化，bundleId/urlSchemes/loginItems/entitlements/keys/minSystem/frameworkHelpers 零差异；Windows net45 可执行文件清单体积完全一致（claude.exe 251089232 bytes 不变）；风险字面量差分仅为压缩代码重命名、host→relay 文案重构与常规界面文案（新增 country 条目为文档分段正则、login 为常规界面提示、inferenceCredential 为 custom3p 配置校验提示且明确支持 static），无新增登录地区限制或 3P 注入破坏。伴随包 companionArtifacts 保持 2.1.358 无需变更，桌面安装包国内加速镜像待合入后由 mirror-pinned 流水线补齐。",
+      "releaseNotes": "Claude Desktop 20.12914.0：同步官方最新稳定版本，优化稳定性与界面细节，完整兼容 Tako 服务与简体中文界面。",
       "highlights": [
-        "同步 Claude Desktop 官方最新稳定版 20.10192.1，包含常规补丁修复与稳定性优化",
+        "同步 Claude Desktop 官方最新稳定版 20.12914.0，包含常规优化与稳定性提升",
         "内置 Claude Code 保持 2.1.358，完整支持简体中文界面与 Tako 模型及内置工具",
         "采用国内高速下载，平滑升级并保留原有配置"
       ],
-      "publishedAt": "2026-12-29T21:19:27.427Z",
+      "publishedAt": "2026-12-31T07:14:16.764Z",
       "changelogUrl": "https://github.com/anthropics/claude-code/releases",
       "compatibilityNote": "已通过 macOS 与 Windows 双端兼容性、官方签名与简体中文界面验证，采用国内高速下载，安装后可直接使用 Tako 模型。",
-      "verificationAudit": "2026-12-30 TestBench macos-sandbox run-20261230-014 与 win11-sandbox run-20261230-025 双平台三门禁与真汉化实测通过（exit=0，cleaned=true）：双端 i18n 覆盖 2599/2601=99.92%（2 条未译），ion-dist.asar 6350 chunk 白名单通过，realPatch.ok=true，patchVersion=5.561df7ec，macOS codesign=True，Windows Claude.exe fuse=True / integrity_slot=False；injection 3P 五项契约字段完整，内嵌 Claude Code 保持 2.1.358（与 20.10192.0 一致，companionArtifacts 无需变更）。macOS anomalyAudit warn 为 claudeCodeVersion 2.1.335（基线）→2.1.358 预期变化；Windows warn 仅因尚无 claude.windows.json 基线档案。win11 Hyper-V 母盘未就位期间 Gate 4 冷启动按既定口径不阻塞。跨版本解包差分（20.10192.0→20.10192.1，run-20261230-026 macOS / run-20261230-027 Windows，及哈希校验 run-20261230-028 / run-20261230-029，均 passed 且 cleaned=true）：macOS 安装包 sha256=7df1e1d02a05d8170906b8cc479861b04e3c0a70118644b841f3d96f7281f3c7 / 432804700 bytes，Windows 安装包 sha256=5c9afc1ed8cc10c408a4d74c08f9b3ceb5fb13972fdb9407063a077d1789f6c7 / 291499680 bytes；managedConfigSchemas.js 逐字节一致（537071 bytes，sha256 a30f1170d95b41751bf46c0cae0f626388801593f8e1e26fb500b99463e0cb14，1893 条字符串零增删）；en-US.json 2601→2601 键（+2/-2 常规文案替换，sha256 aef3983e9caf1e9445547c70d0e4f93bc98979146c95d1bc6039dad95527f0ac）；内嵌 claude-code 保持 2.1.358 不变；macOS Info.plist 除版本字段外 bundleId/urlSchemes/keys/entitlements/minSystem/loginItems/frameworkHelpers 零差异；Windows net45 exe 清单与 claude.exe 251089232 bytes 体积完全一致；全部 28 组 auth/region/MCP/config 风险字面量零增删。"
+      "verificationAudit": "2026-12-31 TestBench macos-sandbox run-20261231-018 与 win11-sandbox run-20261231-019 双平台三门禁与真汉化实测通过（exit=0，cleaned=true）：双端 i18n 覆盖 2640/2644=99.85%（4 条未译），ion-dist.asar 6396 chunk 白名单通过，realPatch.ok=true，patchVersion=5.561df7ec，macOS codesign=True，Windows Claude.exe fuse=True / integrity_slot=False；injection 3P 五项契约字段完整，内嵌 Claude Code 保持 2.1.358（与 20.10192.1 一致，companionArtifacts 无需变更）。macOS anomalyAudit warn 为 claudeCodeVersion 2.1.335（基线）→2.1.358 预期变化；Windows warn 仅因尚无 claude.windows.json 基线档案。win11 Hyper-V 母盘未就位期间 Gate 4 冷启动按既定口径不阻塞。跨版本解包差分（20.10192.1→20.12914.0，run-20261231-020 macOS / run-20261231-021 Windows，哈希核验 run-20261231-022 / run-20261231-023，风险字面量复核 run-20261231-024 / run-20261231-025，均 passed 且 cleaned=true）：macOS 安装包 sha256=d96a2f6ca50aa10a2ebdb256f4d3b0de1b1e66a35552de24b405daafa516d5ba / 434457561 bytes，Windows 安装包 sha256=43422c80d611bb8fa12d1c97259d80d1616a68e31f3cd290785e19385ed6d70d / 292432544 bytes；managedConfigSchemas.js 537071→541580 bytes（sha256 3b7c99aac6548b64ab0bda9380ce817ddc366566b649d9ebc0d2e97bb492a118，1893→1910 条字符串，差异为 session host→relay 文案重构并新增 sshConfigs / selfHostedSessions 配置项，3P 注入五项契约锚点完整）；en-US.json 2601→2644 键（新增 43、移除 0、改动 0，sha256 7b3f8897c74352ad9e8d936a1daa51dc361cd421e61e1503f38f51f53cf4e4ab）；内嵌 claude-code 保持 2.1.358 不变；macOS Info.plist 除版本字段外 bundleId/urlSchemes/keys/entitlements/minSystem/loginItems/frameworkHelpers 零差异；Windows net45 可执行文件清单体积完全一致（claude.exe 251089232 bytes 不变，nupkg 更名为 20.12914.0）；风险字面量差分仅为压缩代码重命名、host→relay 文案重构与常规界面文案，无新增登录/地区限制或 3P 注入破坏。"
     },
     "antigravity": {
       "displayName": "Google Antigravity",
