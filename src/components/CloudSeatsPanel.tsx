@@ -2,6 +2,7 @@ import { useMemo } from "react";
 import {
   ArrowRightLeft,
   CheckCircle2,
+  Code2,
   Laptop,
   LogOut,
   Plus,
@@ -286,16 +287,30 @@ export function CloudSeatsPanel({
       {(totalPurchasedSeats > 0 || hasActiveSession) && (
         <section className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] px-[var(--density-card-px)] py-2.5 flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              data-testid="cloud-seats-launch-hub"
-              disabled={isBusy || !seatReady}
-              onClick={() => onLaunch("hub")}
-              className="tako-btn-press h-[32px] px-3.5 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
-            >
-              <Laptop className="h-3.5 w-3.5 shrink-0" />
-              <span>{busyKey === "hub:auto" ? "正在启动桌面版..." : "启动桌面版"}</span>
-            </button>
+            <div className="inline-flex items-center rounded-[8px] border border-[var(--accent-border)] overflow-hidden">
+              <button
+                type="button"
+                data-testid="cloud-seats-launch-ide"
+                disabled={isBusy || !seatReady}
+                onClick={() => onLaunch("ide")}
+                className="tako-btn-press h-[32px] px-3 bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
+              >
+                <Code2 className="h-3.5 w-3.5 shrink-0" />
+                <span>{busyKey === "ide:auto" ? "正在启动 IDE..." : "启动 IDE 编辑器"}</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="cloud-seats-launch-hub"
+                disabled={isBusy || !seatReady}
+                onClick={() => onLaunch("hub")}
+                title="启动 Antigravity Hub 桌面端"
+                className="tako-btn-press h-[32px] px-2.5 bg-[var(--accent-soft)] hover:brightness-95 text-[11.5px] font-medium text-[var(--accent)] inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap border-l border-[var(--accent-border)]"
+              >
+                <Laptop className="h-3.5 w-3.5 shrink-0" />
+                <span>{busyKey === "hub:auto" ? "启动中..." : "Hub 桌面端"}</span>
+              </button>
+            </div>
 
             <div className="inline-flex items-center rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] overflow-hidden divide-x divide-[var(--border)]">
               <button

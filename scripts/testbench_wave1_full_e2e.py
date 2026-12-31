@@ -279,7 +279,67 @@ try {
     await new Promise(r => setTimeout(r, 50));
   }
   assert.equal(readFileSync(unified, 'utf8'), personal);
-  console.log('CLEAN_SANDBOX_STANDALONE_SEAT_OK', ver);
+
+  // 2b. Verify Antigravity IDE (--detach-desktop --json) + state.vscdb personal OAuth backup & post-exit restore
+  let hasNodeSqlite = false;
+  try { await import('node:sqlite'); hasNodeSqlite = true; } catch {}
+  const ideSupportDir = process.platform === 'darwin'
+    ? join(home, 'Library', 'Application Support', 'Antigravity IDE', 'User', 'globalStorage')
+    : process.platform === 'win32'
+      ? join(home, 'AppData', 'Roaming', 'Antigravity IDE', 'User', 'globalStorage')
+      : join(home, '.config', 'Antigravity IDE', 'User', 'globalStorage');
+  mkdirSync(ideSupportDir, { recursive: true });
+  const vscdbPath = join(ideSupportDir, 'state.vscdb');
+  if (hasNodeSqlite) {
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(vscdbPath);
+    db.exec('CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);');
+    db.prepare('INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)').run('antigravityUnifiedStateSync.oauthToken', 'personal-ide-uss-token-blob');
+    db.prepare('INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)').run('history.recentlyOpenedPathsList', '{"entries":["/workspace/keep-me"]}');
+    db.close();
+  }
+  const mockIdeBin = join(root, 'Antigravity IDE.mjs');
+  const ideReadyFile = join(root, 'ide-ready.json');
+  const ideStopFile = join(root, 'ide-stop');
+  writeFileSync(mockIdeBin, `#!/usr/bin/env node
+import { writeFileSync, existsSync } from 'node:fs';
+writeFileSync(${JSON.stringify(ideReadyFile)}, JSON.stringify({ argv: process.argv.slice(2), proxy: process.env.HTTPS_PROXY || '' }));
+const iv = setInterval(() => { if (existsSync(${JSON.stringify(ideStopFile)})) { clearInterval(iv); process.exit(0); } }, 40);
+`, { mode: 0o755 });
+
+  const { stdout: ideOut } = await execFileAsync(
+    process.execPath,
+    [runtime, 'agy', 'seat', 'start', 'ide', '--restore-on-exit', '--detach-desktop', '--json', '--bin', mockIdeBin],
+    { env: { ...env, DAEMON_REAP_INTERVAL_MS: '250', TAKO_SEAT_DAEMON_REAP_MS: '250' }, encoding: 'utf8' }
+  );
+  const ideParsed = JSON.parse(ideOut.trim());
+  assert.equal(ideParsed.ok, true);
+  assert.equal(ideParsed.flavor, 'antigravity-ide');
+  assert.equal(typeof ideParsed.child_pid, 'number');
+  const tIde = Date.now();
+  while (!existsSync(ideReadyFile) && Date.now() - tIde < 5000) {
+    await new Promise(r => setTimeout(r, 40));
+  }
+  const ideLaunch = JSON.parse(readFileSync(ideReadyFile, 'utf8'));
+  assert.equal(ideLaunch.argv.includes('--refresh-token'), true);
+  assert.equal(ideLaunch.argv.some(a => a.startsWith('--proxy-server=http://127.0.0.1:')), true);
+
+  writeFileSync(ideStopFile, '1');
+  const tIdeRestore = Date.now();
+  while (readFileSync(unified, 'utf8') !== personal && Date.now() - tIdeRestore < 8000) {
+    await new Promise(r => setTimeout(r, 100));
+  }
+  assert.equal(readFileSync(unified, 'utf8'), personal);
+  if (hasNodeSqlite) {
+    const { DatabaseSync } = await import('node:sqlite');
+    const db2 = new DatabaseSync(vscdbPath);
+    const rowTok = db2.prepare('SELECT value FROM ItemTable WHERE key = ?').get('antigravityUnifiedStateSync.oauthToken');
+    const rowHist = db2.prepare('SELECT value FROM ItemTable WHERE key = ?').get('history.recentlyOpenedPathsList');
+    db2.close();
+    assert.equal(String(rowTok?.value ?? ''), 'personal-ide-uss-token-blob');
+    assert.equal(String(rowHist?.value ?? ''), '{"entries":["/workspace/keep-me"]}');
+  }
+  console.log('CLEAN_SANDBOX_STANDALONE_SEAT_AND_IDE_OK', ver);
 } finally {
   gw.close();
   rmSync(root, { recursive: true, force: true });

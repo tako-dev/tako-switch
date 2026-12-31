@@ -1801,11 +1801,13 @@ export default function App() {
       if (busyCloudSeatKey !== null) return;
       if (isBrowserPreview()) {
         const label =
-          target === "hub"
-            ? "Antigravity 桌面云端坐席"
-            : target === "tui"
-              ? "终端坐席 TUI"
-              : "Antigravity CLI 云端坐席";
+          target === "ide"
+            ? "Antigravity IDE 云端坐席"
+            : target === "hub"
+              ? "Antigravity Hub 桌面云端坐席"
+              : target === "tui"
+                ? "终端坐席 TUI"
+                : "Antigravity CLI 云端坐席";
         showTransientNote(
           `预览模式：已触发启动 ${label}${accountCode ? ` (${maskAccountCode(accountCode)})` : ""}`,
         );
@@ -1820,7 +1822,9 @@ export default function App() {
           void refreshCloudSeats();
         }, 1200);
       } catch (err) {
-        setErrorMsg(scrubCloudSeatText(String(err)));
+        setErrorMsg(
+          scrubCloudSeatText(err instanceof Error ? err.message : String(err)),
+        );
       } finally {
         setBusyCloudSeatKey(null);
       }
@@ -1847,7 +1851,9 @@ export default function App() {
         showTransientNote(scrubCloudSeatText(msg));
         await refreshCloudSeats();
       } catch (err) {
-        setErrorMsg(scrubCloudSeatText(String(err)));
+        setErrorMsg(
+          scrubCloudSeatText(err instanceof Error ? err.message : String(err)),
+        );
       } finally {
         setBusyCloudSeatKey(null);
       }

@@ -1357,34 +1357,49 @@ pub async fn launch_cloud_seat_session_for_paths(
     let normalized = target.trim().to_ascii_lowercase();
 
     match normalized.as_str() {
-        "hub" | "desktop" => {
+        "ide" | "hub" | "desktop" => {
+            let seat_client = match normalized.as_str() {
+                "hub" => "hub",
+                _ => "ide",
+            };
             let (program, prefix_args) =
                 crate::module_host::resolve_cloud_seat_runner(paths).await?;
-            let mut cmd = crate::win_quiet::quiet(std::process::Command::new(&program));
-            cmd.args(&prefix_args);
-            cmd.args(["agy", "seat", "start", "hub", "--restore-on-exit"]);
+            let mut args = vec![
+                "agy".to_string(),
+                "seat".to_string(),
+                "start".to_string(),
+                seat_client.to_string(),
+                "--restore-on-exit".to_string(),
+                "--detach-desktop".to_string(),
+                "--json".to_string(),
+            ];
             if let Some(code) = clean_account.as_deref() {
-                cmd.args(["--account", code]);
+                args.push("--account".to_string());
+                args.push(code.to_string());
             }
             if gateway_url != DEFAULT_SEAT_GATEWAY_URL {
-                cmd.args(["--gateway", &gateway_url]);
+                args.push("--gateway".to_string());
+                args.push(gateway_url);
             }
-            cmd.env("TAKO_SEAT_API_KEY", &api_key)
-                .env("TAKO_HOME", &paths.tako_dir)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            if paths.is_test {
-                cmd.env("HOME", &paths.home);
-            }
-            cmd.spawn()
-                .map_err(|e| format!("启动云端坐席桌面版失败: {e}"))?;
-            Ok(match clean_account {
-                Some(code) => format!(
-                    "正在以云端坐席模式启动 Antigravity 桌面版（节点 {}）",
-                    mask_seat_node_label(&code)
-                ),
-                None => "正在以云端坐席模式启动 Antigravity 桌面版（自动优选高额度节点）".to_string(),
+            let out =
+                exec_cloud_seat_runner_json(paths, &program, &prefix_args, args, &api_key).await?;
+            let flavor = out.get("flavor").and_then(Value::as_str);
+            let app_label = if flavor == Some("antigravity-ide")
+                || (flavor.is_none() && seat_client == "ide")
+            {
+                "Antigravity IDE"
+            } else {
+                "Antigravity 桌面版"
+            };
+            let node_label = out
+                .get("account_code")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(mask_seat_node_label)
+                .or_else(|| clean_account.as_deref().map(mask_seat_node_label));
+            Ok(match node_label {
+                Some(tag) => format!("已以云端坐席模式启动 {app_label}（节点 {tag}）"),
+                None => format!("已以云端坐席模式启动 {app_label}（自动优选高额度节点）"),
             })
         }
         "cli" => {
@@ -1426,6 +1441,83 @@ fn mask_seat_node_label(code: &str) -> String {
     format!("U20-••{}", &hex[..4].to_ascii_uppercase())
 }
 
+fn strip_ansi_codes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch == '\x07' {
+                            break;
+                        }
+                        if ch == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn clean_seat_error_text(raw: &str) -> String {
+    let stripped = strip_ansi_codes(raw);
+    let trimmed = stripped.trim();
+    trimmed
+        .strip_prefix('✗')
+        .or_else(|| trimmed.strip_prefix('✖'))
+        .map(str::trim)
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+fn parse_seat_runner_json(raw: &str) -> Option<Value> {
+    let cleaned = strip_ansi_codes(raw);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        return Some(val);
+    }
+    for line in trimmed.lines().rev() {
+        let line = line.trim();
+        if line.starts_with('{') && line.ends_with('}') {
+            if let Ok(val) = serde_json::from_str::<Value>(line) {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn extract_json_error_message(val: &Value) -> Option<String> {
+    val.get("error")
+        .and_then(Value::as_str)
+        .or_else(|| val.get("message").and_then(Value::as_str))
+        .map(clean_seat_error_text)
+        .filter(|s| !s.is_empty())
+}
+
 async fn exec_cloud_seat_runner_json(
     paths: &AppPaths,
     program: &std::path::Path,
@@ -1439,30 +1531,46 @@ async fn exec_cloud_seat_runner_json(
         .args(&args)
         .env("TAKO_SEAT_API_KEY", api_key)
         .env("TAKO_HOME", &paths.tako_dir)
+        .env("TAKO_NO_PAUSE_ON_ERROR", "1")
         .stdin(Stdio::null());
     if paths.is_test {
         std_cmd.env("HOME", &paths.home);
     }
     let mut cmd = tokio::process::Command::from(std_cmd);
     cmd.kill_on_drop(true);
-    let output = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+    let output = tokio::time::timeout(Duration::from_secs(25), cmd.output())
         .await
-        .map_err(|_| "执行云端坐席运行时指令超时（20s）".to_string())?
+        .map_err(|_| "执行云端坐席运行时指令超时（25s）".to_string())?
         .map_err(|e| format!("执行云端坐席运行时指令失败: {e}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    let parsed = serde_json::from_str::<Value>(&stdout).ok();
+    let parsed_stdout = parse_seat_runner_json(&stdout);
+    let parsed_stderr = parse_seat_runner_json(&stderr);
     if !output.status.success() {
-        let msg = parsed
+        let msg = parsed_stdout
             .as_ref()
-            .and_then(|v| v.get("error").and_then(Value::as_str))
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or(if !stderr.is_empty() { Some(stderr) } else { None })
+            .and_then(extract_json_error_message)
+            .or_else(|| parsed_stderr.as_ref().and_then(extract_json_error_message))
+            .or_else(|| {
+                let cleaned = clean_seat_error_text(&stderr);
+                if cleaned.is_empty() {
+                    None
+                } else {
+                    Some(cleaned)
+                }
+            })
+            .or_else(|| {
+                let cleaned = clean_seat_error_text(&stdout);
+                if cleaned.is_empty() {
+                    None
+                } else {
+                    Some(cleaned)
+                }
+            })
             .unwrap_or_else(|| "云端坐席指令执行失败".to_string());
         return Err(msg);
     }
-    Ok(parsed.unwrap_or(Value::Null))
+    Ok(parsed_stdout.unwrap_or(Value::Null))
 }
 
 pub async fn run_cloud_seat_action_for_paths(
@@ -1565,7 +1673,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
-            for _ in 0..4 {
+            for _ in 0..16 {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
@@ -1956,5 +2064,150 @@ mod tests {
             win_cmd,
             "& 'C:\\Program Files (x86)\\Node\\node.exe' 'C:\\Users\\O''Brian\\.tako\\agy-seat-runtime.mjs' 'start' 'cli' '--restore-on-exit' '--account' 'ultra-own-s2'"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn desktop_launch_supports_ide_and_hub_with_detach_json_and_surfaces_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        save_switch_auth(&paths, Some("sk-test-key"), None, Some("manual")).unwrap();
+
+        let mode_file = tmp.path().join("runner-mode.txt");
+        let log_file = tmp.path().join("runner-log.txt");
+        let fake_js = paths.tako_dir.join("bin").join("bun");
+        fs::create_dir_all(fake_js.parent().unwrap()).unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+printf 'ENV=%s\nARGS=%s\n' "$TAKO_NO_PAUSE_ON_ERROR" "$*" > "{log}"
+MODE=$(cat "{mode}")
+case "$MODE" in
+  ide)
+    echo '{{"ok":true,"flavor":"antigravity-ide","account_code":"ultra-own-s2"}}'
+    exit 0
+    ;;
+  hub)
+    echo '{{"ok":true,"flavor":"antigravity-hub","account_code":"ultra-own-s2"}}'
+    exit 0
+    ;;
+  desktop-auto)
+    echo '{{"ok":true,"flavor":"antigravity-ide"}}'
+    exit 0
+    ;;
+  err-stdout-json)
+    echo '{{"ok":false,"error":"当前账号已在另一终端占用活跃坐席（SEAT_IN_USE）"}}'
+    exit 1
+    ;;
+  err-stderr-json)
+    printf '\033[31m{{"ok":false,"error":"✗ 设备数量已达本月上限（MONTHLY_DEVICE_LIMIT_REACHED）"}}\033[0m\n' >&2
+    exit 1
+    ;;
+  err-stderr-plain)
+    printf '\033[31m✗ 未检测到本地 Antigravity IDE 安装路径\033[0m\n' >&2
+    exit 1
+    ;;
+esac
+exit 1
+"#,
+            log = log_file.display(),
+            mode = mode_file.display()
+        );
+        fs::write(&fake_js, script).unwrap();
+        fs::set_permissions(&fake_js, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mjs_bytes = b"// standalone agy-seat-runtime.mjs for launch tests\n";
+        let mjs_path = crate::module_host::module_versions_dir(&paths, "cloud-seats")
+            .join("1.0.1")
+            .join("agy-seat-runtime.mjs");
+        write_atomic(&mjs_path, mjs_bytes, false).unwrap();
+        crate::module_host::activate_module_version(
+            &paths,
+            "cloud-seats",
+            "1.0.1",
+            &crate::module_host::sha256_hex(mjs_bytes),
+        )
+        .unwrap();
+
+        let (ok_url, h_ok) = spawn_mock_seat_gateway(true).await;
+
+        // 1. "ide" passes agy seat start ide --restore-on-exit --detach-desktop --json with TAKO_NO_PAUSE_ON_ERROR=1
+        fs::write(&mode_file, "ide").unwrap();
+        let ide_msg = launch_cloud_seat_session_for_paths(&paths, "ide".into(), None, Some(&ok_url))
+            .await
+            .unwrap();
+        assert!(
+            ide_msg.starts_with("已以云端坐席模式启动 Antigravity IDE（节点 U20-••"),
+            "unexpected ide_msg: {ide_msg}"
+        );
+        assert!(!ide_msg.contains("ultra-own-s2"));
+        let ide_log = fs::read_to_string(&log_file).unwrap();
+        assert!(ide_log.contains("ENV=1\n"), "TAKO_NO_PAUSE_ON_ERROR=1 missing: {ide_log}");
+        assert!(
+            ide_log.contains("agy seat start ide --restore-on-exit --detach-desktop --json"),
+            "ide launch args mismatch: {ide_log}"
+        );
+        assert!(ide_log.contains(&format!("--gateway {ok_url}")));
+
+        // 2. "hub" passes agy seat start hub --restore-on-exit --detach-desktop --json
+        fs::write(&mode_file, "hub").unwrap();
+        let hub_msg = launch_cloud_seat_session_for_paths(&paths, "hub".into(), None, Some(&ok_url))
+            .await
+            .unwrap();
+        assert!(
+            hub_msg.starts_with("已以云端坐席模式启动 Antigravity 桌面版（节点 U20-••"),
+            "unexpected hub_msg: {hub_msg}"
+        );
+        let hub_log = fs::read_to_string(&log_file).unwrap();
+        assert!(hub_log.contains("ENV=1\n"));
+        assert!(
+            hub_log.contains("agy seat start hub --restore-on-exit --detach-desktop --json"),
+            "hub launch args mismatch: {hub_log}"
+        );
+
+        // 3. "desktop" alias maps to "ide" and falls back to auto node phrasing when account_code omitted
+        fs::write(&mode_file, "desktop-auto").unwrap();
+        let desktop_msg =
+            launch_cloud_seat_session_for_paths(&paths, "desktop".into(), None, Some(&ok_url))
+                .await
+                .unwrap();
+        assert_eq!(
+            desktop_msg,
+            "已以云端坐席模式启动 Antigravity IDE（自动优选高额度节点）"
+        );
+        let desktop_log = fs::read_to_string(&log_file).unwrap();
+        assert!(
+            desktop_log.contains("agy seat start ide --restore-on-exit --detach-desktop --json"),
+            "desktop alias args mismatch: {desktop_log}"
+        );
+
+        // 4. Startup failure with JSON error on stdout surfaces exact error instead of swallowing it
+        fs::write(&mode_file, "err-stdout-json").unwrap();
+        let err_stdout =
+            launch_cloud_seat_session_for_paths(&paths, "ide".into(), None, Some(&ok_url))
+                .await
+                .unwrap_err();
+        assert_eq!(err_stdout, "当前账号已在另一终端占用活跃坐席（SEAT_IN_USE）");
+
+        // 5. Startup failure with ANSI-wrapped JSON error on stderr strips ANSI and leading "✗ "
+        fs::write(&mode_file, "err-stderr-json").unwrap();
+        let err_stderr_json =
+            launch_cloud_seat_session_for_paths(&paths, "hub".into(), None, Some(&ok_url))
+                .await
+                .unwrap_err();
+        assert_eq!(
+            err_stderr_json,
+            "设备数量已达本月上限（MONTHLY_DEVICE_LIMIT_REACHED）"
+        );
+
+        // 6. Plain ANSI stderr error strips escape codes and leading "✗ "
+        fs::write(&mode_file, "err-stderr-plain").unwrap();
+        let err_stderr_plain =
+            launch_cloud_seat_session_for_paths(&paths, "ide".into(), None, Some(&ok_url))
+                .await
+                .unwrap_err();
+        assert_eq!(err_stderr_plain, "未检测到本地 Antigravity IDE 安装路径");
+
+        h_ok.abort();
     }
 }

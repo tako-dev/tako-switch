@@ -422,3 +422,37 @@ async fn bun_on_demand_verifies_shasums256_and_extracts_zip_atomically() {
     assert_eq!(fs::read(&installed).unwrap(), fake_bun_bytes);
     srv.abort();
 }
+
+#[test]
+fn seat_js_runtime_requires_unflagged_node_sqlite_and_rejects_older_node() {
+    assert!(!crate::edgeone::node_version_supports_sqlite("v18.20.4"));
+    assert!(!crate::edgeone::node_version_supports_sqlite("v20.18.1"));
+    assert!(!crate::edgeone::node_version_supports_sqlite("v22.5.0"));
+    assert!(!crate::edgeone::node_version_supports_sqlite("v22.12.0"));
+    assert!(!crate::edgeone::node_version_supports_sqlite("v23.3.0"));
+    assert!(crate::edgeone::node_version_supports_sqlite("v22.13.0"));
+    assert!(crate::edgeone::node_version_supports_sqlite("v22.14.0"));
+    assert!(crate::edgeone::node_version_supports_sqlite("v23.4.0"));
+    assert!(crate::edgeone::node_version_supports_sqlite("24.1.0"));
+    assert!(crate::edgeone::node_version_supports_sqlite("v26.13.0"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(tmp.path());
+        let node20 = node_exe_in_dir(&paths.tako_dir.join("runtimes").join("node"));
+        fs::create_dir_all(node20.parent().unwrap()).unwrap();
+        fs::write(&node20, b"#!/bin/sh\necho v20.18.1\n").unwrap();
+        fs::set_permissions(&node20, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            resolve_js_runtime_sync(&paths),
+            None,
+            "Node 20 lacks node:sqlite and must not be chosen for agy-seat-runtime.mjs"
+        );
+
+        fs::write(&node20, b"#!/bin/sh\necho v22.14.0\n").unwrap();
+        fs::set_permissions(&node20, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(resolve_js_runtime_sync(&paths), Some(node20));
+    }
+}

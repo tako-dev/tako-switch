@@ -913,6 +913,25 @@ fn extract_node_archive(archive_path: &Path, extract_root: &Path) -> Result<Path
         .ok_or_else(|| "解压 Node.js 压缩包后未找到有效目录".to_string())
 }
 
+pub fn node_version_supports_sqlite(raw: &str) -> bool {
+    let token = raw.split_whitespace().next().unwrap_or("").trim();
+    let stripped = token
+        .strip_prefix('v')
+        .or_else(|| token.strip_prefix('V'))
+        .unwrap_or(token);
+    let core = stripped.split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.');
+    let Some(major) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+        return false;
+    };
+    let minor = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    match major {
+        22 => minor >= 13,
+        23 => minor >= 4,
+        m => m >= 24,
+    }
+}
+
 pub async fn ensure_node_runtime<F>(paths: &AppPaths, emit: &F) -> Result<ResolvedNode, String>
 where
     F: Fn(EdgeOneProgressEvent),
@@ -920,12 +939,27 @@ where
     if let Some(existing) = resolve_node_runtime(paths) {
         return Ok(existing);
     }
+    ensure_managed_node_runtime(paths, emit).await
+}
+
+pub async fn ensure_managed_node_runtime<F>(
+    paths: &AppPaths,
+    emit: &F,
+) -> Result<ResolvedNode, String>
+where
+    F: Fn(EdgeOneProgressEvent),
+{
+    if let Some(existing) =
+        resolve_managed_node(paths).filter(|m| node_version_supports_sqlite(&m.version))
+    {
+        return Ok(existing);
+    }
 
     emit(EdgeOneProgressEvent {
         stage: "node".to_string(),
         percent: 5,
         message: format!(
-            "未检测到 Node.js 18+，正在从国内镜像自动准备 Node.js {EDGEONE_MANAGED_NODE_VERSION}..."
+            "未检测到兼容 Node.js 运行时，正在从国内镜像自动准备 Node.js {EDGEONE_MANAGED_NODE_VERSION}..."
         ),
         login_url: None,
     });

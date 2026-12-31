@@ -1763,7 +1763,7 @@ export interface CloudSeatsSnapshot {
   usageTelemetry?: CloudSeatUsageTelemetry | null;
 }
 
-export type CloudSeatLaunchTarget = "hub" | "cli" | "tui";
+export type CloudSeatLaunchTarget = "ide" | "hub" | "cli" | "tui";
 export type CloudSeatActionKind = "switch" | "release";
 
 export const api = {

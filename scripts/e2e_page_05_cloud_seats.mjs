@@ -293,7 +293,10 @@ function installCloudSeatsTauriMock(config) {
         case "get_cloud_seats_snapshot":
           return clone(cloudSeatsSnapshot);
         case "launch_cloud_seat_session":
-          return `已通过原生运行时启动坐席会话 (${args.target})`;
+          if (config.launchErrorByTarget?.[args.target]) {
+            throw config.launchErrorByTarget[args.target];
+          }
+          return `已以云端坐席模式启动 ${args.target === "ide" ? "Antigravity IDE" : args.target === "hub" ? "Antigravity 桌面版" : args.target}`;
         case "run_cloud_seat_action":
           if (args.action === "release" && config.clearLeaseOnRelease) {
             cloudSeatsSnapshot.activeLeases = [];
@@ -788,6 +791,7 @@ try {
 
     // Verify ALL launch/hot-switch/release buttons are enabled & fire exact IPC payloads
     // even when takoCliInstalled === false!
+    const btnIde = panel.getByTestId("cloud-seats-launch-ide");
     const btnHub = panel.getByTestId("cloud-seats-launch-hub");
     const btnCli = panel.getByTestId("cloud-seats-launch-cli");
     const btnTui = panel.getByTestId("cloud-seats-launch-tui");
@@ -797,6 +801,7 @@ try {
     const btnRefresh = panel.getByTestId("cloud-seats-refresh");
 
     for (const [name, locator] of [
+      ["launch-ide", btnIde],
       ["launch-hub", btnHub],
       ["launch-cli", btnCli],
       ["launch-tui", btnTui],
@@ -813,6 +818,7 @@ try {
     }
 
     if (theme === "light") {
+      await btnIde.click();
       await btnHub.click();
       await btnCli.click();
       await btnTui.click();
@@ -829,6 +835,7 @@ try {
         .filter((c) => c.command === "launch_cloud_seat_session")
         .map((c) => c.args);
       assert.deepEqual(launchCalls, [
+        { target: "ide", accountCode: null },
         { target: "hub", accountCode: null },
         { target: "cli", accountCode: null },
         { target: "tui", accountCode: null },
@@ -896,6 +903,11 @@ try {
       await panel.getByTestId("cloud-seats-bound-devices").count(),
       0,
       `Scenario B (${theme}): empty bound devices card should not clutter 0-seat view`,
+    );
+    assert.equal(
+      await panel.getByTestId("cloud-seats-launch-ide").count(),
+      0,
+      `Scenario B (${theme}): launch ide bar must be hidden when 0 seats & no active lease`,
     );
     assert.equal(
       await panel.getByTestId("cloud-seats-launch-hub").count(),
@@ -1023,6 +1035,47 @@ try {
     await context.close();
   }
   console.log("PASS Scenario C: Bound Devices 2/2 limit (unbindsRemaining=1 vs 0 locked)");
+
+  // =========================================================================
+  // SCENARIO D: Desktop Launch Error Surfacing (IDE & Hub IPC rejection)
+  // =========================================================================
+  {
+    const ideErrMsg = "当前账号已在另一终端占用活跃坐席（SEAT_IN_USE）";
+    const hubErrMsg = "设备数量已达本月上限（MONTHLY_DEVICE_LIMIT_REACHED）";
+    const { context, page, panel, pageErrors } = await openCloudSeatsPage({
+      theme: "light",
+      cloudSeats: buildActive35xSnapshot(),
+      launchErrorByTarget: {
+        ide: ideErrMsg,
+        hub: hubErrMsg,
+      },
+    });
+
+    await panel.getByTestId("cloud-seats-launch-ide").click();
+    await page.getByText(ideErrMsg).waitFor({ state: "visible" });
+    const bodyAfterIde = await page.evaluate(() => document.body.innerText);
+    assert.ok(
+      bodyAfterIde.includes(ideErrMsg),
+      "Scenario D: IDE launch rejection must surface error text in UI",
+    );
+    assert.equal(
+      bodyAfterIde.includes("已以云端坐席模式启动"),
+      false,
+      "Scenario D: IDE launch failure must not show success toast",
+    );
+
+    await panel.getByTestId("cloud-seats-launch-hub").click();
+    await page.getByText(hubErrMsg).waitFor({ state: "visible" });
+    const bodyAfterHub = await page.evaluate(() => document.body.innerText);
+    assert.ok(
+      bodyAfterHub.includes(hubErrMsg),
+      "Scenario D: Hub launch rejection must surface error text in UI",
+    );
+
+    assert.deepEqual(pageErrors, [], `Scenario D pageerror: ${pageErrors.join("; ")}`);
+    await context.close();
+  }
+  console.log("PASS Scenario D: Desktop Launch Error Surfacing (IDE & Hub IPC rejection)");
 
   console.log(
     `ALL PAGE 05 CLOUD SEATS E2E SCENARIOS PASSED (${savedScreenshots.length} high-res screenshots saved)`,

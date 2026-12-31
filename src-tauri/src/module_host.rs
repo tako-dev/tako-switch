@@ -269,20 +269,43 @@ fn node_exe_in_dir(dir: &Path) -> PathBuf {
     }
 }
 
+fn seat_node_exe_supported(exe: &Path, allow_unversioned_test_stub: bool) -> bool {
+    if !exe.is_file() {
+        return false;
+    }
+    let out = crate::win_quiet::quiet(std::process::Command::new(exe))
+        .arg("-v")
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {
+            let stdout = String::from_utf8_lossy(&o.stdout);
+            if let Some((ver, _)) = crate::adapters::parse_node_version(&stdout) {
+                crate::edgeone::node_version_supports_sqlite(&ver)
+            } else {
+                allow_unversioned_test_stub
+            }
+        }
+        _ => allow_unversioned_test_stub,
+    }
+}
+
 pub fn resolve_js_runtime_sync(paths: &AppPaths) -> Option<PathBuf> {
     let rt_node = paths.tako_dir.join("runtimes").join("node");
-    if node_exe_in_dir(&rt_node).is_file() {
-        return Some(node_exe_in_dir(&rt_node));
+    let direct_cand = node_exe_in_dir(&rt_node);
+    if seat_node_exe_supported(&direct_cand, paths.is_test) {
+        return Some(direct_cand);
     }
     if let Ok(entries) = fs::read_dir(&rt_node) {
         for entry in entries.flatten() {
             let cand = node_exe_in_dir(&entry.path());
-            if cand.is_file() {
+            if seat_node_exe_supported(&cand, paths.is_test) {
                 return Some(cand);
             }
         }
     }
-    if let Some(m) = crate::edgeone::resolve_managed_node(paths).filter(|m| m.major >= 20) {
+    if let Some(m) = crate::edgeone::resolve_managed_node(paths)
+        .filter(|m| crate::edgeone::node_version_supports_sqlite(&m.version))
+    {
         return Some(m.node_exe);
     }
     let bun_name = if cfg!(windows) { "bun.exe" } else { "bun" };
@@ -298,7 +321,12 @@ pub fn resolve_js_runtime_sync(paths: &AppPaths) -> Option<PathBuf> {
         return None;
     }
     let sys = crate::adapters::detect_node_runtime();
-    if sys.available && sys.major.unwrap_or(0) >= 20 {
+    if sys.available
+        && sys
+            .version
+            .as_deref()
+            .is_some_and(crate::edgeone::node_version_supports_sqlite)
+    {
         if let Some(p) = sys.node_path.map(PathBuf::from).filter(|p| p.is_file()) {
             return Some(p);
         }
@@ -317,7 +345,9 @@ pub async fn ensure_js_runtime_on_demand(paths: &AppPaths) -> Result<PathBuf, St
     if paths.is_test {
         return Err("测试模式下未检测到托管 JS 运行时".to_string());
     }
-    Ok(crate::edgeone::ensure_node_runtime(paths, &|_| {}).await?.node_exe)
+    Ok(crate::edgeone::ensure_managed_node_runtime(paths, &|_| {})
+        .await?
+        .node_exe)
 }
 
 pub fn is_seat_runtime_ready(paths: &AppPaths) -> bool {
