@@ -255,6 +255,55 @@ pub fn join_upstream_url(base_url: &str, endpoint_path_and_query: &str) -> Strin
     }
 }
 
+fn finalize_gateway_target(
+    inbound: InboundRouteInfo,
+    plan: ComputePlan,
+) -> ResolvedGatewayTarget {
+    let is_inference = is_inference_endpoint(&inbound.stripped_path_and_query);
+    let (effective_protocol, effective_base_url) =
+        plan.effective_protocol_and_base_url(inbound.inbound_dialect);
+    let needs_dialect_conversion = is_inference
+        && inbound.inbound_dialect != effective_protocol
+        && plan.kind == PlanKind::ThirdPartyTokenPlan;
+
+    let endpoint = if needs_dialect_conversion {
+        let model_hint = plan.effective_default_model().unwrap_or("default");
+        target_endpoint_path(effective_protocol, model_hint, false)
+    } else {
+        inbound.stripped_path_and_query.clone()
+    };
+    let upstream_url = join_upstream_url(effective_base_url, &endpoint);
+
+    ResolvedGatewayTarget {
+        inbound,
+        plan,
+        needs_dialect_conversion,
+        upstream_url,
+    }
+}
+
+/// Builds a `ResolvedGatewayTarget` explicitly targeting `plan_id` (used for `byok--<plan_id>--<model>`
+/// appended-menu model routing while Tako remains the client's default engine).
+pub fn resolve_explicit_plan_gateway_target(
+    reg: &PlanRegistry,
+    plan_id: &str,
+    path_and_query: &str,
+    has_anthropic_header: bool,
+) -> Result<ResolvedGatewayTarget, String> {
+    let mut inbound = classify_inbound_request(path_and_query, has_anthropic_header);
+    if inbound.client_label == "codex-managed" {
+        inbound.client_label = "codex".to_string();
+    }
+    inbound.explicit_plan_override = Some(plan_id.to_string());
+    let plan = reg
+        .plans
+        .iter()
+        .find(|p| p.id == plan_id && p.enabled && p.kind == PlanKind::ThirdPartyTokenPlan)
+        .ok_or_else(|| format!("自带密钥算力计划不存在或未启用: {plan_id}"))?
+        .clone();
+    Ok(finalize_gateway_target(inbound, plan))
+}
+
 /// Resolves the target `ComputePlan`, dialect-conversion flag, and upstream URL.
 pub fn resolve_gateway_target(
     reg: &PlanRegistry,
@@ -269,8 +318,8 @@ pub fn resolve_gateway_target(
     } else if inbound.client_label == "claude-code" {
         if let Some(cli_plan_id) = reg
             .cli_bindings
-            .get("claude-cli")
-            .or_else(|| reg.cli_bindings.get("claude-code"))
+            .get("claude-code")
+            .or_else(|| reg.cli_bindings.get("claude-cli"))
         {
             find_enabled(cli_plan_id)
                 .or_else(|| reg.resolve_plan_for_app(AppId::Claude))
@@ -306,25 +355,7 @@ pub fn resolve_gateway_target(
     }
     .clone();
 
-    let is_inference = is_inference_endpoint(&inbound.stripped_path_and_query);
-    let needs_dialect_conversion = is_inference
-        && inbound.inbound_dialect != plan.protocol
-        && plan.kind == PlanKind::ThirdPartyTokenPlan;
-
-    let endpoint = if needs_dialect_conversion {
-        let model_hint = plan.default_upstream_model.as_deref().unwrap_or("default");
-        target_endpoint_path(plan.protocol, model_hint, false)
-    } else {
-        inbound.stripped_path_and_query.clone()
-    };
-    let upstream_url = join_upstream_url(&plan.base_url, &endpoint);
-
-    Ok(ResolvedGatewayTarget {
-        inbound,
-        plan,
-        needs_dialect_conversion,
-        upstream_url,
-    })
+    Ok(finalize_gateway_target(inbound, plan))
 }
 
 #[cfg(test)]
@@ -341,8 +372,14 @@ mod tests {
             kind,
             protocol,
             base_url: base_url.into(),
+            anthropic_base_url: None,
             secret_handle: String::new(),
             masked_key: String::new(),
+            append_to_menus: kind == PlanKind::ThirdPartyTokenPlan,
+            models: Vec::new(),
+            opus_model: None,
+            sonnet_model: None,
+            haiku_model: None,
             model_mappings: BTreeMap::new(),
             default_upstream_model: None,
             extra_headers: BTreeMap::new(),

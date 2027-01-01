@@ -2960,6 +2960,7 @@ pub fn load_workbuddy_model_catalog(
         }
         _ => {}
     }
+    super::byok_catalog::append_byok_models_to_workbuddy_specs(paths, &mut selected);
     Some(selected)
 }
 
@@ -4449,9 +4450,11 @@ pub(super) async fn handle_models_list(
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
             let _ = write_atomic(&agy_discovery_path(&state.paths), now.as_millis().to_string().as_bytes(), true);
         }
+        let mut out_body = listing.body;
+        super::byok_catalog::append_byok_models_to_antigravity_catalog(&state.paths, &mut out_body);
         return Response::builder()
             .header("content-type", "application/json; charset=utf-8")
-            .body(full_body(listing.body.to_string()))
+            .body(full_body(out_body.to_string()))
             .unwrap();
     }
     match upstream {
@@ -4469,6 +4472,15 @@ pub(super) async fn handle_model_info(
     query: Option<&str>,
     incoming_headers: &hyper::HeaderMap,
 ) -> Response<ProxyBody> {
+    if let Some(byok_info) =
+        super::byok_catalog::try_build_byok_antigravity_model_info(&state.paths, requested_model)
+    {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json; charset=utf-8")
+            .body(full_body(byok_info.to_string()))
+            .unwrap();
+    }
     let switch_state = read_switch_state(&state.paths);
     let base_url = switch_state.normalized_base_url();
     let effective_route =
@@ -4695,7 +4707,12 @@ pub(super) async fn handle_codex_models(
                     pricing.client_presets.as_ref(),
                     Some(&codex_roster),
                 );
-                let catalog = filter_codex_models_catalog(&full_catalog, &codex_filter);
+                let mut catalog = filter_codex_models_catalog(&full_catalog, &codex_filter);
+                super::byok_catalog::append_byok_models_to_codex_catalog(
+                    &state.paths,
+                    &mut catalog,
+                    false,
+                );
                 if let Ok(out_bytes) = serde_json::to_vec(&catalog) {
                     return Response::builder()
                         .status(StatusCode::OK)
@@ -4804,11 +4821,15 @@ pub(super) async fn handle_claude_models(
                 let required_ids = local_subagent.referenced_model_ids();
                 let ensure_haiku_tier = switch_state.ui_mode == crate::config::UiMode::Simple
                     || switch_state.model_filters.claude.mode != ModelFilterMode::Custom;
-                let filtered = filter_claude_models_catalog_with_options(
+                let mut filtered = filter_claude_models_catalog_with_options(
                     &full_catalog,
                     &claude_filter,
                     &required_ids,
                     ensure_haiku_tier,
+                );
+                super::byok_catalog::append_byok_models_to_claude_catalog(
+                    &state.paths,
+                    &mut filtered,
                 );
                 let catalog = encode_claude_models_response_wire_ids(filtered);
                 if let Ok(out_bytes) = serde_json::to_vec(&catalog) {

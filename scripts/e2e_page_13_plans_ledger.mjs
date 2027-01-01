@@ -465,7 +465,11 @@ try {
   browser = await launchBrowser(chromium);
 
   async function runScenario(theme, viewport, shotPrefix) {
-    const context = await browser.newContext({ viewport, deviceScaleFactor: 2 });
+    const context = await browser.newContext({
+      viewport,
+      deviceScaleFactor: 2,
+      reducedMotion: "reduce",
+    });
     const page = await context.newPage();
     const pageErrors = [];
     page.on("pageerror", (err) => pageErrors.push(err.message));
@@ -479,10 +483,14 @@ try {
     await page.getByTestId("plans-and-ledger-panel").waitFor({ state: "visible" });
     assert.equal(await page.getByTestId("primary-tab-plans").getAttribute("data-active"), "true");
 
-    // 2. Verify Magpie-style single white card list rows + crisp vector icons
+    // 2. Verify Tako Dual-Engine Crown Hero Stage + crisp vector icons
+    await page.getByTestId("tako-crown-hero-stage").waitFor({ state: "visible" });
     await page.getByTestId("plan-card-tako-payg").waitFor({ state: "visible" });
     await page.getByTestId("plan-card-cloud-seats").waitFor({ state: "visible" });
     await page.getByTestId("plan-card-official").waitFor({ state: "visible" });
+    const heroText = await page.getByTestId("tako-crown-hero-stage").innerText();
+    assert.ok(heroText.includes("Tako 全模型引擎") && heroText.includes("Tako 云端包月坐席"));
+    assert.ok(heroText.includes("席位窗口冷却时自动由 Tako 钱包无感接力"));
     const iconAudit = await page.evaluate(() =>
       ["official", "tako-payg", "cloud-seats"].every((id) =>
         Boolean(
@@ -502,9 +510,18 @@ try {
     await page.getByTestId("preset-vendor-deepseek").click();
     await page.getByTestId("plan-editor-modal").waitFor({ state: "visible" });
     assert.equal(await page.getByTestId("plan-input-name").inputValue(), "DeepSeek");
+    assert.equal(await page.getByTestId("plan-tier-opus").inputValue(), "deepseek-reasoner");
+    assert.equal(await page.getByTestId("plan-tier-sonnet").inputValue(), "deepseek-chat");
+    assert.equal(await page.getByTestId("plan-tier-haiku").inputValue(), "deepseek-chat");
+    assert.ok(
+      (await page.getByTestId("plan-strategy-append").innerText()).includes("Tako 保持主力"),
+    );
     await page.getByTestId("plan-input-apikey").fill("sk-ds-9988776655443322");
 
-    // Assign directly to Claude & Codex CLI via clickable app chips (replaces 7-dropdown matrix!)
+    // Capture the clean default Intuitive Client Mapping modal BEFORE expanding advanced options
+    await page.screenshot({ path: path.join(screenshotDir, `${shotPrefix}-02-plan-editor.png`) });
+
+    // Assign directly to Claude & Codex CLI via clickable app chips
     await page.getByTestId("plan-assign-chip-claude").click();
     await page.getByTestId("plan-assign-chip-codex-cli").click();
 
@@ -516,7 +533,6 @@ try {
     await page.locator('input[placeholder="上游真实模型 ID"]').fill("deepseek-reasoner");
     await page.getByTestId("plan-quota-mode").selectOption("http_probe");
 
-    await page.screenshot({ path: path.join(screenshotDir, `${shotPrefix}-02-plan-editor.png`) });
     await page.getByTestId("plan-save-submit").click();
     await page.getByTestId("plan-editor-modal").waitFor({ state: "hidden" });
 
@@ -525,9 +541,26 @@ try {
 
     // 4. Probe quota directly on the DeepSeek row
     await page.getByTestId("probe-plan-quota-plan-deepseek-token").click();
-    await newRow.getByText("42.75 / 100 USD").waitFor({ state: "visible" });
+    await newRow.getByText("余额 $42.75").waitFor({ state: "visible" });
     await assertZeroJargonAndCleanLayout(page, `${shotPrefix}-providers-list`);
     await page.screenshot({ path: path.join(screenshotDir, `${shotPrefix}-03-providers-list.png`) });
+
+    // 4b. On >= 900px desktop width, verify Launchpad Tako-First Crown Route Popover & Appended Merge Banner
+    if (viewport.width >= 900) {
+      await page.getByTestId("primary-tab-clients").click();
+      const routeBtn = page.getByTestId("launcher-plan-select-antigravity");
+      await routeBtn.waitFor({ state: "visible" });
+      await routeBtn.click();
+      const pop = page.getByTestId("launcher-plan-popover-antigravity");
+      await pop.waitFor({ state: "visible" });
+      const popText = await pop.innerText();
+      assert.ok(popText.includes("TAKO 官方算力（最优先推荐）"));
+      assert.ok(popText.includes("DeepSeek") && popText.includes("无需切走 Tako"));
+      await page.screenshot({
+        path: path.join(screenshotDir, `${shotPrefix}-05-launchpad-popover.png`),
+      });
+      await page.keyboard.press("Escape");
+    }
 
     // 5. Switch to dedicated "用量" tab -> 3 balance cards + 4-cell KPI strip + stacked bar chart + collapsible call table
     await page.getByTestId("primary-tab-usage").click();

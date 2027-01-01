@@ -90,12 +90,32 @@ pub struct ComputePlan {
     pub protocol: ProtocolDialect,
     /// Upstream base URL (e.g. `https://openrouter.ai/api` or `https://api.anthropic.com`).
     pub base_url: String,
+    /// Optional official native Anthropic endpoint for dual-channel vendors
+    /// (e.g. `https://open.bigmodel.cn/api/anthropic`, `https://api.deepseek.com/anthropic`).
+    /// When set and an inbound client speaks `AnthropicMessages`, the gateway routes natively
+    /// without lossy protocol translation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anthropic_base_url: Option<String>,
     /// Opaque Rust-managed secret handle (e.g. `sec_...`); empty for `Official` / `CloudSeats`.
     #[serde(default)]
     pub secret_handle: String,
     /// Redacted preview for UI display (e.g. `sk-or-•••9a2f`).
     #[serde(default)]
     pub masked_key: String,
+    /// Whether this 3rd-party plan's models should be appended into desktop apps' model menus
+    /// while Tako remains the primary default engine.
+    #[serde(default = "default_append_to_menus")]
+    pub append_to_menus: bool,
+    /// Curated or discovered upstream model IDs offered by this plan.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    /// Visual 3-tier slot alignment (replaces manual regex rules for Opus / Sonnet / Haiku).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opus_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sonnet_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub haiku_model: Option<String>,
     /// Config-driven model mapping rules (`inbound_pattern` -> `upstream_model_id`).
     /// Supports exact match and trailing `*` prefix match; zero hardcoded model names.
     #[serde(default)]
@@ -116,6 +136,144 @@ pub struct ComputePlan {
 
 fn default_enabled() -> bool {
     true
+}
+
+fn default_append_to_menus() -> bool {
+    true
+}
+
+pub const BYOK_WIRE_MODEL_PREFIX: &str = "byok--";
+const BYOK_SLASH_TOKEN: &str = "__slash__";
+
+/// Encodes an appended 3rd-party model ID into a collision-free wire slug (`byok--<plan_id>--<model>`)
+/// safe across Gemini URL paths, OpenAI/Codex slugs, WorkBuddy `custom-local:`, and Claude hex wire IDs.
+pub fn encode_byok_wire_model_id(plan_id: &str, model_id: &str) -> String {
+    let clean_plan = plan_id.trim();
+    let clean_model = model_id.trim().replace('/', BYOK_SLASH_TOKEN);
+    format!("{BYOK_WIRE_MODEL_PREFIX}{clean_plan}--{clean_model}")
+}
+
+/// Decodes a `byok--<plan_id>--<model>` wire slug (ignoring client prefixes like `models/`, `tako-`,
+/// `custom:`, or `custom-local:`) back to `(plan_id, real_upstream_model_id)`.
+pub fn decode_byok_wire_model_id(wire_id: &str) -> Option<(String, String)> {
+    let mut s = wire_id.trim();
+    for prefix in ["models/", "custom-local:", "custom:", "tako-"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+        }
+    }
+    let rest = s.strip_prefix(BYOK_WIRE_MODEL_PREFIX)?;
+    let (plan_id, raw_model) = rest.split_once("--")?;
+    let clean_plan = plan_id.trim();
+    let clean_model = raw_model.trim().replace(BYOK_SLASH_TOKEN, "/");
+    if clean_plan.is_empty() || clean_model.is_empty() {
+        return None;
+    }
+    Some((clean_plan.to_string(), clean_model))
+}
+
+impl ComputePlan {
+    /// Picks the native Anthropic channel when available for `AnthropicMessages` inbound traffic.
+    pub fn effective_protocol_and_base_url(
+        &self,
+        inbound_dialect: ProtocolDialect,
+    ) -> (ProtocolDialect, &str) {
+        if self.kind == PlanKind::ThirdPartyTokenPlan
+            && inbound_dialect == ProtocolDialect::AnthropicMessages
+        {
+            if let Some(anth) = self
+                .anthropic_base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return (ProtocolDialect::AnthropicMessages, anth);
+            }
+        }
+        (self.protocol, self.base_url.as_str())
+    }
+
+    /// Combines visual 3-tier slot alignment (`opus_model` / `sonnet_model` / `haiku_model`)
+    /// with explicit `model_mappings` (explicit rules win).
+    pub fn effective_model_mappings(&self) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        let mut insert_tier = |needle: &str, target: &Option<String>| {
+            if let Some(m) = target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                out.insert(format!("claude-{needle}*"), m.to_string());
+                out.insert(format!("claude-3-{needle}*"), m.to_string());
+                out.insert(format!("claude-3-5-{needle}*"), m.to_string());
+                out.insert(format!("claude-3-7-{needle}*"), m.to_string());
+                out.insert(format!("claude-4-{needle}*"), m.to_string());
+                out.insert(needle.to_string(), m.to_string());
+            }
+        };
+        insert_tier("opus", &self.opus_model);
+        insert_tier("sonnet", &self.sonnet_model);
+        insert_tier("haiku", &self.haiku_model);
+        for (k, v) in &self.model_mappings {
+            let kt = k.trim();
+            let vt = v.trim();
+            if !kt.is_empty() && !vt.is_empty() {
+                out.insert(kt.to_string(), vt.to_string());
+            }
+        }
+        out
+    }
+
+    pub fn effective_default_model(&self) -> Option<&str> {
+        self.default_upstream_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.sonnet_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                self.opus_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                self.models
+                    .iter()
+                    .map(|s| s.trim())
+                    .find(|s| !s.is_empty())
+            })
+    }
+
+    /// Deduplicated ordered list of concrete upstream model IDs offered by this plan.
+    pub fn advertised_models(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut push_unique = |raw: &str| {
+            let clean = raw.trim();
+            if clean.is_empty() || clean.contains('*') {
+                return;
+            }
+            if !out.iter().any(|existing| existing.eq_ignore_ascii_case(clean)) {
+                out.push(clean.to_string());
+            }
+        };
+        for m in &self.models {
+            push_unique(m);
+        }
+        for tier in [&self.sonnet_model, &self.opus_model, &self.haiku_model, &self.default_upstream_model] {
+            if let Some(m) = tier.as_deref() {
+                push_unique(m);
+            }
+        }
+        for (pat, target) in &self.model_mappings {
+            if pat.contains('*') {
+                push_unique(target);
+            } else {
+                push_unique(target);
+            }
+        }
+        out
+    }
 }
 
 /// Complete persisted multi-Plan registry & per-client routing matrix.

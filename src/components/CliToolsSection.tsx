@@ -21,8 +21,10 @@ import type {
   CliToolUpdateEntry,
   CliUpdateInfo,
 } from "../lib/api";
+import type { PlanRegistry } from "../lib/planLedgerApi";
 import { copyTextWithFallback } from "../lib/growth";
 import { CliToolIcon } from "./BrandIcons";
+import { TakoRoutePopover } from "./launcher/TakoRoutePopover";
 import { formatVersion, isRawInstallScript } from "./UiPrimitives";
 
 interface CliToolsSectionProps {
@@ -51,6 +53,12 @@ interface CliToolsSectionProps {
   onChangeWorkDir: (workDir: string) => void;
   onRefresh: () => void;
   onNotify: (message: string) => void;
+  planRegistry?: PlanRegistry | null;
+  walletBalanceText?: string | null;
+  cloudSeatsAllowed?: boolean;
+  purchasedSeats?: number;
+  onBindCliPlan?: (toolId: CliToolId, currentMode: AppMode, planId: string) => void;
+  onOpenPlansPage?: () => void;
 }
 
 export function CliToolsSection({
@@ -75,6 +83,12 @@ export function CliToolsSection({
   onChangeWorkDir,
   onRefresh,
   onNotify,
+  planRegistry = null,
+  walletBalanceText = null,
+  cloudSeatsAllowed = false,
+  purchasedSeats = 0,
+  onBindCliPlan,
+  onOpenPlansPage,
 }: CliToolsSectionProps) {
   const [termPopOpen, setTermPopOpen] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -608,6 +622,21 @@ export function CliToolsSection({
                   onClick={(e) => e.stopPropagation()}
                   onKeyDown={(e) => e.stopPropagation()}
                 >
+                  {tool.installed && planRegistry && onBindCliPlan && (
+                    <TakoRoutePopover
+                      clientKey={tool.id}
+                      clientLabel={tool.name}
+                      isCli
+                      isOfficialMode={tool.mode === "official"}
+                      supportsCloudSeats={tool.id === "agy-cli" && cloudSeatsAllowed}
+                      purchasedSeats={purchasedSeats}
+                      walletBalanceText={walletBalanceText}
+                      disabled={rowBusy}
+                      planRegistry={planRegistry}
+                      onSelectPlan={(planId) => onBindCliPlan(tool.id, tool.mode, planId)}
+                      onOpenPlansPage={onOpenPlansPage}
+                    />
+                  )}
                   {/* Unified L2 Segmented Mode Switcher */}
                   <div className="tako-tab-seg tako-tab-seg-sm">
                     {modeChoices.map((opt) => {

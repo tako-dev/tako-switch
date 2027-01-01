@@ -479,7 +479,11 @@ async fn e2e_third_party_models_lists_for_claude_and_codex_managed() {
     xsrv.await.unwrap();
     gw_task.abort();
 
-    assert_eq!(r_claude["data"][0]["id"].as_str(), Some("vendor-claude-pro"));
+    assert_eq!(
+        r_claude["data"][0]["id"].as_str(),
+        Some(crate::agy_proxy::encode_claude_wire_model_id("vendor-claude-pro").as_str())
+    );
+    assert_eq!(r_claude["data"][0]["display_name"].as_str(), Some("vendor-claude-pro"));
     assert_eq!(r_codex["data"][0]["id"].as_str(), Some("vendor-gpt-5"));
     assert!(r_claude.get("choices").is_none());
     assert!(r_codex.get("output").is_none());

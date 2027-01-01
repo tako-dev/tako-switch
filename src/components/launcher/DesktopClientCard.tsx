@@ -20,7 +20,6 @@ import type {
 } from "../../lib/api";
 import type { ComputePlan, PlanRegistry } from "../../lib/planLedgerApi";
 import { AppBrandIcon } from "../BrandIcons";
-import { ComputePlanBrandIcon } from "../plans/PlanAndClientIcons";
 import {
   APP_DISPLAY_NAMES,
   formatVersion,
@@ -28,6 +27,7 @@ import {
   type NavRoute,
 } from "../UiPrimitives";
 import { MODE_OPTIONS, modeOptionTooltip } from "./launcherUtils";
+import { TakoRoutePopover } from "./TakoRoutePopover";
 
 interface DesktopClientCardProps {
   app: AppSnapshot;
@@ -44,6 +44,8 @@ interface DesktopClientCardProps {
   isCancelling: boolean;
   restartRequired: boolean;
   planRegistry?: PlanRegistry | null;
+  cloudSeatsAllowed?: boolean;
+  purchasedSeats?: number;
   onBindAppPlan?: (app: AppSnapshot, planId: string) => void;
   onDragStart: (appId: AppId, e: React.DragEvent<HTMLDivElement>) => void;
   onDragOver: (appId: AppId, e: React.DragEvent<HTMLDivElement>) => void;
@@ -59,12 +61,13 @@ interface DesktopClientCardProps {
   onCancelInstall: (appId: AppId) => void;
 }
 
-function shortPlanLabel(plan?: ComputePlan | null): string {
-  if (!plan) return "Tako 钱包";
-  if (plan.kind === "tako_payg") return "Tako 钱包";
-  if (plan.kind === "cloud_seats") return "云端坐席";
+function shortPlanLabel(plan?: ComputePlan | null, isCodexFusion = false): string {
+  if (!plan || plan.kind === "tako_payg") {
+    return isCodexFusion ? "Tako 融合全模型" : "Tako 全模型引擎";
+  }
+  if (plan.kind === "cloud_seats") return "Tako 云端包月坐席";
   if (plan.kind === "official") return "官方直连";
-  return plan.name;
+  return `自带 · ${plan.name}`;
 }
 
 export function DesktopClientCard({
@@ -82,6 +85,8 @@ export function DesktopClientCard({
   isCancelling,
   restartRequired,
   planRegistry = null,
+  cloudSeatsAllowed = false,
+  purchasedSeats = 0,
   onBindAppPlan,
   onDragStart,
   onDragOver,
@@ -130,12 +135,10 @@ export function DesktopClientCard({
       ? null
       : enabledPlans.find((p) => p.id === explicitBoundId) ?? defaultPlan;
 
-  const selectValue =
-    displayMode === "official"
-      ? "__official__"
-      : explicitBoundId && enabledPlans.some((p) => p.id === explicitBoundId)
-        ? explicitBoundId
-        : "__default__";
+  const walletBalanceText =
+    dashboard?.account.loggedIn && typeof dashboard.account.walletRemainUsd === "number"
+      ? `$${dashboard.account.walletRemainUsd.toFixed(2)}`
+      : null;
 
   const statusSubtitle = !app.install.installed
     ? "尚未安装 · 点击右侧一键下载安装"
@@ -143,7 +146,7 @@ export function DesktopClientCard({
       ? "未接管 · 保持软件原本自带账号直连"
       : app.id === "dsh-tako"
         ? "密钥已同步 · 打开即可直接使用"
-        : `已接入 · 当前走 ${shortPlanLabel(activePlan)}${
+        : `已接入 · 当前走 ${shortPlanLabel(activePlan, app.id === "codex" && displayMode === "fusion")}${
             preferZh && app.chineseConfigured && (app.id === "claude" || app.id === "antigravity")
               ? " · 中文界面已就绪"
               : ""
@@ -270,33 +273,21 @@ export function DesktopClientCard({
           </div>
         </button>
 
-        {/* Magpie-style Inline Provider Selector right on the client row */}
+        {/* Tako-First Branded Route Selector Pill + Floating Crown Popover */}
         {enabledPlans.length > 0 && app.id !== "dsh-tako" && onBindAppPlan && (
-          <div className="tako-pro-only hidden min-[900px]:inline-flex items-center gap-1.5 h-[30px] px-2 rounded-[8px] bg-[var(--bg-subtle)] border border-[var(--border)]/60 shrink-0">
-            <ComputePlanBrandIcon
-              kind={displayMode === "official" ? "official" : activePlan?.kind}
-              protocol={activePlan?.protocol}
-              name={activePlan?.name}
-              baseUrl={activePlan?.baseUrl}
-              size="xs"
-            />
-            <select
-              data-testid={`launcher-plan-select-${app.id}`}
-              aria-label={`${APP_DISPLAY_NAMES[app.id]} 供应商`}
-              value={selectValue}
-              disabled={isBusy}
-              onChange={(e) => onBindAppPlan(app, e.target.value)}
-              className="bg-transparent text-[11.5px] font-medium text-[var(--text-primary)] outline-none cursor-pointer max-w-[138px] truncate"
-            >
-              <option value="__default__">默认 · {shortPlanLabel(defaultPlan)}</option>
-              {enabledPlans.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {shortPlanLabel(p)}
-                </option>
-              ))}
-              <option value="__official__">官方原版直连</option>
-            </select>
-          </div>
+          <TakoRoutePopover
+            clientKey={app.id}
+            clientLabel={APP_DISPLAY_NAMES[app.id]}
+            isOfficialMode={displayMode === "official"}
+            isCodexFusion={app.id === "codex" && displayMode === "fusion"}
+            supportsCloudSeats={app.id === "antigravity" && cloudSeatsAllowed}
+            purchasedSeats={purchasedSeats}
+            walletBalanceText={walletBalanceText}
+            disabled={isBusy}
+            planRegistry={planRegistry}
+            onSelectPlan={(planId) => onBindAppPlan(app, planId)}
+            onOpenPlansPage={() => onNavigate("plans")}
+          />
         )}
 
         {/* Compact Mode Switcher (Pro-only via CSS projection) */}

@@ -168,7 +168,16 @@ export function RouteViewport({ ctrl }: { ctrl: SwitchController }) {
       <Suspense fallback={<RoutePanelFallback />}>
         {activeRoute === "plans" && (
           <PlansAndLedgerPanel
+            account={dashboard?.account}
+            growthSummary={ctrl.growthSummary}
+            cloudSeats={ctrl.cloudSeats}
             onOpenCloudSeats={() => ctrl.navigate("cloud-seats")}
+            onOpenModelSquare={() => ctrl.openModelSquarePage("dsh-tako")}
+            onOpenRecharge={() => {
+              ctrl.setGrowthAutoOpenPoster(false);
+              ctrl.navigate("growth");
+            }}
+            onOAuthLogin={() => void ctrl.handleOAuthLogin()}
             onOpenDoctorImport={() => ctrl.openDoctorDrawer("import-doc")}
             incomingDraft={ctrl.incomingPlanDraft}
             onConsumeIncomingDraft={ctrl.consumeIncomingPlanDraft}

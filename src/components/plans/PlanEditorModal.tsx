@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useId, useMemo, useState, type FormEvent } from "react";
 import {
   AlertTriangle,
   Check,
@@ -7,6 +7,7 @@ import {
   Eye,
   EyeOff,
   X,
+  Zap,
 } from "lucide-react";
 import {
   planLedgerApi,
@@ -24,10 +25,10 @@ import {
   type MappingRow,
   type QuotaMode,
 } from "./PlanAdvancedFields";
-import { ClientTargetIcon } from "./PlanAndClientIcons";
 import {
   ASSIGNABLE_CLIENTS,
   CleanProviderLogo,
+  findPresetForPlan,
   type VendorPresetItem,
 } from "./vendorPresets";
 
@@ -44,7 +45,7 @@ export interface PlanEditorModalProps {
 }
 
 const INPUT_CLS =
-  "h-[34px] w-full rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] px-3 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]";
+  "h-[33px] w-full rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] px-3 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]";
 
 function recordToRows(mappings?: Record<string, string>): MappingRow[] {
   return Object.entries(mappings ?? {}).map(([pattern, upstream], idx) => ({
@@ -80,16 +81,28 @@ export function PlanEditorModal({
 }: PlanEditorModalProps) {
   const hostSdk = useHostSdk();
   const notify = onNotify ?? hostSdk.notify;
+  const datalistId = useId();
 
   const [name, setName] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
-  const [editingUrl, setEditingUrl] = useState(true);
+  const [anthropicBaseUrl, setAnthropicBaseUrl] = useState<string | null>(null);
+  const [editingUrl, setEditingUrl] = useState(false);
   const [protocol, setProtocol] = useState<ProtocolDialect>("open_ai_chat");
   const [rawApiKey, setRawApiKey] = useState("");
   const [showKey, setShowKey] = useState(false);
   const [existingSecretHandle, setExistingSecretHandle] = useState<string | null>(null);
   const [maskedKeyPreview, setMaskedKeyPreview] = useState("");
+
+  // Strategy 1 (Default ON: Tako stays primary!) + Strategy 2 (Optional Dedicated Default)
+  const [appendToMenus, setAppendToMenus] = useState(true);
   const [assignedKeys, setAssignedKeys] = useState<Set<string>>(new Set());
+  const [showMoreCli, setShowMoreCli] = useState(false);
+
+  // Step 2: Visual 3-Tier Slot Alignment (Zero Regex!)
+  const [candidateModels, setCandidateModels] = useState<string[]>([]);
+  const [opusModel, setOpusModel] = useState("");
+  const [sonnetModel, setSonnetModel] = useState("");
+  const [haikuModel, setHaikuModel] = useState("");
 
   const [rows, setRows] = useState<MappingRow[]>([]);
   const [defaultUpstreamModel, setDefaultUpstreamModel] = useState("");
@@ -115,11 +128,12 @@ export function PlanEditorModal({
     setRawApiKey("");
     setShowKey(false);
     setConfirmDelete(false);
+    setShowMoreCli(false);
 
     const loadQuota = (spec?: QuotaTrackerSpec) => {
       if (!spec || spec.mode === "none") {
         setQuotaMode("none");
-        return false;
+        return;
       }
       if (spec.mode === "http_probe") {
         setQuotaMode("http_probe");
@@ -127,7 +141,7 @@ export function PlanEditorModal({
         setProbeRemainPath(spec.remain_json_path || "");
         setProbeTotalPath(spec.total_json_path ?? "");
         setProbeCurrency(spec.currency_label || "USD");
-        return true;
+        return;
       }
       setQuotaMode("local_budget");
       setBudgetWindow(spec.window || "rolling5h");
@@ -137,7 +151,6 @@ export function PlanEditorModal({
       setBudgetMaxRequests(
         typeof spec.max_requests === "number" ? String(spec.max_requests) : "",
       );
-      return true;
     };
 
     const currentBoundSet = (targetPlanId?: string | null) => {
@@ -151,15 +164,42 @@ export function PlanEditorModal({
     };
 
     if (editingPlan) {
+      const inferredPreset = findPresetForPlan(
+        editingPlan.name,
+        editingPlan.baseUrl,
+        editingPlan.protocol,
+      );
+      const mergedModels = Array.from(
+        new Set([
+          ...(editingPlan.models ?? []),
+          ...(inferredPreset?.models ?? []),
+          ...(editingPlan.opusModel ? [editingPlan.opusModel] : []),
+          ...(editingPlan.sonnetModel ? [editingPlan.sonnetModel] : []),
+          ...(editingPlan.haikuModel ? [editingPlan.haikuModel] : []),
+          ...(editingPlan.defaultUpstreamModel ? [editingPlan.defaultUpstreamModel] : []),
+        ]),
+      );
       setName(editingPlan.name);
       setBaseUrl(editingPlan.baseUrl);
+      setAnthropicBaseUrl(
+        editingPlan.anthropicBaseUrl ?? inferredPreset?.anthropicBaseUrl ?? null,
+      );
       setEditingUrl(false);
       setProtocol(editingPlan.protocol);
       setExistingSecretHandle(editingPlan.secretHandle || null);
       setMaskedKeyPreview(editingPlan.maskedKey || "");
+      setAppendToMenus(editingPlan.appendToMenus ?? true);
       setAssignedKeys(currentBoundSet(editingPlan.id));
-      const r = recordToRows(editingPlan.modelMappings);
-      setRows(r);
+      setCandidateModels(mergedModels);
+      const def =
+        editingPlan.defaultUpstreamModel ??
+        inferredPreset?.defaultModel ??
+        mergedModels[0] ??
+        "";
+      setOpusModel(editingPlan.opusModel ?? inferredPreset?.tierDefaults.opus ?? def);
+      setSonnetModel(editingPlan.sonnetModel ?? inferredPreset?.tierDefaults.sonnet ?? def);
+      setHaikuModel(editingPlan.haikuModel ?? inferredPreset?.tierDefaults.haiku ?? def);
+      setRows(recordToRows(editingPlan.modelMappings));
       setDefaultUpstreamModel(editingPlan.defaultUpstreamModel ?? "");
       loadQuota(editingPlan.quotaTracker);
       setShowAdvanced(false);
@@ -167,16 +207,27 @@ export function PlanEditorModal({
     }
 
     if (draft) {
+      const inferredPreset = findPresetForPlan(draft.name, draft.baseUrl, draft.protocol);
+      const disc = Array.from(
+        new Set([...(draft.discoveredModels ?? []), ...(inferredPreset?.models ?? [])]),
+      );
+      const first = disc[0] ?? inferredPreset?.defaultModel ?? "";
+      const last = disc[disc.length - 1] ?? first;
       setName(draft.name || "第三方供应商");
       setBaseUrl(draft.baseUrl || "");
+      setAnthropicBaseUrl(inferredPreset?.anthropicBaseUrl ?? null);
       setEditingUrl(!draft.baseUrl);
       setProtocol(draft.protocol || "open_ai_chat");
       setExistingSecretHandle(draft.secretHandle ?? null);
       setMaskedKeyPreview(draft.maskedKey || "");
+      setAppendToMenus(true);
       setAssignedKeys(currentBoundSet(draft.existingPlanId));
-      const r = recordToRows(draft.recommendedMappings);
-      setRows(r);
-      setDefaultUpstreamModel(draft.discoveredModels[0] ?? "");
+      setCandidateModels(disc);
+      setOpusModel(inferredPreset?.tierDefaults.opus ?? first);
+      setSonnetModel(inferredPreset?.tierDefaults.sonnet ?? first);
+      setHaikuModel(inferredPreset?.tierDefaults.haiku ?? last);
+      setRows(recordToRows(draft.recommendedMappings));
+      setDefaultUpstreamModel(first);
       loadQuota(draft.quotaTracker);
       setShowAdvanced(false);
       return;
@@ -185,13 +236,19 @@ export function PlanEditorModal({
     if (preset) {
       setName(preset.name);
       setBaseUrl(preset.baseUrl);
+      setAnthropicBaseUrl(preset.anthropicBaseUrl ?? null);
       setEditingUrl(false);
       setProtocol(preset.protocol);
       setExistingSecretHandle(null);
       setMaskedKeyPreview("");
+      setAppendToMenus(true);
       setAssignedKeys(new Set());
+      setCandidateModels([...preset.models]);
+      setOpusModel(preset.tierDefaults.opus);
+      setSonnetModel(preset.tierDefaults.sonnet);
+      setHaikuModel(preset.tierDefaults.haiku);
       setRows([]);
-      setDefaultUpstreamModel(preset.defaultModel ?? "");
+      setDefaultUpstreamModel(preset.defaultModel ?? preset.tierDefaults.sonnet);
       loadQuota(preset.quotaTracker);
       setShowAdvanced(false);
       return;
@@ -199,11 +256,17 @@ export function PlanEditorModal({
 
     setName("");
     setBaseUrl("");
+    setAnthropicBaseUrl(null);
     setEditingUrl(true);
     setProtocol("open_ai_chat");
     setExistingSecretHandle(null);
     setMaskedKeyPreview("");
+    setAppendToMenus(true);
     setAssignedKeys(new Set());
+    setCandidateModels([]);
+    setOpusModel("");
+    setSonnetModel("");
+    setHaikuModel("");
     setRows([]);
     setDefaultUpstreamModel("");
     setQuotaMode("none");
@@ -216,6 +279,18 @@ export function PlanEditorModal({
 
   const urlHint = useMemo(() => getBaseUrlHint(baseUrl), [baseUrl]);
   if (!open) return null;
+
+  const hasNativeDualChannel = Boolean(
+    anthropicBaseUrl || preset?.anthropicBaseUrl || protocol === "anthropic_messages",
+  );
+
+  const primaryCliItems = ASSIGNABLE_CLIENTS.filter((c) => c.family === "cli" && !c.secondary);
+  const secondaryCliItems = ASSIGNABLE_CLIENTS.filter((c) => c.family === "cli" && c.secondary);
+  const ideItems = ASSIGNABLE_CLIENTS.filter((c) => c.family === "ide");
+  const desktopItems = ASSIGNABLE_CLIENTS.filter((c) => c.family === "desktop");
+
+  const previewModelName =
+    sonnetModel.trim() || opusModel.trim() || candidateModels[0] || "第三方模型";
 
   const toggleClientChip = (clientKey: string) => {
     setAssignedKeys((prev) => {
@@ -251,7 +326,7 @@ export function PlanEditorModal({
     const cleanName = name.trim();
     const cleanUrl = baseUrl.trim();
     if (!cleanName) {
-      setError("请填写供应商名称（如 DeepSeek）");
+      setError("请填写供应商名称（如 DeepSeek / 智谱 GLM）");
       return;
     }
     if (!/^https?:\/\//i.test(cleanUrl)) {
@@ -266,6 +341,18 @@ export function PlanEditorModal({
         modelMappings[r.pattern.trim()] = r.upstream.trim();
       }
     }
+
+    const finalModels = Array.from(
+      new Set(
+        [
+          ...candidateModels,
+          sonnetModel.trim(),
+          opusModel.trim(),
+          haikuModel.trim(),
+          defaultUpstreamModel.trim(),
+        ].filter(Boolean),
+      ),
+    );
 
     let quotaTracker: QuotaTrackerSpec = { mode: "none" };
     if (quotaMode === "http_probe") {
@@ -299,10 +386,17 @@ export function PlanEditorModal({
       kind: editingPlan?.kind ?? "third_party_token_plan",
       protocol,
       baseUrl: cleanUrl,
+      anthropicBaseUrl,
       rawApiKey: rawApiKey.trim() || null,
       existingSecretHandle,
+      appendToMenus,
+      models: finalModels,
+      opusModel: opusModel.trim() || null,
+      sonnetModel: sonnetModel.trim() || null,
+      haikuModel: haikuModel.trim() || null,
       modelMappings,
-      defaultUpstreamModel: defaultUpstreamModel.trim() || null,
+      defaultUpstreamModel:
+        defaultUpstreamModel.trim() || sonnetModel.trim() || opusModel.trim() || null,
       quotaTracker,
       enabled: editingPlan?.enabled ?? true,
     };
@@ -322,7 +416,7 @@ export function PlanEditorModal({
           await planLedgerApi.bindClientComputePlan(c.key, c.isCli, null);
         }
       }
-      notify(`已保存：${saved.name}`);
+      notify(`已保存并同步至客户端：${saved.name}`);
       window.dispatchEvent(new CustomEvent("tako:plans-updated"));
       onSaved(saved);
       onClose();
@@ -333,6 +427,26 @@ export function PlanEditorModal({
     }
   };
 
+  const renderClientChip = (client: (typeof ASSIGNABLE_CLIENTS)[number]) => {
+    const selected = assignedKeys.has(client.key);
+    return (
+      <button
+        key={client.key}
+        type="button"
+        data-testid={`plan-assign-chip-${client.key}`}
+        onClick={() => toggleClientChip(client.key)}
+        className={`h-[27px] px-2.5 rounded-[7.5px] border text-[11.5px] inline-flex items-center gap-1.5 transition cursor-pointer ${
+          selected
+            ? "border-[var(--accent)] bg-[var(--accent)] text-white font-semibold shadow-xs"
+            : "border-[var(--border)] bg-[var(--bg-card)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)]"
+        }`}
+      >
+        {selected && <Check className="h-3 w-3 shrink-0" />}
+        <span>{client.label}</span>
+      </button>
+    );
+  };
+
   return (
     <div
       data-testid="plan-editor-modal"
@@ -340,34 +454,50 @@ export function PlanEditorModal({
       role="dialog"
       aria-modal="true"
     >
-      <div className="tako-modal-enter w-full max-w-[480px] max-h-[90vh] flex flex-col rounded-[16px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-modal)] overflow-hidden">
-        {/* Clean Header matching design-04-key-modal.png */}
-        <div className="flex items-center justify-between px-5 py-3.5 border-b border-[var(--border)]">
-          <div className="flex items-center gap-2.5 min-w-0">
+      <div className="tako-modal-enter w-full max-w-[760px] max-h-[92vh] flex flex-col rounded-[16px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-modal)] overflow-hidden">
+        {/* Header matching design-tako-first-03-intuitive-mapping.png */}
+        <div className="flex items-center justify-between gap-3 px-5 py-3.5 border-b border-[var(--border)]">
+          <div className="flex items-center gap-3 min-w-0">
             <CleanProviderLogo
               kind={editingPlan?.kind ?? "third_party_token_plan"}
               name={name || preset?.name}
               baseUrl={baseUrl || preset?.baseUrl}
               protocol={protocol}
-              className="h-5 w-5"
+              className="h-6 w-6"
             />
-            <h2 className="text-[14.5px] font-bold text-[var(--text-primary)] truncate">
-              {editingPlan
-                ? editingPlan.name
-                : preset
-                  ? preset.name
-                  : draft?.name || "自定义供应商"}
-            </h2>
-            {preset && !editingPlan && (
-              <span className="text-[10.5px] font-medium px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)] shrink-0">
-                点选预设
-              </span>
-            )}
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="text-[15px] font-bold text-[var(--text-primary)] truncate">
+                  {editingPlan
+                    ? editingPlan.name
+                    : preset
+                      ? preset.name
+                      : draft?.name || "自定义第三方密钥"}
+                </h2>
+                {hasNativeDualChannel && (
+                  <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[var(--success-soft)] text-[var(--success)] inline-flex items-center gap-1 shrink-0">
+                    <Zap className="h-3 w-3 shrink-0" />
+                    <span>已自动匹配官方原生 Anthropic + OpenAI 双通道</span>
+                  </span>
+                )}
+              </div>
+              <p className="text-[11.5px] text-[var(--text-muted)] truncate mt-0.5">
+                {existingSecretHandle
+                  ? `密钥已加密保存 (${maskedKeyPreview || "••••"})${
+                      candidateModels.length > 0
+                        ? ` · 已配置 ${candidateModels.length} 个可用编码模型`
+                        : ""
+                    }`
+                  : "所有客户端只连本地网关 127.0.0.1:18419，切换毫秒热生效"}
+              </p>
+            </div>
           </div>
+
           <button
             type="button"
             onClick={onClose}
-            className="h-7 w-7 rounded-[7px] inline-flex items-center justify-center text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+            aria-label="关闭"
+            className="h-7 w-7 rounded-[7px] inline-flex items-center justify-center text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] cursor-pointer shrink-0"
           >
             <X className="h-4 w-4" />
           </button>
@@ -375,7 +505,7 @@ export function PlanEditorModal({
 
         <form
           onSubmit={(e) => void handleSubmit(e)}
-          className="flex-1 overflow-y-auto px-5 py-4 flex flex-col gap-3.5 subtle-scroll"
+          className="flex-1 overflow-y-auto px-5 py-4 flex flex-col gap-4 subtle-scroll"
         >
           {draft && (
             <div className="rounded-[9px] border border-[var(--success-border)] bg-[var(--success-soft)] px-3 py-2 text-[11.5px] text-[var(--success)] flex items-center justify-between gap-2">
@@ -392,27 +522,44 @@ export function PlanEditorModal({
             </div>
           )}
 
-          {/* Horizontal Row 1: Name */}
-          <div className="grid grid-cols-[64px_1fr] items-center gap-3">
-            <span className="text-[12px] font-medium text-[var(--text-secondary)] text-right">
-              名称
-            </span>
-            <input
-              type="text"
-              data-testid="plan-input-name"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="例如：DeepSeek / 智谱 GLM"
-              className={INPUT_CLS}
-            />
-          </div>
-
-          {/* Horizontal Row 2: API Key */}
-          <div className="grid grid-cols-[64px_1fr] items-start gap-3">
-            <span className="text-[12px] font-medium text-[var(--text-secondary)] text-right pt-2">
-              API 密钥
-            </span>
+          {/* Compact Credential Strip (Name + API Key + Optional Base URL) */}
+          <div className="grid grid-cols-1 min-[600px]:grid-cols-[200px_1fr] gap-2.5">
             <div className="flex flex-col gap-1">
+              <label className="text-[11.5px] font-semibold text-[var(--text-secondary)]">
+                供应商名称
+              </label>
+              <input
+                type="text"
+                data-testid="plan-input-name"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="例如：DeepSeek / 智谱 GLM"
+                className={INPUT_CLS}
+              />
+            </div>
+
+            <div className="flex flex-col gap-1">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-[11.5px] font-semibold text-[var(--text-secondary)]">
+                  API 密钥（仅加密保存在本机 0600 密钥库）
+                </label>
+                {!editingUrl && baseUrl && (
+                  <button
+                    type="button"
+                    data-testid="plan-edit-baseurl-btn"
+                    onClick={() => setEditingUrl(true)}
+                    className="text-[11px] font-medium text-[var(--accent)] hover:underline cursor-pointer"
+                  >
+                    端点：{(() => {
+                      try {
+                        return new URL(baseUrl).host;
+                      } catch {
+                        return baseUrl;
+                      }
+                    })()}（修改）
+                  </button>
+                )}
+              </div>
               <div className="relative flex items-center">
                 <input
                   type={showKey ? "text" : "password"}
@@ -421,101 +568,221 @@ export function PlanEditorModal({
                   onChange={(e) => setRawApiKey(e.target.value)}
                   placeholder={
                     existingSecretHandle
-                      ? `已存 ${maskedKeyPreview || "****"}（留空保持不变）`
-                      : "粘贴 sk-..."
+                      ? `已存 ${maskedKeyPreview || "••••"}（留空保持原密钥不变）`
+                      : "粘贴你的 API Key (sk-...)"
                   }
-                  className={`${INPUT_CLS} pr-12 font-mono`}
+                  className={`${INPUT_CLS} pr-9 font-mono`}
                 />
                 <button
                   type="button"
                   onClick={() => setShowKey((s) => !s)}
-                  className="absolute right-2.5 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer"
+                  className="absolute right-2.5 text-[var(--text-muted)] hover:text-[var(--text-primary)] inline-flex items-center cursor-pointer"
                   aria-label="显示或隐藏密钥"
                 >
                   {showKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
                 </button>
               </div>
-              <span className="text-[11px] text-[var(--text-muted)]">
-                仅加密保存在本机 ~/.tako/switch
-              </span>
             </div>
           </div>
 
-          {/* Horizontal Row 3: Endpoint (read-only summary when preset, click 改 or custom to edit) */}
-          <div className="grid grid-cols-[64px_1fr] items-start gap-3">
-            <span className="text-[12px] font-medium text-[var(--text-secondary)] text-right pt-1.5">
-              默认端点
-            </span>
-            {!editingUrl && baseUrl ? (
-              <div className="min-h-[30px] flex items-center justify-between gap-2 text-[12px]">
-                <span className="font-mono text-[var(--text-secondary)] truncate">{baseUrl}</span>
-                <button
-                  type="button"
-                  data-testid="plan-edit-baseurl-btn"
-                  onClick={() => setEditingUrl(true)}
-                  className="text-[11.5px] font-medium text-[var(--accent)] hover:underline shrink-0 cursor-pointer"
-                >
-                  修改
-                </button>
-              </div>
-            ) : (
-              <div className="flex flex-col gap-1">
-                <input
-                  type="text"
-                  data-testid="plan-input-baseurl"
-                  value={baseUrl}
-                  onChange={(e) => setBaseUrl(e.target.value)}
-                  placeholder="https://api.deepseek.com"
-                  className={`${INPUT_CLS} font-mono`}
-                />
-                {urlHint && (
-                  <div className="rounded-[7px] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-2.5 py-1.5 text-[11px] text-[var(--warning)] flex flex-wrap items-center justify-between gap-1.5">
-                    <span className="inline-flex items-center gap-1">
-                      <AlertTriangle className="h-3 w-3 shrink-0" />
-                      {urlHint.text}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setBaseUrl(urlHint.suggested)}
-                      className="underline font-medium cursor-pointer"
-                    >
-                      改成 {urlHint.suggested}
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* Horizontal Row 4: 给谁用 App Chips */}
-          <div className="grid grid-cols-[64px_1fr] items-start gap-3">
-            <span className="text-[12px] font-medium text-[var(--text-secondary)] text-right pt-1">
-              给谁用
-            </span>
-            <div className="flex flex-wrap gap-1.5">
-              {ASSIGNABLE_CLIENTS.map((client) => {
-                const selected = assignedKeys.has(client.key);
-                return (
+          {editingUrl && (
+            <div className="flex flex-col gap-1">
+              <label className="text-[11.5px] font-semibold text-[var(--text-secondary)]">
+                接口 Base URL
+              </label>
+              <input
+                type="text"
+                data-testid="plan-input-baseurl"
+                value={baseUrl}
+                onChange={(e) => setBaseUrl(e.target.value)}
+                placeholder="https://api.deepseek.com"
+                className={`${INPUT_CLS} font-mono`}
+              />
+              {urlHint && (
+                <div className="rounded-[7px] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-2.5 py-1.5 text-[11px] text-[var(--warning)] flex flex-wrap items-center justify-between gap-1.5">
+                  <span className="inline-flex items-center gap-1">
+                    <AlertTriangle className="h-3 w-3 shrink-0" />
+                    {urlHint.text}
+                  </span>
                   <button
-                    key={client.key}
                     type="button"
-                    data-testid={`plan-assign-chip-${client.key}`}
-                    onClick={() => toggleClientChip(client.key)}
-                    className={`h-[27px] px-2.5 rounded-[7px] border text-[11.5px] inline-flex items-center gap-1.5 transition cursor-pointer ${
-                      selected
-                        ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)] font-semibold"
-                        : "border-[var(--border)] bg-[var(--bg-subtle)]/70 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    onClick={() => setBaseUrl(urlHint.suggested)}
+                    className="underline font-medium cursor-pointer"
+                  >
+                    改成 {urlHint.suggested}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* ==================== STEP 1: INTUITIVE 2-STRATEGY CLIENT MAPPING ==================== */}
+          <div className="flex flex-col gap-2">
+            <div className="text-[12.5px] font-bold text-[var(--text-primary)]">
+              1. 如何映射到你的客户端？
+            </div>
+
+            <div className="grid grid-cols-1 min-[640px]:grid-cols-[1fr_1.22fr] gap-3">
+              {/* Strategy A: Append to Software Model Menus (Tako Stays Primary!) */}
+              <button
+                type="button"
+                data-testid="plan-strategy-append"
+                onClick={() => setAppendToMenus((v) => !v)}
+                className={`rounded-[12px] border-[1.5px] p-3.5 text-left flex flex-col gap-2 transition cursor-pointer ${
+                  appendToMenus
+                    ? "border-[var(--success)] bg-[var(--success-soft)]/55"
+                    : "border-[var(--border)] bg-[var(--bg-subtle)]/45 hover:border-[var(--border-strong)]"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span
+                    className={`text-[12.5px] font-bold inline-flex items-center gap-1.5 whitespace-nowrap ${
+                      appendToMenus ? "text-[var(--success)]" : "text-[var(--text-primary)]"
                     }`}
                   >
-                    {selected ? (
-                      <Check className="h-3 w-3 shrink-0" />
-                    ) : (
-                      <ClientTargetIcon clientId={client.key} size="xs" />
-                    )}
-                    <span>{client.label}</span>
-                  </button>
-                );
-              })}
+                    {appendToMenus && <Check className="h-3.5 w-3.5 shrink-0" />}
+                    <span>追加至软件模型列表（默认）</span>
+                  </span>
+                  <span className="text-[10.5px] font-bold px-2 py-0.5 rounded-full bg-[var(--success-soft)] text-[var(--success)] shrink-0">
+                    Tako 保持主力
+                  </span>
+                </div>
+                <p className="text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+                  所有桌面软件默认继续走 <b className="text-[var(--text-primary)]">Tako</b>；同时把{" "}
+                  <code className="font-mono text-[11px]">{previewModelName}</code>{" "}
+                  等模型自动注入 Antigravity、Codex、Claude Desktop 与 WorkBuddy 的下拉菜单末尾，想用时随手点选。
+                </p>
+              </button>
+
+              {/* Strategy B: Dedicated Default for Specific Clients */}
+              <div
+                data-testid="plan-strategy-assign"
+                className={`rounded-[12px] border-[1.5px] p-3.5 flex flex-col gap-2.5 transition ${
+                  assignedKeys.size > 0
+                    ? "border-[var(--accent)] bg-[var(--accent-soft)]/45"
+                    : "border-[var(--border)] bg-[var(--bg-subtle)]/35"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[12.5px] font-bold text-[var(--text-primary)]">
+                    指派给特定工具当「默认主力」
+                  </span>
+                  <span className="text-[11px] font-semibold text-[var(--accent)] shrink-0">
+                    {assignedKeys.size > 0 ? `已选 ${assignedKeys.size} 项` : "可选"}
+                  </span>
+                </div>
+
+                <div className="flex flex-col gap-2">
+                  <div className="grid grid-cols-[62px_1fr] items-start gap-2">
+                    <span className="text-[11px] font-semibold text-[var(--text-muted)] pt-1">
+                      终端 CLI
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {primaryCliItems.map(renderClientChip)}
+                      {showMoreCli
+                        ? secondaryCliItems.map(renderClientChip)
+                        : secondaryCliItems.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setShowMoreCli(true)}
+                              className="h-[27px] px-2 rounded-[7.5px] border border-dashed border-[var(--border-strong)] text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                            >
+                              更多 ({secondaryCliItems.length}) ▾
+                            </button>
+                          )}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-[62px_1fr] items-center gap-2">
+                    <span className="text-[11px] font-semibold text-[var(--text-muted)]">
+                      IDE 插件
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">{ideItems.map(renderClientChip)}</div>
+                  </div>
+
+                  <div className="grid grid-cols-[62px_1fr] items-start gap-2">
+                    <span className="text-[11px] font-semibold text-[var(--text-muted)] pt-1">
+                      桌面软件
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {desktopItems.map(renderClientChip)}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* ==================== STEP 2: VISUAL 3-TIER SLOT ALIGNMENT ==================== */}
+          <div className="flex flex-col gap-2">
+            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <span className="text-[12.5px] font-bold text-[var(--text-primary)]">
+                2. 智能三档模型对位
+              </span>
+              <span className="text-[11.5px] text-[var(--text-muted)]">
+                已按预设自动填好：完美兼容 Claude Code 主对话、子 Agent 与后台起标题，不会报模型不存在
+              </span>
+            </div>
+
+            <datalist id={datalistId}>
+              {candidateModels.map((m) => (
+                <option key={m} value={m} />
+              ))}
+            </datalist>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              {(
+                [
+                  {
+                    testId: "plan-tier-opus",
+                    title: "深度思考档",
+                    badge: "对应 Opus 槽位",
+                    desc: "处理复杂架构规划与疑难 Debug",
+                    value: opusModel,
+                    onChange: setOpusModel,
+                  },
+                  {
+                    testId: "plan-tier-sonnet",
+                    title: "日常主力档",
+                    badge: "对应 Sonnet / 默认",
+                    desc: "日常写代码与工具启动默认模型",
+                    value: sonnetModel,
+                    onChange: setSonnetModel,
+                  },
+                  {
+                    testId: "plan-tier-haiku",
+                    title: "轻量快速档",
+                    badge: "对应 Haiku 子任务",
+                    desc: "后台检索文件、起标题，省额度不卡顿",
+                    value: haikuModel,
+                    onChange: setHaikuModel,
+                  },
+                ] as const
+              ).map((slot) => (
+                <div
+                  key={slot.testId}
+                  className="rounded-[12px] border border-[var(--border)] bg-[var(--bg-subtle)]/45 p-3 flex flex-col gap-2"
+                >
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="text-[12.5px] font-bold text-[var(--text-primary)]">
+                      {slot.title}
+                    </span>
+                    <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--text-muted)] shrink-0">
+                      {slot.badge}
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-[var(--text-muted)]">{slot.desc}</span>
+                  <input
+                    type="text"
+                    list={datalistId}
+                    data-testid={slot.testId}
+                    value={slot.value}
+                    onChange={(e) => slot.onChange(e.target.value)}
+                    placeholder="选择或输入模型名"
+                    className="h-[31px] w-full rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] px-2.5 font-mono text-[12px] font-semibold text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                  />
+                </div>
+              ))}
             </div>
           </div>
 
@@ -547,14 +814,18 @@ export function PlanEditorModal({
             />
           )}
 
-          {/* Clean Footer */}
-          <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-[var(--border)]">
-            <div className="flex items-center gap-2">
+          {/* Footer matching design-tako-first-03-intuitive-mapping.png */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-[var(--border)]">
+            <div className="flex items-center gap-3 min-w-0">
+              <span className="hidden min-[620px]:inline text-[11.5px] text-[var(--text-muted)] truncate">
+                其余未勾选的客户端继续使用 <b className="text-[var(--text-primary)]">Tako 官方算力</b>
+              </span>
+
               <button
                 type="button"
                 data-testid="plan-toggle-advanced"
                 onClick={() => setShowAdvanced((v) => !v)}
-                className="inline-flex items-center gap-0.5 text-[11.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                className="inline-flex items-center gap-0.5 text-[11.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
               >
                 <span>高级映射</span>
                 {showAdvanced ? (
@@ -570,22 +841,22 @@ export function PlanEditorModal({
                   data-testid="plan-delete-btn"
                   disabled={saving}
                   onClick={() => void handleDelete()}
-                  className={`text-[11.5px] font-medium cursor-pointer ${
+                  className={`text-[11.5px] font-medium cursor-pointer shrink-0 ${
                     confirmDelete
                       ? "text-[var(--danger)] underline"
                       : "text-[var(--text-muted)] hover:text-[var(--danger)]"
                   }`}
                 >
-                  {confirmDelete ? "确认移除" : "移除"}
+                  {confirmDelete ? "确认移除" : "移除密钥"}
                 </button>
               )}
             </div>
 
-            <div className="flex items-center gap-2.5">
+            <div className="flex items-center gap-2.5 ml-auto">
               <button
                 type="button"
                 onClick={onClose}
-                className="h-[31px] px-3 rounded-[8px] text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                className="h-[32px] px-3 rounded-[8px] text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] cursor-pointer"
               >
                 取消
               </button>
@@ -593,9 +864,9 @@ export function PlanEditorModal({
                 type="submit"
                 data-testid="plan-save-submit"
                 disabled={saving}
-                className="tako-btn-press h-[31px] px-4 rounded-[8px] bg-[var(--btn-dark-bg)] hover:bg-[var(--btn-dark-hover)] text-[var(--btn-dark-fg)] text-[12px] font-semibold cursor-pointer disabled:opacity-50"
+                className="tako-btn-press h-[32px] px-4 rounded-[8px] bg-[var(--btn-dark-bg)] hover:bg-[var(--btn-dark-hover)] text-[var(--btn-dark-fg)] text-[12px] font-semibold cursor-pointer disabled:opacity-50"
               >
-                {saving ? "保存中..." : editingPlan ? "保存" : "添加并启用"}
+                {saving ? "保存中..." : "保存并同步至客户端"}
               </button>
             </div>
           </div>

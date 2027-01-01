@@ -2,7 +2,9 @@ import { useCallback, useEffect, useState } from "react";
 import { ChevronRight, LayoutGrid } from "lucide-react";
 import type {
   AppId,
+  AppMode,
   AppSnapshot,
+  CliToolId,
   HomeEntryView,
   IdeEditorId,
   IdeEditorSnapshot,
@@ -10,6 +12,7 @@ import type {
   IdePluginSnapshot,
 } from "../lib/api";
 import { planLedgerApi, type PlanRegistry } from "../lib/planLedgerApi";
+import { resolvePurchasedSeats } from "./cloud-seat-format";
 import { CliToolsSection } from "./CliToolsSection";
 import { RemoteSyncStrip } from "./RemoteSyncStrip";
 import { CLIENT_ORDER, IDE_PLUGIN_ORDER } from "./UiPrimitives";
@@ -169,13 +172,47 @@ export function OverviewPanel({
       if (app.mode === "official") {
         onSetMode(app, app.id === "codex" ? "fusion" : "tako");
       } else {
-        onNotify?.(`已切换 ${app.name} 使用的供应商`);
+        onNotify?.(`已切换 ${app.name} 的算力路由`);
       }
       window.dispatchEvent(new CustomEvent("tako:plans-updated"));
     } catch (err) {
-      onNotify?.(`切换供应商失败：${err instanceof Error ? err.message : String(err)}`);
+      onNotify?.(`切换失败：${err instanceof Error ? err.message : String(err)}`);
     }
   };
+
+  const handleBindCliPlan = async (
+    toolId: CliToolId,
+    currentMode: AppMode,
+    nextPlanId: string,
+  ) => {
+    if (nextPlanId === "__official__") {
+      onSetCliToolMode?.(toolId, "official");
+      return;
+    }
+    try {
+      const updated = await planLedgerApi.bindClientComputePlan(
+        toolId,
+        true,
+        nextPlanId === "__default__" ? null : nextPlanId,
+      );
+      if (updated) setPlanRegistry(updated);
+      if (currentMode === "official") {
+        onSetCliToolMode?.(toolId, "tako");
+      } else {
+        onNotify?.(`已更新 ${toolId} 的默认算力源`);
+      }
+      window.dispatchEvent(new CustomEvent("tako:plans-updated"));
+    } catch (err) {
+      onNotify?.(`切换失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const purchasedSeats = cloudSeats ? resolvePurchasedSeats(cloudSeats) : 0;
+  const cloudSeatsAllowed = Boolean(cloudSeats?.allowed);
+  const walletBalanceText =
+    dashboard?.account.loggedIn && typeof dashboard.account.walletRemainUsd === "number"
+      ? `$${dashboard.account.walletRemainUsd.toFixed(2)}`
+      : null;
 
   const handleSetView = (nextView: HomeEntryView) => {
     if (nextView === homeEntryView) return;
@@ -301,6 +338,8 @@ export function OverviewPanel({
           onInstallOrUpgrade={onInstallOrUpgrade}
           onCancelInstall={onCancelInstall}
           planRegistry={planRegistry}
+          cloudSeatsAllowed={cloudSeatsAllowed}
+          purchasedSeats={purchasedSeats}
           onBindAppPlan={(app, planId) => void handleBindAppPlan(app, planId)}
         />
       )}
@@ -335,6 +374,12 @@ export function OverviewPanel({
             }
             onRefresh={() => onRefreshCliTools?.()}
             onNotify={(msg) => onNotify?.(msg)}
+            planRegistry={planRegistry}
+            walletBalanceText={walletBalanceText}
+            cloudSeatsAllowed={cloudSeatsAllowed}
+            purchasedSeats={purchasedSeats}
+            onBindCliPlan={(tid, curMode, pid) => void handleBindCliPlan(tid, curMode, pid)}
+            onOpenPlansPage={() => onNavigate("plans")}
           />
         </div>
       )}
@@ -505,7 +550,7 @@ export function OverviewPanel({
             onClick={onExpandFullView}
             className="inline-flex items-center gap-0.5 text-[11.5px] font-medium text-[var(--accent)] hover:underline cursor-pointer"
           >
-            <span>展开供应商、用量与扩展</span>
+            <span>展开算力与密钥、用量与扩展</span>
             <ChevronRight className="h-3.5 w-3.5" />
           </button>
         </div>

@@ -8,14 +8,23 @@ import type {
 import { TakoBrandMark } from "../BrandIcons";
 import { CloudSeatBrandMark } from "../CloudSeatBrandMark";
 
+export interface VendorTierDefaults {
+  opus: string;
+  sonnet: string;
+  haiku: string;
+}
+
 export interface VendorPresetItem {
   id: string;
   name: string;
   hostLabel: string;
   baseUrl: string;
+  anthropicBaseUrl?: string;
   protocol: ProtocolDialect;
   category: "mainstream" | "relay";
   defaultModel?: string;
+  models: string[];
+  tierDefaults: VendorTierDefaults;
   quotaTracker?: QuotaTrackerSpec;
 }
 
@@ -23,20 +32,57 @@ export const VENDOR_PRESETS: ReadonlyArray<VendorPresetItem> = [
   {
     id: "deepseek",
     name: "DeepSeek",
-    hostLabel: "api.deepseek.com",
+    hostLabel: "api.deepseek.com · 双通道",
     baseUrl: "https://api.deepseek.com",
+    anthropicBaseUrl: "https://api.deepseek.com/anthropic",
     protocol: "open_ai_chat",
     category: "mainstream",
     defaultModel: "deepseek-chat",
+    models: ["deepseek-chat", "deepseek-reasoner"],
+    tierDefaults: {
+      opus: "deepseek-reasoner",
+      sonnet: "deepseek-chat",
+      haiku: "deepseek-chat",
+    },
+    quotaTracker: {
+      mode: "http_probe",
+      endpoint_path: "/user/balance",
+      remain_json_path: "balance_infos.0.total_balance",
+      total_json_path: null,
+      currency_label: "CNY",
+    },
+  },
+  {
+    id: "glm",
+    name: "智谱 GLM Coding Plan",
+    hostLabel: "open.bigmodel.cn · 双通道",
+    baseUrl: "https://open.bigmodel.cn/api/paas/v4",
+    anthropicBaseUrl: "https://open.bigmodel.cn/api/anthropic",
+    protocol: "open_ai_chat",
+    category: "mainstream",
+    defaultModel: "glm-5",
+    models: ["glm-5", "glm-4.7", "glm-4.5-air"],
+    tierDefaults: {
+      opus: "glm-5",
+      sonnet: "glm-5",
+      haiku: "glm-4.5-air",
+    },
   },
   {
     id: "kimi",
     name: "Kimi (月之暗面)",
-    hostLabel: "api.moonshot.cn",
+    hostLabel: "api.moonshot.cn · 双通道",
     baseUrl: "https://api.moonshot.cn",
+    anthropicBaseUrl: "https://api.moonshot.cn/anthropic",
     protocol: "open_ai_chat",
     category: "mainstream",
-    defaultModel: "kimi-k2-0905-preview",
+    defaultModel: "kimi-k2.5",
+    models: ["kimi-k2.5", "kimi-k2-thinking", "kimi-k2-turbo-preview"],
+    tierDefaults: {
+      opus: "kimi-k2-thinking",
+      sonnet: "kimi-k2.5",
+      haiku: "kimi-k2-turbo-preview",
+    },
     quotaTracker: {
       mode: "http_probe",
       endpoint_path: "/v1/users/me/balance",
@@ -46,31 +92,36 @@ export const VENDOR_PRESETS: ReadonlyArray<VendorPresetItem> = [
     },
   },
   {
-    id: "glm",
-    name: "智谱 GLM",
-    hostLabel: "open.bigmodel.cn",
-    baseUrl: "https://open.bigmodel.cn/api/paas/v4",
-    protocol: "open_ai_chat",
-    category: "mainstream",
-    defaultModel: "glm-4.6",
-  },
-  {
     id: "qwen",
     name: "通义千问 Qwen",
-    hostLabel: "dashscope.aliyuncs.com",
+    hostLabel: "dashscope.aliyuncs.com · 双通道",
     baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    anthropicBaseUrl: "https://dashscope.aliyuncs.com/apps/anthropic",
     protocol: "open_ai_chat",
     category: "mainstream",
     defaultModel: "qwen3-coder-plus",
+    models: ["qwen3-coder-plus", "qwen3-max", "qwen-turbo"],
+    tierDefaults: {
+      opus: "qwen3-max",
+      sonnet: "qwen3-coder-plus",
+      haiku: "qwen-turbo",
+    },
   },
   {
     id: "minimax",
     name: "MiniMax",
-    hostLabel: "api.minimaxi.com",
+    hostLabel: "api.minimaxi.com · 双通道",
     baseUrl: "https://api.minimaxi.com/v1",
+    anthropicBaseUrl: "https://api.minimaxi.com/anthropic",
     protocol: "open_ai_chat",
     category: "mainstream",
-    defaultModel: "MiniMax-M2",
+    defaultModel: "MiniMax-M2.5",
+    models: ["MiniMax-M2.5", "MiniMax-M2", "MiniMax-M2-highspeed"],
+    tierDefaults: {
+      opus: "MiniMax-M2.5",
+      sonnet: "MiniMax-M2.5",
+      haiku: "MiniMax-M2-highspeed",
+    },
   },
   {
     id: "anthropic",
@@ -79,6 +130,13 @@ export const VENDOR_PRESETS: ReadonlyArray<VendorPresetItem> = [
     baseUrl: "https://api.anthropic.com",
     protocol: "anthropic_messages",
     category: "mainstream",
+    defaultModel: "claude-sonnet-4-6",
+    models: ["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"],
+    tierDefaults: {
+      opus: "claude-opus-4-6",
+      sonnet: "claude-sonnet-4-6",
+      haiku: "claude-haiku-4-5",
+    },
   },
   {
     id: "openai",
@@ -87,6 +145,13 @@ export const VENDOR_PRESETS: ReadonlyArray<VendorPresetItem> = [
     baseUrl: "https://api.openai.com",
     protocol: "open_ai_chat",
     category: "mainstream",
+    defaultModel: "gpt-5.2",
+    models: ["gpt-5.2", "gpt-5.1-codex", "gpt-5-mini"],
+    tierDefaults: {
+      opus: "gpt-5.2",
+      sonnet: "gpt-5.1-codex",
+      haiku: "gpt-5-mini",
+    },
   },
   {
     id: "gemini",
@@ -95,6 +160,13 @@ export const VENDOR_PRESETS: ReadonlyArray<VendorPresetItem> = [
     baseUrl: "https://generativelanguage.googleapis.com",
     protocol: "gemini_native",
     category: "mainstream",
+    defaultModel: "gemini-2.5-pro",
+    models: ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite"],
+    tierDefaults: {
+      opus: "gemini-2.5-pro",
+      sonnet: "gemini-2.5-flash",
+      haiku: "gemini-2.5-flash-lite",
+    },
   },
   {
     id: "openrouter",
@@ -103,6 +175,17 @@ export const VENDOR_PRESETS: ReadonlyArray<VendorPresetItem> = [
     baseUrl: "https://openrouter.ai/api",
     protocol: "open_ai_chat",
     category: "relay",
+    defaultModel: "anthropic/claude-sonnet-4.5",
+    models: [
+      "anthropic/claude-sonnet-4.5",
+      "deepseek/deepseek-r1",
+      "google/gemini-2.5-flash",
+    ],
+    tierDefaults: {
+      opus: "deepseek/deepseek-r1",
+      sonnet: "anthropic/claude-sonnet-4.5",
+      haiku: "google/gemini-2.5-flash",
+    },
   },
   {
     id: "siliconflow",
@@ -111,6 +194,17 @@ export const VENDOR_PRESETS: ReadonlyArray<VendorPresetItem> = [
     baseUrl: "https://api.siliconflow.cn",
     protocol: "open_ai_chat",
     category: "relay",
+    defaultModel: "deepseek-ai/DeepSeek-V3",
+    models: [
+      "deepseek-ai/DeepSeek-V3",
+      "deepseek-ai/DeepSeek-R1",
+      "Qwen/Qwen2.5-Coder-32B-Instruct",
+    ],
+    tierDefaults: {
+      opus: "deepseek-ai/DeepSeek-R1",
+      sonnet: "deepseek-ai/DeepSeek-V3",
+      haiku: "Qwen/Qwen2.5-Coder-32B-Instruct",
+    },
   },
   {
     id: "grok",
@@ -119,18 +213,53 @@ export const VENDOR_PRESETS: ReadonlyArray<VendorPresetItem> = [
     baseUrl: "https://api.x.ai",
     protocol: "open_ai_chat",
     category: "relay",
+    defaultModel: "grok-4",
+    models: ["grok-4", "grok-3", "grok-3-mini"],
+    tierDefaults: {
+      opus: "grok-4",
+      sonnet: "grok-3",
+      haiku: "grok-3-mini",
+    },
   },
 ];
 
-export const ASSIGNABLE_CLIENTS = [
-  { key: "claude", label: "Claude", isCli: false },
-  { key: "codex", label: "Codex", isCli: false },
-  { key: "antigravity", label: "Antigravity", isCli: false },
-  { key: "workbuddy", label: "WorkBuddy", isCli: false },
-  { key: "claude-cli", label: "Claude CLI", isCli: true },
-  { key: "codex-cli", label: "Codex CLI", isCli: true },
-  { key: "agy-cli", label: "AGY CLI", isCli: true },
-] as const;
+export interface AssignableClientItem {
+  key: string;
+  label: string;
+  shortLabel: string;
+  isCli: boolean;
+  family: "cli" | "ide" | "desktop";
+  secondary?: boolean;
+}
+
+export const ASSIGNABLE_CLIENTS: ReadonlyArray<AssignableClientItem> = [
+  { key: "claude-cli", label: "Claude Code", shortLabel: "Claude Code", isCli: true, family: "cli" },
+  { key: "codex-cli", label: "Codex CLI", shortLabel: "Codex CLI", isCli: true, family: "cli" },
+  { key: "agy-cli", label: "AGY CLI", shortLabel: "AGY CLI", isCli: true, family: "cli" },
+  { key: "traex", label: "TraeX", shortLabel: "TraeX", isCli: true, family: "cli" },
+  { key: "pi-cli", label: "Pi CLI", shortLabel: "Pi CLI", isCli: true, family: "cli", secondary: true },
+  { key: "grok-cli", label: "Grok CLI", shortLabel: "Grok CLI", isCli: true, family: "cli", secondary: true },
+  {
+    key: "claude-code",
+    label: "VS Code / Cursor Claude 插件",
+    shortLabel: "Claude 插件",
+    isCli: true,
+    family: "ide",
+  },
+  { key: "claude", label: "Claude 桌面版", shortLabel: "Claude 桌面版", isCli: false, family: "desktop" },
+  { key: "codex", label: "Codex", shortLabel: "Codex", isCli: false, family: "desktop" },
+  { key: "antigravity", label: "Antigravity", shortLabel: "Antigravity", isCli: false, family: "desktop" },
+  { key: "workbuddy", label: "WorkBuddy", shortLabel: "WorkBuddy", isCli: false, family: "desktop" },
+];
+
+export function findPresetForPlan(
+  name?: string | null,
+  baseUrl?: string | null,
+  protocol?: ProtocolDialect | null,
+): VendorPresetItem | null {
+  const slug = detectVendorSlug(name, baseUrl, protocol);
+  return VENDOR_PRESETS.find((p) => p.id === slug) ?? null;
+}
 
 const ANTHROPIC_PATH =
   "M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z";

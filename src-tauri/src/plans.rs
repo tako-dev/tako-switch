@@ -88,10 +88,58 @@ pub fn gc_orphan_plan_secrets(paths: &AppPaths, reg: &PlanRegistry) -> Result<us
 
 fn seed_plan(id: &str, name: &str, kind: PlanKind, protocol: ProtocolDialect, base_url: String, masked_key: String, now: u64) -> ComputePlan {
     ComputePlan {
-        id: id.into(), name: name.into(), kind, protocol, base_url, secret_handle: String::new(), masked_key,
-        model_mappings: BTreeMap::new(), default_upstream_model: None, extra_headers: BTreeMap::new(),
-        quota_tracker: QuotaTrackerSpec::None, enabled: true, updated_at_ms: now,
+        id: id.into(),
+        name: name.into(),
+        kind,
+        protocol,
+        base_url,
+        anthropic_base_url: None,
+        secret_handle: String::new(),
+        masked_key,
+        append_to_menus: false,
+        models: Vec::new(),
+        opus_model: None,
+        sonnet_model: None,
+        haiku_model: None,
+        model_mappings: BTreeMap::new(),
+        default_upstream_model: None,
+        extra_headers: BTreeMap::new(),
+        quota_tracker: QuotaTrackerSpec::None,
+        enabled: true,
+        updated_at_ms: now,
     }
+}
+
+/// Automatically infers the vendor's official native Anthropic endpoint for known dual-channel hosts.
+pub fn infer_official_anthropic_base_url(base_url: &str, protocol: ProtocolDialect) -> Option<String> {
+    if protocol == ProtocolDialect::AnthropicMessages {
+        return None;
+    }
+    let parsed = Url::parse(base_url.trim()).ok()?;
+    let host = parsed.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    match host.as_str() {
+        "api.deepseek.com" => Some("https://api.deepseek.com/anthropic".to_string()),
+        "open.bigmodel.cn" => Some("https://open.bigmodel.cn/api/anthropic".to_string()),
+        "api.moonshot.cn" => Some("https://api.moonshot.cn/api/anthropic".to_string()),
+        "dashscope.aliyuncs.com" => Some("https://dashscope.aliyuncs.com/apps/anthropic".to_string()),
+        "api.minimaxi.com" | "api.minimax.chat" => Some("https://api.minimaxi.com/anthropic".to_string()),
+        _ => None,
+    }
+}
+
+/// Returns enabled 3rd-party BYOK plans eligible for "Append to Software Model Menus" while Tako stays primary.
+pub fn active_appended_byok_plans(reg: &PlanRegistry) -> Vec<ComputePlan> {
+    reg.plans
+        .iter()
+        .filter(|p| {
+            p.enabled
+                && p.kind == PlanKind::ThirdPartyTokenPlan
+                && p.append_to_menus
+                && !p.secret_handle.trim().is_empty()
+                && !p.advertised_models().is_empty()
+        })
+        .cloned()
+        .collect()
 }
 
 pub fn build_default_plan_registry(paths: &AppPaths) -> PlanRegistry {
@@ -143,11 +191,28 @@ fn default_enabled_true() -> bool { true }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpsertPlanInput {
-    #[serde(default)] pub id: Option<String>, pub name: String, pub kind: PlanKind, pub protocol: ProtocolDialect,
-    #[serde(default)] pub base_url: String, #[serde(default)] pub raw_api_key: Option<String>,
-    #[serde(default)] pub existing_secret_handle: Option<String>, #[serde(default)] pub model_mappings: BTreeMap<String, String>,
-    #[serde(default)] pub default_upstream_model: Option<String>, #[serde(default)] pub extra_headers: BTreeMap<String, String>,
-    #[serde(default)] pub quota_tracker: QuotaTrackerSpec, #[serde(default = "default_enabled_true")] pub enabled: bool,
+    #[serde(default)] pub id: Option<String>,
+    pub name: String,
+    pub kind: PlanKind,
+    pub protocol: ProtocolDialect,
+    #[serde(default)] pub base_url: String,
+    #[serde(default)] pub anthropic_base_url: Option<String>,
+    #[serde(default)] pub raw_api_key: Option<String>,
+    #[serde(default)] pub existing_secret_handle: Option<String>,
+    #[serde(default)] pub append_to_menus: Option<bool>,
+    #[serde(default)] pub models: Vec<String>,
+    #[serde(default)] pub opus_model: Option<String>,
+    #[serde(default)] pub sonnet_model: Option<String>,
+    #[serde(default)] pub haiku_model: Option<String>,
+    #[serde(default)] pub model_mappings: BTreeMap<String, String>,
+    #[serde(default)] pub default_upstream_model: Option<String>,
+    #[serde(default)] pub extra_headers: BTreeMap<String, String>,
+    #[serde(default)] pub quota_tracker: QuotaTrackerSpec,
+    #[serde(default = "default_enabled_true")] pub enabled: bool,
+}
+
+fn clean_opt_str(opt: Option<String>) -> Option<String> {
+    opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 pub fn upsert_plan(paths: &AppPaths, input: UpsertPlanInput) -> Result<ComputePlan, String> {
@@ -158,6 +223,39 @@ pub fn upsert_plan(paths: &AppPaths, input: UpsertPlanInput) -> Result<ComputePl
         .unwrap_or_else(|| format!("plan_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]));
     let mut reg = load_plan_registry(paths);
     let existing = reg.plans.iter().find(|p| p.id == plan_id).cloned();
+
+    let anthropic_base_url = match input.anthropic_base_url.as_deref().map(str::trim) {
+        Some("") => None,
+        Some(raw_anth) => Some(normalize_plan_base_url(
+            raw_anth,
+            ProtocolDialect::AnthropicMessages,
+            input.kind,
+        )?),
+        None => infer_official_anthropic_base_url(&base_url, input.protocol)
+            .or_else(|| existing.as_ref().and_then(|p| p.anthropic_base_url.clone())),
+    };
+
+    let append_to_menus = input.append_to_menus.unwrap_or_else(|| {
+        existing
+            .as_ref()
+            .map(|p| p.append_to_menus)
+            .unwrap_or(input.kind == PlanKind::ThirdPartyTokenPlan)
+    });
+
+    let mut clean_models: Vec<String> = Vec::new();
+    for m in input.models {
+        let trimmed = m.trim();
+        if !trimmed.is_empty()
+            && !clean_models.iter().any(|e| e.eq_ignore_ascii_case(trimmed))
+        {
+            clean_models.push(trimmed.to_string());
+        }
+    }
+    if clean_models.is_empty() {
+        if let Some(prev) = existing.as_ref() {
+            clean_models = prev.models.clone();
+        }
+    }
 
     let (secret_handle, masked_key, old_handle) =
         if let Some(raw_key) = input.raw_api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -184,11 +282,25 @@ pub fn upsert_plan(paths: &AppPaths, input: UpsertPlanInput) -> Result<ComputePl
         };
 
     let plan = ComputePlan {
-        id: plan_id.clone(), name: name.to_string(), kind: input.kind, protocol: input.protocol,
-        base_url, secret_handle, masked_key, model_mappings: input.model_mappings,
-        default_upstream_model: input.default_upstream_model.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-        extra_headers: input.extra_headers, quota_tracker: input.quota_tracker,
-        enabled: input.enabled, updated_at_ms: now_epoch_ms(),
+        id: plan_id.clone(),
+        name: name.to_string(),
+        kind: input.kind,
+        protocol: input.protocol,
+        base_url,
+        anthropic_base_url,
+        secret_handle,
+        masked_key,
+        append_to_menus,
+        models: clean_models,
+        opus_model: clean_opt_str(input.opus_model),
+        sonnet_model: clean_opt_str(input.sonnet_model),
+        haiku_model: clean_opt_str(input.haiku_model),
+        model_mappings: input.model_mappings,
+        default_upstream_model: clean_opt_str(input.default_upstream_model),
+        extra_headers: input.extra_headers,
+        quota_tracker: input.quota_tracker,
+        enabled: input.enabled,
+        updated_at_ms: now_epoch_ms(),
     };
     if let Some(slot) = reg.plans.iter_mut().find(|p| p.id == plan_id) { *slot = plan.clone(); } else { reg.plans.push(plan.clone()); }
     save_plan_registry(paths, &reg)?;

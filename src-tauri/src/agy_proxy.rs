@@ -4,6 +4,8 @@
 //! daemon lifecycle, and legacy test suites live in `src-tauri/src/agy_proxy_parts/`.
 //! All existing public and crate-internal symbols are re-exported here for 100% compatibility.
 
+#[path = "agy_proxy_parts/byok_catalog.rs"]
+mod byok_catalog;
 #[path = "agy_proxy_parts/catalog_options.rs"]
 mod catalog_options;
 #[path = "agy_proxy_parts/codex_catalog.rs"]
@@ -19,6 +21,7 @@ mod proxy_handler;
 #[path = "agy_proxy_parts/legacy_tests.rs"]
 mod legacy_tests;
 
+pub use byok_catalog::*;
 pub use catalog_options::*;
 pub use codex_catalog::*;
 pub use daemon::*;

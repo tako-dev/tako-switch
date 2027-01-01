@@ -982,6 +982,7 @@ fn record_usage_best_effort(paths: &AppPaths, ev: &crate::plan_types::UsageEvent
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ThirdPartyModelsShape {
     OpenAiData,
+    ClaudeWireCatalog,
     CodexCatalog,
     GeminiModels,
 }
@@ -1035,15 +1036,15 @@ fn extract_models_from_upstream_json(val: &Value) -> Vec<(String, String)> {
 fn fallback_models_from_plan(plan: &crate::plan_types::ComputePlan) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    for (pattern, mapped) in &plan.model_mappings {
-        let candidate = if pattern.contains('*') { mapped } else { pattern };
-        let id = candidate.trim();
+    for m in plan.advertised_models() {
+        let id = m.trim();
         if !id.is_empty() && seen.insert(id.to_ascii_lowercase()) {
             out.push((id.to_string(), id.to_string()));
         }
     }
-    if let Some(ref def) = plan.default_upstream_model {
-        let id = def.trim();
+    for (pattern, mapped) in &plan.model_mappings {
+        let candidate = if pattern.contains('*') { mapped } else { pattern };
+        let id = candidate.trim();
         if !id.is_empty() && seen.insert(id.to_ascii_lowercase()) {
             out.push((id.to_string(), id.to_string()));
         }
@@ -1114,6 +1115,9 @@ async fn handle_third_party_models_list(
     }
 
     let payload = match shape {
+        ThirdPartyModelsShape::ClaudeWireCatalog => {
+            super::byok_catalog::build_claude_wire_catalog_for_dedicated_plan(&plan, models)
+        }
         ThirdPartyModelsShape::OpenAiData => {
             let data: Vec<Value> = models
                 .into_iter()
@@ -1278,11 +1282,10 @@ async fn handle_third_party_plan_request(
 
     let has_anthropic_header = incoming_headers.contains_key("anthropic-version");
     let raw_secret = crate::plans::resolve_plan_secret(&state.paths, &target.plan);
+    let _ = (plan_reg, path_and_query, has_anthropic_header);
     let prepared = if is_inference {
-        match crate::gateway::prepare_upstream_request(
-            plan_reg,
-            path_and_query,
-            has_anthropic_header,
+        match crate::gateway::prepare_upstream_request_for_target(
+            target,
             (!normalized_bytes.is_empty()).then_some(normalized_bytes.as_ref()),
             raw_secret.as_deref(),
         ) {
@@ -1292,12 +1295,14 @@ async fn handle_third_party_plan_request(
             }
         }
     } else {
+        let (eff_proto, eff_base) =
+            target.plan.effective_protocol_and_base_url(target.inbound.inbound_dialect);
         let upstream_url = crate::gateway::join_upstream_url(
-            &target.plan.base_url,
+            eff_base,
             &target.inbound.stripped_path_and_query,
         );
         let headers = crate::gateway::build_plan_auth_headers(
-            target.plan.protocol,
+            eff_proto,
             raw_secret.as_deref(),
             &target.plan.extra_headers,
         );
@@ -1313,9 +1318,15 @@ async fn handle_third_party_plan_request(
 
     let plan = prepared.target.plan.clone();
     let inbound_dialect = prepared.target.inbound.inbound_dialect;
+    let (effective_protocol, effective_base_url) =
+        plan.effective_protocol_and_base_url(inbound_dialect);
     let needs_conversion = is_inference && prepared.target.needs_dialect_conversion;
     let body_was_rewritten = prepared.body.is_some();
     let outbound_bytes = prepared.body.map(Bytes::from).unwrap_or(normalized_bytes);
+    let outbound_is_plain_json = outbound_bytes
+        .iter()
+        .find(|&&b| !b.is_ascii_whitespace())
+        .is_some_and(|&b| b == b'{');
 
     let mut upstream_headers = prepared.headers;
     for (name, val) in incoming_headers {
@@ -1325,7 +1336,7 @@ async fn handle_third_party_plan_request(
                 lower.as_str(),
                 "authorization" | "x-api-key" | "x-goog-api-key" | "anthropic-version"
             )
-            || (body_was_rewritten && lower == "content-encoding")
+            || ((body_was_rewritten || outbound_is_plain_json) && lower == "content-encoding")
         {
             continue;
         }
@@ -1344,14 +1355,14 @@ async fn handle_third_party_plan_request(
     }
 
     let switch_state = read_switch_state(&state.paths);
-    let forward_route = if is_loopback_base_url(&plan.base_url) {
+    let forward_route = if is_loopback_base_url(effective_base_url) {
         EffectiveRoute::Direct
     } else {
-        network::resolve_effective_route(&state.paths, &plan.base_url, switch_state.proxy_mode)
+        network::resolve_effective_route(&state.paths, effective_base_url, switch_state.proxy_mode)
             .await
     };
     let client = state
-        .upstream_client_for_route(forward_route, &plan.base_url)
+        .upstream_client_for_route(forward_route, effective_base_url)
         .await;
     let upstream_url = prepared.upstream_url.clone();
     let body_done = BodyDoneSignal::new(true);
@@ -1403,8 +1414,11 @@ async fn handle_third_party_plan_request(
                 hdrs.remove("content-length");
                 hdrs.remove("content-encoding");
             }
-            let adapter =
-                crate::gateway::DialectSseAdapter::new(plan.protocol, inbound_dialect, fallback_model);
+            let adapter = crate::gateway::DialectSseAdapter::new(
+                effective_protocol,
+                inbound_dialect,
+                fallback_model,
+            );
             let converted_stream = DialectConvertingSseStream {
                 inner: Box::pin(resp.bytes_stream()),
                 adapter,
@@ -1451,7 +1465,7 @@ async fn handle_third_party_plan_request(
     record_usage_best_effort(&paths_for_ledger, &acc.finalize(tap_ctx, status.as_u16()));
 
     let final_bytes = if needs_conversion && status.is_success() {
-        crate::gateway::convert_non_stream_response(plan.protocol, inbound_dialect, &bytes)
+        crate::gateway::convert_non_stream_response(effective_protocol, inbound_dialect, &bytes)
             .map(Bytes::from)
             .unwrap_or(bytes)
     } else {
@@ -1651,10 +1665,15 @@ pub(super) async fn handle_request(
             crate::gateway::resolve_gateway_target(&plan_reg, &path_and_query, has_anthropic_header)
         {
             if target.plan.kind == crate::plan_types::PlanKind::ThirdPartyTokenPlan {
+                let shape = if path == "/claude/v1/models" || path == "/claude/v1/models/" {
+                    ThirdPartyModelsShape::ClaudeWireCatalog
+                } else {
+                    ThirdPartyModelsShape::OpenAiData
+                };
                 return Ok(handle_third_party_models_list(
                     state,
                     target.plan,
-                    ThirdPartyModelsShape::OpenAiData,
+                    shape,
                 )
                 .await);
             }
@@ -1858,6 +1877,31 @@ pub(super) async fn handle_request(
                 Ok(b) => b,
                 Err(resp) => return Ok(resp),
             };
+            if let Some(decoded) = decode_request_body_for_inspection(&incoming_headers, &bytes) {
+                let candidate = strip_tako_model_prefix(decoded.as_ref());
+                let inspect_slice = candidate.as_deref().unwrap_or(decoded.as_ref());
+                if let Some((byok_target, byok_bytes)) =
+                    super::byok_catalog::try_rewrite_byok_request_body(
+                        &plan_reg,
+                        &path_and_query,
+                        has_anthropic_header,
+                        inspect_slice,
+                    )
+                {
+                    return Ok(handle_third_party_plan_request(
+                        state,
+                        downstream_tcp,
+                        method,
+                        &path_and_query,
+                        &incoming_headers,
+                        byok_bytes,
+                        &plan_reg,
+                        byok_target,
+                        stream_guard,
+                    )
+                    .await);
+                }
+            }
             match strip_tako_model_prefix_for_request(&incoming_headers, &bytes) {
                 Some(rewritten) => {
                     strip_content_encoding = true;
@@ -1891,6 +1935,27 @@ pub(super) async fn handle_request(
                 };
                 match strip_tako_model_prefix_for_request(&incoming_headers, &bytes) {
                     Some(rewritten) => {
+                        if let Some((byok_target, byok_bytes)) =
+                            super::byok_catalog::try_rewrite_byok_request_body(
+                                &plan_reg,
+                                &path_and_query,
+                                has_anthropic_header,
+                                &rewritten,
+                            )
+                        {
+                            return Ok(handle_third_party_plan_request(
+                                state,
+                                downstream_tcp,
+                                method,
+                                &path_and_query,
+                                &incoming_headers,
+                                byok_bytes,
+                                &plan_reg,
+                                byok_target,
+                                stream_guard,
+                            )
+                            .await);
+                        }
                         // Rewritten body is uncompressed JSON; drop any client
                         // `Content-Encoding: zstd/gzip` header before forwarding.
                         strip_content_encoding = true;
@@ -1908,6 +1973,43 @@ pub(super) async fn handle_request(
                         BodyDoneSignal::new(true),
                     ),
                 }
+            } else if method == Method::POST
+                && !crate::plans::active_appended_byok_plans(&plan_reg).is_empty()
+            {
+                let bytes = match collect_body(incoming_body_opt.take()).await {
+                    Ok(b) => b,
+                    Err(resp) => return Ok(resp),
+                };
+                if let Some(decoded) = decode_request_body_for_inspection(&incoming_headers, &bytes)
+                {
+                    if let Some((byok_target, byok_bytes)) =
+                        super::byok_catalog::try_rewrite_byok_request_body(
+                            &plan_reg,
+                            &path_and_query,
+                            has_anthropic_header,
+                            decoded.as_ref(),
+                        )
+                    {
+                        return Ok(handle_third_party_plan_request(
+                            state,
+                            downstream_tcp,
+                            method,
+                            &path_and_query,
+                            &incoming_headers,
+                            byok_bytes,
+                            &plan_reg,
+                            byok_target,
+                            stream_guard,
+                        )
+                        .await);
+                    }
+                }
+                (
+                    ClientKind::Codex,
+                    stripped,
+                    reqwest::Body::from(bytes),
+                    BodyDoneSignal::new(true),
+                )
             } else {
                 let (body, sig) = match passthrough_body(incoming_body_opt.take()).await {
                     Ok(pair) => pair,
@@ -1928,6 +2030,27 @@ pub(super) async fn handle_request(
                     Err(resp) => return Ok(resp),
                 };
                 let normalized = Bytes::from(normalize_workbuddy_request_body(&bytes));
+                if let Some((byok_target, byok_bytes)) =
+                    super::byok_catalog::try_rewrite_byok_request_body(
+                        &plan_reg,
+                        &path_and_query,
+                        has_anthropic_header,
+                        &normalized,
+                    )
+                {
+                    return Ok(handle_third_party_plan_request(
+                        state,
+                        downstream_tcp,
+                        method,
+                        &path_and_query,
+                        &incoming_headers,
+                        byok_bytes,
+                        &plan_reg,
+                        byok_target,
+                        stream_guard,
+                    )
+                    .await);
+                }
                 let final_pq = if stripped_path == "/chat/completions" {
                     format!("/v1{target_pq}")
                 } else {
@@ -1958,6 +2081,27 @@ pub(super) async fn handle_request(
                     Err(resp) => return Ok(resp),
                 };
                 let normalized = Bytes::from(normalize_claude_request_body(&bytes));
+                if let Some((byok_target, byok_bytes)) =
+                    super::byok_catalog::try_rewrite_byok_request_body(
+                        &plan_reg,
+                        &path_and_query,
+                        has_anthropic_header,
+                        &normalized,
+                    )
+                {
+                    return Ok(handle_third_party_plan_request(
+                        state,
+                        downstream_tcp,
+                        method,
+                        &path_and_query,
+                        &incoming_headers,
+                        byok_bytes,
+                        &plan_reg,
+                        byok_target,
+                        stream_guard,
+                    )
+                    .await);
+                }
                 (
                     ClientKind::Claude,
                     target_pq,
@@ -1983,6 +2127,27 @@ pub(super) async fn handle_request(
                     Err(resp) => return Ok(resp),
                 };
                 let normalized = Bytes::from(normalize_claude_request_body(&bytes));
+                if let Some((byok_target, byok_bytes)) =
+                    super::byok_catalog::try_rewrite_byok_request_body(
+                        &plan_reg,
+                        &path_and_query,
+                        has_anthropic_header,
+                        &normalized,
+                    )
+                {
+                    return Ok(handle_third_party_plan_request(
+                        state,
+                        downstream_tcp,
+                        method,
+                        &path_and_query,
+                        &incoming_headers,
+                        byok_bytes,
+                        &plan_reg,
+                        byok_target,
+                        stream_guard,
+                    )
+                    .await);
+                }
                 (
                     ClientKind::Claude,
                     target_pq,
@@ -2007,6 +2172,27 @@ pub(super) async fn handle_request(
                     Err(resp) => return Ok(resp),
                 };
                 let normalized = Bytes::from(normalize_claude_request_body(&bytes));
+                if let Some((byok_target, byok_bytes)) =
+                    super::byok_catalog::try_rewrite_byok_request_body(
+                        &plan_reg,
+                        &path_and_query,
+                        has_anthropic_header,
+                        &normalized,
+                    )
+                {
+                    return Ok(handle_third_party_plan_request(
+                        state,
+                        downstream_tcp,
+                        method,
+                        &path_and_query,
+                        &incoming_headers,
+                        byok_bytes,
+                        &plan_reg,
+                        byok_target,
+                        stream_guard,
+                    )
+                    .await);
+                }
                 (
                     ClientKind::Claude,
                     path_and_query,
@@ -2021,6 +2207,41 @@ pub(super) async fn handle_request(
                 (ClientKind::Claude, path_and_query, body, sig)
             }
         } else {
+            if let Some((url_model, action)) = parse_gemini_action_path(&path) {
+                if let Some((plan_id, real_model)) =
+                    crate::plan_types::decode_byok_wire_model_id(&url_model)
+                {
+                    let rewritten_pq = match query.as_deref() {
+                        Some(q) if !q.is_empty() => {
+                            format!("/v1beta/models/{real_model}:{action}?{q}")
+                        }
+                        _ => format!("/v1beta/models/{real_model}:{action}"),
+                    };
+                    if let Ok(byok_target) = crate::gateway::resolve_explicit_plan_gateway_target(
+                        &plan_reg,
+                        &plan_id,
+                        &rewritten_pq,
+                        has_anthropic_header,
+                    ) {
+                        let bytes = match collect_body(incoming_body_opt.take()).await {
+                            Ok(b) => b,
+                            Err(resp) => return Ok(resp),
+                        };
+                        return Ok(handle_third_party_plan_request(
+                            state,
+                            downstream_tcp,
+                            method,
+                            &rewritten_pq,
+                            &incoming_headers,
+                            bytes,
+                            &plan_reg,
+                            byok_target,
+                            stream_guard,
+                        )
+                        .await);
+                    }
+                }
+            }
             let mut next_path = path_and_query;
             let mut rewrite_effort: Option<String> = None;
             if let Some((model, action)) = parse_gemini_action_path(&path)

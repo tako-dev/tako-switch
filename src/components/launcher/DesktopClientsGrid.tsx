@@ -12,6 +12,7 @@ import type {
 import type { PlanRegistry } from "../../lib/planLedgerApi";
 import { APP_DISPLAY_NAMES, type NavRoute } from "../UiPrimitives";
 import { DesktopClientCard } from "./DesktopClientCard";
+import { countAppendedByokModels } from "./TakoRoutePopover";
 
 interface DesktopClientsGridProps {
   dashboard: DashboardPayload | null;
@@ -41,6 +42,8 @@ interface DesktopClientsGridProps {
   onInstallOrUpgrade: (appId: AppId) => void;
   onCancelInstall: (appId: AppId) => void;
   planRegistry?: PlanRegistry | null;
+  cloudSeatsAllowed?: boolean;
+  purchasedSeats?: number;
   onBindAppPlan?: (app: AppSnapshot, planId: string) => void;
 }
 
@@ -72,8 +75,11 @@ export function DesktopClientsGrid({
   onInstallOrUpgrade,
   onCancelInstall,
   planRegistry = null,
+  cloudSeatsAllowed = false,
+  purchasedSeats = 0,
   onBindAppPlan,
 }: DesktopClientsGridProps) {
+  const appendedSummary = countAppendedByokModels(planRegistry);
   const [draggingDesktopId, setDraggingDesktopId] = useState<AppId | null>(null);
   const [dragOverDesktopId, setDragOverDesktopId] = useState<AppId | null>(null);
 
@@ -147,6 +153,17 @@ export function DesktopClientsGrid({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {appendedSummary.modelCount > 0 && (
+            <button
+              type="button"
+              onClick={() => onNavigate("plans")}
+              className="tako-pro-only hidden sm:inline-flex items-center gap-1 text-[11.5px] text-[var(--text-muted)] hover:text-[var(--accent)] transition cursor-pointer"
+            >
+              <span>
+                自带密钥的 {appendedSummary.modelCount} 个模型已自动合并进各软件菜单
+              </span>
+            </button>
+          )}
           {hiddenCount > 0 ? (
             <button
               type="button"
@@ -302,6 +319,8 @@ export function DesktopClientsGrid({
               isCancelling={Boolean(cancellingApps[app.id])}
               restartRequired={Boolean(needsRestart[app.id])}
               planRegistry={planRegistry}
+              cloudSeatsAllowed={cloudSeatsAllowed}
+              purchasedSeats={purchasedSeats}
               onBindAppPlan={onBindAppPlan}
               onDragStart={handleDragStart}
               onDragOver={handleDragOver}

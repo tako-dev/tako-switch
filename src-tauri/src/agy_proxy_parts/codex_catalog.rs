@@ -564,6 +564,13 @@ pub fn build_fusion_merged_catalog_with_official(
 
     let official_instructions = load_official_codex_instructions(paths);
     apply_official_base_instructions(&mut rows, &official_instructions);
+    let mut wrapped = json!({ "models": rows });
+    super::byok_catalog::append_byok_models_to_codex_catalog(paths, &mut wrapped, true);
+    let mut rows = wrapped
+        .get_mut("models")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+        .unwrap_or_default();
     finalize_local_catalog_rows(&mut rows);
     json!({ "models": rows })
 }

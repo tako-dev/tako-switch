@@ -74,10 +74,11 @@ const FRIENDLY_CLIENT_LABELS: Record<string, string> = {
   antigravity: "Antigravity",
   workbuddy: "WorkBuddy",
   "dsh-tako": "DSH Tako",
-  "claude-cli": "Claude Code CLI",
+  "claude-cli": "Claude Code",
+  "claude-code": "Claude 插件",
   "codex-cli": "Codex CLI",
   "agy-cli": "AGY CLI",
-  traex: "TraeX CLI",
+  traex: "TraeX",
   "pi-cli": "Pi CLI",
   "grok-cli": "Grok CLI",
   vscode: "VS Code",
@@ -88,7 +89,9 @@ const FRIENDLY_CLIENT_LABELS: Record<string, string> = {
 };
 
 export function friendlyClientLabel(clientId: string): string {
-  const normalized = CLIENT_ALIASES[clientId.toLowerCase().trim()] ?? clientId.toLowerCase().trim();
+  const key = clientId.toLowerCase().trim();
+  if (FRIENDLY_CLIENT_LABELS[key]) return FRIENDLY_CLIENT_LABELS[key];
+  const normalized = CLIENT_ALIASES[key] ?? key;
   return FRIENDLY_CLIENT_LABELS[normalized] ?? clientId;
 }
 

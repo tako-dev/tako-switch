@@ -13,8 +13,8 @@ pub use model_mapper::{
 };
 pub use router::{
     classify_inbound_request, gateway_idle_duration, in_flight_stream_count, join_upstream_url,
-    resolve_gateway_target, touch_gateway_activity, InFlightStreamGuard, InboundRouteInfo,
-    ResolvedGatewayTarget,
+    resolve_explicit_plan_gateway_target, resolve_gateway_target, touch_gateway_activity,
+    InFlightStreamGuard, InboundRouteInfo, ResolvedGatewayTarget,
 };
 pub use sse_tap::{
     SseUsageTapStream, UsageMetrics, UsageTapContext, ZeroContentUsageAccumulator,
@@ -91,7 +91,22 @@ pub fn prepare_upstream_request(
     raw_secret: Option<&str>,
 ) -> Result<PreparedUpstreamRequest, String> {
     let target = resolve_gateway_target(reg, path_and_query, has_anthropic_header)?;
+    prepare_upstream_request_for_target(target, raw_body, raw_secret)
+}
+
+/// Executes Stages 2 -> 3 for an already-resolved `ResolvedGatewayTarget` (including `byok--`
+/// appended-menu model routing and dual-channel native Anthropic selection).
+pub fn prepare_upstream_request_for_target(
+    target: ResolvedGatewayTarget,
+    raw_body: Option<&[u8]>,
+    raw_secret: Option<&str>,
+) -> Result<PreparedUpstreamRequest, String> {
     let plan = &target.plan;
+    let (effective_protocol, effective_base_url) =
+        plan.effective_protocol_and_base_url(target.inbound.inbound_dialect);
+    let effective_mappings = plan.effective_model_mappings();
+    let effective_default = plan.effective_default_model();
+
     let url_stream = target.inbound.stripped_path_and_query.contains("streamGenerateContent");
     let url_model = extract_gemini_url_model(&target.inbound.stripped_path_and_query);
 
@@ -104,7 +119,11 @@ pub fn prepare_upstream_request(
     if target.needs_dialect_conversion && is_inference {
         if let Some(raw) = raw_body {
             if let Some(conv) = convert_request_if_needed(
-                target.inbound.inbound_dialect, plan.protocol, raw, url_model, url_stream,
+                target.inbound.inbound_dialect,
+                effective_protocol,
+                raw,
+                url_model,
+                url_stream,
             )? {
                 path_after_dialect = conv.new_path_and_query;
                 is_stream = conv.is_stream;
@@ -118,26 +137,40 @@ pub fn prepare_upstream_request(
 
     let final_path = if !is_inference {
         path_after_dialect
-    } else if plan.protocol == ProtocolDialect::GeminiNative {
+    } else if effective_protocol == ProtocolDialect::GeminiNative {
         let (mapped_path, mapped_model) = apply_model_mapping_to_gemini_path(
-            &path_after_dialect, &plan.model_mappings, plan.default_upstream_model.as_deref(),
+            &path_after_dialect,
+            &effective_mappings,
+            effective_default,
         );
-        if mapped_model.is_some() { effective_model = mapped_model; }
+        if mapped_model.is_some() {
+            effective_model = mapped_model;
+        }
         mapped_path
     } else {
         if let Some(slice) = working_body.as_deref().or(raw_body) {
-            let (rewritten, mapped_model) = apply_model_mapping_to_json(
-                slice, &plan.model_mappings, plan.default_upstream_model.as_deref(),
-            );
-            if mapped_model.is_some() { effective_model = mapped_model; }
-            if let Some(new_bytes) = rewritten { working_body = Some(new_bytes); }
+            let (rewritten, mapped_model) =
+                apply_model_mapping_to_json(slice, &effective_mappings, effective_default);
+            if mapped_model.is_some() {
+                effective_model = mapped_model;
+            }
+            if let Some(new_bytes) = rewritten {
+                working_body = Some(new_bytes);
+            }
         }
         path_after_dialect
     };
 
-    let upstream_url = join_upstream_url(&plan.base_url, &final_path);
-    let headers = build_plan_auth_headers(plan.protocol, raw_secret, &plan.extra_headers);
-    Ok(PreparedUpstreamRequest { target, upstream_url, headers, body: working_body, effective_model, is_stream })
+    let upstream_url = join_upstream_url(effective_base_url, &final_path);
+    let headers = build_plan_auth_headers(effective_protocol, raw_secret, &plan.extra_headers);
+    Ok(PreparedUpstreamRequest {
+        target,
+        upstream_url,
+        headers,
+        body: working_body,
+        effective_model,
+        is_stream,
+    })
 }
 
 #[cfg(test)]

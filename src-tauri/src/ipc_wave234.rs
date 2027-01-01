@@ -123,11 +123,23 @@ pub fn get_plan_registry() -> Result<PlanRegistry, String> {
     Ok(load_plan_registry(&paths))
 }
 
+fn refresh_workbuddy_models_if_managed(paths: &AppPaths) {
+    if paths.is_test {
+        return;
+    }
+    let snap = crate::adapters::snapshot_app(paths, AppId::WorkBuddy);
+    if snap.install.installed && snap.mode != AppMode::Official {
+        let _ = crate::adapters::get_adapter(AppId::WorkBuddy).apply_mode(paths, snap.mode);
+    }
+}
+
 #[tauri::command]
 pub async fn upsert_compute_plan(input: UpsertPlanInput) -> Result<ComputePlan, String> {
     let _tx_guard = SwitchTxGuard::acquire();
     let paths = AppPaths::detect()?;
     let plan = upsert_plan(&paths, input)?;
+    let paths_wb = paths.clone();
+    let _ = tokio::task::spawn_blocking(move || refresh_workbuddy_models_if_managed(&paths_wb)).await;
     reconcile_gateway_for_plans(paths).await;
     Ok(plan)
 }
@@ -137,6 +149,8 @@ pub async fn remove_compute_plan(plan_id: String) -> Result<PlanRegistry, String
     let _tx_guard = SwitchTxGuard::acquire();
     let paths = AppPaths::detect()?;
     let reg = remove_plan(&paths, &plan_id)?;
+    let paths_wb = paths.clone();
+    let _ = tokio::task::spawn_blocking(move || refresh_workbuddy_models_if_managed(&paths_wb)).await;
     reconcile_gateway_for_plans(paths).await;
     Ok(reg)
 }
@@ -199,13 +213,37 @@ pub async fn bind_client_compute_plan(
     let _tx_guard = SwitchTxGuard::acquire();
     let paths = AppPaths::detect()?;
     let reg = bind_client_plan(&paths, &client_key, is_cli, plan_id.as_deref())?;
+    let key = client_key.trim().to_string();
     if !is_cli {
-        let key = client_key.trim().to_string();
         if let Some(app_id) = AppId::all().iter().copied().find(|a| a.as_str() == key) {
             let paths_sync = paths.clone();
             let reg_sync = reg.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 sync_desktop_adapter_for_plan_binding(&paths_sync, &reg_sync, app_id);
+            })
+            .await;
+        }
+    } else {
+        let is_bound_3p = plan_id
+            .as_deref()
+            .and_then(|pid| reg.plans.iter().find(|p| p.id == pid && p.enabled))
+            .is_some_and(|p| p.kind == PlanKind::ThirdPartyTokenPlan);
+        if is_bound_3p {
+            let paths_cli = paths.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if !paths_cli.is_test {
+                    let _ = crate::agy_proxy::ensure_gateway_service(&paths_cli);
+                }
+                if let Some(&cli_id) = crate::cli_tools::CliToolId::all()
+                    .iter()
+                    .find(|t| t.as_str() == key)
+                {
+                    let _ = crate::cli_tools::set_cli_tool_mode_for_paths(
+                        &paths_cli,
+                        cli_id,
+                        AppMode::Tako,
+                    );
+                }
             })
             .await;
         }

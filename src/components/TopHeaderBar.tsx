@@ -68,7 +68,7 @@ const PRIMARY_NAV_ITEMS: ReadonlyArray<{
   label: string;
 }> = [
   { route: "overview", testId: "primary-tab-clients", label: "启动台" },
-  { route: "plans", testId: "primary-tab-plans", label: "供应商" },
+  { route: "plans", testId: "primary-tab-plans", label: "算力与密钥" },
   { route: "usage", testId: "primary-tab-usage", label: "用量" },
   { route: "modules", testId: "primary-tab-modules", label: "扩展" },
 ];
@@ -83,7 +83,7 @@ function subpageTitle(route: NavRoute, isEnterprise = false): string {
   if (route === "ide-plugins") return "IDE 插件管理";
   if (route === "model-square") return "模型广场";
   if (route === "cloud-seats") return "云端坐席";
-  if (route === "plans") return "供应商";
+  if (route === "plans") return "算力与密钥";
   if (route === "usage") return "用量";
   if (route === "modules") return "扩展";
   if (route === "overview") return "启动台";
