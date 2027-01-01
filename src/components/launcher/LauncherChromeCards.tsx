@@ -90,8 +90,8 @@ export function LauncherHeaderToolbar({
         </div>
       )}
 
-      {/* Single Unified Sub-Filter Bar (no duplicate 桌面客户端 heading below!) */}
-      <div className="tako-pro-only flex flex-wrap items-center justify-between gap-2 px-0.5 min-w-0">
+      {/* Single Unified Sub-Filter Bar (flush 0px with card borders & uniform 30px height!) */}
+      <div className="tako-pro-only flex flex-wrap items-center justify-between gap-2 min-w-0">
         <div
           data-testid="home-entry-view-switcher"
           role="tablist"
@@ -124,12 +124,12 @@ export function LauncherHeaderToolbar({
           })}
         </div>
 
-        <div className="flex items-center flex-wrap gap-2 shrink-0">
+        <div className="flex items-center flex-wrap gap-1.5 shrink-0">
           {homeEntryView === "desktop" && appendedByokCount > 0 && (
             <button
               type="button"
               onClick={() => onNavigate?.("plans")}
-              className="hidden min-[820px]:inline-flex items-center text-[11.5px] text-[var(--text-muted)] hover:text-[var(--accent)] transition cursor-pointer"
+              className="hidden min-[820px]:inline-flex items-center h-[30px] px-2 text-[11.5px] text-[var(--text-muted)] hover:text-[var(--accent)] transition cursor-pointer"
             >
               已合并 {appendedByokCount} 个自带模型
             </button>
@@ -140,7 +140,7 @@ export function LauncherHeaderToolbar({
               type="button"
               data-testid="overview-manage-hidden-apps"
               onClick={() => onNavigate?.("general")}
-              className="text-[11.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)] transition cursor-pointer"
+              className="inline-flex items-center h-[30px] px-2 text-[11.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)] transition cursor-pointer"
             >
               已隐藏 {hiddenCount} 项 ›
             </button>
@@ -151,9 +151,9 @@ export function LauncherHeaderToolbar({
             data-testid="open-model-square-btn"
             onClick={() => onOpenModelSquare()}
             title="浏览全量模型单价、折扣倍率与吞吐速度"
-            className="h-6 px-2.5 rounded-[7px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 transition cursor-pointer shrink-0"
+            className="h-[30px] px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer shrink-0 shadow-[var(--shadow-card)]"
           >
-            <LayoutGrid className="h-3 w-3 text-[var(--accent)] shrink-0" />
+            <LayoutGrid className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
             <span>模型广场</span>
           </button>
 
@@ -162,7 +162,7 @@ export function LauncherHeaderToolbar({
               type="button"
               data-testid="home-order-reset-btn"
               onClick={onResetAllOrder}
-              className="h-6 px-2 rounded-[7px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[11px] font-medium text-[var(--text-secondary)] inline-flex items-center gap-1 transition cursor-pointer shrink-0"
+              className="h-[30px] px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-secondary)] inline-flex items-center gap-1 transition cursor-pointer shrink-0 shadow-[var(--shadow-card)]"
             >
               <RotateCcw className="h-3 w-3 shrink-0" />
               <span>恢复默认</span>
@@ -175,10 +175,10 @@ export function LauncherHeaderToolbar({
               data-testid="home-order-edit-toggle"
               onClick={onToggleEditingOrder}
               title="拖拽调整工具顺序"
-              className={`h-6 px-2 rounded-[7px] border text-[11px] font-medium inline-flex items-center gap-1 transition cursor-pointer shrink-0 ${
+              className={`h-[30px] px-2.5 rounded-[8px] border text-[12px] font-medium inline-flex items-center gap-1 transition cursor-pointer shrink-0 shadow-[var(--shadow-card)] ${
                 editingOrder
                   ? "bg-[var(--accent)] border-[var(--accent)] text-white"
-                  : "border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  : "border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               }`}
             >
               <ArrowUpDown className="h-3 w-3 shrink-0" />

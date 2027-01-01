@@ -188,7 +188,7 @@ export function DesktopClientCard({
         isDragOver ? "bg-[var(--accent-soft)]/50" : "hover:bg-[var(--bg-subtle)]/45"
       } ${isDragging ? "opacity-60" : ""}`}
     >
-      <div className="tako-client-row px-4 py-3 flex flex-wrap sm:flex-nowrap items-center gap-x-2.5 gap-y-2">
+      <div className="px-4 py-3 flex flex-wrap sm:flex-nowrap items-center gap-x-2 gap-y-2">
         {editingOrder && (
           <div className="flex items-center gap-0.5 shrink-0">
             <span
@@ -231,7 +231,7 @@ export function DesktopClientCard({
           }}
           className="tako-pro-drilldown w-full sm:w-auto sm:flex-1 min-w-0 flex items-center gap-3.5 text-left group cursor-pointer"
         >
-          <AppBrandIcon appId={app.id} className="h-8 w-8 rounded-[8px] shrink-0" />
+          <AppBrandIcon appId={app.id} className="h-9 w-9 rounded-[9px] shrink-0" />
           <div className="min-w-0 flex-1 flex flex-col">
             <div className="flex items-center gap-1.5 min-w-0">
               <span className="text-[13.5px] font-semibold tracking-[-0.01em] text-[var(--text-primary)] group-hover:text-[var(--accent)] transition truncate">
@@ -283,7 +283,42 @@ export function DesktopClientCard({
           </div>
         </button>
 
-        {/* Single Unified Tako-First Route Pill (replaces the old redundant [官方 | Tako] toggle!) */}
+        {/* Secondary Contextual Pills (placed LEFT of the fixed-width Route Pill column so Route Pill, Action & Gear form 3 laser-straight vertical columns!) */}
+        {isAntigravity && hasSeatAccess && onLaunchCloudSeat && !editingOrder && (
+          <button
+            type="button"
+            data-testid="overview-cloud-seats-launch-hub"
+            disabled={busyCloudSeatKey !== null || !seatReady}
+            onClick={() => onLaunchCloudSeat("hub")}
+            title={
+              activeSeatTag
+                ? `一键启动包月云端坐席 (${activeSeatTag})`
+                : "一键启动包月云端坐席"
+            }
+            className="tako-btn-press h-[30px] px-2.5 rounded-[8px] border border-[var(--accent-border)] bg-[var(--accent-soft)] hover:bg-[var(--accent)] text-[var(--accent)] hover:text-white text-[11.5px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45 shrink-0 whitespace-nowrap"
+          >
+            <CloudSeatBrandMark className="h-3.5 w-3.5 shrink-0" />
+            <span>{busyCloudSeatKey === "hub:auto" ? "启动中" : "坐席启动"}</span>
+          </button>
+        )}
+
+        {!editingOrder && app.install.installed && update?.hasUpdate && !progress && (
+          <button
+            type="button"
+            data-testid={`overview-upgrade-${app.id}`}
+            disabled={isBusy}
+            onClick={() => onInstallOrUpgrade(app.id)}
+            title={`单独更新 ${APP_DISPLAY_NAMES[app.id]}${
+              update.remoteVersion ? ` 至 ${formatVersion(update.remoteVersion)}` : ""
+            }`}
+            className="h-[30px] px-2.5 rounded-[8px] bg-[var(--accent-soft)] hover:bg-[var(--accent-border)] text-[var(--accent)] border border-[var(--accent-border)] text-[11.5px] font-semibold inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-60 shrink-0 whitespace-nowrap"
+          >
+            <ArrowUpCircle className="h-3.5 w-3.5 shrink-0" />
+            <span>更新</span>
+          </button>
+        )}
+
+        {/* Fixed-Width Column 1 (152px): Unified Tako-First Route Pill */}
         {app.id === "dsh-tako" ? (
           <button
             type="button"
@@ -294,7 +329,7 @@ export function DesktopClientCard({
                 ? "点击同步 Tako 密钥"
                 : "已同步 Tako 密钥（点击切换为独立模式）"
             }
-            className={`tako-pro-only inline-flex items-center gap-1.5 h-[30px] px-2.5 rounded-[8.5px] border text-[11.5px] font-semibold transition cursor-pointer shrink-0 disabled:opacity-55 ${
+            className={`tako-pro-only inline-flex items-center justify-start gap-1.5 h-[30px] w-[152px] px-2.5 rounded-[8px] border text-[11.5px] font-semibold transition cursor-pointer shrink-0 disabled:opacity-55 ${
               displayMode === "official"
                 ? "border-[var(--border)] bg-[var(--bg-subtle)]/55 text-[var(--text-secondary)]"
                 : "border-[var(--border)] bg-[var(--bg-subtle)]/75 hover:bg-[var(--bg-hover)] hover:border-[var(--border-strong)] text-[var(--text-primary)]"
@@ -303,7 +338,7 @@ export function DesktopClientCard({
             {displayMode !== "official" && (
               <TakoBrandMark className="h-4 w-4 rounded-[4px] shrink-0" />
             )}
-            <span>{displayMode === "official" ? "独立账号" : "Tako 已同步"}</span>
+            <span className="truncate">{displayMode === "official" ? "独立账号" : "Tako 已同步"}</span>
           </button>
         ) : (
           onBindAppPlan && (
@@ -334,44 +369,8 @@ export function DesktopClientCard({
           )
         )}
 
-        {/* Inline 1-Click Cloud Seat Launch Pill on Antigravity Row (zero extra banner clutter!) */}
-        {isAntigravity && hasSeatAccess && onLaunchCloudSeat && !editingOrder && (
-          <button
-            type="button"
-            data-testid="overview-cloud-seats-launch-hub"
-            disabled={busyCloudSeatKey !== null || !seatReady}
-            onClick={() => onLaunchCloudSeat("hub")}
-            title={
-              activeSeatTag
-                ? `一键启动包月云端坐席 (${activeSeatTag})`
-                : "一键启动包月云端坐席"
-            }
-            className="tako-btn-press h-[30px] px-2.5 rounded-[8px] border border-[var(--accent-border)] bg-[var(--accent-soft)] hover:bg-[var(--accent)] text-[var(--accent)] hover:text-white text-[11.5px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45 shrink-0 whitespace-nowrap"
-          >
-            <CloudSeatBrandMark className="h-3.5 w-3.5 shrink-0" />
-            <span>{busyCloudSeatKey === "hub:auto" ? "启动中" : "坐席启动"}</span>
-          </button>
-        )}
-
-        {/* Standalone Per-App Update Button */}
-        {!editingOrder && app.install.installed && update?.hasUpdate && !progress && (
-          <button
-            type="button"
-            data-testid={`overview-upgrade-${app.id}`}
-            disabled={isBusy}
-            onClick={() => onInstallOrUpgrade(app.id)}
-            title={`单独更新 ${APP_DISPLAY_NAMES[app.id]}${
-              update.remoteVersion ? ` 至 ${formatVersion(update.remoteVersion)}` : ""
-            }`}
-            className="h-[30px] px-2.5 rounded-[8px] bg-[var(--accent-soft)] hover:bg-[var(--accent-border)] text-[var(--accent)] border border-[var(--accent-border)] text-[12px] font-medium inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-60 shrink-0 whitespace-nowrap"
-          >
-            <ArrowUpCircle className="h-3.5 w-3.5 shrink-0" />
-            <span>更新</span>
-          </button>
-        )}
-
-        {/* Uniform-Width Primary Action Slot */}
-        <div className="w-[78px] min-[860px]:w-[84px] shrink-0 flex items-center justify-end">
+        {/* Fixed-Width Column 2 (84px): Primary Action Slot */}
+        <div className="w-[84px] shrink-0 flex items-center justify-end">
           {progress ? (
             progress.stage === "downloading" ? (
               <div className="w-full h-[30px] px-2 rounded-[8px] bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-between gap-1 text-[11px] font-medium text-[var(--accent)] tabular-nums">

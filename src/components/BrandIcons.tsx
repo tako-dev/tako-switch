@@ -110,7 +110,7 @@ export function AppBrandIcon({
   if (appId === "workbuddy") {
     return (
       <span
-        className={`${className} ${radiusClass} shrink-0 overflow-hidden inline-flex items-center justify-center bg-white ring-1 ring-inset ring-black/[0.06] dark:bg-[#1e2433] dark:ring-white/10`}
+        className={`${className} ${radiusClass} shrink-0 overflow-hidden inline-flex items-center justify-center bg-[#f8f9fc] ring-1 ring-inset ring-black/[0.11] dark:bg-[#1e2433] dark:ring-white/14`}
       >
         <img
           src={workbuddyIcon}
@@ -124,7 +124,7 @@ export function AppBrandIcon({
 
   return (
     <span
-      className={`${className} ${radiusClass} shrink-0 overflow-hidden inline-flex items-center justify-center bg-white ring-1 ring-inset ring-black/[0.06] dark:bg-[#f8fafc] dark:ring-white/10`}
+      className={`${className} ${radiusClass} shrink-0 overflow-hidden inline-flex items-center justify-center bg-[#f8f9fc] ring-1 ring-inset ring-black/[0.11] dark:bg-[#f8fafc] dark:ring-white/14`}
     >
       <img
         src={antigravityIcon}

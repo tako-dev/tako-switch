@@ -211,7 +211,9 @@ export function TakoRoutePopover({
           e.stopPropagation();
           setOpen((v) => !v);
         }}
-        className={`tako-pro-only inline-flex items-center justify-between gap-1.5 h-[30px] px-2.5 rounded-[8.5px] border text-[11.5px] font-semibold transition cursor-pointer shrink-0 max-w-[178px] sm:max-w-[196px] disabled:opacity-55 ${pillToneCls}`}
+        className={`tako-pro-only inline-flex items-center justify-between gap-1.5 h-[30px] ${
+          isCli ? "w-[144px]" : "w-[152px]"
+        } px-2.5 rounded-[8px] border text-[11.5px] font-semibold transition cursor-pointer shrink-0 disabled:opacity-55 ${pillToneCls}`}
       >
         <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
           {isOfficialMode ? (

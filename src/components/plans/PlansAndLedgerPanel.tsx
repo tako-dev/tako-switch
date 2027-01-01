@@ -273,7 +273,7 @@ export function PlansAndLedgerPanel({
   return (
     <div
       data-testid="plans-and-ledger-panel"
-      className="w-full max-w-[var(--density-page-max-w)] mx-auto px-[var(--density-page-px)] py-[var(--density-subpage-py)] flex flex-col gap-3.5 overflow-x-hidden min-w-0"
+      className="w-full max-w-[var(--density-page-max-w)] mx-auto px-[var(--density-page-px)] py-[var(--density-page-py)] flex flex-col gap-[var(--density-section-gap)] overflow-x-hidden min-w-0"
     >
       {error && (
         <div className="rounded-[10px] border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3.5 py-2 text-[12px] text-[var(--danger)]">
@@ -281,22 +281,22 @@ export function PlansAndLedgerPanel({
         </div>
       )}
 
-      {/* ==================== TOP HERO STAGE: TAKO DUAL CROWN ENGINES ==================== */}
+      {/* ==================== TOP HERO STAGE: TAKO DUAL CROWN ENGINES (True 50/50 Split) ==================== */}
       <section
         data-testid="tako-crown-hero-stage"
-        className="grid grid-cols-1 min-[780px]:grid-cols-[1.06fr_1fr] gap-3 min-w-0"
+        className="grid grid-cols-1 min-[780px]:grid-cols-2 gap-3 min-w-0"
       >
         {/* Left Crown Card: Tako All-Model Engine (#1 Default Base) */}
         <article
           data-testid={`plan-card-${takoPlan?.id ?? "tako-default"}`}
-          className="rounded-[16px] border-[1.5px] border-[var(--accent-border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] p-4 sm:px-5 sm:py-4 flex flex-col justify-between gap-3.5 min-w-0 relative overflow-hidden"
+          className="rounded-[14px] border border-[var(--accent-border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] p-4 flex flex-col justify-between gap-3.5 min-w-0 relative overflow-hidden"
           style={{
             background:
               "linear-gradient(138deg, var(--bg-card) 58%, var(--accent-soft) 100%)",
           }}
         >
           <div className="flex items-start justify-between gap-2.5 min-w-0">
-            <div className="flex items-center gap-3 min-w-0">
+            <div className="flex items-center gap-3.5 min-w-0">
               <TakoBrandMark className="h-9 w-9 rounded-[9px] shrink-0" />
               <div className="min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">
@@ -376,7 +376,7 @@ export function PlansAndLedgerPanel({
             </div>
           </div>
 
-          <div className="pt-2.5 border-t border-[var(--border)]/70 flex items-center justify-between gap-2 text-[11.5px] text-[var(--text-secondary)] min-w-0">
+          <div className="pt-2.5 border-t border-[var(--border)]/70 h-[30px] flex items-center justify-between gap-2 text-[11.5px] text-[var(--text-secondary)] min-w-0">
             <span className="truncate">
               当前主力守护：
               <b className="font-semibold text-[var(--text-primary)]">
@@ -394,11 +394,11 @@ export function PlansAndLedgerPanel({
         {/* Right Crown Card: Tako Cloud Monthly Seats */}
         <article
           data-testid={`plan-card-${cloudSeatsPlan?.id ?? "cloud-seats"}`}
-          className="rounded-[16px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] p-4 sm:px-5 sm:py-4 flex flex-col justify-between gap-3.5 min-w-0 relative overflow-hidden"
+          className="rounded-[14px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] p-4 flex flex-col justify-between gap-3.5 min-w-0 relative overflow-hidden"
         >
           <div className="flex items-start justify-between gap-2.5 min-w-0">
-            <div className="flex items-center gap-3 min-w-0">
-              <CloudSeatBrandMark className="h-9 w-9 shrink-0" />
+            <div className="flex items-center gap-3.5 min-w-0">
+              <CloudSeatBrandMark className="h-9 w-9 rounded-[9px] shrink-0" />
               <div className="min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">
                   <h2 className="text-[15px] font-bold tracking-[-0.015em] text-[var(--text-primary)]">
@@ -455,7 +455,7 @@ export function PlansAndLedgerPanel({
             </div>
           </div>
 
-          <div className="pt-2.5 border-t border-[var(--border)]/70 flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)] min-w-0">
+          <div className="pt-2.5 border-t border-[var(--border)]/70 h-[30px] flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)] min-w-0">
             <Check className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
             <span className="truncate">
               席位窗口冷却时自动由 Tako 钱包无感接力，写代码不断流
@@ -465,7 +465,7 @@ export function PlansAndLedgerPanel({
       </section>
 
       {/* ==================== SECONDARY SECTION: SUBORDINATE BYOK ADD-ONS ==================== */}
-      <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 px-0.5 min-w-0">
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 min-w-0">
         <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
           <h3 className="text-[13.5px] font-bold text-[var(--text-primary)]">
             自带第三方密钥（补充外挂）
@@ -495,7 +495,7 @@ export function PlansAndLedgerPanel({
               setPresetInitialMode("presets");
               setPresetModalOpen(true);
             }}
-            className="h-[29px] px-3 rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-semibold text-[var(--text-primary)] inline-flex items-center gap-1 shadow-[var(--shadow-card)] transition cursor-pointer"
+            className="h-[30px] px-3 rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-semibold text-[var(--text-primary)] inline-flex items-center gap-1 shadow-[var(--shadow-card)] transition cursor-pointer"
           >
             <Plus className="h-3.5 w-3.5" />
             <span>添加自带密钥</span>
@@ -551,16 +551,18 @@ export function PlansAndLedgerPanel({
                     setEditorOpen(true);
                   }
                 }}
-                className="group px-4 py-3.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 hover:bg-[var(--bg-subtle)]/55 transition-colors cursor-pointer min-w-0"
+                className="group px-4 py-3 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 hover:bg-[var(--bg-subtle)]/55 transition-colors cursor-pointer min-w-0"
               >
                 <div className="flex items-center gap-3.5 min-w-0">
-                  <CleanProviderLogo
-                    kind={plan.kind}
-                    name={plan.name}
-                    baseUrl={plan.baseUrl}
-                    protocol={plan.protocol}
-                    className="h-6 w-6"
-                  />
+                  <span className="h-9 w-9 rounded-[9px] border border-[var(--border)] bg-[var(--bg-subtle)]/55 inline-flex items-center justify-center shrink-0">
+                    <CleanProviderLogo
+                      kind={plan.kind}
+                      name={plan.name}
+                      baseUrl={plan.baseUrl}
+                      protocol={plan.protocol}
+                      className="h-5 w-5"
+                    />
+                  </span>
                   <div className="min-w-0">
                     <div className="flex items-center gap-2 min-w-0">
                       <span className="text-[13.5px] font-semibold text-[var(--text-primary)] truncate">

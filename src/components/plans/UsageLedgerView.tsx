@@ -246,11 +246,11 @@ export function UsageLedgerView({
   return (
     <div
       data-testid="usage-ledger-section"
-      className="w-full max-w-[var(--density-page-max-w)] mx-auto px-[var(--density-page-px)] py-[var(--density-subpage-py)] flex flex-col gap-3.5 overflow-x-hidden min-w-0"
+      className="w-full max-w-[var(--density-page-max-w)] mx-auto px-[var(--density-page-px)] py-[var(--density-page-py)] flex flex-col gap-[var(--density-section-gap)] overflow-x-hidden min-w-0"
     >
-      {/* Top Filter Bar matching design-05-usage.png */}
+      {/* Top Filter Bar (flush 0px & uniform 30px height on both sides) */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="inline-flex items-center p-[3px] rounded-[9.5px] bg-[var(--bg-pill)] gap-0.5">
+        <div className="tako-tab-seg">
           {WINDOW_OPTIONS.map((opt) => {
             const active = windowHours === opt.hours;
             return (
@@ -258,15 +258,12 @@ export function UsageLedgerView({
                 key={opt.hours}
                 type="button"
                 data-testid={`ledger-window-${opt.hours}`}
+                data-active={active ? "true" : "false"}
                 onClick={() => {
                   setWindowHours(opt.hours);
                   setPage(0);
                 }}
-                className={`h-[26px] px-3 rounded-[7px] text-[12px] transition cursor-pointer ${
-                  active
-                    ? "bg-[var(--bg-card)] text-[var(--text-primary)] font-semibold shadow-[var(--shadow-segment)]"
-                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] font-medium"
-                }`}
+                className="tako-tab-seg-btn px-3"
               >
                 {opt.label}
               </button>
@@ -274,7 +271,7 @@ export function UsageLedgerView({
           })}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
           <select
             data-testid="ledger-filter-plan"
             value={planFilter}
@@ -282,7 +279,7 @@ export function UsageLedgerView({
               setPlanFilter(e.target.value);
               setPage(0);
             }}
-            className="h-[28px] max-w-[156px] rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] outline-none cursor-pointer"
+            className="h-[30px] max-w-[156px] rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] outline-none cursor-pointer shadow-[var(--shadow-card)]"
           >
             <option value="">全部供应商</option>
             {plans.map((p) => (
@@ -299,7 +296,7 @@ export function UsageLedgerView({
               setClientFilter(e.target.value);
               setPage(0);
             }}
-            className="h-[28px] max-w-[144px] rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] outline-none cursor-pointer"
+            className="h-[30px] max-w-[144px] rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] outline-none cursor-pointer shadow-[var(--shadow-card)]"
           >
             <option value="">全部软件</option>
             {clientOptions.map(([id, label]) => (
@@ -315,7 +312,7 @@ export function UsageLedgerView({
             disabled={loading}
             onClick={() => void loadAll()}
             title="刷新用量统计"
-            className="h-[28px] w-[28px] rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] inline-flex items-center justify-center cursor-pointer disabled:opacity-50"
+            className="h-[30px] w-[30px] rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] inline-flex items-center justify-center cursor-pointer disabled:opacity-50 shadow-[var(--shadow-card)]"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
           </button>
@@ -330,7 +327,7 @@ export function UsageLedgerView({
 
       {/* Row 1: 3 Clean Balance Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 tabular-nums">
-        <div className="rounded-[13px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] px-4 py-3 flex flex-col justify-between gap-3">
+        <div className="rounded-[14px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] px-4 py-3 flex flex-col justify-between gap-3">
           <div className="flex items-center gap-2 text-[13px] font-semibold text-[var(--text-primary)]">
             <CleanProviderLogo kind="tako_payg" className="h-5 w-5" />
             <span>Tako 钱包</span>
@@ -345,7 +342,7 @@ export function UsageLedgerView({
 
         <div
           onClick={() => onOpenCloudSeats?.()}
-          className={`rounded-[13px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] px-4 py-3 flex flex-col justify-between gap-3 ${
+          className={`rounded-[14px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] px-4 py-3 flex flex-col justify-between gap-3 ${
             onOpenCloudSeats ? "cursor-pointer hover:border-[var(--border-strong)]" : ""
           }`}
         >
@@ -365,7 +362,7 @@ export function UsageLedgerView({
           </div>
         </div>
 
-        <div className="rounded-[13px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] px-4 py-3 flex flex-col justify-between gap-3">
+        <div className="rounded-[14px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] px-4 py-3 flex flex-col justify-between gap-3">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-[13px] font-semibold text-[var(--text-primary)] min-w-0">
               <CleanProviderLogo

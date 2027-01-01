@@ -177,7 +177,7 @@ export function ModulesBoxPanel({
   return (
     <div
       data-testid="modules-box-panel"
-      className="w-full max-w-[var(--density-page-max-w)] mx-auto px-[var(--density-page-px)] py-[var(--density-subpage-py)] flex flex-col gap-3 overflow-x-hidden min-w-0"
+      className="w-full max-w-[var(--density-page-max-w)] mx-auto px-[var(--density-page-px)] py-[var(--density-page-py)] flex flex-col gap-[var(--density-section-gap)] overflow-x-hidden min-w-0"
     >
       {error && (
         <div className="rounded-[10px] border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3.5 py-2 text-[12px] text-[var(--danger)]">
@@ -185,20 +185,20 @@ export function ModulesBoxPanel({
         </div>
       )}
 
-      {/* Top Quick Capabilities Strip (relocated from Launchpad to keep Launchpad 100% pure!) */}
-      <div className="grid grid-cols-1 min-[720px]:grid-cols-2 gap-2.5 min-w-0">
+      {/* Top Quick Capabilities Strip (True 50/50 split & aligned 36px icon column matching list below!) */}
+      <div className="grid grid-cols-1 min-[720px]:grid-cols-2 gap-3 min-w-0">
         {/* Card A: Tako Super MCP + 3-App Chinese Localization */}
         <article className="rounded-[14px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] px-4 py-3 flex items-center justify-between gap-3 min-w-0">
-          <div className="flex items-center gap-3 min-w-0">
-            <span className="h-8 w-8 rounded-[9px] bg-[var(--accent-soft)] text-[var(--accent)] inline-flex items-center justify-center shrink-0">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <span className="h-9 w-9 rounded-[9px] bg-[var(--accent-soft)] text-[var(--accent)] inline-flex items-center justify-center shrink-0">
               <Sparkles className="h-4 w-4" />
             </span>
             <div className="min-w-0">
-              <div className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
+              <div className="text-[13.5px] font-semibold text-[var(--text-primary)] truncate">
                 Tako 超级 MCP（{mcpEnabledCount}/{mcpTotalCount} 已开启）
               </div>
-              <div className="text-[11.5px] text-[var(--text-muted)] truncate mt-0.5">
-                生图 · 视频 · 语音 · 联网搜索 · 多模型会诊
+              <div className="text-[12px] text-[var(--text-muted)] truncate mt-0.5">
+                生图 · 视频 · 语音 · 搜索 · 多模型会诊
               </div>
             </div>
           </div>
@@ -211,7 +211,7 @@ export function ModulesBoxPanel({
                 disabled={togglingChineseUi}
                 onClick={onToggleMainChineseUi}
                 title="一键同步三端简体中文界面"
-                className={`h-[27px] px-2.5 rounded-[7px] border text-[11px] font-medium inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-60 ${
+                className={`h-[28px] px-2.5 rounded-[7.5px] border text-[11.5px] font-medium inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-60 ${
                   chineseFullyActive
                     ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]"
                     : "border-[var(--border)] bg-[var(--bg-card)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -229,7 +229,7 @@ export function ModulesBoxPanel({
                 if (onOpenMcpDetail) onOpenMcpDetail();
                 else hostSdk.navigateToRoute("mcp");
               }}
-              className="h-[27px] px-2.5 rounded-[7px] border border-[var(--border)] bg-[var(--bg-subtle)]/70 hover:bg-[var(--bg-subtle)] text-[11.5px] font-medium text-[var(--text-primary)] inline-flex items-center gap-0.5 cursor-pointer"
+              className="h-[28px] px-2.5 rounded-[7.5px] border border-[var(--border)] bg-[var(--bg-subtle)]/70 hover:bg-[var(--bg-subtle)] text-[11.5px] font-medium text-[var(--text-primary)] inline-flex items-center gap-0.5 cursor-pointer"
             >
               <span>配置</span>
               <ChevronRight className="h-3.5 w-3.5" />
@@ -242,20 +242,20 @@ export function ModulesBoxPanel({
           data-testid="ext-hub-home-section"
           className="rounded-[14px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] px-4 py-3 flex items-center justify-between gap-3 min-w-0"
         >
-          <div className="flex items-center gap-3 min-w-0 flex-1">
-            <span className="h-8 w-8 rounded-[9px] bg-[var(--accent-soft)] text-[var(--accent)] inline-flex items-center justify-center shrink-0">
+          <div className="flex items-center gap-3.5 min-w-0 flex-1">
+            <span className="h-9 w-9 rounded-[9px] bg-[var(--accent-soft)] text-[var(--accent)] inline-flex items-center justify-center shrink-0">
               <LayoutGrid className="h-4 w-4" />
             </span>
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2">
-                <h2 className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
+                <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)] truncate">
                   通用扩展中心
                 </h2>
                 <span className="text-[11px] text-[var(--text-muted)] tabular-nums shrink-0">
                   共 {extTotalCount} 项扩展
                 </span>
               </div>
-              <div className="grid grid-cols-2 min-[760px]:flex min-[760px]:items-center gap-x-2.5 gap-y-0.5 mt-0.5 text-[11px] text-[var(--text-secondary)] tabular-nums">
+              <div className="grid grid-cols-2 min-[760px]:flex min-[760px]:items-center gap-x-2.5 gap-y-0.5 mt-0.5 text-[11.5px] text-[var(--text-secondary)] tabular-nums">
                 {(
                   [
                     { id: "mcp", label: "MCP", count: extMcpCount, updatable: 0 },
@@ -293,9 +293,10 @@ export function ModulesBoxPanel({
               if (onOpenExtensions) onOpenExtensions();
               else hostSdk.navigateToRoute("extensions");
             }}
-            className="h-[27px] px-2.5 rounded-[7px] border border-[var(--border)] bg-[var(--bg-subtle)]/70 hover:bg-[var(--bg-subtle)] text-[11.5px] font-medium text-[var(--text-primary)] inline-flex items-center gap-0.5 shrink-0 cursor-pointer"
+            className="h-[28px] px-2.5 rounded-[7.5px] border border-[var(--border)] bg-[var(--bg-subtle)]/70 hover:bg-[var(--bg-subtle)] text-[11.5px] font-medium text-[var(--text-primary)] inline-flex items-center gap-0.5 shrink-0 cursor-pointer"
           >
-            <span>打开扩展中心 →</span>
+            <span>打开扩展中心</span>
+            <ChevronRight className="h-3.5 w-3.5" />
           </button>
         </article>
       </div>
@@ -342,28 +343,30 @@ export function ModulesBoxPanel({
               </div>
 
               <div className="flex items-center gap-3 shrink-0">
-                {isActive ? (
-                  <button
-                    type="button"
-                    data-testid={`pack-open-or-enable-${pack.id}`}
-                    disabled={isBusy}
-                    onClick={() => void handleOpenOrEnable(pack)}
-                    className="h-[26px] px-2.5 rounded-[7px] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-0.5 transition cursor-pointer disabled:opacity-50"
-                  >
-                    <span>{copy?.actionLabel ?? "打开"}</span>
-                    <ChevronRight className="h-3.5 w-3.5" />
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    data-testid={`pack-open-or-enable-${pack.id}`}
-                    disabled={isBusy}
-                    onClick={() => void handleOpenOrEnable(pack)}
-                    className="text-[12px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
-                  >
-                    未启用
-                  </button>
-                )}
+                <div className="w-[82px] flex items-center justify-end">
+                  {isActive ? (
+                    <button
+                      type="button"
+                      data-testid={`pack-open-or-enable-${pack.id}`}
+                      disabled={isBusy}
+                      onClick={() => void handleOpenOrEnable(pack)}
+                      className="h-[28px] px-2.5 rounded-[7.5px] border border-[var(--border)] bg-[var(--bg-subtle)]/70 hover:bg-[var(--bg-subtle)] text-[11.5px] font-medium text-[var(--text-primary)] inline-flex items-center gap-0.5 transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                    >
+                      <span>{copy?.actionLabel ?? "打开"}</span>
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      data-testid={`pack-open-or-enable-${pack.id}`}
+                      disabled={isBusy}
+                      onClick={() => void handleOpenOrEnable(pack)}
+                      className="h-[28px] px-2 rounded-[7.5px] text-[11.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)] inline-flex items-center cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                    >
+                      未启用
+                    </button>
+                  )}
+                </div>
 
                 <ToggleSwitch
                   checked={isActive}

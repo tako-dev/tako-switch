@@ -3,7 +3,6 @@ import {
   ArrowUpCircle,
   Check,
   ChevronDown,
-  ChevronRight,
   Download,
   FolderOpen,
   KeyRound,
@@ -173,14 +172,14 @@ export function CliToolsSection({
       data-testid="overview-cli-section"
       className="flex flex-col gap-2.5 min-w-0"
     >
-      {/* Section Header + Terminal Picker */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-0.5 min-w-0">
+      {/* Section Header + Terminal Picker (flush 0px with card borders & uniform 30px height) */}
+      <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
         <div className="flex items-center flex-wrap gap-2 min-w-0">
-          <span className="text-[12px] font-semibold text-[var(--text-secondary)]">
+          <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
             终端 CLI 工具
           </span>
           {tools.length > 0 && (
-            <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)] tabular-nums">
+            <span className="text-[11px] font-medium px-2 py-0.5 rounded-[6px] bg-[var(--bg-subtle)] text-[var(--text-secondary)] tabular-nums">
               已安装 {installedCount}/{tools.length}
             </span>
           )}
@@ -194,7 +193,7 @@ export function CliToolsSection({
             onClick={onCheckCliUpdates}
             disabled={busyCliKey != null}
             title="逐个查询远端最新版本并标记可升级的 CLI"
-            className="h-7 px-2.5 rounded-full border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[11.5px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+            className="h-[30px] px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 shadow-[var(--shadow-card)]"
           >
             {checkUpdatesBusy ? (
               <Loader2 className="h-3 w-3 animate-spin shrink-0" />
@@ -229,7 +228,7 @@ export function CliToolsSection({
               onClick={onUpdateAllCliTools}
               disabled={busyCliKey != null}
               title="一键更新全部已安装的托管 CLI（TraeX 除外）"
-              className="h-7 px-2.5 rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] hover:bg-[var(--accent)] hover:text-white text-[var(--accent)] text-[11.5px] font-medium inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+              className="h-[30px] px-2.5 rounded-[8px] border border-[var(--accent-border)] bg-[var(--accent-soft)] hover:bg-[var(--accent)] hover:text-white text-[var(--accent)] text-[12px] font-medium inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
             >
               {updateAllBusy ? (
                 <Loader2 className="h-3 w-3 animate-spin shrink-0" />
@@ -247,7 +246,7 @@ export function CliToolsSection({
               data-testid="cli-terminal-picker-trigger"
               onClick={() => setTermPopOpen((prev) => !prev)}
               title="选择一键启动终端与默认工作目录"
-              className="h-7 px-2.5 rounded-full border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[11.5px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer"
+              className="h-[30px] px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition cursor-pointer shadow-[var(--shadow-card)]"
             >
               <Terminal className="h-3 w-3 text-[var(--accent)] shrink-0" />
               <span className="max-w-[110px] truncate">{activeTerm.name}</span>
@@ -353,9 +352,9 @@ export function CliToolsSection({
             onClick={onRefresh}
             disabled={loading}
             title="重新扫描本机 CLI 与 Tako CLI 状态"
-            className="h-7 w-7 rounded-full border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center transition cursor-pointer disabled:opacity-50"
+            className="h-[30px] w-[30px] rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center transition cursor-pointer disabled:opacity-50 shadow-[var(--shadow-card)]"
           >
-            <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
           </button>
         </div>
       </div>
@@ -364,7 +363,7 @@ export function CliToolsSection({
       {takoCli && (
         <div
           data-testid="tako-cli-engine-banner"
-          className="rounded-[10px] border border-[var(--border)]/85 bg-[var(--bg-subtle)]/65 px-3 py-2 flex flex-wrap items-center justify-between gap-2 min-w-0"
+          className="rounded-[12px] border border-[var(--border)]/85 bg-[var(--bg-subtle)]/65 px-4 py-2 flex flex-wrap items-center justify-between gap-2 min-w-0"
         >
           <div className="flex items-center gap-2 min-w-0 flex-1">
             <Sparkles
@@ -496,7 +495,7 @@ export function CliToolsSection({
           正在扫描本机 Tako CLI 与终端编码工具...
         </div>
       ) : (
-        <div className="flex flex-col tako-list-stack">
+        <div className="rounded-[14px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] divide-y divide-[var(--border)] overflow-hidden">
           {tools.map((tool) => {
             const modeBusy = busyCliKey === `${tool.id}:mode`;
             const launchBusy = busyCliKey === `${tool.id}:launch`;
@@ -530,10 +529,10 @@ export function CliToolsSection({
                     onOpenCliDetail(tool.id);
                   }
                 }}
-                className="group relative tako-card-surface tako-client-row border border-[var(--border)] hover:border-[var(--border-strong)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 min-[860px]:gap-2.5 transition cursor-pointer overflow-hidden"
+                className="group relative px-4 py-3 hover:bg-[var(--bg-subtle)]/45 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 transition cursor-pointer"
               >
                 {/* Left Identity */}
-                <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                <div className="flex items-center gap-3.5 min-w-0 flex-1">
                   <CliToolIcon toolId={tool.id} className="h-9 w-9" />
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5 min-w-0">
@@ -622,6 +621,71 @@ export function CliToolsSection({
                   onClick={(e) => e.stopPropagation()}
                   onKeyDown={(e) => e.stopPropagation()}
                 >
+                  {/* Contextual Update Button (LEFT of mode switcher & fixed action column so columns stay vertically locked!) */}
+                  {tool.installed && (
+                    tool.canOneClickInstall ? (
+                      <button
+                        type="button"
+                        data-testid={`cli-update-${tool.id}`}
+                        disabled={rowBusy}
+                        onClick={() => onInstallCliTool(tool.id)}
+                        title={
+                          isRawInstallScript(tool.installCommand)
+                            ? updateInfoFor(tool.id)?.hasUpdate && updateInfoFor(tool.id)?.latestVersion
+                              ? `一键升级到 ${formatVersion(updateInfoFor(tool.id)!.latestVersion!)}`
+                              : `检查并一键升级 ${tool.name} 到最新版`
+                            : updateInfoFor(tool.id)?.hasUpdate && updateInfoFor(tool.id)?.latestVersion
+                              ? `升级到 ${formatVersion(updateInfoFor(tool.id)!.latestVersion!)}（执行 ${tool.installCommand}）`
+                              : `执行 ${tool.installCommand} 检查并升级到最新版`
+                        }
+                        className={`h-[30px] px-2.5 rounded-[8px] text-[12px] font-medium inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap border ${
+                          updateInfoFor(tool.id)?.hasUpdate
+                            ? "border-[var(--warning)]/50 bg-[var(--warning-soft)] text-[var(--warning)] hover:brightness-95"
+                            : "border-[var(--border)] bg-[var(--bg-subtle)]/65 hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        {installBusy ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <ArrowUpCircle className="h-3.5 w-3.5" />
+                        )}
+                        <span>{installBusy ? "更新中" : "更新"}</span>
+                      </button>
+                    ) : isRawInstallScript(tool.installCommand) ? (
+                      <button
+                        type="button"
+                        data-testid={`cli-update-${tool.id}`}
+                        onClick={() => onOpenCliDetail(tool.id)}
+                        title="查看官方客户端升级说明"
+                        className="h-[30px] px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-subtle)]/65 hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 transition cursor-pointer shrink-0 whitespace-nowrap"
+                      >
+                        <ArrowUpCircle className="h-3.5 w-3.5" />
+                        <span>查看说明</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        data-testid={`cli-update-${tool.id}`}
+                        onClick={() =>
+                          void handleCopyCommand(
+                            `upd-${tool.id}`,
+                            tool.installCommand,
+                            "更新命令",
+                          )
+                        }
+                        title="重新执行官方安装命令即可覆盖升级到最新版（点击复制）"
+                        className="h-[30px] px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-subtle)]/65 hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 transition cursor-pointer shrink-0 whitespace-nowrap"
+                      >
+                        {copiedId === `upd-${tool.id}` ? (
+                          <Check className="h-3.5 w-3.5 text-[var(--success)]" />
+                        ) : (
+                          <ArrowUpCircle className="h-3.5 w-3.5" />
+                        )}
+                        <span>更新</span>
+                      </button>
+                    )
+                  )}
+
                   {tool.installed && planRegistry && onBindCliPlan && (
                     <TakoRoutePopover
                       clientKey={tool.id}
@@ -637,6 +701,7 @@ export function CliToolsSection({
                       onOpenPlansPage={onOpenPlansPage}
                     />
                   )}
+
                   {/* Unified L2 Segmented Mode Switcher */}
                   <div className="tako-tab-seg tako-tab-seg-sm">
                     {modeChoices.map((opt) => {
@@ -658,71 +723,9 @@ export function CliToolsSection({
                     })}
                   </div>
 
-                  {/* Primary Action: One-click Install or One-click Launch */}
-                  {tool.installed ? (
-                    <>
-                      {/* Row-level update: managed tools go through Tako CLI; TraeX copies its reinstall command */}
-                      {tool.canOneClickInstall ? (
-                        <button
-                          type="button"
-                          data-testid={`cli-update-${tool.id}`}
-                          disabled={rowBusy}
-                          onClick={() => onInstallCliTool(tool.id)}
-                          title={
-                            isRawInstallScript(tool.installCommand)
-                              ? updateInfoFor(tool.id)?.hasUpdate && updateInfoFor(tool.id)?.latestVersion
-                                ? `一键升级到 ${formatVersion(updateInfoFor(tool.id)!.latestVersion!)}`
-                                : `检查并一键升级 ${tool.name} 到最新版`
-                              : updateInfoFor(tool.id)?.hasUpdate && updateInfoFor(tool.id)?.latestVersion
-                                ? `升级到 ${formatVersion(updateInfoFor(tool.id)!.latestVersion!)}（执行 ${tool.installCommand}）`
-                                : `执行 ${tool.installCommand} 检查并升级到最新版`
-                          }
-                          className={`tako-ctrl-h px-2 rounded-[9px] text-[12px] font-medium inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap border ${
-                            updateInfoFor(tool.id)?.hasUpdate
-                              ? "border-[var(--warning)]/50 bg-[var(--warning-soft)] text-[var(--warning)] hover:brightness-95"
-                              : "border-[var(--border)] bg-[var(--bg-subtle)]/70 hover:bg-[var(--bg-subtle)] text-[var(--text-primary)]"
-                          }`}
-                        >
-                          {installBusy ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <ArrowUpCircle className="h-3.5 w-3.5" />
-                          )}
-                          <span>{installBusy ? "更新中" : "更新"}</span>
-                        </button>
-                      ) : isRawInstallScript(tool.installCommand) ? (
-                        <button
-                          type="button"
-                          data-testid={`cli-update-${tool.id}`}
-                          onClick={() => onOpenCliDetail(tool.id)}
-                          title="查看官方客户端升级说明"
-                          className="tako-ctrl-h px-2 rounded-[9px] border border-[var(--border)] bg-[var(--bg-subtle)]/70 hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1 transition cursor-pointer shrink-0 whitespace-nowrap"
-                        >
-                          <ArrowUpCircle className="h-3.5 w-3.5" />
-                          <span>查看说明</span>
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          data-testid={`cli-update-${tool.id}`}
-                          onClick={() =>
-                            void handleCopyCommand(
-                              `upd-${tool.id}`,
-                              tool.installCommand,
-                              "更新命令",
-                            )
-                          }
-                          title="重新执行官方安装命令即可覆盖升级到最新版（点击复制）"
-                          className="tako-ctrl-h px-2 rounded-[9px] border border-[var(--border)] bg-[var(--bg-subtle)]/70 hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1 transition cursor-pointer shrink-0 whitespace-nowrap"
-                        >
-                          {copiedId === `upd-${tool.id}` ? (
-                            <Check className="h-3.5 w-3.5 text-[var(--success)]" />
-                          ) : (
-                            <ArrowUpCircle className="h-3.5 w-3.5" />
-                          )}
-                          <span>更新</span>
-                        </button>
-                      )}
+                  {/* Fixed-Width (88px) Primary Action Slot */}
+                  <div className="w-[88px] shrink-0 flex items-center justify-end">
+                    {tool.installed ? (
                       <button
                         type="button"
                         data-testid={`cli-launch-${tool.id}`}
@@ -731,59 +734,59 @@ export function CliToolsSection({
                           onLaunchInTerminal(tool.id, activeTerm.id, draftWorkDir)
                         }
                         title={`在 ${activeTerm.name} 中运行：${tool.launchCommand}`}
-                        className="tako-ctrl-h px-2.5 rounded-[9px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
+                        className="w-full h-[30px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--accent-border)] text-[var(--text-primary)] text-[12px] font-semibold inline-flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
                       >
                         {launchBusy ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
                         ) : (
-                          <Play className="h-3 w-3 fill-current" />
+                          <Play className="h-3 w-3 text-[var(--accent)] fill-current" />
                         )}
                         <span>启动</span>
                       </button>
-                    </>
-                  ) : tool.canOneClickInstall && !isRawInstallScript(tool.installCommand) ? (
-                    <button
-                      type="button"
-                      data-testid={`cli-install-${tool.id}`}
-                      disabled={rowBusy}
-                      onClick={() => onInstallCliTool(tool.id)}
-                      title={`执行 ${tool.installCommand}`}
-                      className="tako-ctrl-h px-2.5 rounded-[9px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
-                    >
-                      {installBusy ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <Download className="h-3.5 w-3.5" />
-                      )}
-                      <span>{installBusy ? "安装中..." : "一键安装"}</span>
-                    </button>
-                  ) : tool.canOneClickInstall ? (
-                    <button
-                      type="button"
-                      data-testid={`cli-install-${tool.id}`}
-                      disabled={rowBusy}
-                      onClick={() => onInstallCliTool(tool.id)}
-                      title={`一键安装 ${tool.name}`}
-                      className="tako-ctrl-h px-2.5 rounded-[9px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
-                    >
-                      {installBusy ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <Download className="h-3.5 w-3.5" />
-                      )}
-                      <span>{installBusy ? "安装中..." : "一键安装"}</span>
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      data-testid={`cli-guide-${tool.id}`}
-                      onClick={() => onOpenCliDetail(tool.id)}
-                      title="安装官方客户端并启用命令行工具后自动识别"
-                      className="tako-ctrl-h px-2.5 rounded-[9px] border border-[var(--border)] bg-[var(--bg-subtle)]/70 hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1 transition cursor-pointer shrink-0 whitespace-nowrap"
-                    >
-                      <span>查看说明</span>
-                    </button>
-                  )}
+                    ) : tool.canOneClickInstall && !isRawInstallScript(tool.installCommand) ? (
+                      <button
+                        type="button"
+                        data-testid={`cli-install-${tool.id}`}
+                        disabled={rowBusy}
+                        onClick={() => onInstallCliTool(tool.id)}
+                        title={`执行 ${tool.installCommand}`}
+                        className="w-full h-[30px] rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium inline-flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                      >
+                        {installBusy ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Download className="h-3.5 w-3.5" />
+                        )}
+                        <span>{installBusy ? "安装中" : "安装"}</span>
+                      </button>
+                    ) : tool.canOneClickInstall ? (
+                      <button
+                        type="button"
+                        data-testid={`cli-install-${tool.id}`}
+                        disabled={rowBusy}
+                        onClick={() => onInstallCliTool(tool.id)}
+                        title={`一键安装 ${tool.name}`}
+                        className="w-full h-[30px] rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium inline-flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                      >
+                        {installBusy ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Download className="h-3.5 w-3.5" />
+                        )}
+                        <span>{installBusy ? "安装中" : "安装"}</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        data-testid={`cli-guide-${tool.id}`}
+                        onClick={() => onOpenCliDetail(tool.id)}
+                        title="安装官方客户端并启用命令行工具后自动识别"
+                        className="w-full h-[30px] rounded-[8px] border border-[var(--border)] bg-[var(--bg-subtle)]/70 hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center justify-center gap-1 transition cursor-pointer whitespace-nowrap"
+                      >
+                        <span>查看说明</span>
+                      </button>
+                    )}
+                  </div>
 
                   {/* Enter Full-Page Detail & Model Picker */}
                   <button
@@ -791,11 +794,10 @@ export function CliToolsSection({
                     data-testid={`cli-config-${tool.id}`}
                     onClick={() => onOpenCliDetail(tool.id)}
                     title={`进入 ${tool.name} 详情与模型选择`}
-                    className="tako-ctrl-h px-2 rounded-[9px] border border-[var(--border)] bg-[var(--bg-subtle)]/55 hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 transition cursor-pointer shrink-0 whitespace-nowrap"
+                    className="h-[30px] w-[30px] rounded-[8px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] inline-flex items-center justify-center transition cursor-pointer shrink-0"
+                    aria-label={`${tool.name} 配置`}
                   >
                     <SlidersHorizontal className="h-3.5 w-3.5" />
-                    <span>配置</span>
-                    <ChevronRight className="h-3.5 w-3.5 opacity-60 group-hover:translate-x-0.5 transition-transform" />
                   </button>
                 </div>
               </div>

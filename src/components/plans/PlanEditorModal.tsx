@@ -836,8 +836,8 @@ export function PlanEditorModal({
                 </div>
 
                 <div className="flex flex-col gap-2 pt-0.5">
-                  <div className="grid grid-cols-[56px_1fr] items-start gap-2">
-                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--text-muted)] pt-1.5">
+                  <div className="grid grid-cols-[52px_1fr] items-start gap-2">
+                    <span className="h-[30px] inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--text-muted)]">
                       <Terminal className="h-3 w-3 shrink-0" />
                       <span>终端</span>
                     </span>
@@ -857,16 +857,16 @@ export function PlanEditorModal({
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-[56px_1fr] items-center gap-2">
-                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--text-muted)]">
+                  <div className="grid grid-cols-[52px_1fr] items-start gap-2">
+                    <span className="h-[30px] inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--text-muted)]">
                       <Blocks className="h-3 w-3 shrink-0" />
                       <span>插件</span>
                     </span>
                     <div className="flex flex-wrap gap-1.5">{ideItems.map(renderClientChip)}</div>
                   </div>
 
-                  <div className="grid grid-cols-[56px_1fr] items-start gap-2">
-                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--text-muted)] pt-1.5">
+                  <div className="grid grid-cols-[52px_1fr] items-start gap-2">
+                    <span className="h-[30px] inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--text-muted)]">
                       <Monitor className="h-3 w-3 shrink-0" />
                       <span>桌面</span>
                     </span>
@@ -936,7 +936,7 @@ export function PlanEditorModal({
                 return (
                   <div
                     key={slot.testId}
-                    className="rounded-[12px] border border-[var(--border)] bg-[var(--bg-subtle)]/40 p-3 flex flex-col gap-2"
+                    className="rounded-[12px] border border-[var(--border)] bg-[var(--bg-subtle)]/40 p-3 flex flex-col justify-between gap-2"
                   >
                     <div className="flex items-center justify-between gap-1.5">
                       <span className="inline-flex items-center gap-1.5 min-w-0">

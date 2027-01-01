@@ -238,7 +238,7 @@ export function ComputePlanBrandIcon({
 
 export function DynamicPackIconTile({ packId }: { packId: PackId }) {
   const tileCls =
-    "h-8 w-8 rounded-[9px] shrink-0 inline-flex items-center justify-center bg-[var(--accent-soft)] text-[var(--accent)]";
+    "h-9 w-9 rounded-[9px] shrink-0 inline-flex items-center justify-center bg-[var(--accent-soft)] text-[var(--accent)]";
   switch (packId) {
     case "cloud-seats":
       return (

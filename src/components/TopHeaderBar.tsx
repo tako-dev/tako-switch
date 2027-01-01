@@ -164,13 +164,17 @@ export function TopHeaderBar({
       onContextMenu={handleContextMenu}
       className={`tako-titlebar ${paddingClass} ${
         scrolled ? "tako-titlebar-scrolled" : "tako-titlebar-merged"
-      } shrink-0 flex items-center justify-between gap-1.5 min-[860px]:gap-2.5 select-none z-20`}
+      } shrink-0 ${
+        showCenterTabs
+          ? "flex items-center justify-between min-[820px]:grid min-[820px]:grid-cols-[minmax(max-content,1fr)_auto_minmax(max-content,1fr)] min-[820px]:items-center"
+          : "flex items-center justify-between"
+      } gap-1.5 min-[860px]:gap-3 select-none z-20`}
     >
       {/* 1. Left: Pure Brand Lockup (Option A: zero mode pill clutter!) or Subpage Back */}
       <div
         data-tauri-drag-region="deep"
-        className={`flex items-center gap-2 min-w-0 ${
-          isSubpage ? "flex-1 max-w-[56%]" : "shrink-0"
+        className={`flex items-center gap-2 ${
+          isSubpage ? "flex-1 min-w-0 max-w-[56%]" : "shrink-0 justify-self-start"
         } transition-opacity ${!windowFocused ? "opacity-80" : ""}`}
       >
         {isSubpage ? (
@@ -212,10 +216,12 @@ export function TopHeaderBar({
         )}
       </div>
 
-      {/* 2. Center: Unified Single-Bar 4-Tab Segmented Nav (Full View only; hidden in Simple View) */}
+      {/* 2. Center: True Window-Centered 4-Tab Segmented Nav (Full View only; hidden in Simple View) */}
       <div
         data-tauri-drag-region
-        className="flex-1 h-full min-w-[4px] flex items-center justify-center"
+        className={`${
+          showCenterTabs ? "flex-1 min-[820px]:flex-none justify-self-center" : "flex-1"
+        } h-full min-w-[4px] flex items-center justify-center`}
       >
         {showCenterTabs && (
           <nav
@@ -223,7 +229,7 @@ export function TopHeaderBar({
             data-tauri-drag-region="false"
             data-testid="primary-nav-tabs"
             role="tablist"
-            className="inline-flex items-center p-[3px] rounded-[10px] bg-[var(--bg-pill)] gap-0.5 shrink-0"
+            className="tako-tab-seg"
           >
             {PRIMARY_NAV_ITEMS.map(({ route, testId, label }) => {
               const active = activeRoute === route;
@@ -236,11 +242,7 @@ export function TopHeaderBar({
                   data-testid={testId}
                   data-active={active ? "true" : "false"}
                   onClick={() => onSelectPrimaryTab?.(route)}
-                  className={`h-[26px] px-2.5 min-[880px]:px-3.5 rounded-[7.5px] text-[12px] min-[880px]:text-[12.5px] transition cursor-pointer whitespace-nowrap ${
-                    active
-                      ? "bg-[var(--bg-card)] text-[var(--text-primary)] font-semibold shadow-[var(--shadow-segment)]"
-                      : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] font-medium"
-                  }`}
+                  className="tako-tab-seg-btn px-2.5 min-[880px]:px-3.5"
                 >
                   {label}
                 </button>
@@ -251,10 +253,16 @@ export function TopHeaderBar({
       </div>
 
       {/* 3. Right: Smart Assistant + Account Capsule + Theme + Gear Popover (Option A) */}
-      <div className="flex items-center h-full min-w-0 shrink-0 ml-auto">
+      <div
+        className={`flex items-center justify-end h-full shrink-0 ${
+          showCenterTabs
+            ? "ml-auto min-w-0 min-[820px]:ml-0 min-[820px]:min-w-max justify-self-end"
+            : "ml-auto min-w-0"
+        }`}
+      >
         <div
           data-tauri-drag-region="false"
-          className={`flex items-center gap-1 min-[840px]:gap-1.5 min-w-0 ${
+          className={`flex items-center gap-1 min-[840px]:gap-1.5 min-w-0 min-[820px]:min-w-max ${
             isWindows ? "pr-1 min-[840px]:pr-1.5" : ""
           }`}
         >
@@ -264,10 +272,10 @@ export function TopHeaderBar({
               data-testid="open-doctor-drawer-btn"
               onClick={() => onOpenDoctorDrawer("client-doctor")}
               title="智能助手：直接对话排障或一句话配好第三方密钥"
-              className="tako-btn-press h-7 px-2 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap shadow-[var(--shadow-card)]"
+              className="tako-btn-press h-7 w-7 min-[1040px]:w-auto min-[1040px]:px-2 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap shadow-[var(--shadow-card)]"
             >
               <Sparkles className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
-              <span className="hidden min-[900px]:inline">助手</span>
+              <span className="hidden min-[1040px]:inline">助手</span>
             </button>
           )}
 

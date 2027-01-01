@@ -4,22 +4,22 @@ export function CloudSeatBrandMark({ className = "h-5 w-5" }: { className?: stri
   const uid = useId().replace(/:/g, "");
   const gradId = `tako-seat-grad-${uid}`;
   return (
-    <svg viewBox="0 0 28 28" fill="none" className={className} aria-hidden="true">
+    <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
       <defs>
-        <linearGradient id={gradId} x1="2" y1="2" x2="26" y2="26" gradientUnits="userSpaceOnUse">
+        <linearGradient id={gradId} x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stopColor="#6366F1" />
           <stop offset="55%" stopColor="#8B5CF6" />
           <stop offset="100%" stopColor="#0EA5E9" />
         </linearGradient>
       </defs>
-      <rect x="2" y="2" width="24" height="24" rx="7" fill={`url(#${gradId})`} />
+      <rect x="0" y="0" width="24" height="24" rx="6" fill={`url(#${gradId})`} />
       <path
-        d="M9.4 17.8h8.9a3.1 3.1 0 0 0 .5-6.16A4.7 4.7 0 0 0 9.6 10.6a3.5 3.5 0 0 0-.2 7.2Z"
+        d="M7.5 16.2h9a3.15 3.15 0 0 0 .5-6.24A4.75 4.75 0 0 0 7.7 8.9a3.55 3.55 0 0 0-.2 7.3Z"
         fill="white"
         fillOpacity="0.95"
       />
       <path
-        d="M14 9.5l.85 2.05L16.9 12.4l-2.05.85L14 15.3l-.85-2.05-2.05-.85 2.05-.85L14 9.5Z"
+        d="M12 7.8l.85 2.05L14.9 10.7l-2.05.85L12 13.6l-.85-2.05-2.05-.85 2.05-.85L12 7.8Z"
         fill={`url(#${gradId})`}
       />
     </svg>

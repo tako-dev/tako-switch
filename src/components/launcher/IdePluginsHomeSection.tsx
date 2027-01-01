@@ -84,20 +84,16 @@ export function IdePluginsHomeSection({
   return (
     <section
       data-testid="overview-ide-section"
-      className="tako-pro-only flex flex-col gap-2 min-w-0"
+      className="tako-pro-only flex flex-col gap-2.5 min-w-0"
     >
-      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 px-0.5 min-w-0">
-        <div className="flex items-center flex-wrap gap-1.5 min-w-0">
-          <h2 className="text-[12.5px] font-semibold text-[var(--text-secondary)] shrink-0">
-            IDE 插件
-          </h2>
-
-          {/* Unified L2 Segmented Multi-Editor Selector */}
+      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 min-w-0">
+        <div className="flex items-center flex-wrap gap-2 min-w-0">
+          {/* Unified L2 Segmented Multi-Editor Selector (flush 0px with card left border!) */}
           <div
             data-testid="overview-ide-editor-tabs"
             role="tablist"
             aria-label="选择 IDE 编辑器"
-            className="tako-tab-seg tako-tab-seg-sm flex-wrap"
+            className="tako-tab-seg flex-wrap"
           >
             {IDE_EDITOR_ORDER.map((editorId) => {
               const ed = editorsById.get(editorId);
@@ -143,7 +139,7 @@ export function IdePluginsHomeSection({
               data-testid="overview-ide-restart-editor-pill"
               disabled={editorBusy}
               onClick={() => onRestartIdeEditor(activeEditor.id)}
-              className="h-6 px-2.5 rounded-full border border-[var(--warning-border)] bg-[var(--warning-soft)] text-[var(--warning)] text-[11px] font-medium inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-60 shrink-0"
+              className="h-[30px] px-2.5 rounded-[8px] border border-[var(--warning-border)] bg-[var(--warning-soft)] text-[var(--warning)] text-[12px] font-medium inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-60 shrink-0"
             >
               <RotateCw className={`h-3 w-3 ${editorBusy ? "animate-spin" : ""}`} />
               <span>重启 {IDE_EDITOR_SHORT_NAMES[activeEditor.id]}</span>
@@ -155,21 +151,21 @@ export function IdePluginsHomeSection({
             data-testid="open-ide-plugins-page"
             onClick={() => onOpenIdePlugins(activeEditor?.id)}
             title="进入 IDE 插件管理与诊断（多编辑器同步、备份恢复、路径排查）"
-            className="h-6 px-2.5 rounded-full border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 transition cursor-pointer shrink-0"
+            className="h-[30px] px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 transition cursor-pointer shrink-0 shadow-[var(--shadow-card)]"
           >
-            <span>管理与诊断 →</span>
+            <span>管理与诊断 ›</span>
           </button>
         </div>
       </div>
 
       {ideLoading && !ideSnapshot ? (
-        <div className="tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] p-5 text-center text-[12.5px] text-[var(--text-secondary)]">
+        <div className="rounded-[14px] border border-[var(--border)] bg-[var(--bg-card)] p-5 text-center text-[12.5px] text-[var(--text-secondary)]">
           正在检测 Trae CN / VS Code / Cursor / Windsurf 与插件配置...
         </div>
       ) : (
-        <div className="flex flex-col tako-list-stack">
+        <div className="flex flex-col gap-2.5">
           {activeEditor && !activeEditor.installed && (
-            <div className="rounded-[10px] border border-[var(--border)] bg-[var(--bg-subtle)]/70 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[var(--text-secondary)]">
+            <div className="rounded-[10px] border border-[var(--border)] bg-[var(--bg-subtle)]/70 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[var(--text-secondary)]">
               <span className="truncate">
                 未检测到 {activeEditor.name} · 底层配置可提前写入
               </span>
@@ -184,6 +180,7 @@ export function IdePluginsHomeSection({
             </div>
           )}
 
+          <div className="rounded-[14px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] divide-y divide-[var(--border)]">
           {orderedIdePlugins.map((plugin, pluginIndex) => {
             const editor = activeEditor!;
             const modeBusy = busyIdeKey === `${editor.id}:${plugin.id}:mode`;
@@ -229,15 +226,13 @@ export function IdePluginsHomeSection({
                   setDraggingIdePluginId(null);
                   setDragOverIdePluginId(null);
                 }}
-                className={`relative hover:z-20 focus-within:z-20 tako-card-surface tako-card-lift border bg-[var(--bg-card)] shadow-[var(--shadow-card)] ${
+                className={`relative first:rounded-t-[14px] last:rounded-b-[14px] hover:z-20 focus-within:z-20 transition-colors ${
                   isDragOver
-                    ? "border-[var(--accent)] ring-1 ring-[var(--accent-border)]"
-                    : plugin.mode !== "official" && plugin.installed
-                      ? "border-[var(--accent-border)]/75"
-                      : "border-[var(--border)] hover:border-[var(--border-strong)]"
+                    ? "bg-[var(--accent-soft)]/50"
+                    : "hover:bg-[var(--bg-subtle)]/45"
                 } ${editingOrder && draggingIdePluginId === plugin.id ? "opacity-60" : ""}`}
               >
-                <div className="tako-client-row flex flex-wrap sm:flex-nowrap items-center gap-x-2 min-[860px]:gap-x-3 gap-y-2">
+                <div className="px-4 py-3 flex flex-wrap sm:flex-nowrap items-center gap-x-2 gap-y-2">
                   {editingOrder && (
                     <div className="flex items-center gap-0.5 shrink-0">
                       <span
@@ -273,9 +268,9 @@ export function IdePluginsHomeSection({
                   <button
                     type="button"
                     onClick={() => onOpenIdePlugins(editor.id, plugin.id)}
-                    className="w-full sm:w-auto sm:flex-1 min-w-0 flex items-center gap-3 text-left group cursor-pointer"
+                    className="w-full sm:w-auto sm:flex-1 min-w-0 flex items-center gap-3.5 text-left group cursor-pointer"
                   >
-                    <IdePluginIcon pluginId={plugin.id} className="tako-brand-size" />
+                    <IdePluginIcon pluginId={plugin.id} className="h-9 w-9 rounded-[9px] shrink-0" />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5 min-w-0">
                         <span className="text-[13.5px] font-semibold tracking-[-0.01em] text-[var(--text-primary)] group-hover:text-[var(--accent)] transition truncate">
@@ -366,13 +361,13 @@ export function IdePluginsHomeSection({
                   </div>
 
                   {/* Fixed-Width Primary Action Slot */}
-                  <div className="w-[86px] min-[860px]:w-[96px] shrink-0 flex items-center justify-end">
+                  <div className="w-[88px] shrink-0 flex items-center justify-end">
                     {!editor.installed ? (
                       <button
                         type="button"
                         data-testid={`overview-ide-action-${plugin.id}`}
                         onClick={() => void api.openUrl(editor.downloadUrl)}
-                        className="w-full tako-ctrl-h rounded-[9px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] text-[12px] font-medium flex items-center justify-center gap-1 transition cursor-pointer"
+                        className="w-full h-[30px] rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] text-[12px] font-medium flex items-center justify-center gap-1 transition cursor-pointer"
                       >
                         <Download className="h-3.5 w-3.5 text-[var(--accent)]" />
                         <span>下载 IDE</span>
@@ -384,7 +379,7 @@ export function IdePluginsHomeSection({
                           data-testid={`overview-ide-action-${plugin.id}`}
                           disabled={rowBusy}
                           onClick={() => onInstallIdePlugin(editor.id, plugin.id)}
-                          className="w-full tako-ctrl-h rounded-[9px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium flex items-center justify-center gap-1 transition cursor-pointer disabled:opacity-60"
+                          className="w-full h-[30px] rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium flex items-center justify-center gap-1 transition cursor-pointer disabled:opacity-60"
                         >
                           {installBusy ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -398,7 +393,7 @@ export function IdePluginsHomeSection({
                           type="button"
                           data-testid={`overview-ide-action-${plugin.id}`}
                           onClick={() => onOpenIdePlugins(editor.id, plugin.id)}
-                          className="w-full tako-ctrl-h rounded-[9px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-[12px] font-medium flex items-center justify-center gap-1 transition cursor-pointer"
+                          className="w-full h-[30px] rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-[12px] font-medium flex items-center justify-center gap-1 transition cursor-pointer"
                         >
                           <span>安装指引</span>
                         </button>
@@ -410,7 +405,7 @@ export function IdePluginsHomeSection({
                         disabled={rowBusy}
                         onClick={() => onRestartIdeEditor(editor.id)}
                         title={`重启 ${editor.name} 使最新配置与环境变量生效`}
-                        className="w-full tako-ctrl-h rounded-[9px] text-[12px] font-medium flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-60"
+                        className="w-full h-[30px] rounded-[8px] text-[12px] font-medium flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-60"
                         style={{
                           backgroundColor: "var(--warning-soft)",
                           color: "var(--warning)",
@@ -426,13 +421,9 @@ export function IdePluginsHomeSection({
                         disabled={rowBusy}
                         onClick={() => onLaunchIdeEditor(editor.id)}
                         title={`打开或切换到 ${editor.name}`}
-                        className={`w-full tako-ctrl-h rounded-[9px] text-[12px] font-medium flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-60 ${
-                          editor.running
-                            ? "border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)]"
-                            : "bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white"
-                        }`}
+                        className="w-full h-[30px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--accent-border)] text-[var(--text-primary)] text-[12px] font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-60"
                       >
-                        <ExternalLink className="h-3.5 w-3.5" />
+                        <ExternalLink className="h-3 w-3 text-[var(--text-secondary)]" />
                         <span>{editor.running ? "切到窗口" : "打开"}</span>
                       </button>
                     )}
@@ -451,7 +442,7 @@ export function IdePluginsHomeSection({
                       )
                     }
                     title={`前往模型广场配置 ${IDE_PLUGIN_DISPLAY_NAMES[plugin.id]} 可用模型`}
-                    className="tako-ctrl-h px-2 min-[860px]:px-2.5 rounded-[9px] border border-[var(--border)] bg-[var(--bg-subtle)]/55 hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 transition cursor-pointer shrink-0 whitespace-nowrap"
+                    className="h-[30px] px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-subtle)]/55 hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 transition cursor-pointer shrink-0 whitespace-nowrap"
                   >
                     <SlidersHorizontal className="h-3.5 w-3.5 text-[var(--accent)]" />
                     <span>模型</span>
@@ -463,15 +454,16 @@ export function IdePluginsHomeSection({
                     data-testid={`open-ide-plugin-detail-${plugin.id}`}
                     onClick={() => onOpenIdePlugins(editor.id, plugin.id)}
                     title={`查看 ${IDE_PLUGIN_DISPLAY_NAMES[plugin.id]} 配置文件、诊断与安装状态`}
-                    className="tako-ctrl-h px-2 min-[860px]:px-2.5 rounded-[9px] border border-[var(--border)] bg-[var(--bg-subtle)]/55 hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 transition cursor-pointer shrink-0 whitespace-nowrap"
+                    aria-label={`${IDE_PLUGIN_DISPLAY_NAMES[plugin.id]} 配置`}
+                    className="h-[30px] w-[30px] rounded-[8px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] inline-flex items-center justify-center transition cursor-pointer shrink-0"
                   >
                     <SlidersHorizontal className="h-3.5 w-3.5" />
-                    <span>配置</span>
                   </button>
                 </div>
               </div>
             );
           })}
+          </div>
         </div>
       )}
     </section>

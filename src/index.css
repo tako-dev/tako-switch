@@ -114,24 +114,24 @@
   --density-titlebar-mac-h: 48px;
   --density-statusbar-h: 30px;
   --density-page-px: 16px;
-  --density-page-py: 12px;
+  --density-page-py: 14px;
   --density-subpage-py: 14px;
   --density-section-gap: 12px;
-  --density-subpage-gap: 16px;
+  --density-subpage-gap: 12px;
   --density-list-gap: 8px;
-  --density-card-px: 14px;
-  --density-card-py: 9px;
+  --density-card-px: 16px;
+  --density-card-py: 11px;
   --density-mcp-card-px: 10px;
   --density-mcp-card-py: 8px;
   --density-panel-px: 16px;
   --density-panel-py: 11px;
   --density-row-py: 11px;
-  --density-ctrl-h: 32px;
-  --density-ctrl-sm-h: 27px;
+  --density-ctrl-h: 30px;
+  --density-ctrl-sm-h: 26px;
   --density-pill-h: 24px;
-  --density-card-radius: 12px;
-  --density-brand-icon: 32px;
-  --density-page-max-w: 100%;
+  --density-card-radius: 14px;
+  --density-brand-icon: 36px;
+  --density-page-max-w: 980px;
 }
 
 :root[data-density="comfortable"] {
@@ -141,12 +141,12 @@
   --density-titlebar-mac-h: 54px;
   --density-statusbar-h: 36px;
   --density-page-px: 24px;
-  --density-page-py: 18px;
-  --density-subpage-py: 22px;
-  --density-section-gap: 18px;
-  --density-subpage-gap: 22px;
+  --density-page-py: 20px;
+  --density-subpage-py: 20px;
+  --density-section-gap: 16px;
+  --density-subpage-gap: 16px;
   --density-list-gap: 12px;
-  --density-card-px: 18px;
+  --density-card-px: 20px;
   --density-card-py: 14px;
   --density-mcp-card-px: 14px;
   --density-mcp-card-py: 12px;
@@ -497,30 +497,32 @@ body,
 .tako-tab-seg {
   display: inline-flex;
   align-items: center;
+  height: 30px;
   padding: 2px;
   border-radius: 9px;
   background-color: var(--bg-pill);
   border: 1px solid var(--border);
-  gap: 1px;
+  gap: 2px;
   flex-shrink: 0;
 }
 
 .tako-tab-seg-lg {
   height: 30px;
-  padding: 3px;
+  padding: 2px;
   border-radius: 9px;
 }
 
 .tako-tab-seg-sm {
+  height: 30px;
   padding: 2px;
-  border-radius: 8px;
+  border-radius: 8.5px;
 }
 
 .tako-tab-seg-btn {
-  height: 26px;
+  height: 24px;
   padding-inline: 10px;
   border-radius: 7px;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--text-secondary);
   display: inline-flex;

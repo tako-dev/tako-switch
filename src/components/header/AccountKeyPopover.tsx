@@ -152,12 +152,12 @@ export function AccountKeyPopover({
           aria-label="充值"
           className={`h-7 rounded-[8px] border border-[var(--accent)]/30 bg-[var(--accent-soft)] hover:bg-[var(--accent)] hover:text-white text-[var(--accent)] text-[11.5px] font-medium inline-flex items-center transition cursor-pointer shrink-0 whitespace-nowrap ${
             isWindows
-              ? "w-7 px-0 justify-center min-[900px]:w-auto min-[900px]:px-2.5 min-[900px]:gap-1.5"
-              : "w-7 px-0 justify-center min-[860px]:w-auto min-[860px]:px-2.5 min-[860px]:gap-1.5"
+              ? "w-7 px-0 justify-center min-[1040px]:w-auto min-[1040px]:px-2.5 min-[1040px]:gap-1.5"
+              : "w-7 px-0 justify-center min-[1020px]:w-auto min-[1020px]:px-2.5 min-[1020px]:gap-1.5"
           }`}
         >
           <Wallet className="h-3.5 w-3.5 shrink-0" />
-          <span className={isWindows ? "hidden min-[900px]:inline" : "hidden min-[860px]:inline"}>
+          <span className={isWindows ? "hidden min-[1040px]:inline" : "hidden min-[1020px]:inline"}>
             充值
           </span>
         </button>
@@ -183,8 +183,8 @@ export function AccountKeyPopover({
           <span
             className={`text-[12px] font-medium text-[var(--text-primary)] truncate ${
               isWindows
-                ? "max-w-[52px] min-[860px]:max-w-[88px] min-[980px]:max-w-[128px]"
-                : "max-w-[58px] min-[820px]:max-w-[92px] min-[960px]:max-w-[136px]"
+                ? "max-w-[52px] min-[860px]:max-w-[78px] min-[1060px]:max-w-[128px]"
+                : "max-w-[56px] min-[820px]:max-w-[82px] min-[1040px]:max-w-[136px]"
             }`}
           >
             {primaryKeyLabel}

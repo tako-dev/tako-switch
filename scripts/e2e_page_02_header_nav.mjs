@@ -737,7 +737,11 @@ async function assertHeaderGeometry(page, label) {
       document.documentElement.scrollWidth -
       document.documentElement.clientWidth;
     const headerOverlap =
-      children.length === 3 && children[0].right > children[2].left + 1;
+      children.length === 3 &&
+      (children[0].right > children[2].left + 1 ||
+        (children[1].width > 10 &&
+          (children[0].right > children[1].left + 1 ||
+            children[1].right > children[2].left + 1)));
     const winClose = header.querySelector('[data-testid="win-btn-close"]');
     const winCloseRight = winClose ? winClose.getBoundingClientRect().right : null;
     const vw = window.innerWidth;
