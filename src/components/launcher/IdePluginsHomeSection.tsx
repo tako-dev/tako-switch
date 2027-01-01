@@ -287,7 +287,7 @@ export function IdePluginsHomeSection({
                           </span>
                         )}
                         {plugin.installed ? (
-                          <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-[var(--success-soft)] text-[var(--success)] shrink-0">
+                          <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--text-secondary)] shrink-0">
                             已安装
                           </span>
                         ) : editor.installed ? (

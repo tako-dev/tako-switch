@@ -552,7 +552,7 @@ export function PlanEditorModal({
                 )}
 
                 {hasNativeDualChannel && (
-                  <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[var(--success-soft)] text-[var(--success)] inline-flex items-center gap-1 shrink-0">
+                  <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] inline-flex items-center gap-1 shrink-0">
                     <Zap className="h-3 w-3 shrink-0" />
                     <span>原生 Anthropic + OpenAI 双通道</span>
                   </span>
@@ -579,7 +579,7 @@ export function PlanEditorModal({
           className="flex-1 overflow-y-auto px-5 py-4 flex flex-col gap-4 subtle-scroll"
         >
           {draft && (
-            <div className="rounded-[9px] border border-[var(--success-border)] bg-[var(--success-soft)] px-3 py-2 text-[11.5px] text-[var(--success)] flex items-center justify-between gap-2">
+            <div className="rounded-[9px] border border-[var(--accent-border)] bg-[var(--accent-soft)]/55 px-3 py-2 text-[11.5px] text-[var(--accent)] flex items-center justify-between gap-2">
               <span>已自动填好接口参数{draft.probeVerified ? "（连通性已验证）" : ""}</span>
               {draft.discoveredModels.length > 0 && (
                 <span>发现 {draft.discoveredModels.length} 个模型</span>
@@ -602,7 +602,7 @@ export function PlanEditorModal({
                   填入 {displayVendorName} 的 API 密钥
                 </span>
                 <span className="hidden sm:inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)]">
-                  <Lock className="h-3 w-3 text-[var(--success)]" />
+                  <Lock className="h-3 w-3 text-[var(--text-muted)]" />
                   <span>仅加密保存在你本机</span>
                 </span>
               </div>
@@ -645,7 +645,7 @@ export function PlanEditorModal({
               />
               <div className="absolute right-2.5 flex items-center gap-1.5">
                 {hasKeyReady && (
-                  <span className="text-[10.5px] font-semibold px-1.5 py-0.5 rounded bg-[var(--success-soft)] text-[var(--success)] inline-flex items-center gap-0.5">
+                  <span className="text-[10.5px] font-semibold px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] inline-flex items-center gap-0.5">
                     <Check className="h-2.5 w-2.5" />
                     <span>{rawApiKey.trim() ? "已填入" : "已就绪"}</span>
                   </span>
@@ -720,7 +720,7 @@ export function PlanEditorModal({
                 }}
                 className={`rounded-[13px] border-[1.5px] p-3.5 flex flex-col justify-between gap-3 transition cursor-pointer select-none ${
                   appendToMenus
-                    ? "border-[var(--success)] bg-[var(--success-soft)]/50"
+                    ? "border-[var(--accent-border)] bg-[var(--accent-soft)]/35"
                     : "border-[var(--border)] bg-[var(--bg-subtle)]/40 hover:border-[var(--border-strong)]"
                 }`}
               >
@@ -730,7 +730,7 @@ export function PlanEditorModal({
                       <span
                         className={`h-7 w-7 rounded-[8px] inline-flex items-center justify-center shrink-0 ${
                           appendToMenus
-                            ? "bg-[var(--success)] text-white"
+                            ? "bg-[var(--accent)] text-white"
                             : "bg-[var(--bg-card)] text-[var(--text-muted)] border border-[var(--border)]"
                         }`}
                       >
@@ -740,7 +740,7 @@ export function PlanEditorModal({
                         <div className="text-[12.5px] font-bold text-[var(--text-primary)] truncate">
                           加进各软件的模型菜单
                         </div>
-                        <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-[var(--success)]">
+                        <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-[var(--accent)]">
                           <TakoBrandMark className="h-3 w-3 rounded-[3px]" />
                           <span>Tako 保持主力（推荐开启）</span>
                         </span>
@@ -751,7 +751,7 @@ export function PlanEditorModal({
                     <span
                       aria-hidden="true"
                       className={`h-[20px] w-[36px] rounded-full p-0.5 transition-colors inline-flex items-center shrink-0 ${
-                        appendToMenus ? "bg-[var(--success)] justify-end" : "bg-[var(--border-strong)] justify-start"
+                        appendToMenus ? "bg-[var(--accent)] justify-end" : "bg-[var(--border-strong)] justify-start"
                       }`}
                     >
                       <span className="h-4 w-4 rounded-full bg-white shadow-xs" />
@@ -772,7 +772,7 @@ export function PlanEditorModal({
                       key={app.id}
                       className={`h-[30px] px-2 rounded-[8px] border bg-[var(--bg-card)] flex items-center justify-between gap-1.5 ${
                         appendToMenus
-                          ? "border-[var(--success-border)]"
+                          ? "border-[var(--accent-border)]"
                           : "border-[var(--border)] opacity-55"
                       }`}
                     >
@@ -784,7 +784,7 @@ export function PlanEditorModal({
                       </span>
                       <span
                         className={`text-[10px] font-bold shrink-0 ${
-                          appendToMenus ? "text-[var(--success)]" : "text-[var(--text-muted)]"
+                          appendToMenus ? "text-[var(--accent)]" : "text-[var(--text-muted)]"
                         }`}
                       >
                         {appendToMenus ? "+菜单" : "关闭"}
@@ -799,7 +799,7 @@ export function PlanEditorModal({
                 data-testid="plan-strategy-assign"
                 className={`rounded-[13px] border-[1.5px] p-3.5 flex flex-col gap-2.5 transition ${
                   assignedKeys.size > 0
-                    ? "border-[var(--accent)] bg-[var(--accent-soft)]/40"
+                    ? "border-[var(--accent-border)] bg-[var(--accent-soft)]/35"
                     : "border-[var(--border)] bg-[var(--bg-subtle)]/35"
                 }`}
               >
@@ -887,8 +887,8 @@ export function PlanEditorModal({
                 <span className="text-[13px] font-bold text-[var(--text-primary)]">
                   三档模型自动对位
                 </span>
-                <span className="text-[10.5px] font-semibold px-2 py-0.5 rounded-full bg-[var(--success-soft)] text-[var(--success)] inline-flex items-center gap-1">
-                  <Check className="h-3 w-3" />
+                <span className="text-[10.5px] font-semibold px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)] inline-flex items-center gap-1">
+                  <Check className="h-3 w-3 text-[var(--accent)]" />
                   <span>已按最佳组合自动填好</span>
                 </span>
               </div>
@@ -916,7 +916,7 @@ export function PlanEditorModal({
                     badge: "Sonnet 默认槽",
                     desc: "日常写代码与工具默认启动模型",
                     Icon: Zap,
-                    iconTone: "bg-[var(--coral-soft)] text-[var(--coral)]",
+                    iconTone: "bg-[var(--accent-soft)] text-[var(--accent)]",
                     value: sonnetModel,
                     onChange: setSonnetModel,
                   },
@@ -926,7 +926,7 @@ export function PlanEditorModal({
                     badge: "Haiku 子任务槽",
                     desc: "后台搜文件、起标题，省额度不卡",
                     Icon: Feather,
-                    iconTone: "bg-[var(--success-soft)] text-[var(--success)]",
+                    iconTone: "bg-[var(--accent-soft)] text-[var(--accent)]",
                     value: haikuModel,
                     onChange: setHaikuModel,
                   },
@@ -1052,7 +1052,7 @@ export function PlanEditorModal({
                 type="submit"
                 data-testid="plan-save-submit"
                 disabled={saving}
-                className="tako-btn-press h-[33px] px-4 rounded-[8.5px] bg-[var(--btn-dark-bg)] hover:bg-[var(--btn-dark-hover)] text-[var(--btn-dark-fg)] text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                className="tako-btn-press h-[33px] px-4 rounded-[8.5px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
                 <Check className="h-3.5 w-3.5" />
                 <span>{saving ? "保存同步中..." : "保存并同步至客户端"}</span>

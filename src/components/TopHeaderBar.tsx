@@ -264,9 +264,9 @@ export function TopHeaderBar({
               data-testid="open-doctor-drawer-btn"
               onClick={() => onOpenDoctorDrawer("client-doctor")}
               title="智能助手：直接对话排障或一句话配好第三方密钥"
-              className="tako-btn-press h-7 px-2 rounded-[8px] border border-[var(--coral)]/30 bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap shadow-[var(--shadow-card)]"
+              className="tako-btn-press h-7 px-2 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap shadow-[var(--shadow-card)]"
             >
-              <Sparkles className="h-3.5 w-3.5 text-[var(--coral)] shrink-0" />
+              <Sparkles className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
               <span className="hidden min-[900px]:inline">助手</span>
             </button>
           )}

@@ -1,5 +1,6 @@
 import {
   Blocks,
+  Cloud,
   Globe,
   Languages,
   Monitor,
@@ -207,7 +208,7 @@ export function ComputePlanBrandIcon({
     const OfficialIcon = size === "xs" ? Globe : ShieldCheck;
     return (
       <span
-        className={`${cls} shrink-0 inline-flex items-center justify-center bg-[var(--success-soft)] border border-[var(--success-border)] text-[var(--success)]`}
+        className={`${cls} shrink-0 inline-flex items-center justify-center bg-[var(--bg-subtle)] border border-[var(--border)] text-[var(--text-secondary)]`}
         aria-hidden="true"
       >
         <OfficialIcon className={INNER_ICON_CLASSES[size]} />
@@ -236,39 +237,42 @@ export function ComputePlanBrandIcon({
 }
 
 export function DynamicPackIconTile({ packId }: { packId: PackId }) {
+  const tileCls =
+    "h-8 w-8 rounded-[9px] shrink-0 inline-flex items-center justify-center bg-[var(--accent-soft)] text-[var(--accent)]";
   switch (packId) {
     case "cloud-seats":
-      return <CloudSeatBrandMark className="h-7 w-7 shrink-0 rounded-[7px]" />;
+      return (
+        <span className={tileCls}>
+          <Cloud className="h-4 w-4" />
+        </span>
+      );
     case "tako-cli":
       return (
-        <span className="h-7 w-7 rounded-[7px] shrink-0 inline-flex items-center justify-center bg-[var(--accent-soft)] text-[var(--accent)]">
+        <span className={tileCls}>
           <Terminal className="h-4 w-4" />
         </span>
       );
     case "client-harness":
       return (
-        <span className="h-7 w-7 rounded-[7px] shrink-0 inline-flex items-center justify-center bg-[var(--coral-soft)] text-[var(--coral)]">
+        <span className={tileCls}>
           <Languages className="h-4 w-4" />
         </span>
       );
     case "doctor-harness":
       return (
-        <span className="relative h-7 w-7 shrink-0 inline-flex">
-          <TakoBrandMark className="h-7 w-7 rounded-[7px]" />
-          <span className="absolute -bottom-0.5 -right-0.5 h-3.5 w-3.5 rounded-full bg-[var(--accent)] text-[var(--on-accent)] ring-1 ring-[var(--bg-card)] inline-flex items-center justify-center">
-            <Sparkles className="h-2 w-2" />
-          </span>
+        <span className={tileCls}>
+          <Sparkles className="h-4 w-4" />
         </span>
       );
     case "web-deploy":
       return (
-        <span className="h-7 w-7 rounded-[7px] shrink-0 inline-flex items-center justify-center bg-[var(--note-tone-4-soft)] text-[var(--note-tone-4)]">
+        <span className={tileCls}>
           <Globe className="h-4 w-4" />
         </span>
       );
     case "remote-and-hub":
       return (
-        <span className="h-7 w-7 rounded-[7px] shrink-0 inline-flex items-center justify-center bg-[var(--warning-soft)] text-[var(--warning)]">
+        <span className={tileCls}>
           <Smartphone className="h-4 w-4" />
         </span>
       );
@@ -311,14 +315,14 @@ export function PackEcosystemBadges({ packId }: { packId: PackId }) {
     case "web-deploy":
       return (
         <span className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-[5px] bg-[var(--bg-card)] border border-[var(--border)] text-[var(--text-muted)]">
-          <Rocket className="h-3 w-3 text-[var(--note-tone-4)]" />
+          <Rocket className="h-3 w-3 text-[var(--accent)]" />
           <span>EdgeOne</span>
         </span>
       );
     case "remote-and-hub":
       return (
         <span className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-[5px] bg-[var(--bg-card)] border border-[var(--border)] text-[var(--text-muted)]">
-          <Blocks className="h-3 w-3 text-[var(--warning)]" />
+          <Blocks className="h-3 w-3 text-[var(--accent)]" />
           <span>MCP &amp; Skills</span>
         </span>
       );

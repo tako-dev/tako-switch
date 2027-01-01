@@ -150,7 +150,7 @@ export function ProviderPresetModal({
               {hasDual && !added && (
                 <span
                   title="已内置官方原生 Anthropic + OpenAI 双通道"
-                  className="text-[9.5px] font-semibold px-1.5 py-0.5 rounded bg-[var(--success-soft)] text-[var(--success)] inline-flex items-center gap-0.5 shrink-0"
+                  className="text-[9.5px] font-semibold px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] inline-flex items-center gap-0.5 shrink-0"
                 >
                   <Zap className="h-2.5 w-2.5" />
                   <span>双通道</span>
@@ -163,7 +163,7 @@ export function ProviderPresetModal({
           </div>
         </div>
         {added ? (
-          <span className="h-5 w-5 rounded-full bg-[var(--success-soft)] text-[var(--success)] inline-flex items-center justify-center shrink-0">
+          <span className="h-5 w-5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] inline-flex items-center justify-center shrink-0">
             <Check className="h-3 w-3" />
           </span>
         ) : (
@@ -184,7 +184,7 @@ export function ProviderPresetModal({
         <div className="tako-modal-enter w-full max-w-[500px] rounded-[16px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-modal)] p-4 flex flex-col gap-3.5">
           <div className="flex items-center justify-between pb-2.5 border-b border-[var(--border)]">
             <div className="flex items-center gap-2">
-              <Sparkles className="h-4 w-4 text-[var(--coral)]" />
+              <Sparkles className="h-4 w-4 text-[var(--accent)]" />
               <span className="text-[14.5px] font-bold text-[var(--text-primary)]">
                 粘贴配置文档 / 一句话导入
               </span>
@@ -227,8 +227,8 @@ export function ProviderPresetModal({
           )}
 
           {parsedDraft && (
-            <div className="rounded-[10px] border border-[var(--success-border)] bg-[var(--success-soft)] px-3 py-2.5 text-[12px] text-[var(--success)] flex flex-col gap-1">
-              <div className="font-semibold flex items-center gap-1.5">
+            <div className="rounded-[10px] border border-[var(--accent-border)] bg-[var(--accent-soft)]/55 px-3 py-2.5 text-[12px] text-[var(--text-primary)] flex flex-col gap-1">
+              <div className="font-semibold flex items-center gap-1.5 text-[var(--accent)]">
                 <Check className="h-3.5 w-3.5 shrink-0" />
                 <span>已自动识别：{parsedDraft.name}</span>
               </div>
@@ -342,7 +342,7 @@ export function ProviderPresetModal({
           {mainstreamList.length > 0 && (
             <div className="flex flex-col gap-2">
               <div className="inline-flex items-center gap-1.5 text-[12px] font-bold text-[var(--text-primary)]">
-                <Flame className="h-3.5 w-3.5 text-[var(--coral)]" />
+                <Flame className="h-3.5 w-3.5 text-[var(--accent)]" />
                 <span>主流模型官方直连与包月 Coding Plan</span>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 min-[740px]:grid-cols-3 gap-2.5">

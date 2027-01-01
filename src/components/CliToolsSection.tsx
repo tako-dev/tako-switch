@@ -542,7 +542,7 @@ export function CliToolsSection({
                       </span>
 
                       {tool.installed ? (
-                        <span className="text-[10.5px] font-medium px-1.5 py-0.5 rounded-full bg-[var(--success-soft)] text-[var(--success)] tabular-nums max-w-[84px] truncate shrink-0">
+                        <span className="text-[10.5px] font-medium px-1.5 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)] tabular-nums max-w-[84px] truncate shrink-0">
                           {tool.version ? formatVersion(tool.version) : "已安装"}
                         </span>
                       ) : (

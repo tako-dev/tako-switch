@@ -125,7 +125,7 @@ export function DoctorWelcomeCard({
             onClick={() => onSendPrompt("软件打不开或连不上，帮我全面检查修好")}
             className="rounded-[10px] border border-[var(--border)] bg-[var(--bg-card)] hover:border-[var(--accent-border)] hover:bg-[var(--bg-subtle)] p-2.5 text-left flex items-center gap-2.5 transition cursor-pointer disabled:opacity-50"
           >
-            <span className="h-8 w-8 rounded-[8px] bg-[var(--success-soft)] text-[var(--success)] inline-flex items-center justify-center shrink-0">
+            <span className="h-8 w-8 rounded-[8px] bg-[var(--accent-soft)] text-[var(--accent)] inline-flex items-center justify-center shrink-0">
               <Stethoscope className="h-4 w-4" />
             </span>
             <div className="min-w-0">
@@ -165,7 +165,7 @@ export function DoctorWelcomeCard({
             onClick={() => onSendPrompt("帮我把软件恢复成官方原版")}
             className="rounded-[10px] border border-[var(--border)] bg-[var(--bg-card)] hover:border-[var(--accent-border)] hover:bg-[var(--bg-subtle)] p-2.5 text-left flex items-center gap-2.5 transition cursor-pointer disabled:opacity-50"
           >
-            <span className="h-8 w-8 rounded-[8px] bg-[var(--coral-soft)] text-[var(--coral)] inline-flex items-center justify-center shrink-0">
+            <span className="h-8 w-8 rounded-[8px] bg-[var(--accent-soft)] text-[var(--accent)] inline-flex items-center justify-center shrink-0">
               <RotateCcw className="h-4 w-4" />
             </span>
             <div className="min-w-0">
@@ -185,7 +185,7 @@ export function DoctorWelcomeCard({
             onClick={() => onSendPrompt("看看我现在还剩多少额度和今日用量")}
             className="rounded-[10px] border border-[var(--border)] bg-[var(--bg-card)] hover:border-[var(--accent-border)] hover:bg-[var(--bg-subtle)] p-2.5 text-left flex items-center gap-2.5 transition cursor-pointer disabled:opacity-50"
           >
-            <span className="h-8 w-8 rounded-[8px] bg-[var(--warning-soft)] text-[var(--warning)] inline-flex items-center justify-center shrink-0">
+            <span className="h-8 w-8 rounded-[8px] bg-[var(--accent-soft)] text-[var(--accent)] inline-flex items-center justify-center shrink-0">
               <Wallet className="h-4 w-4" />
             </span>
             <div className="min-w-0">

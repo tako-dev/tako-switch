@@ -213,8 +213,8 @@ export function ModulesBoxPanel({
                 title="一键同步三端简体中文界面"
                 className={`h-[27px] px-2.5 rounded-[7px] border text-[11px] font-medium inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-60 ${
                   chineseFullyActive
-                    ? "border-[var(--success-border)] bg-[var(--success-soft)] text-[var(--success)]"
-                    : "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                    ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                    : "border-[var(--border)] bg-[var(--bg-card)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                 }`}
               >
                 <Globe className="h-3 w-3" />
@@ -243,7 +243,7 @@ export function ModulesBoxPanel({
           className="rounded-[14px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] px-4 py-3 flex items-center justify-between gap-3 min-w-0"
         >
           <div className="flex items-center gap-3 min-w-0 flex-1">
-            <span className="h-8 w-8 rounded-[9px] bg-[var(--coral-soft)] text-[var(--coral)] inline-flex items-center justify-center shrink-0">
+            <span className="h-8 w-8 rounded-[9px] bg-[var(--accent-soft)] text-[var(--accent)] inline-flex items-center justify-center shrink-0">
               <LayoutGrid className="h-4 w-4" />
             </span>
             <div className="min-w-0 flex-1">

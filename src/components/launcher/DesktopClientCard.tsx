@@ -240,7 +240,7 @@ export function DesktopClientCard({
               {isAntigravity && (
                 <span
                   data-testid="overview-recommended-badge"
-                  className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-[var(--coral-soft)] text-[var(--coral)] shrink-0"
+                  className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] shrink-0"
                 >
                   推荐
                 </span>
@@ -296,8 +296,8 @@ export function DesktopClientCard({
             }
             className={`tako-pro-only inline-flex items-center gap-1.5 h-[30px] px-2.5 rounded-[8.5px] border text-[11.5px] font-semibold transition cursor-pointer shrink-0 disabled:opacity-55 ${
               displayMode === "official"
-                ? "border-[var(--border)] bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
-                : "border-[var(--coral)]/30 bg-[var(--coral-soft)]/70 text-[var(--text-primary)]"
+                ? "border-[var(--border)] bg-[var(--bg-subtle)]/55 text-[var(--text-secondary)]"
+                : "border-[var(--border)] bg-[var(--bg-subtle)]/75 hover:bg-[var(--bg-hover)] hover:border-[var(--border-strong)] text-[var(--text-primary)]"
             }`}
           >
             {displayMode !== "official" && (
@@ -442,7 +442,7 @@ export function DesktopClientCard({
                   disabled={isBusy}
                   onClick={() => onLaunchApp(app.id)}
                   title={`唤醒或打开 ${APP_DISPLAY_NAMES[app.id]}`}
-                  className="h-[30px] flex-1 mr-1 rounded-[8px] bg-[var(--btn-dark-bg)] hover:bg-[var(--btn-dark-hover)] text-[var(--btn-dark-fg)] text-[12px] font-medium inline-flex items-center justify-center transition cursor-pointer disabled:opacity-60"
+                  className="h-[30px] flex-1 mr-1 rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] text-[12px] font-medium inline-flex items-center justify-center transition cursor-pointer disabled:opacity-60"
                 >
                   打开
                 </button>
@@ -478,13 +478,9 @@ export function DesktopClientCard({
               disabled={isBusy}
               onClick={() => onLaunchApp(app.id)}
               title={`一键打开 ${APP_DISPLAY_NAMES[app.id]}`}
-              className={`w-full h-[30px] rounded-[8px] text-[12px] font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-60 ${
-                isAntigravity
-                  ? "bg-[var(--btn-dark-bg)] hover:bg-[var(--btn-dark-hover)] text-[var(--btn-dark-fg)]"
-                  : "border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)]"
-              }`}
+              className="w-full h-[30px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--accent-border)] text-[var(--text-primary)] text-[12px] font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-60"
             >
-              {!isAntigravity && <ExternalLink className="h-3 w-3 text-[var(--text-secondary)]" />}
+              <ExternalLink className="h-3 w-3 text-[var(--text-secondary)]" />
               <span>{isBusy ? "打开中" : "打开"}</span>
             </button>
           )}

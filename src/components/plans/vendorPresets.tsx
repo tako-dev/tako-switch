@@ -316,7 +316,7 @@ export function CleanProviderLogo({
   if (kind === "official") {
     return (
       <span
-        className={`${className} rounded-[6px] shrink-0 inline-flex items-center justify-center bg-[var(--success-soft)] text-[var(--success)]`}
+        className={`${className} rounded-[6px] shrink-0 inline-flex items-center justify-center bg-[var(--bg-subtle)] text-[var(--text-secondary)]`}
       >
         <ShieldCheck className="h-3.5 w-3.5" />
       </span>

@@ -184,13 +184,11 @@ export function TakoRoutePopover({
     return `自带 · ${activePlan.name}`;
   })();
 
-  const pillToneCls = isOfficialMode
-    ? "border-[var(--border)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-    : !activePlan || activePlan.kind === "tako_payg"
-      ? "border-[var(--coral)]/30 bg-[var(--coral-soft)]/70 text-[var(--text-primary)] hover:border-[var(--coral)]/55"
-      : activePlan.kind === "cloud_seats"
-        ? "border-[var(--accent-border)] bg-[var(--accent-soft)]/75 text-[var(--accent)] hover:border-[var(--accent)]/60"
-        : "border-[var(--border-strong)] bg-[var(--bg-card)] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]";
+  const pillToneCls = open
+    ? "border-[var(--accent)] bg-[var(--bg-card)] text-[var(--text-primary)] ring-2 ring-[var(--accent)]/15"
+    : isOfficialMode
+      ? "border-[var(--border)] bg-[var(--bg-subtle)]/55 text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)]"
+      : "border-[var(--border)] bg-[var(--bg-subtle)]/75 text-[var(--text-primary)] hover:bg-[var(--bg-hover)] hover:border-[var(--border-strong)]";
 
   const pick = (planId: string) => {
     setOpen(false);
@@ -255,7 +253,7 @@ export function TakoRoutePopover({
           >
             {/* Crown Group Header: TAKO #1 PRIORITY */}
             <div className="px-2 pt-1 pb-0.5 flex items-center justify-between text-[10.5px] font-bold">
-              <span className="inline-flex items-center gap-1 text-[var(--coral)]">
+              <span className="inline-flex items-center gap-1 text-[var(--accent)]">
                 <Star className="h-3 w-3 fill-current" />
                 <span>TAKO 官方算力（最优先推荐）</span>
               </span>
@@ -276,7 +274,7 @@ export function TakoRoutePopover({
                   }}
                   className={`w-full px-2.5 py-2 rounded-[9.5px] border text-left flex items-center justify-between gap-2.5 transition cursor-pointer ${
                     isTakoActive && appMode === "fusion"
-                      ? "border-[var(--coral)]/35 bg-[var(--coral-soft)]/70"
+                      ? "border-[var(--accent-border)] bg-[var(--accent-soft)]/60"
                       : "border-transparent hover:bg-[var(--bg-subtle)]"
                   }`}
                 >
@@ -292,7 +290,7 @@ export function TakoRoutePopover({
                     </div>
                   </div>
                   {isTakoActive && appMode === "fusion" && (
-                    <Check className="h-3.5 w-3.5 text-[var(--coral)] shrink-0" />
+                    <Check className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
                   )}
                 </button>
 
@@ -308,7 +306,7 @@ export function TakoRoutePopover({
                   }}
                   className={`w-full px-2.5 py-2 rounded-[9.5px] border text-left flex items-center justify-between gap-2.5 transition cursor-pointer ${
                     isTakoActive && appMode === "tako"
-                      ? "border-[var(--coral)]/35 bg-[var(--coral-soft)]/70"
+                      ? "border-[var(--accent-border)] bg-[var(--accent-soft)]/60"
                       : "border-transparent hover:bg-[var(--bg-subtle)]"
                   }`}
                 >
@@ -324,7 +322,7 @@ export function TakoRoutePopover({
                     </div>
                   </div>
                   {isTakoActive && appMode === "tako" && (
-                    <Check className="h-3.5 w-3.5 text-[var(--coral)] shrink-0" />
+                    <Check className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
                   )}
                 </button>
               </>
@@ -341,7 +339,7 @@ export function TakoRoutePopover({
                 }
                 className={`w-full px-2.5 py-2 rounded-[9.5px] border text-left flex items-center justify-between gap-2.5 transition cursor-pointer ${
                   isTakoActive
-                    ? "border-[var(--coral)]/35 bg-[var(--coral-soft)]/70"
+                    ? "border-[var(--accent-border)] bg-[var(--accent-soft)]/60"
                     : "border-transparent hover:bg-[var(--bg-subtle)]"
                 }`}
               >
@@ -357,13 +355,13 @@ export function TakoRoutePopover({
                     </div>
                   </div>
                 </div>
-                {isTakoActive && <Check className="h-3.5 w-3.5 text-[var(--coral)] shrink-0" />}
+                {isTakoActive && <Check className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />}
               </button>
             )}
 
             {/* Option 2: Tako Cloud Monthly Seats (integrated cleanly without a separate homepage banner!) */}
             {supportsCloudSeats && (
-              <div className="rounded-[10px] border border-[var(--accent-border)]/70 bg-[var(--accent-soft)]/35 p-2 flex flex-col gap-1.5">
+              <div className="rounded-[10px] border border-[var(--border)] bg-[var(--bg-subtle)]/55 p-2 flex flex-col gap-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
                     <CloudSeatBrandMark className="h-5 w-5 shrink-0" />
@@ -432,9 +430,12 @@ export function TakoRoutePopover({
 
             {/* Smart Appended-Menu Banner */}
             {!isCli && appendedSummary.modelCount > 0 && (
-              <div className="mx-0.5 my-0.5 px-2.5 py-1.5 rounded-[8.5px] border border-[var(--success-border)] bg-[var(--success-soft)]/75 text-[11px] leading-snug text-[var(--success)]">
-                ✓ 你添加的 <b>{appendedSummary.vendorNames.slice(0, 2).join(" / ")}</b>（共{" "}
-                {appendedSummary.modelCount} 个模型）已自动注入软件下拉框，无需切走 Tako 也能随时点选。
+              <div className="mx-0.5 my-0.5 px-2.5 py-1.5 rounded-[8.5px] border border-[var(--border)] bg-[var(--bg-subtle)]/70 text-[11px] leading-snug text-[var(--text-secondary)]">
+                <span className="text-[var(--accent)] font-bold">✓</span> 你添加的{" "}
+                <b className="text-[var(--text-primary)]">
+                  {appendedSummary.vendorNames.slice(0, 2).join(" / ")}
+                </b>
+                （共 {appendedSummary.modelCount} 个模型）已自动注入软件下拉框，无需切走 Tako 也能随时点选。
               </div>
             )}
 

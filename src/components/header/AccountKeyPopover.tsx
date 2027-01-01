@@ -123,7 +123,7 @@ export function AccountKeyPopover({
         ? "var(--danger)"
         : remainUsd < 2.0
           ? "var(--warning)"
-          : "var(--success)"
+          : "var(--text-primary)"
       : "var(--text-primary)";
 
   if (!account?.loggedIn) {
