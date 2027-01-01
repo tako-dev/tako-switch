@@ -1,5 +1,16 @@
 import { useMemo, useState } from "react";
-import { Check, Loader2, Plus, Search, Sparkles, X } from "lucide-react";
+import {
+  Check,
+  ChevronRight,
+  Flame,
+  Layers,
+  Loader2,
+  Plus,
+  Search,
+  Sparkles,
+  X,
+  Zap,
+} from "lucide-react";
 import {
   planLedgerApi,
   type ComputePlan,
@@ -31,7 +42,6 @@ export function ProviderPresetModal({
   onSelectPreset,
   onSelectSmartDraft,
   onSmartImported,
-  onOpenCloudSeats,
   onNotify,
 }: ProviderPresetModalProps) {
   const [mode, setMode] = useState<"presets" | "paste">(initialMode);
@@ -62,7 +72,8 @@ export function ProviderPresetModal({
       !q ||
       item.name.toLowerCase().includes(q) ||
       item.hostLabel.toLowerCase().includes(q) ||
-      item.id.includes(q),
+      item.id.includes(q) ||
+      item.models.some((m) => m.toLowerCase().includes(q)),
   );
   const mainstreamList = filteredPresets.filter((p) => p.category === "mainstream");
   const relayList = filteredPresets.filter((p) => p.category === "relay");
@@ -109,6 +120,59 @@ export function ProviderPresetModal({
     }
   };
 
+  const renderPresetCard = (preset: VendorPresetItem) => {
+    const added = isPresetAdded(preset);
+    const hasDual = Boolean(preset.anthropicBaseUrl);
+    return (
+      <button
+        key={preset.id}
+        type="button"
+        data-testid={`preset-vendor-${preset.id}`}
+        onClick={() => onSelectPreset(preset)}
+        className={`group rounded-[12px] border border-[var(--border)] bg-[var(--bg-card)] hover:border-[var(--accent)] hover:shadow-xs px-3 py-2.5 flex items-center justify-between gap-2.5 text-left cursor-pointer transition ${
+          added ? "opacity-85" : ""
+        }`}
+      >
+        <div className="flex items-center gap-2.5 min-w-0">
+          <span className="h-8 w-8 rounded-[9px] border border-[var(--border)] bg-[var(--bg-subtle)]/65 inline-flex items-center justify-center shrink-0">
+            <CleanProviderLogo
+              name={preset.name}
+              baseUrl={preset.baseUrl}
+              protocol={preset.protocol}
+              className="h-4.5 w-4.5"
+            />
+          </span>
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="text-[12.5px] font-bold text-[var(--text-primary)] truncate">
+                {preset.name}
+              </span>
+              {hasDual && !added && (
+                <span
+                  title="已内置官方原生 Anthropic + OpenAI 双通道"
+                  className="text-[9.5px] font-semibold px-1.5 py-0.5 rounded bg-[var(--success-soft)] text-[var(--success)] inline-flex items-center gap-0.5 shrink-0"
+                >
+                  <Zap className="h-2.5 w-2.5" />
+                  <span>双通道</span>
+                </span>
+              )}
+            </div>
+            <div className="text-[11px] text-[var(--text-muted)] truncate mt-0.5 font-mono">
+              {preset.models.slice(0, 2).join(" · ")}
+            </div>
+          </div>
+        </div>
+        {added ? (
+          <span className="h-5 w-5 rounded-full bg-[var(--success-soft)] text-[var(--success)] inline-flex items-center justify-center shrink-0">
+            <Check className="h-3 w-3" />
+          </span>
+        ) : (
+          <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)] group-hover:text-[var(--accent)] shrink-0 transition" />
+        )}
+      </button>
+    );
+  };
+
   if (mode === "paste") {
     return (
       <div
@@ -117,12 +181,12 @@ export function ProviderPresetModal({
         role="dialog"
         aria-modal="true"
       >
-        <div className="tako-modal-enter w-full max-w-[480px] rounded-[16px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-modal)] p-4 flex flex-col gap-3.5">
+        <div className="tako-modal-enter w-full max-w-[500px] rounded-[16px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-modal)] p-4 flex flex-col gap-3.5">
           <div className="flex items-center justify-between pb-2.5 border-b border-[var(--border)]">
             <div className="flex items-center gap-2">
               <Sparkles className="h-4 w-4 text-[var(--coral)]" />
               <span className="text-[14.5px] font-bold text-[var(--text-primary)]">
-                粘贴配置 / 一句话导入
+                粘贴配置文档 / 一句话导入
               </span>
               <span className="text-[10.5px] font-semibold px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)]">
                 AI 自动识别
@@ -138,7 +202,7 @@ export function ProviderPresetModal({
           </div>
 
           <p className="text-[12px] text-[var(--text-secondary)]">
-            直接粘贴商家发你的文档、环境变量或 curl 命令，不用自己拆字段：
+            把商家发你的接入文档、环境变量或 curl 命令整段粘进来，自动识别端点、测通并填好映射：
           </p>
 
           <textarea
@@ -200,7 +264,7 @@ export function ProviderPresetModal({
                   onClick={() => onSelectSmartDraft(parsedDraft)}
                   className="h-[31px] px-4 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-semibold cursor-pointer"
                 >
-                  继续保存
+                  继续确认客户端映射 →
                 </button>
               ) : (
                 <button
@@ -211,7 +275,7 @@ export function ProviderPresetModal({
                   className="h-[31px] px-4 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                 >
                   {analyzing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                  <span>{analyzing ? "识别测通中..." : "一键导入并生效"}</span>
+                  <span>{analyzing ? "识别测通中..." : "一键识别并生效"}</span>
                 </button>
               )}
             </div>
@@ -228,12 +292,19 @@ export function ProviderPresetModal({
       role="dialog"
       aria-modal="true"
     >
-      <div className="tako-modal-enter w-full max-w-[760px] max-h-[88vh] rounded-[16px] border border-[var(--border)] bg-[var(--bg-canvas)] shadow-[var(--shadow-modal)] flex flex-col overflow-hidden">
-        {/* Top Bar matching design-03-preset-wall.png */}
-        <div className="px-5 pt-4 pb-2.5 flex flex-wrap items-center justify-between gap-3">
-          <h2 className="text-[15px] font-bold text-[var(--text-primary)]">添加供应商</h2>
+      <div className="tako-modal-enter w-full max-w-[780px] max-h-[88vh] rounded-[16px] border border-[var(--border)] bg-[var(--bg-canvas)] shadow-[var(--shadow-modal)] flex flex-col overflow-hidden">
+        {/* Top Bar */}
+        <div className="px-5 pt-4 pb-3 border-b border-[var(--border)] bg-[var(--bg-card)] flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-[15px] font-bold text-[var(--text-primary)]">
+              选择你的自带密钥所属厂商
+            </h2>
+            <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5">
+              点选厂商后已自动配好双通道与三档模型，只需粘贴 1 行 API Key
+            </p>
+          </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2.5">
             <div className="relative flex items-center">
               <Search className="h-3.5 w-3.5 text-[var(--text-muted)] absolute left-2.5 pointer-events-none" />
               <input
@@ -241,8 +312,8 @@ export function ProviderPresetModal({
                 data-testid="preset-wall-search"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="查找供应商..."
-                className="h-[30px] w-[180px] sm:w-[210px] rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] pl-8 pr-2.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                placeholder="搜厂商或模型 (如 glm-5)..."
+                className="h-[31px] w-[176px] sm:w-[205px] rounded-[8px] border border-[var(--border)] bg-[var(--bg-subtle)]/55 pl-8 pr-2.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)] focus:bg-[var(--bg-card)]"
               />
             </div>
 
@@ -250,180 +321,64 @@ export function ProviderPresetModal({
               type="button"
               data-testid="preset-switch-to-paste"
               onClick={() => setMode("paste")}
-              className="text-[12.5px] font-semibold text-[var(--accent)] hover:underline cursor-pointer whitespace-nowrap"
+              className="h-[31px] px-3 rounded-[8px] border border-[var(--accent-border)] bg-[var(--accent-soft)] hover:bg-[var(--accent-border)] text-[12px] font-semibold text-[var(--accent)] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition"
             >
-              粘贴导入...
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>粘贴文档自动识别</span>
             </button>
 
             <button
               type="button"
               onClick={onClose}
-              className="text-[12.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+              aria-label="关闭"
+              className="h-7 w-7 rounded-[7px] inline-flex items-center justify-center text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] cursor-pointer"
             >
-              关闭
+              <X className="h-4 w-4" />
             </button>
           </div>
         </div>
 
-        <div className="flex-1 overflow-y-auto px-5 pb-5 pt-1 flex flex-col gap-3.5 subtle-scroll">
-          {!q && (
-            <div className="flex flex-col gap-2">
-              <div className="text-[11.5px] font-semibold text-[var(--text-muted)]">
-                Tako 与包月席位 · 免填密钥，即开即用
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                <div className="rounded-[11px] border border-[var(--border)] bg-[var(--bg-card)] px-3 py-2.5 flex items-center justify-between opacity-80">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <CleanProviderLogo kind="tako_payg" className="h-5 w-5" />
-                    <div className="min-w-0">
-                      <div className="text-[12.5px] font-semibold text-[var(--text-primary)] truncate">
-                        Tako 按量钱包
-                      </div>
-                      <div className="text-[11px] text-[var(--text-muted)] truncate">
-                        全模型即开即用
-                      </div>
-                    </div>
-                  </div>
-                  <Check className="h-3.5 w-3.5 text-[var(--success)] shrink-0" />
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    onClose();
-                    onOpenCloudSeats?.();
-                  }}
-                  className="rounded-[11px] border border-[var(--border)] bg-[var(--bg-card)] hover:border-[var(--border-strong)] px-3 py-2.5 flex items-center justify-between text-left cursor-pointer transition"
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <CleanProviderLogo kind="cloud_seats" className="h-5 w-5" />
-                    <div className="min-w-0">
-                      <div className="text-[12.5px] font-semibold text-[var(--text-primary)] truncate">
-                        云端包月坐席
-                      </div>
-                      <div className="text-[11px] text-[var(--text-muted)] truncate">
-                        Gemini + Claude 席位
-                      </div>
-                    </div>
-                  </div>
-                  <Check className="h-3.5 w-3.5 text-[var(--success)] shrink-0" />
-                </button>
-
-                <button
-                  type="button"
-                  data-testid="preset-custom-top"
-                  onClick={() => onSelectPreset(null)}
-                  className="rounded-[11px] border border-dashed border-[var(--border-strong)] hover:border-[var(--accent)] px-3 py-2.5 flex items-center gap-2.5 text-left cursor-pointer transition"
-                >
-                  <Plus className="h-4 w-4 text-[var(--text-secondary)] shrink-0" />
-                  <div className="min-w-0">
-                    <div className="text-[12.5px] font-semibold text-[var(--text-primary)] truncate">
-                      自定义兼容接口
-                    </div>
-                    <div className="text-[11px] text-[var(--text-muted)] truncate">
-                      手填任意 Base URL
-                    </div>
-                  </div>
-                </button>
-              </div>
-            </div>
-          )}
-
+        <div className="flex-1 overflow-y-auto px-5 py-4 flex flex-col gap-4 subtle-scroll">
           {mainstreamList.length > 0 && (
             <div className="flex flex-col gap-2">
-              <div className="text-[11.5px] font-semibold text-[var(--text-muted)]">
-                主流模型厂商 · 已内置端点与兼容协议，只需填 API Key
+              <div className="inline-flex items-center gap-1.5 text-[12px] font-bold text-[var(--text-primary)]">
+                <Flame className="h-3.5 w-3.5 text-[var(--coral)]" />
+                <span>主流模型官方直连与包月 Coding Plan</span>
               </div>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                {mainstreamList.map((preset) => {
-                  const added = isPresetAdded(preset);
-                  return (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      data-testid={`preset-vendor-${preset.id}`}
-                      onClick={() => onSelectPreset(preset)}
-                      className={`rounded-[11px] border border-[var(--border)] bg-[var(--bg-card)] hover:border-[var(--border-strong)] px-3 py-2.5 flex items-center justify-between gap-2 text-left cursor-pointer transition ${
-                        added ? "opacity-80" : ""
-                      }`}
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <CleanProviderLogo
-                          name={preset.name}
-                          baseUrl={preset.baseUrl}
-                          protocol={preset.protocol}
-                          className="h-5 w-5"
-                        />
-                        <div className="min-w-0">
-                          <div className="text-[12.5px] font-semibold text-[var(--text-primary)] truncate">
-                            {preset.name}
-                          </div>
-                          <div className="text-[11px] text-[var(--text-muted)] truncate">
-                            {preset.hostLabel}
-                          </div>
-                        </div>
-                      </div>
-                      {added && <Check className="h-3.5 w-3.5 text-[var(--success)] shrink-0" />}
-                    </button>
-                  );
-                })}
+              <div className="grid grid-cols-1 sm:grid-cols-2 min-[740px]:grid-cols-3 gap-2.5">
+                {mainstreamList.map(renderPresetCard)}
               </div>
             </div>
           )}
 
           <div className="flex flex-col gap-2">
-            <div className="text-[11.5px] font-semibold text-[var(--text-muted)]">
-              聚合中转与自定义 · 一个密钥背后多家供应商
+            <div className="inline-flex items-center gap-1.5 text-[12px] font-bold text-[var(--text-primary)]">
+              <Layers className="h-3.5 w-3.5 text-[var(--accent)]" />
+              <span>聚合平台与任意自定义兼容接口</span>
             </div>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-              {relayList.map((preset) => {
-                const added = isPresetAdded(preset);
-                return (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    data-testid={`preset-vendor-${preset.id}`}
-                    onClick={() => onSelectPreset(preset)}
-                    className={`rounded-[11px] border border-[var(--border)] bg-[var(--bg-card)] hover:border-[var(--border-strong)] px-3 py-2.5 flex items-center justify-between gap-2 text-left cursor-pointer transition ${
-                      added ? "opacity-80" : ""
-                    }`}
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <CleanProviderLogo
-                        name={preset.name}
-                        baseUrl={preset.baseUrl}
-                        protocol={preset.protocol}
-                        className="h-5 w-5"
-                      />
-                      <div className="min-w-0">
-                        <div className="text-[12.5px] font-semibold text-[var(--text-primary)] truncate">
-                          {preset.name}
-                        </div>
-                        <div className="text-[11px] text-[var(--text-muted)] truncate">
-                          {preset.hostLabel}
-                        </div>
-                      </div>
-                    </div>
-                    {added && <Check className="h-3.5 w-3.5 text-[var(--success)] shrink-0" />}
-                  </button>
-                );
-              })}
+            <div className="grid grid-cols-1 sm:grid-cols-2 min-[740px]:grid-cols-3 gap-2.5">
+              {relayList.map(renderPresetCard)}
 
               <button
                 type="button"
                 data-testid="preset-custom-provider"
                 onClick={() => onSelectPreset(null)}
-                className="rounded-[11px] border border-dashed border-[var(--border-strong)] hover:border-[var(--accent)] px-3 py-2.5 flex items-center gap-2.5 text-left cursor-pointer transition"
+                className="group rounded-[12px] border border-dashed border-[var(--border-strong)] hover:border-[var(--accent)] bg-[var(--bg-card)]/60 px-3 py-2.5 flex items-center justify-between gap-2.5 text-left cursor-pointer transition"
               >
-                <Plus className="h-4 w-4 text-[var(--text-secondary)] shrink-0" />
-                <div className="min-w-0">
-                  <div className="text-[12.5px] font-semibold text-[var(--text-primary)] truncate">
-                    自定义接口
-                  </div>
-                  <div className="text-[11px] text-[var(--text-muted)] truncate">
-                    任意兼容 Base URL
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="h-8 w-8 rounded-[9px] border border-dashed border-[var(--border-strong)] inline-flex items-center justify-center text-[var(--text-secondary)] shrink-0">
+                    <Plus className="h-4 w-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="text-[12.5px] font-bold text-[var(--text-primary)] truncate">
+                      自定义兼容接口
+                    </div>
+                    <div className="text-[11px] text-[var(--text-muted)] truncate mt-0.5">
+                      手填任意 Base URL 与模型
+                    </div>
                   </div>
                 </div>
+                <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)] group-hover:text-[var(--accent)] shrink-0" />
               </button>
             </div>
           </div>

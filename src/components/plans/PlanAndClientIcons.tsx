@@ -98,13 +98,28 @@ export function friendlyClientLabel(clientId: string): string {
 export function ClientTargetIcon({
   clientId,
   size = "md",
+  showCliBadge,
 }: {
   clientId: string;
   size?: IconSize;
+  showCliBadge?: boolean;
 }) {
   const raw = clientId.toLowerCase().trim();
-  const id = CLIENT_ALIASES[raw] ?? raw;
   const cls = SIZE_CLASSES[size];
+
+  if (raw === "claude-code") {
+    return (
+      <span className="inline-flex items-center -space-x-1 shrink-0" aria-hidden="true">
+        <IdeEditorIcon editorId="vscode" className={cls} />
+        <AppBrandIcon
+          appId="claude"
+          className="h-3.5 w-3.5 rounded-[4px] ring-1 ring-[var(--bg-card)] shrink-0"
+        />
+      </span>
+    );
+  }
+
+  const id = CLIENT_ALIASES[raw] ?? raw;
 
   if (DESKTOP_APP_IDS.has(id as AppId)) {
     return <AppBrandIcon appId={id as AppId} className={cls} />;
@@ -114,7 +129,7 @@ export function ClientTargetIcon({
       <CliToolIcon
         toolId={id as CliToolId}
         className={cls}
-        showBadge={size !== "xs"}
+        showBadge={showCliBadge ?? size !== "xs"}
       />
     );
   }

@@ -518,12 +518,10 @@ try {
     );
     await page.getByTestId("plan-input-apikey").fill("sk-ds-9988776655443322");
 
-    // Capture the clean default Intuitive Client Mapping modal BEFORE expanding advanced options
-    await page.screenshot({ path: path.join(screenshotDir, `${shotPrefix}-02-plan-editor.png`) });
-
-    // Assign directly to Claude & Codex CLI via clickable app chips
+    // Assign directly to Claude & Codex CLI via clickable icon chips, then capture the high-icon mapping modal!
     await page.getByTestId("plan-assign-chip-claude").click();
     await page.getByTestId("plan-assign-chip-codex-cli").click();
+    await page.screenshot({ path: path.join(screenshotDir, `${shotPrefix}-02-plan-editor.png`) });
 
     // Optional advanced mapping & quota probe
     await page.getByTestId("plan-toggle-advanced").click();
