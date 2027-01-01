@@ -1004,8 +1004,9 @@ try {
     await page.getByTestId("topbar-back-home").click();
     await page.getByTestId("topbar-brand-title").waitFor({ state: "visible" });
 
-    // Navigate to Cloud Seats -> verify commercial breadcrumb naming ("云端坐席", no "白名单"/"内测")
-    await page.getByTestId("open-cloud-seats-panel").click();
+    // Navigate to Cloud Seats via Antigravity's unified Route Popover -> verify commercial breadcrumb naming ("云端坐席", no "白名单"/"内测")
+    await page.getByTestId("launcher-plan-select-antigravity").click();
+    await page.getByTestId("popover-open-seats-panel").click();
     await page.getByTestId("topbar-back-home").waitFor({ state: "visible" });
     await page
       .getByTestId("cloud-seats-launch-hub")

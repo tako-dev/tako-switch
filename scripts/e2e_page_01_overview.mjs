@@ -1091,55 +1091,43 @@ try {
       await page.getByTestId(`open-client-settings-${appId}`).waitFor({ state: "visible" });
     }
 
-    // Confirm redundant instructional/marketing copy was surgically removed
-    const bodyText = await page.evaluate(() => document.body.innerText);
-    assert.ok(
-      !bodyText.includes("点右侧「设置」进入各软件独立配置"),
-      "Redundant settings hint should be removed from OverviewPanel",
+    // Confirm redundant Bento/Banner clutter was removed from Launchpad (relocated to 算力与密钥 / 用量 / 扩展 tabs)
+    assert.equal(
+      await page.getByTestId("cloud-seats-entry-card").count(),
+      0,
+      "Standalone Cloud Seats banner should be consolidated into Antigravity row & 算力与密钥",
     );
-    assert.ok(
-      !bodyText.includes("拖入目录或对话一句话上线"),
-      "Marketing WebPage slogan should be replaced with factual status",
+    assert.equal(
+      await page.getByTestId("overview-growth-card").count(),
+      0,
+      "Standalone Usage & Invite strip should live in 用量 tab, not clutter Launchpad",
     );
-    assert.ok(
-      bodyText.includes("暂无托管站点"),
-      "WebPage card should display factual 暂无托管站点 when empty",
+    assert.equal(
+      await page.getByTestId("overview-webpage-card").count(),
+      0,
+      "Standalone 3-column Bento cards should live in 扩展 tab, not clutter Launchpad",
     );
-
-    // Cloud Seat Quick-Access Strip: clean commercial copy + masked U20-•• tag + zero jargon
-    const seatCard = page.getByTestId("cloud-seats-entry-card");
-    await seatCard.waitFor({ state: "visible" });
-    const seatText = await seatCard.innerText();
-    assert.ok(seatText.includes("Antigravity 云端坐席"), `Unexpected seat title: ${seatText}`);
-    assert.ok(seatText.includes("双轨独立额度"), `Missing dual-track badge: ${seatText}`);
-    assert.ok(seatText.includes("租约在线"), `Missing active lease badge: ${seatText}`);
-    assert.match(seatText, /当前在线 U20-••[0-9A-F]{4}/, `Seat tag must be masked: ${seatText}`);
+    const desktopText = await page.getByTestId("overview-desktop-section").innerText();
     assert.ok(
-      !seatText.includes("¥375/份"),
-      `Subscribed active lease strip should omit upsell pricing pitch: ${seatText}`,
+      !desktopText.includes("v19.") && !desktopText.includes("v26.") && !desktopText.includes("v1.10"),
+      `Noisy build version numbers should not clutter desktop rows, got: ${desktopText}`,
     );
-
-    // Personal Usage Strip
-    const growthCard = page.getByTestId("overview-growth-card");
-    await growthCard.waitFor({ state: "visible" });
-    assert.equal(await growthCard.getAttribute("data-account-mode"), "personal");
-    const growthText = await growthCard.innerText();
-    assert.ok(growthText.includes("$1.42") && growthText.includes("$8.65"));
-    await page.getByTestId("overview-growth-copy-link").waitFor({ state: "visible" });
-    await page.getByTestId("overview-growth-poster").waitFor({ state: "visible" });
 
     await assertZeroJargonAndCleanLayout(page, "case1-dev-light");
     await page.screenshot({
       path: path.join(screenshotDir, "01-dev-overview-desktop-light.png"),
     });
 
-    // Trigger desktop mode switching, app launch, 1-click install, and Cloud Seat Hub/TUI launch
-    await page.getByRole("button", { name: /^官方：还原为客户端官方原版配置/ }).first().click();
-    await page.getByRole("button", { name: /^全托管：无需官方账号/ }).click();
+    // Trigger desktop mode switching via unified TakoRoutePopover, app launch, 1-click install, and inline Cloud Seat Hub/TUI launch
+    await page.getByTestId("launcher-plan-select-claude").click();
+    await page.getByTestId("popover-opt-official-claude").click();
+    await page.getByTestId("launcher-plan-select-codex").click();
+    await page.getByTestId("popover-opt-codex-tako").click();
     await page.getByTestId("overview-action-antigravity").click();
     await page.getByTestId("overview-action-dsh-tako").click();
     await page.getByTestId("overview-cloud-seats-launch-hub").click();
-    await page.getByTestId("overview-cloud-seats-launch-tui").click();
+    await page.getByTestId("launcher-plan-select-antigravity").click();
+    await page.getByTestId("popover-launch-seat-tui").click();
 
     const calls = await page.evaluate(() => window.__PAGE01_TEST__.calls);
     assert.ok(
@@ -1273,20 +1261,7 @@ try {
     });
 
     await page.getByTestId("overview-cli-section").waitFor({ state: "visible" });
-    const growthCard = page.getByTestId("overview-growth-card");
-    await growthCard.waitFor({ state: "visible" });
-    assert.equal(await growthCard.getAttribute("data-account-mode"), "enterprise");
-    await page.getByTestId("overview-enterprise-badge").waitFor({ state: "visible" });
-    const entText = await growthCard.innerText();
-    assert.ok(
-      entText.includes("当前密钥用量") &&
-        entText.includes("剩余额度 $10.00") &&
-        !entText.includes("邀请") &&
-        !entText.includes("返利"),
-      `Enterprise developer growth card unexpected: ${entText}`,
-    );
-    assert.equal(await page.getByTestId("overview-growth-copy-link").count(), 0);
-    assert.equal(await page.getByTestId("overview-growth-poster").count(), 0);
+    assert.equal(await page.getByTestId("overview-growth-card").count(), 0);
 
     await assertZeroJargonAndCleanLayout(page, "case3-dev-cli-enterprise-dark");
     await page.screenshot({
@@ -1338,8 +1313,6 @@ try {
 
     // Subset verification (`简洁 ⊂ 专业` single DOM tree): pro-only controls hidden via CSS projection
     assert.equal(await page.getByTestId("home-entry-view-switcher").isVisible(), false);
-    assert.equal(await page.getByTestId("overview-webpage-card").isVisible(), false);
-    assert.equal(await page.getByTestId("ext-hub-home-section").isVisible(), false);
     assert.equal(await page.getByTestId("open-client-settings-antigravity").isVisible(), false);
 
     const listText = await page.getByTestId("overview-desktop-section").innerText();
@@ -1366,23 +1339,9 @@ try {
       `Simple client list should display clean 推荐 badge and desktop clients, got: ${listText}`,
     );
 
-    // Unified Cloud Seat strip: clean dual-track masked summary
-    const simpleSeat = page.getByTestId("cloud-seats-entry-card");
-    await simpleSeat.waitFor({ state: "visible" });
-    const simpleSeatText = await simpleSeat.innerText();
-    assert.match(simpleSeatText, /当前在线 U20-••[0-9A-F]{4}/);
-    assert.ok(simpleSeatText.includes("双轨独立额度"));
+    // Inline 1-click Cloud Seat launch on Antigravity row + calm Simple View seat footer link
     await page.getByTestId("overview-cloud-seats-launch-hub").click();
-
-    // Unified Personal Growth strip
-    const simpleGrowth = page.getByTestId("overview-growth-card");
-    await simpleGrowth.waitFor({ state: "visible" });
-    const simpleGrowthText = await simpleGrowth.innerText();
-    assert.ok(
-      simpleGrowthText.includes("$1.42") &&
-        simpleGrowthText.includes("用量与邀请"),
-      `Unexpected simple growth strip: ${simpleGrowthText}`,
-    );
+    await page.getByTestId("open-cloud-seats-panel").waitFor({ state: "visible" });
 
     await assertZeroJargonAndCleanLayout(page, "case4-simple-personal-light");
     await page.screenshot({
@@ -1441,18 +1400,7 @@ try {
     await overviewRoot.waitFor({ state: "visible" });
     assert.equal(await overviewRoot.getAttribute("data-ui-mode"), "simple");
     assert.equal(await page.getByTestId("cloud-seats-entry-card").count(), 0);
-    const simpleGrowth = page.getByTestId("overview-growth-card");
-    await simpleGrowth.waitFor({ state: "visible" });
-    assert.equal(await simpleGrowth.getAttribute("data-account-mode"), "enterprise");
-    const entStripText = await simpleGrowth.innerText();
-    assert.ok(
-      entStripText.includes("当前密钥用量") &&
-        entStripText.includes("$0.62") &&
-        entStripText.includes("无限额") &&
-        !entStripText.includes("邀请好友") &&
-        !entStripText.includes("返利"),
-      `Simple enterprise strip unexpected: ${entStripText}`,
-    );
+    assert.equal(await page.getByTestId("overview-cloud-seats-launch-hub").count(), 0);
 
     await assertZeroJargonAndCleanLayout(page, "case4b-simple-enterprise-dark");
     await page.screenshot({
@@ -1477,15 +1425,7 @@ try {
     );
 
     await page.getByTestId("overview-desktop-section").waitFor({ state: "visible" });
-    const guestGrowth = page.getByTestId("overview-growth-card");
-    await guestGrowth.waitFor({ state: "visible" });
-    const guestText = await guestGrowth.innerText();
-    assert.ok(
-      guestText.includes("用量与邀请") && !guestText.includes("注册 Tako 领新人体验金"),
-      `Guest developer strip should use calm utility copy instead of ad slogan, got: ${guestText}`,
-    );
-    await page.getByTestId("overview-growth-guest-signup").waitFor({ state: "visible" });
-    await page.getByTestId("overview-growth-detail").waitFor({ state: "visible" });
+    assert.equal(await page.getByTestId("overview-growth-card").count(), 0);
 
     await assertZeroJargonAndCleanLayout(page, "case5a-guest-dev-dark-720");
     await page.screenshot({

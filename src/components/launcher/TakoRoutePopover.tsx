@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Check, ChevronDown, Plus, Star } from "lucide-react";
+import { Check, ChevronDown, Laptop, Plus, Star, Terminal } from "lucide-react";
+import type { AppMode } from "../../lib/api";
 import type { ComputePlan, PlanRegistry } from "../../lib/planLedgerApi";
 import { TakoBrandMark } from "../BrandIcons";
 import { CloudSeatBrandMark } from "../CloudSeatBrandMark";
@@ -10,14 +11,21 @@ export interface TakoRoutePopoverProps {
   clientKey: string;
   clientLabel: string;
   isCli?: boolean;
+  appMode?: AppMode;
   isOfficialMode: boolean;
   isCodexFusion?: boolean;
   supportsCloudSeats?: boolean;
+  hasSeatAccess?: boolean;
+  activeSeatTag?: string | null;
   purchasedSeats?: number;
   walletBalanceText?: string | null;
   disabled?: boolean;
   planRegistry: PlanRegistry | null;
   onSelectPlan: (planId: string) => void;
+  onSelectAppMode?: (mode: AppMode) => void;
+  onLaunchCloudSeatHub?: () => void;
+  onLaunchCloudSeatTui?: () => void;
+  onOpenCloudSeatsPanel?: () => void;
   onOpenPlansPage?: () => void;
 }
 
@@ -61,14 +69,21 @@ export function TakoRoutePopover({
   clientKey,
   clientLabel,
   isCli = false,
+  appMode,
   isOfficialMode,
   isCodexFusion = false,
   supportsCloudSeats = false,
+  hasSeatAccess = false,
+  activeSeatTag = null,
   purchasedSeats = 0,
   walletBalanceText = null,
   disabled = false,
   planRegistry,
   onSelectPlan,
+  onSelectAppMode,
+  onLaunchCloudSeatHub,
+  onLaunchCloudSeatTui,
+  onOpenCloudSeatsPanel,
   onOpenPlansPage,
 }: TakoRoutePopoverProps) {
   const [open, setOpen] = useState(false);
@@ -86,10 +101,6 @@ export function TakoRoutePopover({
   );
   const takoPlan = useMemo(
     () => enabledPlans.find((p) => p.kind === "tako_payg") ?? null,
-    [enabledPlans],
-  );
-  const cloudSeatsPlan = useMemo(
-    () => enabledPlans.find((p) => p.kind === "cloud_seats") ?? null,
     [enabledPlans],
   );
   const thirdPartyPlans = useMemo(
@@ -119,8 +130,8 @@ export function TakoRoutePopover({
     const el = triggerRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
-    const popWidth = Math.min(340, window.innerWidth - 24);
-    const estHeight = 290;
+    const popWidth = Math.min(344, window.innerWidth - 24);
+    const estHeight = 310;
     const placeAbove =
       rect.bottom + estHeight > window.innerHeight - 12 && rect.top > estHeight;
     const left = Math.max(
@@ -162,7 +173,10 @@ export function TakoRoutePopover({
   const pillLabel = (() => {
     if (isOfficialMode) return "官方原版直连";
     if (!activePlan || activePlan.kind === "tako_payg") {
-      return isCodexFusion ? "Tako 融合全模型" : "Tako 全模型畅用";
+      if (clientKey === "codex") {
+        return isCodexFusion ? "Tako 融合模式" : "Tako 全托管";
+      }
+      return "Tako 全模型畅用";
     }
     if (activePlan.kind === "cloud_seats") {
       return purchasedSeats > 0 ? `Tako 云端坐席 (${purchasedSeats}x)` : "Tako 云端坐席";
@@ -171,7 +185,7 @@ export function TakoRoutePopover({
   })();
 
   const pillToneCls = isOfficialMode
-    ? "border-[var(--border)] bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
+    ? "border-[var(--border)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
     : !activePlan || activePlan.kind === "tako_payg"
       ? "border-[var(--coral)]/30 bg-[var(--coral-soft)]/70 text-[var(--text-primary)] hover:border-[var(--coral)]/55"
       : activePlan.kind === "cloud_seats"
@@ -182,6 +196,9 @@ export function TakoRoutePopover({
     setOpen(false);
     onSelectPlan(planId);
   };
+
+  const isCodexDesktop = clientKey === "codex" && !isCli && Boolean(onSelectAppMode);
+  const isTakoActive = !isOfficialMode && (!activePlan || activePlan.kind === "tako_payg");
 
   return (
     <>
@@ -196,11 +213,11 @@ export function TakoRoutePopover({
           e.stopPropagation();
           setOpen((v) => !v);
         }}
-        className={`tako-pro-only hidden min-[880px]:inline-flex items-center justify-between gap-2 h-[30px] px-2.5 rounded-[8.5px] border text-[11.5px] font-semibold transition cursor-pointer shrink-0 max-w-[192px] disabled:opacity-55 ${pillToneCls}`}
+        className={`tako-pro-only inline-flex items-center justify-between gap-1.5 h-[30px] px-2.5 rounded-[8.5px] border text-[11.5px] font-semibold transition cursor-pointer shrink-0 max-w-[178px] sm:max-w-[196px] disabled:opacity-55 ${pillToneCls}`}
       >
         <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
           {isOfficialMode ? (
-            <CleanProviderLogo kind="official" className="h-4 w-4" />
+            <CleanProviderLogo kind="official" className="h-3.5 w-3.5" />
           ) : !activePlan || activePlan.kind === "tako_payg" ? (
             <TakoBrandMark className="h-4 w-4 rounded-[4px] shrink-0" />
           ) : activePlan.kind === "cloud_seats" ? (
@@ -211,7 +228,7 @@ export function TakoRoutePopover({
               name={activePlan.name}
               baseUrl={activePlan.baseUrl}
               protocol={activePlan.protocol}
-              className="h-4 w-4"
+              className="h-3.5 w-3.5"
             />
           )}
           <span className="truncate">{pillLabel}</span>
@@ -231,7 +248,7 @@ export function TakoRoutePopover({
               top: coords.top,
               left: coords.left,
               transform: coords.placeAbove ? "translateY(-100%)" : undefined,
-              width: "min(340px, calc(100vw - 24px))",
+              width: "min(344px, calc(100vw - 24px))",
               zIndex: 80,
             }}
             className="rounded-[14px] border border-[var(--border-strong)] bg-[var(--bg-card)] shadow-[var(--shadow-modal)] p-2 flex flex-col gap-1 select-none"
@@ -245,18 +262,85 @@ export function TakoRoutePopover({
               <span className="text-[var(--text-muted)] font-medium">毫秒无感切换</span>
             </div>
 
-            {/* Option 1: Tako All-Model Engine */}
-            {takoPlan && (
+            {isCodexDesktop ? (
+              <>
+                <button
+                  type="button"
+                  data-testid="popover-opt-codex-fusion"
+                  onClick={() => {
+                    setOpen(false);
+                    if (takoPlan && explicitBoundId && explicitBoundId !== takoPlan.id) {
+                      onSelectPlan("__default__");
+                    }
+                    onSelectAppMode?.("fusion");
+                  }}
+                  className={`w-full px-2.5 py-2 rounded-[9.5px] border text-left flex items-center justify-between gap-2.5 transition cursor-pointer ${
+                    isTakoActive && appMode === "fusion"
+                      ? "border-[var(--coral)]/35 bg-[var(--coral-soft)]/70"
+                      : "border-transparent hover:bg-[var(--bg-subtle)]"
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <TakoBrandMark className="h-5 w-5 rounded-[5px] shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-[12.5px] font-semibold text-[var(--text-primary)] truncate">
+                        Tako 融合模式（推荐）
+                      </div>
+                      <div className="text-[11px] text-[var(--text-muted)] truncate">
+                        保留原有 ChatGPT 登录，同时注入 Tako 全模型
+                      </div>
+                    </div>
+                  </div>
+                  {isTakoActive && appMode === "fusion" && (
+                    <Check className="h-3.5 w-3.5 text-[var(--coral)] shrink-0" />
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="popover-opt-codex-tako"
+                  onClick={() => {
+                    setOpen(false);
+                    if (takoPlan && explicitBoundId && explicitBoundId !== takoPlan.id) {
+                      onSelectPlan("__default__");
+                    }
+                    onSelectAppMode?.("tako");
+                  }}
+                  className={`w-full px-2.5 py-2 rounded-[9.5px] border text-left flex items-center justify-between gap-2.5 transition cursor-pointer ${
+                    isTakoActive && appMode === "tako"
+                      ? "border-[var(--coral)]/35 bg-[var(--coral-soft)]/70"
+                      : "border-transparent hover:bg-[var(--bg-subtle)]"
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <TakoBrandMark className="h-5 w-5 rounded-[5px] shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-[12.5px] font-semibold text-[var(--text-primary)] truncate">
+                        Tako 全托管模式
+                      </div>
+                      <div className="text-[11px] text-[var(--text-muted)] truncate">
+                        无需官方账号，全部请求走 Tako 钱包
+                      </div>
+                    </div>
+                  </div>
+                  {isTakoActive && appMode === "tako" && (
+                    <Check className="h-3.5 w-3.5 text-[var(--coral)] shrink-0" />
+                  )}
+                </button>
+              </>
+            ) : (
               <button
                 type="button"
                 data-testid={`popover-opt-tako-${clientKey}`}
                 onClick={() =>
                   pick(
-                    planRegistry?.defaultPlanId === takoPlan.id ? "__default__" : takoPlan.id,
+                    takoPlan && planRegistry?.defaultPlanId !== takoPlan.id
+                      ? takoPlan.id
+                      : "__default__",
                   )
                 }
                 className={`w-full px-2.5 py-2 rounded-[9.5px] border text-left flex items-center justify-between gap-2.5 transition cursor-pointer ${
-                  !isOfficialMode && activePlan?.id === takoPlan.id
+                  isTakoActive
                     ? "border-[var(--coral)]/35 bg-[var(--coral-soft)]/70"
                     : "border-transparent hover:bg-[var(--bg-subtle)]"
                 }`}
@@ -265,7 +349,7 @@ export function TakoRoutePopover({
                   <TakoBrandMark className="h-5 w-5 rounded-[5px] shrink-0" />
                   <div className="min-w-0">
                     <div className="text-[12.5px] font-semibold text-[var(--text-primary)] truncate">
-                      {isCodexFusion ? "Tako 融合全模型" : "Tako 全模型畅用"}
+                      Tako 全模型畅用
                     </div>
                     <div className="text-[11px] text-[var(--text-muted)] truncate">
                       {walletBalanceText ? `余额 ${walletBalanceText} · ` : ""}
@@ -273,46 +357,82 @@ export function TakoRoutePopover({
                     </div>
                   </div>
                 </div>
-                {!isOfficialMode && activePlan?.id === takoPlan.id && (
-                  <Check className="h-3.5 w-3.5 text-[var(--coral)] shrink-0" />
-                )}
+                {isTakoActive && <Check className="h-3.5 w-3.5 text-[var(--coral)] shrink-0" />}
               </button>
             )}
 
-            {/* Option 2: Tako Cloud Monthly Seats (for supported clients) */}
-            {cloudSeatsPlan && supportsCloudSeats && (
-              <button
-                type="button"
-                data-testid={`popover-opt-seats-${clientKey}`}
-                onClick={() => pick(cloudSeatsPlan.id)}
-                className={`w-full px-2.5 py-2 rounded-[9.5px] border text-left flex items-center justify-between gap-2.5 transition cursor-pointer ${
-                  !isOfficialMode && activePlan?.id === cloudSeatsPlan.id
-                    ? "border-[var(--accent-border)] bg-[var(--accent-soft)]/70"
-                    : "border-transparent hover:bg-[var(--bg-subtle)]"
-                }`}
-              >
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <CloudSeatBrandMark className="h-5 w-5 shrink-0" />
-                  <div className="min-w-0">
-                    <div className="text-[12.5px] font-semibold text-[var(--text-primary)] truncate">
-                      Tako 云端包月坐席
-                    </div>
-                    <div className="text-[11px] text-[var(--text-muted)] truncate">
-                      {purchasedSeats > 0
-                        ? `${purchasedSeats}x 席位在线 · 包月畅刷不扣余额`
-                        : "双轨独立额度 · 冷却自动接力钱包"}
+            {/* Option 2: Tako Cloud Monthly Seats (integrated cleanly without a separate homepage banner!) */}
+            {supportsCloudSeats && (
+              <div className="rounded-[10px] border border-[var(--accent-border)]/70 bg-[var(--accent-soft)]/35 p-2 flex flex-col gap-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <CloudSeatBrandMark className="h-5 w-5 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-[12px] font-semibold text-[var(--text-primary)] truncate">
+                        Tako 云端包月坐席
+                      </div>
+                      <div className="text-[10.5px] text-[var(--text-muted)] truncate">
+                        {activeSeatTag
+                          ? `在线 ${activeSeatTag} · 双轨独立额度`
+                          : purchasedSeats > 0
+                            ? `已开通 ${purchasedSeats}x 席位 · 不扣钱包`
+                            : "Gemini + Claude 双轨包月"}
+                      </div>
                     </div>
                   </div>
+                  {onOpenCloudSeatsPanel && (
+                    <button
+                      type="button"
+                      data-testid="popover-open-seats-panel"
+                      onClick={() => {
+                        setOpen(false);
+                        onOpenCloudSeatsPanel();
+                      }}
+                      className="text-[11px] font-semibold text-[var(--accent)] hover:underline shrink-0 cursor-pointer"
+                    >
+                      {hasSeatAccess ? "坐席面板 ›" : "去开通 ›"}
+                    </button>
+                  )}
                 </div>
-                {!isOfficialMode && activePlan?.id === cloudSeatsPlan.id && (
-                  <Check className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
+
+                {hasSeatAccess && (onLaunchCloudSeatHub || onLaunchCloudSeatTui) && (
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {onLaunchCloudSeatHub && (
+                      <button
+                        type="button"
+                        data-testid="popover-launch-seat-hub"
+                        onClick={() => {
+                          setOpen(false);
+                          onLaunchCloudSeatHub();
+                        }}
+                        className="h-[26px] px-2 rounded-[7px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11px] font-medium inline-flex items-center justify-center gap-1 cursor-pointer"
+                      >
+                        <Laptop className="h-3 w-3" />
+                        <span>启动桌面坐席</span>
+                      </button>
+                    )}
+                    {onLaunchCloudSeatTui && (
+                      <button
+                        type="button"
+                        data-testid="popover-launch-seat-tui"
+                        onClick={() => {
+                          setOpen(false);
+                          onLaunchCloudSeatTui();
+                        }}
+                        className="h-[26px] px-2 rounded-[7px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] text-[11px] font-medium inline-flex items-center justify-center gap-1 cursor-pointer"
+                      >
+                        <Terminal className="h-3 w-3 text-[var(--accent)]" />
+                        <span>终端坐席 TUI</span>
+                      </button>
+                    )}
+                  </div>
                 )}
-              </button>
+              </div>
             )}
 
-            {/* Smart Appended-Menu Banner (reassures user they DON'T need to leave Tako!) */}
+            {/* Smart Appended-Menu Banner */}
             {!isCli && appendedSummary.modelCount > 0 && (
-              <div className="mx-1 my-0.5 px-2.5 py-1.5 rounded-[8.5px] border border-[var(--success-border)] bg-[var(--success-soft)]/75 text-[11px] leading-snug text-[var(--success)]">
+              <div className="mx-0.5 my-0.5 px-2.5 py-1.5 rounded-[8.5px] border border-[var(--success-border)] bg-[var(--success-soft)]/75 text-[11px] leading-snug text-[var(--success)]">
                 ✓ 你添加的 <b>{appendedSummary.vendorNames.slice(0, 2).join(" / ")}</b>（共{" "}
                 {appendedSummary.modelCount} 个模型）已自动注入软件下拉框，无需切走 Tako 也能随时点选。
               </div>
@@ -368,7 +488,7 @@ export function TakoRoutePopover({
               </>
             )}
 
-            {/* Footer: Manage Keys + Pause Takeover */}
+            {/* Footer: Pause Takeover + Manage Keys */}
             <div className="mt-0.5 pt-1 border-t border-[var(--border)] flex items-center justify-between gap-2 px-1">
               <button
                 type="button"

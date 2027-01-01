@@ -1,9 +1,8 @@
 import { MessageSquare, Wifi } from "lucide-react";
-import type { UiMode } from "../lib/api";
 import type { SwitchController } from "./useSwitchController";
 
 export function ShellStatusBar({ ctrl }: { ctrl: SwitchController }) {
-  const { dashboard, activeRoute, uiMode } = ctrl;
+  const { dashboard, uiMode } = ctrl;
   return (
     <footer
       data-ui-mode={uiMode}
@@ -16,11 +15,12 @@ export function ShellStatusBar({ ctrl }: { ctrl: SwitchController }) {
             <span className="truncate">本地网关待机</span>
           </span>
         ) : dashboard?.localGatewayHealthy ? (
-          <span className="inline-flex items-center gap-1.5 text-[var(--text-secondary)] tabular-nums min-w-0">
+          <span
+            title={dashboard?.localGatewayUrl ?? "http://127.0.0.1:18419"}
+            className="inline-flex items-center gap-1.5 text-[var(--text-muted)] min-w-0"
+          >
             <span className="tako-live-dot" />
-            <span className="truncate">
-              本地网关 {(dashboard?.localGatewayUrl ?? "http://127.0.0.1:18419").replace(/^https?:\/\//, "")}
-            </span>
+            <span className="truncate">本地加速网关</span>
             <span className="text-[var(--success)] font-medium shrink-0">· 运行中</span>
           </span>
         ) : (
@@ -38,27 +38,7 @@ export function ShellStatusBar({ ctrl }: { ctrl: SwitchController }) {
         )}
       </div>
 
-      <div className="flex items-center gap-2 min-[820px]:gap-2.5 shrink-0 whitespace-nowrap">
-        <span
-          className={`${activeRoute === "overview" ? "tako-pro-only " : ""}inline-flex items-center gap-2 min-[820px]:gap-2.5`}
-        >
-          <button
-            type="button"
-            onClick={() => ctrl.navigate("general")}
-            className="text-[var(--text-muted)] hover:text-[var(--text-primary)] tabular-nums transition cursor-pointer whitespace-nowrap"
-          >
-            {ctrl.checkingUpdates
-              ? "检查更新中..."
-              : ctrl.selfUpdateStatus === "available" && ctrl.selfUpdate
-                ? `Tako Switch v${ctrl.selfUpdate.version} 可更新`
-                : ctrl.updatableApps.length > 0
-                  ? `${ctrl.updatableApps.length} 款客户端可更新`
-                  : ctrl.lastCheckedAt
-                    ? `${ctrl.lastCheckedAt} 已检查更新`
-                    : "检查更新"}
-          </button>
-          <span className="h-3 w-px bg-[var(--border)]" />
-        </span>
+      <div className="flex items-center gap-2.5 shrink-0 whitespace-nowrap">
         <button
           type="button"
           data-testid="statusbar-network-diag"
@@ -71,32 +51,11 @@ export function ShellStatusBar({ ctrl }: { ctrl: SwitchController }) {
         <span className="h-3 w-px bg-[var(--border)]" />
         <button
           type="button"
-          onClick={() => ctrl.setShowChangelogModal(true)}
-          className="text-[var(--text-muted)] hover:text-[var(--text-primary)] transition cursor-pointer"
-        >
-          更新日志
-        </button>
-        <span className="h-3 w-px bg-[var(--border)]" />
-        <button
-          type="button"
           onClick={() => ctrl.handleOpenFeedbackModal("status_bar")}
           className="inline-flex items-center gap-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] transition cursor-pointer"
         >
           <MessageSquare className="h-3 w-3" />
           <span>问题反馈</span>
-        </button>
-        <span className="h-3 w-px bg-[var(--border)]" />
-        <button
-          type="button"
-          data-testid="statusbar-toggle-mode"
-          onClick={() => {
-            const next: UiMode = uiMode === "simple" ? "developer" : "simple";
-            ctrl.handleChangeUiMode(next);
-            if (activeRoute !== "overview") ctrl.navigate("overview");
-          }}
-          className="text-[var(--text-muted)] hover:text-[var(--accent)] transition cursor-pointer"
-        >
-          {uiMode === "simple" ? "切换到开发者模式" : "切换到简洁模式"}
         </button>
       </div>
     </footer>

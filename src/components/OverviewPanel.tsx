@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { ChevronRight, LayoutGrid } from "lucide-react";
+import { ChevronRight } from "lucide-react";
 import type {
   AppId,
   AppMode,
@@ -18,12 +18,7 @@ import { RemoteSyncStrip } from "./RemoteSyncStrip";
 import { CLIENT_ORDER, IDE_PLUGIN_ORDER } from "./UiPrimitives";
 import { DesktopClientsGrid } from "./launcher/DesktopClientsGrid";
 import { IdePluginsHomeSection } from "./launcher/IdePluginsHomeSection";
-import {
-  LauncherCoreCapabilityCards,
-  LauncherHeaderToolbar,
-} from "./launcher/LauncherChromeCards";
-import { LauncherCloudSeatsCard } from "./launcher/LauncherCloudSeatsCard";
-import { LauncherGrowthStrip } from "./launcher/LauncherGrowthStrip";
+import { LauncherHeaderToolbar } from "./launcher/LauncherChromeCards";
 import {
   DEFAULT_HOME_GROUPS,
   normalizeOrder,
@@ -31,6 +26,7 @@ import {
   sameOrder,
   type OverviewPanelProps,
 } from "./launcher/launcherUtils";
+import { countAppendedByokModels } from "./launcher/TakoRoutePopover";
 
 export function OverviewPanel({
   uiMode = "developer",
@@ -45,19 +41,8 @@ export function OverviewPanel({
   cancellingApps,
   togglingChineseUi,
   uiPatchProgress,
-  savingMcp: _savingMcp,
-  mcpEnabledCount,
-  mcpTotalCount,
   selfUpdateSummary,
   onNavigate,
-  onOpenMcpDetail,
-  edgeOneStatus = null,
-  edgeOneSites = [],
-  onOpenWebPage,
-  extensionsSummary,
-  onOpenExtensions,
-  growthSummary = null,
-  onOpenGrowth,
   onNotify,
   onSetMode,
   onLaunchApp,
@@ -66,8 +51,6 @@ export function OverviewPanel({
   onInstallOrUpgrade,
   onCancelInstall,
   onToggleMainChineseUi,
-  onToggleCoreMcp: _onToggleCoreMcp,
-  onToggleWebPageMcp: _onToggleWebPageMcp,
   onOpenModelSquare,
   onInstallSelfUpdate,
   onOpenChangelog,
@@ -136,7 +119,6 @@ export function OverviewPanel({
   const orderedIdePlugins = idePluginOrder
     .map((id) => activePluginsById.get(id))
     .filter((p): p is IdePluginSnapshot => Boolean(p));
-  const activeIdeTakoCount = orderedIdePlugins.filter((p) => p.mode !== "official").length;
 
   const [editingOrder, setEditingOrder] = useState(false);
   const [planRegistry, setPlanRegistry] = useState<PlanRegistry | null>(null);
@@ -160,6 +142,10 @@ export function OverviewPanel({
   const handleBindAppPlan = async (app: AppSnapshot, nextPlanId: string) => {
     if (nextPlanId === "__official__") {
       onSetMode(app, "official");
+      return;
+    }
+    if (!planRegistry && nextPlanId === "__default__") {
+      onSetMode(app, app.id === "codex" ? "fusion" : "tako");
       return;
     }
     try {
@@ -213,6 +199,7 @@ export function OverviewPanel({
     dashboard?.account.loggedIn && typeof dashboard.account.walletRemainUsd === "number"
       ? `$${dashboard.account.walletRemainUsd.toFixed(2)}`
       : null;
+  const appendedSummary = countAppendedByokModels(planRegistry);
 
   const handleSetView = (nextView: HomeEntryView) => {
     if (nextView === homeEntryView) return;
@@ -264,25 +251,6 @@ export function OverviewPanel({
       a.install.installed &&
       (a.uiPatch.status === "outdated_after_upgrade" || Boolean(a.uiPatch.updateAvailable)),
   );
-  const anyMissingUiPatch = orderedApps.some(
-    (a) =>
-      (a.id === "antigravity" || a.id === "claude") &&
-      a.install.installed &&
-      (a.uiPatch.status === "unpatched" ||
-        a.uiPatch.status === "outdated_after_upgrade" ||
-        Boolean(a.uiPatch.updateAvailable)),
-  );
-  const anyMissingZhConfig = orderedApps.some(
-    (a) => a.id !== "dsh-tako" && a.install.installed && !a.chineseConfigured,
-  );
-  const chineseFullyActive = preferZh && !anyMissingUiPatch && !anyMissingZhConfig;
-
-  const extMcpCount = extensionsSummary?.mcpCount ?? 0;
-  const extSkillsCount = extensionsSummary?.skillsCount ?? 0;
-  const extSkillsUpdatable = extensionsSummary?.skillsUpdatableCount ?? 0;
-  const extPluginsCount = extensionsSummary?.pluginsCount ?? 0;
-  const extPromptsCount = extensionsSummary?.promptsCount ?? 0;
-  const extTotalCount = extMcpCount + extSkillsCount + extPluginsCount + extPromptsCount;
 
   return (
     <div
@@ -294,13 +262,15 @@ export function OverviewPanel({
         selfUpdateSummary={selfUpdateSummary}
         homeEntryView={homeEntryView}
         desktopCount={orderedApps.length}
+        hiddenCount={hiddenCount}
+        appendedByokCount={appendedSummary.modelCount}
         installedCliCount={installedCliCount}
         cliSnapshot={cliSnapshot}
-        activeIdeTakoCount={activeIdeTakoCount}
         idePluginCount={orderedIdePlugins.length}
         editingOrder={editingOrder}
         hasCustomOrder={hasCustomOrder}
         onSetView={handleSetView}
+        onNavigate={onNavigate}
         onOpenModelSquare={onOpenModelSquare}
         onResetAllOrder={handleResetAllOrder}
         onToggleEditingOrder={() => setEditingOrder((prev) => !prev)}
@@ -308,18 +278,16 @@ export function OverviewPanel({
         onOpenChangelog={onOpenChangelog}
       />
 
-      {/* Section 1: Focused Entry Group (Desktop Clients | Terminal CLI | IDE Plugins) */}
+      {/* Focused Single-Purpose Launchpad List (Desktop | Terminal CLI | IDE Plugins) */}
       {homeEntryView === "desktop" && (
         <DesktopClientsGrid
           dashboard={dashboard}
           loading={loading}
           orderedApps={orderedApps}
-          hiddenCount={hiddenCount}
           editingOrder={editingOrder}
           anyAppBusy={anyAppBusy}
           preferZh={preferZh}
           anyUpdatableUiPatch={anyUpdatableUiPatch}
-          chineseFullyActive={chineseFullyActive}
           togglingChineseUi={togglingChineseUi}
           uiPatchProgress={uiPatchProgress}
           updatesMap={updatesMap}
@@ -338,8 +306,10 @@ export function OverviewPanel({
           onInstallOrUpgrade={onInstallOrUpgrade}
           onCancelInstall={onCancelInstall}
           planRegistry={planRegistry}
-          cloudSeatsAllowed={cloudSeatsAllowed}
-          purchasedSeats={purchasedSeats}
+          cloudSeats={cloudSeats}
+          busyCloudSeatKey={busyCloudSeatKey}
+          onOpenCloudSeats={onOpenCloudSeats}
+          onLaunchCloudSeat={onLaunchCloudSeat}
           onBindAppPlan={(app, planId) => void handleBindAppPlan(app, planId)}
         />
       )}
@@ -405,7 +375,7 @@ export function OverviewPanel({
         />
       )}
 
-      {/* Remote Sync Strip (strict 简洁 ⊂ 专业 superset parity; ZERO DOM when not allowed) */}
+      {/* Active Remote Session Strip (ZERO DOM unless user has active remote sync session) */}
       {remoteHubAllowed === true && onOpenRemote && (
         <RemoteSyncStrip
           key={
@@ -420,130 +390,33 @@ export function OverviewPanel({
         />
       )}
 
-      {/* Cloud Seats Entry Strip (ZERO DOM when not allowed) */}
-      <LauncherCloudSeatsCard
-        cloudSeats={cloudSeats}
-        busyCloudSeatKey={busyCloudSeatKey}
-        onOpenCloudSeats={onOpenCloudSeats}
-        onLaunchCloudSeat={onLaunchCloudSeat}
-      />
-
-      {/* Section 2: Three Equal-Tier Capability Entry Cards */}
-      <section className="tako-pro-only grid grid-cols-1 min-[640px]:grid-cols-3 gap-[var(--density-section-gap)] min-w-0">
-        <LauncherCoreCapabilityCards
-          mcp={dashboard?.state.mcp ?? null}
-          mcpEnabledCount={mcpEnabledCount}
-          mcpTotalCount={mcpTotalCount}
-          edgeOneStatus={edgeOneStatus}
-          edgeOneSites={edgeOneSites}
-          onOpenMcpDetail={onOpenMcpDetail}
-          onOpenWebPage={onOpenWebPage}
-        />
-
-        {/* Card 3: Universal Extensions Hub (preserves exact home_extension_contract_ok contract) */}
-        <article
-          data-testid="ext-hub-home-section"
-          className="tako-pro-only tako-card-surface border border-[var(--border)] bg-[var(--bg-card)] hover:border-[var(--border-strong)] shadow-[var(--shadow-card)] px-[var(--density-card-px)] py-[var(--density-card-py)] flex flex-col gap-2.5 min-w-0 transition-colors"
-        >
-          <div className="flex items-center justify-between gap-2 min-w-0">
-            <div className="flex items-center gap-2 min-w-0">
-              <span className="h-7 w-7 rounded-[8px] bg-[var(--coral-soft)] text-[var(--coral)] inline-flex items-center justify-center shrink-0">
-                <LayoutGrid className="h-3.5 w-3.5" strokeWidth={1.9} />
-              </span>
-              <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)] truncate">
-                通用扩展中心
-              </h2>
-            </div>
-            {extSkillsUpdatable > 0 && (
-              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-[var(--success-soft)] text-[var(--success)] shrink-0 tabular-nums">
-                {extSkillsUpdatable} 可更新
-              </span>
-            )}
-          </div>
-
-          <div className="min-w-0">
-            <div className="text-[12px] font-semibold text-[var(--text-primary)] tabular-nums">
-              共 {extTotalCount} 项扩展
-            </div>
-            <div className="grid grid-cols-2 min-[760px]:flex min-[760px]:items-center min-[760px]:justify-between gap-x-1.5 gap-y-1 mt-1 text-[11px] text-[var(--text-secondary)] tabular-nums">
-              {(
-                [
-                  { id: "mcp", label: "MCP", count: extMcpCount, updatable: 0 },
-                  {
-                    id: "skills",
-                    label: "Skills",
-                    count: extSkillsCount,
-                    updatable: extSkillsUpdatable,
-                  },
-                  { id: "plugins", label: "插件", count: extPluginsCount, updatable: 0 },
-                  { id: "prompts", label: "预设", count: extPromptsCount, updatable: 0 },
-                ] as const
-              ).map((item) => {
-                const detailText =
-                  item.updatable > 0
-                    ? `${item.count} 项 · ${item.updatable} 可更新`
-                    : `${item.count} 项`;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    data-testid={`open-ext-hub-${item.id}`}
-                    onClick={() => onOpenExtensions(item.id)}
-                    title={`${item.label}：${detailText}`}
-                    className="relative inline-flex items-center gap-1 text-left min-[760px]:justify-center whitespace-nowrap rounded-[5px] px-1 py-0.5 -mx-1 hover:bg-[var(--bg-subtle)] hover:text-[var(--accent)] transition cursor-pointer"
-                  >
-                    <span aria-hidden="true">
-                      {item.label} {item.count}
-                    </span>
-                    {item.updatable > 0 && (
-                      <span
-                        aria-hidden="true"
-                        className="h-1.5 w-1.5 rounded-full bg-[var(--success)] shrink-0"
-                      />
-                    )}
-                    <span className="sr-only">
-                      {item.label} {detailText}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="mt-auto pt-1">
-            <button
-              type="button"
-              data-testid="open-ext-hub"
-              onClick={() => onOpenExtensions()}
-              className="w-full h-[29px] px-2.5 rounded-[8px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] inline-flex items-center justify-center gap-1 transition cursor-pointer"
-            >
-              <span>打开扩展中心 →</span>
-            </button>
-          </div>
-        </article>
-      </section>
-
-      {/* Section 3: Compact Bottom Usage & Invite Strip */}
-      <LauncherGrowthStrip
-        dashboard={dashboard}
-        growthSummary={growthSummary}
-        onOpenGrowth={onOpenGrowth}
-        onNotify={onNotify}
-      />
-
-      {/* Option A Simple View Footer: Calm status + lightweight entry into Full View */}
+      {/* Option A Simple View Footer: Calm status + lightweight entry into Cloud Seats / Full View */}
       {onExpandFullView && (
         <div className="tako-simple-hint flex items-center justify-between gap-2 px-1 pt-1 text-[11.5px] text-[var(--text-muted)]">
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-1.5 w-1.5 rounded-full bg-[var(--success)] shrink-0" />
-            <span>
-              {cloudSeats?.mySummary?.totalSeats
-                ? `${cloudSeats.mySummary.totalSeats}x 云端坐席已就绪`
-                : dashboard?.localGatewayHealthy
+          {cloudSeatsAllowed && onOpenCloudSeats ? (
+            <button
+              type="button"
+              data-testid="open-cloud-seats-panel"
+              onClick={onOpenCloudSeats}
+              className="inline-flex items-center gap-1.5 hover:text-[var(--text-primary)] transition cursor-pointer"
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-[var(--success)] shrink-0" />
+              <span>
+                {purchasedSeats > 0
+                  ? `${purchasedSeats}x 云端坐席已就绪 · 坐席面板 ›`
+                  : "云端包月坐席 · 了解 ›"}
+              </span>
+            </button>
+          ) : (
+            <span className="inline-flex items-center gap-1.5">
+              <span className="h-1.5 w-1.5 rounded-full bg-[var(--success)] shrink-0" />
+              <span>
+                {dashboard?.localGatewayHealthy
                   ? "本地加速网关已就绪"
                   : "点右侧按钮即可直接打开软件"}
+              </span>
             </span>
-          </span>
+          )}
           <button
             type="button"
             data-testid="simple-expand-full-view"

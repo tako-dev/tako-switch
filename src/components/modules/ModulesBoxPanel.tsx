@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, ChevronRight } from "lucide-react";
+import { AlertTriangle, ChevronRight, Globe, LayoutGrid, Sparkles } from "lucide-react";
+import type { ExtensionsSummary } from "../../lib/api";
 import {
   planLedgerApi,
   type KernelHotSwapStatus,
@@ -8,9 +9,17 @@ import {
 } from "../../lib/planLedgerApi";
 import { useHostSdk } from "../../sdk/hostSdk";
 import { DynamicPackIconTile } from "../plans/PlanAndClientIcons";
-import { ToggleSwitch } from "../UiPrimitives";
+import { ToggleSwitch, type ExtensionTab } from "../UiPrimitives";
 
 export interface ModulesBoxPanelProps {
+  extensionsSummary?: ExtensionsSummary | null;
+  mcpEnabledCount?: number;
+  mcpTotalCount?: number;
+  chineseFullyActive?: boolean;
+  togglingChineseUi?: boolean;
+  onToggleMainChineseUi?: () => void;
+  onOpenMcpDetail?: () => void;
+  onOpenExtensions?: (tab?: ExtensionTab) => void;
   onOpenPackSurface?: (surface: string, packId: PackId) => void;
   onOpenDoctorDrawer?: (tab?: "import-doc" | "client-doctor") => void;
   onNotify?: (msg: string) => void;
@@ -41,13 +50,13 @@ const HUMAN_PACK_COPY: Record<
     actionLabel: "打开对话",
   },
   "web-deploy": {
-    title: "一键发网站",
+    title: "网站托管 · Web Page",
     subtitle: "把本地做好的网页或原型一键发布成别人能打开的在线网址",
     actionLabel: "打开",
   },
   "remote-and-hub": {
-    title: "手机远程与技能库",
-    subtitle: "出门用手机查看电脑上的 AI 任务，按需开启联网搜索、生图等 MCP 技能",
+    title: "手机远程协同",
+    subtitle: "出门在外用手机实时查看并审批电脑上的 AI 编码任务",
     actionLabel: "设置",
   },
 };
@@ -59,7 +68,7 @@ function resolveSurfaceForPack(packId: PackId): string {
     case "web-deploy":
       return "webpage";
     case "remote-and-hub":
-      return "extensions";
+      return "remote";
     case "client-harness":
       return "ide-plugins";
     case "tako-cli":
@@ -70,6 +79,14 @@ function resolveSurfaceForPack(packId: PackId): string {
 }
 
 export function ModulesBoxPanel({
+  extensionsSummary = null,
+  mcpEnabledCount = 5,
+  mcpTotalCount = 5,
+  chineseFullyActive = true,
+  togglingChineseUi = false,
+  onToggleMainChineseUi,
+  onOpenMcpDetail,
+  onOpenExtensions,
   onOpenPackSurface,
   onOpenDoctorDrawer,
   onNotify,
@@ -150,6 +167,12 @@ export function ModulesBoxPanel({
   };
 
   const enabledCount = packs.filter((p) => p.enabled).length;
+  const extMcpCount = extensionsSummary?.mcpCount ?? 0;
+  const extSkillsCount = extensionsSummary?.skillsCount ?? 0;
+  const extSkillsUpdatable = extensionsSummary?.skillsUpdatableCount ?? 0;
+  const extPluginsCount = extensionsSummary?.pluginsCount ?? 0;
+  const extPromptsCount = extensionsSummary?.promptsCount ?? 0;
+  const extTotalCount = extMcpCount + extSkillsCount + extPluginsCount + extPromptsCount;
 
   return (
     <div
@@ -161,6 +184,121 @@ export function ModulesBoxPanel({
           加载扩展列表失败：{error}
         </div>
       )}
+
+      {/* Top Quick Capabilities Strip (relocated from Launchpad to keep Launchpad 100% pure!) */}
+      <div className="grid grid-cols-1 min-[720px]:grid-cols-2 gap-2.5 min-w-0">
+        {/* Card A: Tako Super MCP + 3-App Chinese Localization */}
+        <article className="rounded-[14px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] px-4 py-3 flex items-center justify-between gap-3 min-w-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <span className="h-8 w-8 rounded-[9px] bg-[var(--accent-soft)] text-[var(--accent)] inline-flex items-center justify-center shrink-0">
+              <Sparkles className="h-4 w-4" />
+            </span>
+            <div className="min-w-0">
+              <div className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
+                Tako 超级 MCP（{mcpEnabledCount}/{mcpTotalCount} 已开启）
+              </div>
+              <div className="text-[11.5px] text-[var(--text-muted)] truncate mt-0.5">
+                生图 · 视频 · 语音 · 联网搜索 · 多模型会诊
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {onToggleMainChineseUi && (
+              <button
+                type="button"
+                data-testid="main-chinese-ui-toggle"
+                disabled={togglingChineseUi}
+                onClick={onToggleMainChineseUi}
+                title="一键同步三端简体中文界面"
+                className={`h-[27px] px-2.5 rounded-[7px] border text-[11px] font-medium inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-60 ${
+                  chineseFullyActive
+                    ? "border-[var(--success-border)] bg-[var(--success-soft)] text-[var(--success)]"
+                    : "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                }`}
+              >
+                <Globe className="h-3 w-3" />
+                <span>{togglingChineseUi ? "同步中" : chineseFullyActive ? "三端汉化已开" : "一键汉化"}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              data-testid="open-mcp-center"
+              onClick={() => {
+                if (onOpenMcpDetail) onOpenMcpDetail();
+                else hostSdk.navigateToRoute("mcp");
+              }}
+              className="h-[27px] px-2.5 rounded-[7px] border border-[var(--border)] bg-[var(--bg-subtle)]/70 hover:bg-[var(--bg-subtle)] text-[11.5px] font-medium text-[var(--text-primary)] inline-flex items-center gap-0.5 cursor-pointer"
+            >
+              <span>配置</span>
+              <ChevronRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </article>
+
+        {/* Card B: Universal Extensions Hub (preserves 4-category quick entries cleanly inside 扩展) */}
+        <article
+          data-testid="ext-hub-home-section"
+          className="rounded-[14px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] px-4 py-3 flex items-center justify-between gap-3 min-w-0"
+        >
+          <div className="flex items-center gap-3 min-w-0 flex-1">
+            <span className="h-8 w-8 rounded-[9px] bg-[var(--coral-soft)] text-[var(--coral)] inline-flex items-center justify-center shrink-0">
+              <LayoutGrid className="h-4 w-4" />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                <h2 className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
+                  通用扩展中心
+                </h2>
+                <span className="text-[11px] text-[var(--text-muted)] tabular-nums shrink-0">
+                  共 {extTotalCount} 项扩展
+                </span>
+              </div>
+              <div className="grid grid-cols-2 min-[760px]:flex min-[760px]:items-center gap-x-2.5 gap-y-0.5 mt-0.5 text-[11px] text-[var(--text-secondary)] tabular-nums">
+                {(
+                  [
+                    { id: "mcp", label: "MCP", count: extMcpCount, updatable: 0 },
+                    { id: "skills", label: "Skills", count: extSkillsCount, updatable: extSkillsUpdatable },
+                    { id: "plugins", label: "插件", count: extPluginsCount, updatable: 0 },
+                    { id: "prompts", label: "预设", count: extPromptsCount, updatable: 0 },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    data-testid={`open-ext-hub-${item.id}`}
+                    onClick={() => {
+                      if (onOpenExtensions) onOpenExtensions(item.id);
+                      else hostSdk.navigateToRoute("extensions");
+                    }}
+                    className="inline-flex items-center gap-1 hover:text-[var(--accent)] transition cursor-pointer whitespace-nowrap"
+                  >
+                    <span>
+                      {item.label} {item.count}
+                    </span>
+                    {item.updatable > 0 && (
+                      <span className="h-1.5 w-1.5 rounded-full bg-[var(--success)] shrink-0" />
+                    )}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            data-testid="open-ext-hub"
+            onClick={() => {
+              if (onOpenExtensions) onOpenExtensions();
+              else hostSdk.navigateToRoute("extensions");
+            }}
+            className="h-[27px] px-2.5 rounded-[7px] border border-[var(--border)] bg-[var(--bg-subtle)]/70 hover:bg-[var(--bg-subtle)] text-[11.5px] font-medium text-[var(--text-primary)] inline-flex items-center gap-0.5 shrink-0 cursor-pointer"
+          >
+            <span>打开扩展中心 →</span>
+          </button>
+        </article>
+      </div>
 
       {/* Raycast / macOS System Settings Single-Card Sliding Switch List */}
       <section className="rounded-[14px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] divide-y divide-[var(--border)] overflow-hidden min-w-0">
@@ -240,7 +378,7 @@ export function ModulesBoxPanel({
         })}
       </section>
 
-      {/* Calm Single-Line Footer matching design-06-extensions.png */}
+      {/* Calm Single-Line Footer */}
       <footer
         data-testid="kernel-hotswap-strip"
         className="px-1 flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--text-muted)]"

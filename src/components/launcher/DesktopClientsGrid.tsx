@@ -5,6 +5,8 @@ import type {
   AppMode,
   AppSnapshot,
   AppUpdateStatus,
+  CloudSeatLaunchTarget,
+  CloudSeatsSnapshot,
   DashboardPayload,
   InstallProgressEvent,
   UiPatchProgressEvent,
@@ -12,18 +14,15 @@ import type {
 import type { PlanRegistry } from "../../lib/planLedgerApi";
 import { APP_DISPLAY_NAMES, type NavRoute } from "../UiPrimitives";
 import { DesktopClientCard } from "./DesktopClientCard";
-import { countAppendedByokModels } from "./TakoRoutePopover";
 
 interface DesktopClientsGridProps {
   dashboard: DashboardPayload | null;
   loading: boolean;
   orderedApps: AppSnapshot[];
-  hiddenCount: number;
   editingOrder: boolean;
   anyAppBusy: boolean;
   preferZh: boolean;
   anyUpdatableUiPatch: boolean;
-  chineseFullyActive: boolean;
   togglingChineseUi: boolean;
   uiPatchProgress: UiPatchProgressEvent | null;
   updatesMap: Partial<Record<AppId, AppUpdateStatus>>;
@@ -42,8 +41,10 @@ interface DesktopClientsGridProps {
   onInstallOrUpgrade: (appId: AppId) => void;
   onCancelInstall: (appId: AppId) => void;
   planRegistry?: PlanRegistry | null;
-  cloudSeatsAllowed?: boolean;
-  purchasedSeats?: number;
+  cloudSeats?: CloudSeatsSnapshot | null;
+  busyCloudSeatKey?: string | null;
+  onOpenCloudSeats?: () => void;
+  onLaunchCloudSeat?: (target: CloudSeatLaunchTarget, accountCode?: string | null) => void;
   onBindAppPlan?: (app: AppSnapshot, planId: string) => void;
 }
 
@@ -51,12 +52,10 @@ export function DesktopClientsGrid({
   dashboard,
   loading,
   orderedApps,
-  hiddenCount,
   editingOrder,
   anyAppBusy,
   preferZh,
   anyUpdatableUiPatch,
-  chineseFullyActive,
   togglingChineseUi,
   uiPatchProgress,
   updatesMap,
@@ -75,11 +74,12 @@ export function DesktopClientsGrid({
   onInstallOrUpgrade,
   onCancelInstall,
   planRegistry = null,
-  cloudSeatsAllowed = false,
-  purchasedSeats = 0,
+  cloudSeats = null,
+  busyCloudSeatKey = null,
+  onOpenCloudSeats,
+  onLaunchCloudSeat,
   onBindAppPlan,
 }: DesktopClientsGridProps) {
-  const appendedSummary = countAppendedByokModels(planRegistry);
   const [draggingDesktopId, setDraggingDesktopId] = useState<AppId | null>(null);
   const [dragOverDesktopId, setDragOverDesktopId] = useState<AppId | null>(null);
 
@@ -114,75 +114,8 @@ export function DesktopClientsGrid({
   };
 
   return (
-    <section data-testid="overview-desktop-section" className="flex flex-col gap-2 min-w-0">
-      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 px-0.5 min-w-0">
-        <div className="flex items-center flex-wrap gap-1.5 min-w-0">
-          <h2 className="text-[12.5px] font-semibold text-[var(--text-secondary)] shrink-0">
-            桌面客户端
-          </h2>
-
-          <button
-            type="button"
-            data-testid="main-chinese-ui-toggle"
-            disabled={!dashboard || togglingChineseUi || anyAppBusy}
-            onClick={onToggleMainChineseUi}
-            title={
-              chineseFullyActive
-                ? "三端简体中文配置与界面汉化已生效（后续词典更新将自动同步）· 点击可一键关闭并恢复"
-                : preferZh && anyUpdatableUiPatch
-                  ? "检测到新版简体中文词典（客户端关闭时会自动同步，点击也可立即更新）"
-                  : "一键同步 Codex / Claude / Antigravity 简体中文配置与界面汉化"
-            }
-            className={`tako-pro-only h-6 px-2.5 rounded-full border text-[11px] font-medium inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-60 shrink-0 ${
-              chineseFullyActive
-                ? "bg-[var(--success-soft)] border-[var(--success-border)] text-[var(--success)] hover:opacity-90"
-                : "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent)] hover:bg-[var(--accent-border)]"
-            }`}
-          >
-            <Globe className="h-3 w-3 shrink-0" />
-            <span>
-              {togglingChineseUi
-                ? "汉化同步中..."
-                : chineseFullyActive
-                  ? "三端汉化：已开启"
-                  : preferZh && anyUpdatableUiPatch
-                    ? "更新三端汉化"
-                    : "一键三端汉化"}
-            </span>
-          </button>
-        </div>
-
-        <div className="flex items-center gap-2 shrink-0">
-          {appendedSummary.modelCount > 0 && (
-            <button
-              type="button"
-              onClick={() => onNavigate("plans")}
-              className="tako-pro-only hidden sm:inline-flex items-center gap-1 text-[11.5px] text-[var(--text-muted)] hover:text-[var(--accent)] transition cursor-pointer"
-            >
-              <span>
-                自带密钥的 {appendedSummary.modelCount} 个模型已自动合并进各软件菜单
-              </span>
-            </button>
-          )}
-          {hiddenCount > 0 ? (
-            <button
-              type="button"
-              data-testid="overview-manage-hidden-apps"
-              onClick={() => onNavigate("general")}
-              title="前往通用设置管理首页显示的桌面工具"
-              className="h-6 px-2.5 rounded-full border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 transition cursor-pointer shrink-0"
-            >
-              <span>已隐藏 {hiddenCount} 个工具 · 管理</span>
-            </button>
-          ) : editingOrder ? (
-            <span className="hidden sm:inline text-[11px] text-[var(--accent)]">
-              可拖拽或点箭头调整顺序
-            </span>
-          ) : null}
-        </div>
-      </div>
-
-      {/* Live Chinese Localization Progress Card */}
+    <section data-testid="overview-desktop-section" className="flex flex-col gap-2.5 min-w-0">
+      {/* Live Chinese Localization Progress / Update Banner (ONLY shown while actively patching or updatable) */}
       {uiPatchProgress ? (
         <div
           data-testid="ui-patch-progress-card"
@@ -319,8 +252,10 @@ export function DesktopClientsGrid({
               isCancelling={Boolean(cancellingApps[app.id])}
               restartRequired={Boolean(needsRestart[app.id])}
               planRegistry={planRegistry}
-              cloudSeatsAllowed={cloudSeatsAllowed}
-              purchasedSeats={purchasedSeats}
+              cloudSeats={cloudSeats}
+              busyCloudSeatKey={busyCloudSeatKey}
+              onOpenCloudSeats={onOpenCloudSeats}
+              onLaunchCloudSeat={onLaunchCloudSeat}
               onBindAppPlan={onBindAppPlan}
               onDragStart={handleDragStart}
               onDragOver={handleDragOver}

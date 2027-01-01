@@ -15,18 +15,21 @@ import type {
   AppMode,
   AppSnapshot,
   AppUpdateStatus,
+  CloudSeatLaunchTarget,
+  CloudSeatsSnapshot,
   DashboardPayload,
   InstallProgressEvent,
 } from "../../lib/api";
 import type { ComputePlan, PlanRegistry } from "../../lib/planLedgerApi";
-import { AppBrandIcon } from "../BrandIcons";
+import { AppBrandIcon, TakoBrandMark } from "../BrandIcons";
+import { CloudSeatBrandMark } from "../CloudSeatBrandMark";
+import { resolveActiveSeatTag, resolvePurchasedSeats } from "../cloud-seat-format";
 import {
   APP_DISPLAY_NAMES,
   formatVersion,
   installStageLabel,
   type NavRoute,
 } from "../UiPrimitives";
-import { MODE_OPTIONS, modeOptionTooltip } from "./launcherUtils";
 import { TakoRoutePopover } from "./TakoRoutePopover";
 
 interface DesktopClientCardProps {
@@ -44,8 +47,10 @@ interface DesktopClientCardProps {
   isCancelling: boolean;
   restartRequired: boolean;
   planRegistry?: PlanRegistry | null;
-  cloudSeatsAllowed?: boolean;
-  purchasedSeats?: number;
+  cloudSeats?: CloudSeatsSnapshot | null;
+  busyCloudSeatKey?: string | null;
+  onOpenCloudSeats?: () => void;
+  onLaunchCloudSeat?: (target: CloudSeatLaunchTarget, accountCode?: string | null) => void;
   onBindAppPlan?: (app: AppSnapshot, planId: string) => void;
   onDragStart: (appId: AppId, e: React.DragEvent<HTMLDivElement>) => void;
   onDragOver: (appId: AppId, e: React.DragEvent<HTMLDivElement>) => void;
@@ -85,8 +90,10 @@ export function DesktopClientCard({
   isCancelling,
   restartRequired,
   planRegistry = null,
-  cloudSeatsAllowed = false,
-  purchasedSeats = 0,
+  cloudSeats = null,
+  busyCloudSeatKey = null,
+  onOpenCloudSeats,
+  onLaunchCloudSeat,
   onBindAppPlan,
   onDragStart,
   onDragOver,
@@ -117,18 +124,14 @@ export function DesktopClientCard({
     : codexPendingFusion
       ? "fusion"
       : app.mode;
-  const modeChoices: { id: AppMode; label: string }[] =
-    app.id === "codex"
-      ? [
-          { id: "fusion", label: "融合" },
-          { id: "tako", label: "全托管" },
-        ]
-      : MODE_OPTIONS;
 
   const enabledPlans = (planRegistry?.plans ?? []).filter(
     (p) => p.enabled && p.kind !== "official",
   );
-  const defaultPlan = enabledPlans.find((p) => p.id === planRegistry?.defaultPlanId) ?? enabledPlans[0] ?? null;
+  const defaultPlan =
+    enabledPlans.find((p) => p.id === planRegistry?.defaultPlanId) ??
+    enabledPlans[0] ??
+    null;
   const explicitBoundId = planRegistry?.clientBindings?.[app.id] ?? null;
   const activePlan =
     displayMode === "official"
@@ -140,17 +143,38 @@ export function DesktopClientCard({
       ? `$${dashboard.account.walletRemainUsd.toFixed(2)}`
       : null;
 
+  // Cloud Seats inline integration on Antigravity row (replaces standalone homepage banner)
+  const isAntigravity = app.id === "antigravity";
+  const cloudSeatsAllowed = Boolean(cloudSeats?.allowed);
+  const purchasedSeats = cloudSeats ? resolvePurchasedSeats(cloudSeats) : 0;
+  const activeLease = cloudSeats?.activeLeases?.[0] ?? null;
+  const activeSeatTag = cloudSeats ? resolveActiveSeatTag(cloudSeats) : null;
+  const hasSeatAccess =
+    cloudSeatsAllowed &&
+    (purchasedSeats > 0 ||
+      Boolean(activeLease) ||
+      Boolean(cloudSeats?.mySummary?.hasActiveLease));
+  const seatReady = cloudSeats?.seatRuntimeReady ?? true;
+
   const statusSubtitle = !app.install.installed
     ? "尚未安装 · 点击右侧一键下载安装"
     : displayMode === "official"
       ? "未接管 · 保持软件原本自带账号直连"
       : app.id === "dsh-tako"
         ? "密钥已同步 · 打开即可直接使用"
-        : `已接入 · 当前走 ${shortPlanLabel(activePlan, app.id === "codex" && displayMode === "fusion")}${
+        : `已接入 · ${shortPlanLabel(
+            activePlan,
+            app.id === "codex" && displayMode === "fusion",
+          )}${
             preferZh && app.chineseConfigured && (app.id === "claude" || app.id === "antigravity")
               ? " · 中文界面已就绪"
               : ""
           }`;
+
+  const versionTitle =
+    app.install.installed && app.install.version
+      ? `${APP_DISPLAY_NAMES[app.id]} ${formatVersion(app.install.version)} · 点击进入独立设置`
+      : `${APP_DISPLAY_NAMES[app.id]} · 点击进入独立设置`;
 
   return (
     <div
@@ -161,12 +185,10 @@ export function DesktopClientCard({
       onDrop={(e) => onDrop(appIndex, e)}
       onDragEnd={onDragEnd}
       className={`relative hover:z-20 focus-within:z-20 transition-colors ${
-        isDragOver
-          ? "bg-[var(--accent-soft)]/50"
-          : "hover:bg-[var(--bg-subtle)]/45"
+        isDragOver ? "bg-[var(--accent-soft)]/50" : "hover:bg-[var(--bg-subtle)]/45"
       } ${isDragging ? "opacity-60" : ""}`}
     >
-      <div className="tako-client-row px-3.5 py-2.5 flex flex-wrap sm:flex-nowrap items-center gap-x-2 min-[860px]:gap-x-2.5 gap-y-2">
+      <div className="tako-client-row px-4 py-3 flex flex-wrap sm:flex-nowrap items-center gap-x-2.5 gap-y-2">
         {editingOrder && (
           <div className="flex items-center gap-0.5 shrink-0">
             <span
@@ -198,33 +220,29 @@ export function DesktopClientCard({
           </div>
         )}
 
-        {/* Brand & Clean 2-Line Title + Status */}
+        {/* Brand & Clean 2-Line Title + Calm Status (no noisy build version strings!) */}
         <button
           type="button"
+          title={versionTitle}
           tabIndex={dashboard?.state.uiMode === "simple" ? -1 : undefined}
           onClick={(e) => {
             if (e.currentTarget.closest('[data-ui-mode="simple"]')) return;
             onNavigate(app.id);
           }}
-          className="tako-pro-drilldown w-full sm:w-auto sm:flex-1 min-w-0 flex items-center gap-3 text-left group cursor-pointer"
+          className="tako-pro-drilldown w-full sm:w-auto sm:flex-1 min-w-0 flex items-center gap-3.5 text-left group cursor-pointer"
         >
-          <AppBrandIcon appId={app.id} className="h-7 w-7 rounded-[7px] shrink-0" />
+          <AppBrandIcon appId={app.id} className="h-8 w-8 rounded-[8px] shrink-0" />
           <div className="min-w-0 flex-1 flex flex-col">
             <div className="flex items-center gap-1.5 min-w-0">
               <span className="text-[13.5px] font-semibold tracking-[-0.01em] text-[var(--text-primary)] group-hover:text-[var(--accent)] transition truncate">
                 {APP_DISPLAY_NAMES[app.id]}
               </span>
-              {app.id === "antigravity" && (
+              {isAntigravity && (
                 <span
                   data-testid="overview-recommended-badge"
-                  className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] shrink-0"
+                  className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-[var(--coral-soft)] text-[var(--coral)] shrink-0"
                 >
                   推荐
-                </span>
-              )}
-              {app.install.installed && app.install.version && (
-                <span className="tako-pro-only text-[11px] text-[var(--text-muted)] tabular-nums shrink-0">
-                  {formatVersion(app.install.version)}
                 </span>
               )}
               {!app.install.installed && (
@@ -246,21 +264,13 @@ export function DesktopClientCard({
                   有更新
                 </span>
               )}
-              {preferZh && app.uiPatch.updateAvailable && !update?.hasUpdate && (
-                <span
-                  className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] shrink-0"
-                  title="检测到新版汉化词典"
-                >
-                  汉化可更新
-                </span>
-              )}
               {hasIssue && (
                 <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[var(--warning-soft)] text-[var(--warning)] shrink-0">
                   需检查
                 </span>
               )}
             </div>
-            <div className="mt-0.5 flex items-center gap-1.5 text-[11.5px] text-[var(--text-muted)] truncate">
+            <div className="mt-0.5 flex items-center gap-1.5 text-[12px] text-[var(--text-muted)] truncate">
               <span
                 className={`h-1.5 w-1.5 rounded-full shrink-0 ${
                   !app.install.installed || displayMode === "official"
@@ -273,70 +283,75 @@ export function DesktopClientCard({
           </div>
         </button>
 
-        {/* Tako-First Branded Route Selector Pill + Floating Crown Popover */}
-        {enabledPlans.length > 0 && app.id !== "dsh-tako" && onBindAppPlan && (
-          <TakoRoutePopover
-            clientKey={app.id}
-            clientLabel={APP_DISPLAY_NAMES[app.id]}
-            isOfficialMode={displayMode === "official"}
-            isCodexFusion={app.id === "codex" && displayMode === "fusion"}
-            supportsCloudSeats={app.id === "antigravity" && cloudSeatsAllowed}
-            purchasedSeats={purchasedSeats}
-            walletBalanceText={walletBalanceText}
+        {/* Single Unified Tako-First Route Pill (replaces the old redundant [官方 | Tako] toggle!) */}
+        {app.id === "dsh-tako" ? (
+          <button
+            type="button"
             disabled={isBusy}
-            planRegistry={planRegistry}
-            onSelectPlan={(planId) => onBindAppPlan(app, planId)}
-            onOpenPlansPage={() => onNavigate("plans")}
-          />
+            onClick={() => onSetMode(app, displayMode === "official" ? "tako" : "official")}
+            title={
+              displayMode === "official"
+                ? "点击同步 Tako 密钥"
+                : "已同步 Tako 密钥（点击切换为独立模式）"
+            }
+            className={`tako-pro-only inline-flex items-center gap-1.5 h-[30px] px-2.5 rounded-[8.5px] border text-[11.5px] font-semibold transition cursor-pointer shrink-0 disabled:opacity-55 ${
+              displayMode === "official"
+                ? "border-[var(--border)] bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
+                : "border-[var(--coral)]/30 bg-[var(--coral-soft)]/70 text-[var(--text-primary)]"
+            }`}
+          >
+            {displayMode !== "official" && (
+              <TakoBrandMark className="h-4 w-4 rounded-[4px] shrink-0" />
+            )}
+            <span>{displayMode === "official" ? "独立账号" : "Tako 已同步"}</span>
+          </button>
+        ) : (
+          onBindAppPlan && (
+            <TakoRoutePopover
+              clientKey={app.id}
+              clientLabel={APP_DISPLAY_NAMES[app.id]}
+              appMode={displayMode}
+              isOfficialMode={displayMode === "official"}
+              isCodexFusion={app.id === "codex" && displayMode === "fusion"}
+              supportsCloudSeats={isAntigravity && cloudSeatsAllowed}
+              hasSeatAccess={hasSeatAccess}
+              activeSeatTag={activeSeatTag}
+              purchasedSeats={purchasedSeats}
+              walletBalanceText={walletBalanceText}
+              disabled={isBusy}
+              planRegistry={planRegistry}
+              onSelectPlan={(planId) => onBindAppPlan(app, planId)}
+              onSelectAppMode={(nextMode) => onSetMode(app, nextMode)}
+              onLaunchCloudSeatHub={
+                onLaunchCloudSeat ? () => onLaunchCloudSeat("hub") : undefined
+              }
+              onLaunchCloudSeatTui={
+                onLaunchCloudSeat ? () => onLaunchCloudSeat("tui") : undefined
+              }
+              onOpenCloudSeatsPanel={onOpenCloudSeats}
+              onOpenPlansPage={() => onNavigate("plans")}
+            />
+          )
         )}
 
-        {/* Compact Mode Switcher (Pro-only via CSS projection) */}
-        <div
-          className={`tako-pro-only ${
-            app.id === "codex" ? "w-[112px] min-[860px]:w-[122px]" : "w-[98px] min-[860px]:w-[108px]"
-          } shrink-0 grid grid-cols-2 p-0.5 rounded-[8px] bg-[var(--bg-pill)] border border-[var(--border)]/70`}
-        >
-          {modeChoices.map((option) => {
-            const active = displayMode === option.id;
-            const label =
-              app.id === "dsh-tako"
-                ? option.id === "tako"
-                  ? "同步"
-                  : "独立"
-                : option.label;
-            const tooltip = modeOptionTooltip(app.id, option.id);
-            return (
-              <button
-                key={option.id}
-                type="button"
-                disabled={isBusy}
-                onClick={() => onSetMode(app, option.id)}
-                aria-label={`${label}：${tooltip}`}
-                className={`relative group h-[25px] rounded-[6.5px] text-[11.5px] transition cursor-pointer disabled:opacity-60 ${
-                  active
-                    ? "bg-[var(--bg-card)] font-semibold shadow-[var(--shadow-segment)]"
-                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                }`}
-                style={
-                  active
-                    ? {
-                        color: option.id === "official" ? "var(--text-primary)" : "var(--accent)",
-                      }
-                    : undefined
-                }
-              >
-                <span>{label}</span>
-                <span
-                  role="tooltip"
-                  data-testid={`overview-mode-tooltip-${app.id}-${option.id}`}
-                  className="pointer-events-none absolute top-full left-1/2 -translate-x-1/2 z-30 mt-2 w-[min(230px,56vw)] whitespace-normal text-left rounded-[9px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-modal)] px-3 py-2 text-[11.5px] font-normal leading-relaxed text-[var(--text-secondary)] opacity-0 invisible transition duration-150 group-hover:opacity-100 group-hover:visible group-focus-visible:opacity-100 group-focus-visible:visible"
-                >
-                  {tooltip}
-                </span>
-              </button>
-            );
-          })}
-        </div>
+        {/* Inline 1-Click Cloud Seat Launch Pill on Antigravity Row (zero extra banner clutter!) */}
+        {isAntigravity && hasSeatAccess && onLaunchCloudSeat && !editingOrder && (
+          <button
+            type="button"
+            data-testid="overview-cloud-seats-launch-hub"
+            disabled={busyCloudSeatKey !== null || !seatReady}
+            onClick={() => onLaunchCloudSeat("hub")}
+            title={
+              activeSeatTag
+                ? `一键启动包月云端坐席 (${activeSeatTag})`
+                : "一键启动包月云端坐席"
+            }
+            className="tako-btn-press h-[30px] px-2.5 rounded-[8px] border border-[var(--accent-border)] bg-[var(--accent-soft)] hover:bg-[var(--accent)] text-[var(--accent)] hover:text-white text-[11.5px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45 shrink-0 whitespace-nowrap"
+          >
+            <CloudSeatBrandMark className="h-3.5 w-3.5 shrink-0" />
+            <span>{busyCloudSeatKey === "hub:auto" ? "启动中" : "坐席启动"}</span>
+          </button>
+        )}
 
         {/* Standalone Per-App Update Button */}
         {!editingOrder && app.install.installed && update?.hasUpdate && !progress && (
@@ -348,7 +363,7 @@ export function DesktopClientCard({
             title={`单独更新 ${APP_DISPLAY_NAMES[app.id]}${
               update.remoteVersion ? ` 至 ${formatVersion(update.remoteVersion)}` : ""
             }`}
-            className="h-[30px] px-2 min-[860px]:px-2.5 rounded-[8px] bg-[var(--accent-soft)] hover:bg-[var(--accent-border)] text-[var(--accent)] border border-[var(--accent-border)] text-[12px] font-medium inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-60 shrink-0 whitespace-nowrap"
+            className="h-[30px] px-2.5 rounded-[8px] bg-[var(--accent-soft)] hover:bg-[var(--accent-border)] text-[var(--accent)] border border-[var(--accent-border)] text-[12px] font-medium inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-60 shrink-0 whitespace-nowrap"
           >
             <ArrowUpCircle className="h-3.5 w-3.5 shrink-0" />
             <span>更新</span>
@@ -356,7 +371,7 @@ export function DesktopClientCard({
         )}
 
         {/* Uniform-Width Primary Action Slot */}
-        <div className="w-[84px] min-[860px]:w-[90px] shrink-0 flex items-center justify-end">
+        <div className="w-[78px] min-[860px]:w-[84px] shrink-0 flex items-center justify-end">
           {progress ? (
             progress.stage === "downloading" ? (
               <div className="w-full h-[30px] px-2 rounded-[8px] bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-between gap-1 text-[11px] font-medium text-[var(--accent)] tabular-nums">
@@ -463,31 +478,34 @@ export function DesktopClientCard({
               disabled={isBusy}
               onClick={() => onLaunchApp(app.id)}
               title={`一键打开 ${APP_DISPLAY_NAMES[app.id]}`}
-              className="w-full h-[30px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] text-[12px] font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-60"
+              className={`w-full h-[30px] rounded-[8px] text-[12px] font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-60 ${
+                isAntigravity
+                  ? "bg-[var(--btn-dark-bg)] hover:bg-[var(--btn-dark-hover)] text-[var(--btn-dark-fg)]"
+                  : "border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)]"
+              }`}
             >
-              <ExternalLink className="h-3 w-3 text-[var(--text-secondary)]" />
+              {!isAntigravity && <ExternalLink className="h-3 w-3 text-[var(--text-secondary)]" />}
               <span>{isBusy ? "打开中" : "打开"}</span>
             </button>
           )}
         </div>
 
-        {/* Per-Client Deep Settings Icon Button (Pro-only via CSS projection) */}
+        {/* Subtle Icon-Only Deep Settings Button (Pro-only) */}
         <button
           type="button"
           data-testid={`open-client-settings-${app.id}`}
           onClick={() => onNavigate(app.id)}
           title={`进入 ${APP_DISPLAY_NAMES[app.id]} 独立设置`}
           aria-label={`${APP_DISPLAY_NAMES[app.id]} 设置`}
-          className="tako-pro-only h-[30px] px-2 rounded-[8px] border border-[var(--border)] bg-[var(--bg-subtle)]/55 hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 transition cursor-pointer shrink-0 whitespace-nowrap"
+          className="tako-pro-only h-[30px] w-[30px] rounded-[8px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] inline-flex items-center justify-center transition cursor-pointer shrink-0"
         >
           <SlidersHorizontal className="h-3.5 w-3.5" />
-          <span className="hidden min-[960px]:inline">设置</span>
         </button>
       </div>
 
       {/* Inline Download Progress Strip */}
       {progress && (
-        <div className="px-3.5 pb-2.5 flex flex-col gap-1">
+        <div className="px-4 pb-2.5 flex flex-col gap-1">
           <div className="h-1 w-full rounded-full bg-[var(--bg-subtle)] overflow-hidden">
             <div
               className="h-full rounded-full transition-all duration-200"

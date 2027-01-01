@@ -467,10 +467,11 @@ THEME_TOKEN_VIOLATION_RE = re.compile(r"#[0-9a-fA-F]{3,8}\b")
 def extension_contract_checks(repo_root: Path, src_files: Dict[Path, str]) -> List[Tuple[str, bool, str]]:
     checks: List[Tuple[str, bool, str]] = []
     overview = src_files.get(repo_root / "src/components/OverviewPanel.tsx", "")
+    modules_box = src_files.get(repo_root / "src/components/modules/ModulesBoxPanel.tsx", "")
     mcp_center = src_files.get(repo_root / "src/components/McpCenterPanel.tsx", "")
     for testid in REQUIRED_EXT_HUB_TESTIDS:
         checks.append((f"extensions:testid:{testid}", has_extension_testid(src_files, testid), testid))
-    clean_home = home_extension_contract_ok(overview)
+    clean_home = home_extension_contract_ok(overview) or home_extension_contract_ok(modules_box)
     checks.append(("extensions:home-contract", clean_home, "hub card heading, total count, 4 category entries, responsive entries row and hub entry button"))
     checks.append(("extensions:super-mcp-isolated", "MultiPlatformSyncPanel" not in mcp_center and "activeSection" not in mcp_center, "super MCP no longer hosts the generic sync UI"))
     extension_files = {

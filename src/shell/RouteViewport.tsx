@@ -199,6 +199,25 @@ export function RouteViewport({ ctrl }: { ctrl: SwitchController }) {
 
         {activeRoute === "modules" && (
           <ModulesBoxPanel
+            extensionsSummary={ctrl.extensionsSummary}
+            mcpEnabledCount={ctrl.mcpEnabledCount}
+            mcpTotalCount={5}
+            chineseFullyActive={
+              (dashboard?.state.preferChineseUi ?? true) &&
+              !(dashboard?.apps ?? []).some(
+                (a) => a.id !== "dsh-tako" && a.install.installed && !a.chineseConfigured,
+              )
+            }
+            togglingChineseUi={ctrl.togglingChineseUi}
+            onToggleMainChineseUi={() => void ctrl.handleToggleMainChineseUi()}
+            onOpenMcpDetail={() => {
+              ctrl.setMcpInitialTab(null);
+              ctrl.setActiveRoute("mcp");
+            }}
+            onOpenExtensions={(tab) => {
+              if (tab) ctrl.setExtensionTab(tab);
+              ctrl.setActiveRoute("extensions");
+            }}
             onOpenPackSurface={(surface) => ctrl.navigate(surface as NavRoute)}
             onOpenDoctorDrawer={ctrl.openDoctorDrawer}
             onNotify={ctrl.showTransientNote}
