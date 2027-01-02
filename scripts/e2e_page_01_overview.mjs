@@ -1118,16 +1118,27 @@ try {
       path: path.join(screenshotDir, "01-dev-overview-desktop-light.png"),
     });
 
-    // Trigger desktop mode switching via unified TakoRoutePopover, app launch, 1-click install, and inline Cloud Seat Hub/TUI launch
+    // Trigger desktop mode switching via unified TakoRoutePopover, normal 打开, 1-click install, and Cloud Seat selection -> unified 打开!
+    assert.equal(
+      await page.getByTestId("overview-cloud-seats-launch-hub").count(),
+      0,
+      "Standalone [坐席启动] button must be removed from Antigravity row",
+    );
     await page.getByTestId("launcher-plan-select-claude").click();
     await page.getByTestId("popover-opt-official-claude").click();
     await page.getByTestId("launcher-plan-select-codex").click();
     await page.getByTestId("popover-opt-codex-tako").click();
-    await page.getByTestId("overview-action-antigravity").click();
-    await page.getByTestId("overview-action-dsh-tako").click();
-    await page.getByTestId("overview-cloud-seats-launch-hub").click();
+    // 1) Select [Tako 云端包月坐席] inside Antigravity's route pill -> clicking [打开] launches Cloud Seat Hub!
     await page.getByTestId("launcher-plan-select-antigravity").click();
     await page.getByTestId("popover-launch-seat-tui").click();
+    await page.getByTestId("launcher-plan-select-antigravity").click();
+    await page.getByTestId("popover-opt-cloud-seats-antigravity").click();
+    await page.getByTestId("overview-action-antigravity").click();
+    // 2) Switch back to [Tako 全模型畅用] -> clicking the SAME [打开] launches normal Antigravity!
+    await page.getByTestId("launcher-plan-select-antigravity").click();
+    await page.getByTestId("popover-opt-tako-antigravity").click();
+    await page.getByTestId("overview-action-antigravity").click();
+    await page.getByTestId("overview-action-dsh-tako").click();
 
     const calls = await page.evaluate(() => window.__PAGE01_TEST__.calls);
     assert.ok(
@@ -1339,8 +1350,8 @@ try {
       `Simple client list should display clean 推荐 badge and desktop clients, got: ${listText}`,
     );
 
-    // Inline 1-click Cloud Seat launch on Antigravity row + calm Simple View seat footer link
-    await page.getByTestId("overview-cloud-seats-launch-hub").click();
+    // Simple View has zero standalone [坐席启动] button; calm Simple View seat footer link remains available
+    assert.equal(await page.getByTestId("overview-cloud-seats-launch-hub").count(), 0);
     await page.getByTestId("open-cloud-seats-panel").waitFor({ state: "visible" });
 
     await assertZeroJargonAndCleanLayout(page, "case4-simple-personal-light");
@@ -1373,11 +1384,6 @@ try {
     );
     assert.ok(
       calls.some((c) => c.command === "launch_app" && c.args.appId === "codex"),
-    );
-    assert.ok(
-      calls.some(
-        (c) => c.command === "launch_cloud_seat_session" && c.args.target === "hub",
-      ),
     );
 
     assertZeroRuntimeErrors("case4-simple-personal-light");

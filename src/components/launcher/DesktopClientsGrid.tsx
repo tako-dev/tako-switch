@@ -41,6 +41,7 @@ interface DesktopClientsGridProps {
   onInstallOrUpgrade: (appId: AppId) => void;
   onCancelInstall: (appId: AppId) => void;
   planRegistry?: PlanRegistry | null;
+  agyCloudSeatSelected?: boolean;
   cloudSeats?: CloudSeatsSnapshot | null;
   busyCloudSeatKey?: string | null;
   onOpenCloudSeats?: () => void;
@@ -74,6 +75,7 @@ export function DesktopClientsGrid({
   onInstallOrUpgrade,
   onCancelInstall,
   planRegistry = null,
+  agyCloudSeatSelected = false,
   cloudSeats = null,
   busyCloudSeatKey = null,
   onOpenCloudSeats,
@@ -252,6 +254,7 @@ export function DesktopClientsGrid({
               isCancelling={Boolean(cancellingApps[app.id])}
               restartRequired={Boolean(needsRestart[app.id])}
               planRegistry={planRegistry}
+              agyCloudSeatSelected={agyCloudSeatSelected}
               cloudSeats={cloudSeats}
               busyCloudSeatKey={busyCloudSeatKey}
               onOpenCloudSeats={onOpenCloudSeats}

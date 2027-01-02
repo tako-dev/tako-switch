@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Check, ChevronDown, Laptop, Plus, Star, Terminal } from "lucide-react";
+import { Check, ChevronDown, Plus, Star, Terminal } from "lucide-react";
 import type { AppMode } from "../../lib/api";
 import type { ComputePlan, PlanRegistry } from "../../lib/planLedgerApi";
 import { TakoBrandMark } from "../BrandIcons";
@@ -14,6 +14,7 @@ export interface TakoRoutePopoverProps {
   appMode?: AppMode;
   isOfficialMode: boolean;
   isCodexFusion?: boolean;
+  isCloudSeatSelected?: boolean;
   supportsCloudSeats?: boolean;
   hasSeatAccess?: boolean;
   activeSeatTag?: string | null;
@@ -23,7 +24,6 @@ export interface TakoRoutePopoverProps {
   planRegistry: PlanRegistry | null;
   onSelectPlan: (planId: string) => void;
   onSelectAppMode?: (mode: AppMode) => void;
-  onLaunchCloudSeatHub?: () => void;
   onLaunchCloudSeatTui?: () => void;
   onOpenCloudSeatsPanel?: () => void;
   onOpenPlansPage?: () => void;
@@ -72,6 +72,7 @@ export function TakoRoutePopover({
   appMode,
   isOfficialMode,
   isCodexFusion = false,
+  isCloudSeatSelected = false,
   supportsCloudSeats = false,
   hasSeatAccess = false,
   activeSeatTag = null,
@@ -81,7 +82,6 @@ export function TakoRoutePopover({
   planRegistry,
   onSelectPlan,
   onSelectAppMode,
-  onLaunchCloudSeatHub,
   onLaunchCloudSeatTui,
   onOpenCloudSeatsPanel,
   onOpenPlansPage,
@@ -101,6 +101,10 @@ export function TakoRoutePopover({
   );
   const takoPlan = useMemo(
     () => enabledPlans.find((p) => p.kind === "tako_payg") ?? null,
+    [enabledPlans],
+  );
+  const cloudSeatsPlan = useMemo(
+    () => enabledPlans.find((p) => p.kind === "cloud_seats") ?? null,
     [enabledPlans],
   );
   const thirdPartyPlans = useMemo(
@@ -170,16 +174,21 @@ export function TakoRoutePopover({
     };
   }, [open]);
 
+  const isCloudSeatActive =
+    !isOfficialMode &&
+    supportsCloudSeats &&
+    (isCloudSeatSelected || activePlan?.kind === "cloud_seats");
+
   const pillLabel = (() => {
     if (isOfficialMode) return "官方原版直连";
-    if (!activePlan || activePlan.kind === "tako_payg") {
+    if (isCloudSeatActive) {
+      return purchasedSeats > 0 ? `云端坐席 (${purchasedSeats}x)` : "Tako 云端坐席";
+    }
+    if (!activePlan || activePlan.kind === "tako_payg" || activePlan.kind === "cloud_seats") {
       if (clientKey === "codex") {
         return isCodexFusion ? "Tako 融合模式" : "Tako 全托管";
       }
       return "Tako 全模型畅用";
-    }
-    if (activePlan.kind === "cloud_seats") {
-      return purchasedSeats > 0 ? `Tako 云端坐席 (${purchasedSeats}x)` : "Tako 云端坐席";
     }
     return `自带 · ${activePlan.name}`;
   })();
@@ -196,7 +205,10 @@ export function TakoRoutePopover({
   };
 
   const isCodexDesktop = clientKey === "codex" && !isCli && Boolean(onSelectAppMode);
-  const isTakoActive = !isOfficialMode && (!activePlan || activePlan.kind === "tako_payg");
+  const isTakoActive =
+    !isOfficialMode &&
+    !isCloudSeatActive &&
+    (!activePlan || activePlan.kind === "tako_payg" || activePlan.kind === "cloud_seats");
 
   return (
     <>
@@ -218,10 +230,10 @@ export function TakoRoutePopover({
         <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
           {isOfficialMode ? (
             <CleanProviderLogo kind="official" className="h-3.5 w-3.5" />
-          ) : !activePlan || activePlan.kind === "tako_payg" ? (
+          ) : isCloudSeatActive ? (
+            <CloudSeatBrandMark className="h-4 w-4 rounded-[4px] shrink-0" />
+          ) : !activePlan || activePlan.kind === "tako_payg" || activePlan.kind === "cloud_seats" ? (
             <TakoBrandMark className="h-4 w-4 rounded-[4px] shrink-0" />
-          ) : activePlan.kind === "cloud_seats" ? (
-            <CloudSeatBrandMark className="h-4 w-4 shrink-0" />
           ) : (
             <CleanProviderLogo
               kind={activePlan.kind}
@@ -361,72 +373,82 @@ export function TakoRoutePopover({
               </button>
             )}
 
-            {/* Option 2: Tako Cloud Monthly Seats (integrated cleanly without a separate homepage banner!) */}
+            {/* Option 2: Tako Cloud Monthly Seats — First-Class Selectable Route Option (clicking [打开] on row directly launches via Seat!) */}
             {supportsCloudSeats && (
-              <div className="rounded-[10px] border border-[var(--border)] bg-[var(--bg-subtle)]/55 p-2 flex flex-col gap-1.5">
+              <div
+                className={`w-full px-2.5 py-2 rounded-[9.5px] border flex flex-col gap-1.5 transition ${
+                  isCloudSeatActive
+                    ? "border-[var(--accent-border)] bg-[var(--accent-soft)]/60"
+                    : "border-transparent hover:bg-[var(--bg-subtle)]"
+                }`}
+              >
                 <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <CloudSeatBrandMark className="h-5 w-5 shrink-0" />
-                    <div className="min-w-0">
-                      <div className="text-[12px] font-semibold text-[var(--text-primary)] truncate">
-                        Tako 云端包月坐席
-                      </div>
-                      <div className="text-[10.5px] text-[var(--text-muted)] truncate">
-                        {activeSeatTag
-                          ? `在线 ${activeSeatTag} · 双轨独立额度`
-                          : purchasedSeats > 0
-                            ? `已开通 ${purchasedSeats}x 席位 · 不扣钱包`
-                            : "Gemini + Claude 双轨包月"}
-                      </div>
-                    </div>
-                  </div>
-                  {onOpenCloudSeatsPanel && (
-                    <button
-                      type="button"
-                      data-testid="popover-open-seats-panel"
-                      onClick={() => {
+                  <button
+                    type="button"
+                    data-testid={`popover-opt-cloud-seats-${clientKey}`}
+                    onClick={() => {
+                      if (hasSeatAccess) {
+                        pick(cloudSeatsPlan?.id ?? "__cloud_seats__");
+                      } else if (onOpenCloudSeatsPanel) {
                         setOpen(false);
                         onOpenCloudSeatsPanel();
-                      }}
-                      className="text-[11px] font-semibold text-[var(--accent)] hover:underline shrink-0 cursor-pointer"
-                    >
-                      {hasSeatAccess ? "坐席面板 ›" : "去开通 ›"}
-                    </button>
-                  )}
-                </div>
+                      }
+                    }}
+                    className="flex-1 min-w-0 text-left flex items-center gap-2.5 cursor-pointer"
+                  >
+                    <CloudSeatBrandMark className="h-5 w-5 rounded-[5px] shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-[12.5px] font-semibold text-[var(--text-primary)] truncate">
+                        Tako 云端包月坐席
+                      </div>
+                      <div className="text-[11px] text-[var(--text-muted)] truncate">
+                        {activeSeatTag
+                          ? `在线 ${activeSeatTag} · 点「打开」直接走坐席`
+                          : hasSeatAccess
+                            ? `已开通 ${purchasedSeats}x 席位 · 选此项后点「打开」生效`
+                            : "包月不扣钱包 · 点击了解席位"}
+                      </div>
+                    </div>
+                  </button>
 
-                {hasSeatAccess && (onLaunchCloudSeatHub || onLaunchCloudSeatTui) && (
-                  <div className="grid grid-cols-2 gap-1.5">
-                    {onLaunchCloudSeatHub && (
-                      <button
-                        type="button"
-                        data-testid="popover-launch-seat-hub"
-                        onClick={() => {
-                          setOpen(false);
-                          onLaunchCloudSeatHub();
-                        }}
-                        className="h-[26px] px-2 rounded-[7px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11px] font-medium inline-flex items-center justify-center gap-1 cursor-pointer"
-                      >
-                        <Laptop className="h-3 w-3" />
-                        <span>启动桌面坐席</span>
-                      </button>
-                    )}
-                    {onLaunchCloudSeatTui && (
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {hasSeatAccess && onLaunchCloudSeatTui && (
                       <button
                         type="button"
                         data-testid="popover-launch-seat-tui"
-                        onClick={() => {
+                        title="在终端启动云端坐席 TUI"
+                        onClick={(e) => {
+                          e.stopPropagation();
                           setOpen(false);
                           onLaunchCloudSeatTui();
                         }}
-                        className="h-[26px] px-2 rounded-[7px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[var(--text-primary)] text-[11px] font-medium inline-flex items-center justify-center gap-1 cursor-pointer"
+                        className="h-[22px] px-1.5 rounded-[5px] border border-[var(--border)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer"
                       >
-                        <Terminal className="h-3 w-3 text-[var(--accent)]" />
-                        <span>终端坐席 TUI</span>
+                        <Terminal className="h-2.5 w-2.5 text-[var(--accent)]" />
+                        <span>TUI</span>
                       </button>
                     )}
+
+                    {onOpenCloudSeatsPanel && (
+                      <button
+                        type="button"
+                        data-testid="popover-open-seats-panel"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setOpen(false);
+                          onOpenCloudSeatsPanel();
+                        }}
+                        className="text-[11px] font-semibold text-[var(--accent)] hover:underline cursor-pointer"
+                      >
+                        {hasSeatAccess ? "席位 ›" : "开通 ›"}
+                      </button>
+                    )}
+
+                    {isCloudSeatActive && (
+                      <Check className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
+                    )}
                   </div>
-                )}
+                </div>
               </div>
             )}
 

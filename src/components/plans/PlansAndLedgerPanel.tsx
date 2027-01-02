@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Check, ChevronRight, Plus, RefreshCw } from "lucide-react";
+import { ChevronRight, Plus, RefreshCw } from "lucide-react";
 import type { AccountStatus, CloudSeatsSnapshot, GrowthSnapshot } from "../../lib/api";
 import {
   isEnterpriseAccount,
@@ -225,9 +225,17 @@ export function PlansAndLedgerPanel({
         ? `$${remainUsd.toFixed(2)}`
         : "$0.00";
 
-  // Cloud seats live dual-track percentages
+  // Cloud seats live dual-track percentages (shown ONLY as a compact list row below when user actually holds seats!)
   const purchasedSeats = cloudSeats ? resolvePurchasedSeats(cloudSeats) : 0;
   const seatSummary = cloudSeats?.mySummary;
+  const hasPurchasedSeats =
+    Boolean(cloudSeats?.allowed) &&
+    (purchasedSeats > 0 ||
+      Boolean(cloudSeats?.activeLeases?.length) ||
+      Boolean(seatSummary?.hasActiveLease));
+  const isAntigravityBoundToSeats = Boolean(
+    cloudSeatsPlan && registry?.clientBindings?.["antigravity"] === cloudSeatsPlan.id,
+  );
   const geminiPct = clampPct(
     seatSummary?.combinedQuota?.geminiUsable7dPct ??
       seatSummary?.combinedQuota?.geminiUsable5hPct ??
@@ -281,26 +289,22 @@ export function PlansAndLedgerPanel({
         </div>
       )}
 
-      {/* ==================== TOP HERO STAGE: TAKO DUAL CROWN ENGINES (True 50/50 Split) ==================== */}
-      <section
-        data-testid="tako-crown-hero-stage"
-        className="grid grid-cols-1 min-[780px]:grid-cols-2 gap-3 min-w-0"
-      >
-        {/* Left Crown Card: Tako All-Model Engine (#1 Default Base) */}
+      {/* ==================== TOP HERO STAGE: SINGLE TAKO MASTER ENGINE ==================== */}
+      <section data-testid="tako-crown-hero-stage" className="min-w-0">
         <article
           data-testid={`plan-card-${takoPlan?.id ?? "tako-default"}`}
-          className="rounded-[14px] border border-[var(--accent-border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] p-4 flex flex-col justify-between gap-3.5 min-w-0 relative overflow-hidden"
+          className="rounded-[14px] border border-[var(--accent-border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] px-4 py-3.5 sm:px-5 sm:py-4 flex flex-col gap-3 min-w-0 relative overflow-hidden"
           style={{
             background:
-              "linear-gradient(138deg, var(--bg-card) 58%, var(--accent-soft) 100%)",
+              "linear-gradient(138deg, var(--bg-card) 62%, var(--accent-soft) 100%)",
           }}
         >
-          <div className="flex items-start justify-between gap-2.5 min-w-0">
+          <div className="flex flex-wrap items-center justify-between gap-4 min-w-0">
             <div className="flex items-center gap-3.5 min-w-0">
-              <TakoBrandMark className="h-9 w-9 rounded-[9px] shrink-0" />
+              <TakoBrandMark className="h-10 w-10 rounded-[10px] shrink-0" />
               <div className="min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">
-                  <h2 className="text-[15px] font-bold tracking-[-0.015em] text-[var(--text-primary)]">
+                  <h2 className="text-[15.5px] font-bold tracking-[-0.015em] text-[var(--text-primary)]">
                     Tako 全模型引擎
                   </h2>
                   {isTakoDefault ? (
@@ -324,59 +328,59 @@ export function PlansAndLedgerPanel({
                 </p>
               </div>
             </div>
-          </div>
 
-          <div className="flex items-end justify-between gap-3 pt-0.5 flex-wrap">
-            <div>
-              <div className="text-[11.5px] font-medium text-[var(--text-muted)]">
-                {account?.loggedIn ? "当前可用钱包余额" : "Tako 官方顶配算力"}
+            <div className="flex items-center gap-3.5 shrink-0 ml-auto">
+              <div className="text-right">
+                <div className="text-[11px] font-medium text-[var(--text-muted)]">
+                  {account?.loggedIn ? "当前可用钱包余额" : "Tako 官方顶配算力"}
+                </div>
+                <div className="text-[23px] leading-tight font-extrabold tracking-[-0.03em] text-[var(--text-primary)] tabular-nums">
+                  {walletText}
+                </div>
               </div>
-              <div className="text-[25px] leading-tight font-extrabold tracking-[-0.03em] text-[var(--text-primary)] tabular-nums">
-                {walletText}
-              </div>
-            </div>
 
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                data-testid="plans-open-model-square"
-                onClick={() => {
-                  if (onOpenModelSquare) onOpenModelSquare();
-                  else hostSdk.navigateToRoute("model-square");
-                }}
-                className="h-[30px] px-3 rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-semibold text-[var(--text-primary)] transition cursor-pointer"
-              >
-                模型广场
-              </button>
-
-              {account?.loggedIn ? (
-                !isEnterprise && (
-                  <button
-                    type="button"
-                    data-testid="plans-hero-recharge"
-                    onClick={() => {
-                      if (onOpenRecharge) onOpenRecharge();
-                      else hostSdk.navigateToRoute("growth");
-                    }}
-                    className="tako-btn-press h-[30px] px-3.5 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-semibold transition cursor-pointer"
-                  >
-                    立即充值
-                  </button>
-                )
-              ) : (
+              <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
-                  data-testid="plans-hero-login"
-                  onClick={() => onOAuthLogin?.()}
-                  className="tako-btn-press h-[30px] px-3.5 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-semibold transition cursor-pointer"
+                  data-testid="plans-open-model-square"
+                  onClick={() => {
+                    if (onOpenModelSquare) onOpenModelSquare();
+                    else hostSdk.navigateToRoute("model-square");
+                  }}
+                  className="h-[32px] px-3 rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] text-[12px] font-semibold text-[var(--text-primary)] transition cursor-pointer"
                 >
-                  一键登录
+                  模型广场
                 </button>
-              )}
+
+                {account?.loggedIn ? (
+                  !isEnterprise && (
+                    <button
+                      type="button"
+                      data-testid="plans-hero-recharge"
+                      onClick={() => {
+                        if (onOpenRecharge) onOpenRecharge();
+                        else hostSdk.navigateToRoute("growth");
+                      }}
+                      className="tako-btn-press h-[32px] px-3.5 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-semibold transition cursor-pointer"
+                    >
+                      立即充值
+                    </button>
+                  )
+                ) : (
+                  <button
+                    type="button"
+                    data-testid="plans-hero-login"
+                    onClick={() => onOAuthLogin?.()}
+                    className="tako-btn-press h-[32px] px-3.5 rounded-[8px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-semibold transition cursor-pointer"
+                  >
+                    一键登录
+                  </button>
+                )}
+              </div>
             </div>
           </div>
 
-          <div className="pt-2.5 border-t border-[var(--border)]/70 h-[30px] flex items-center justify-between gap-2 text-[11.5px] text-[var(--text-secondary)] min-w-0">
+          <div className="pt-2.5 border-t border-[var(--border)]/70 flex items-center justify-between gap-3 text-[11.5px] text-[var(--text-secondary)] min-w-0">
             <span className="truncate">
               当前主力守护：
               <b className="font-semibold text-[var(--text-primary)]">
@@ -390,88 +394,16 @@ export function PlansAndLedgerPanel({
             </span>
           </div>
         </article>
-
-        {/* Right Crown Card: Tako Cloud Monthly Seats */}
-        <article
-          data-testid={`plan-card-${cloudSeatsPlan?.id ?? "cloud-seats"}`}
-          className="rounded-[14px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] p-4 flex flex-col justify-between gap-3.5 min-w-0 relative overflow-hidden"
-        >
-          <div className="flex items-start justify-between gap-2.5 min-w-0">
-            <div className="flex items-center gap-3.5 min-w-0">
-              <CloudSeatBrandMark className="h-9 w-9 rounded-[9px] shrink-0" />
-              <div className="min-w-0">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <h2 className="text-[15px] font-bold tracking-[-0.015em] text-[var(--text-primary)]">
-                    Tako 云端包月坐席
-                  </h2>
-                  <span className="text-[10.5px] font-bold px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] shrink-0">
-                    {purchasedSeats > 0 ? `${purchasedSeats}x 专属在线` : "双轨包月"}
-                  </span>
-                </div>
-                <p className="text-[12px] text-[var(--text-secondary)] truncate mt-0.5">
-                  重度编码包月畅刷，不扣左方钱包余额
-                </p>
-              </div>
-            </div>
-
-            <button
-              type="button"
-              data-testid="plans-open-cloud-seats"
-              onClick={() => {
-                if (onOpenCloudSeats) onOpenCloudSeats();
-                else hostSdk.navigateToRoute("cloud-seats");
-              }}
-              className="tako-btn-press h-[30px] px-3 rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--accent-border)] text-[var(--text-primary)] text-[12px] font-semibold shrink-0 transition cursor-pointer"
-            >
-              {purchasedSeats > 0 ? "席位详情" : "了解席位"}
-            </button>
-          </div>
-
-          <div className="grid grid-cols-2 gap-2.5">
-            <div className="rounded-[10px] border border-[var(--border)] bg-[var(--bg-subtle)]/55 px-3 py-2">
-              <div className="flex items-center justify-between text-[11.5px] font-semibold text-[var(--text-primary)] tabular-nums">
-                <span>Gemini 轨</span>
-                <span>{purchasedSeats > 0 ? `${Math.round(geminiPct)}%` : "5h / 周回满"}</span>
-              </div>
-              <div className="h-[5px] w-full rounded-full bg-[var(--border)] mt-1.5 overflow-hidden">
-                <div
-                  className="h-full rounded-full bg-[var(--accent)] transition-all"
-                  style={{ width: `${purchasedSeats > 0 ? Math.max(6, geminiPct) : 100}%`, opacity: purchasedSeats > 0 ? 1 : 0.35 }}
-                />
-              </div>
-            </div>
-
-            <div className="rounded-[10px] border border-[var(--border)] bg-[var(--bg-subtle)]/55 px-3 py-2">
-              <div className="flex items-center justify-between text-[11.5px] font-semibold text-[var(--text-primary)] tabular-nums">
-                <span>Claude 轨</span>
-                <span>{purchasedSeats > 0 ? `${Math.round(claudePct)}%` : "独立专属池"}</span>
-              </div>
-              <div className="h-[5px] w-full rounded-full bg-[var(--border)] mt-1.5 overflow-hidden">
-                <div
-                  className="h-full rounded-full bg-[var(--accent)] transition-all"
-                  style={{ width: `${purchasedSeats > 0 ? Math.max(6, claudePct) : 100}%`, opacity: purchasedSeats > 0 ? 1 : 0.35 }}
-                />
-              </div>
-            </div>
-          </div>
-
-          <div className="pt-2.5 border-t border-[var(--border)]/70 h-[30px] flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)] min-w-0">
-            <Check className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
-            <span className="truncate">
-              席位窗口冷却时自动由 Tako 钱包无感接力，写代码不断流
-            </span>
-          </div>
-        </article>
       </section>
 
-      {/* ==================== SECONDARY SECTION: SUBORDINATE BYOK ADD-ONS ==================== */}
+      {/* ==================== SECONDARY SECTION: ADD-ON SUBSCRIPTIONS & BYOK KEYS ==================== */}
       <div className="flex flex-wrap items-center justify-between gap-2 pt-1 min-w-0">
         <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
           <h3 className="text-[13.5px] font-bold text-[var(--text-primary)]">
-            自带第三方密钥（补充外挂）
+            扩展套餐与自带密钥
           </h3>
           <span className="text-[12px] text-[var(--text-muted)]">
-            默认仅将模型追加进各软件菜单按需选用，不抢占 Tako 主力配置
+            默认仅作按需补充，不抢占上方 Tako 全模型主力配置
           </span>
         </div>
 
@@ -507,7 +439,75 @@ export function PlansAndLedgerPanel({
         data-testid="plans-wallet-section"
         className="rounded-[14px] border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-card)] divide-y divide-[var(--border)] overflow-hidden min-w-0"
       >
-        {thirdPartyPlans.length === 0 ? (
+        {hasPurchasedSeats && (
+          <div
+            data-testid={`plan-card-${cloudSeatsPlan?.id ?? "cloud-seats"}`}
+            role="button"
+            tabIndex={0}
+            onClick={() => {
+              if (onOpenCloudSeats) onOpenCloudSeats();
+              else hostSdk.navigateToRoute("cloud-seats");
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                if (onOpenCloudSeats) onOpenCloudSeats();
+                else hostSdk.navigateToRoute("cloud-seats");
+              }
+            }}
+            className="group px-4 py-3 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 hover:bg-[var(--bg-subtle)]/55 transition-colors cursor-pointer min-w-0"
+          >
+            <div className="flex items-center gap-3.5 min-w-0">
+              <CloudSeatBrandMark className="h-9 w-9 rounded-[9px] shrink-0" />
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="text-[13.5px] font-semibold text-[var(--text-primary)] truncate">
+                    Antigravity 云端包月坐席
+                  </span>
+                  {purchasedSeats > 0 && (
+                    <span className="text-[10.5px] font-semibold px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] tabular-nums shrink-0">
+                      {purchasedSeats}x 在线
+                    </span>
+                  )}
+                </div>
+                <div className="text-[12px] text-[var(--text-muted)] truncate mt-0.5 tabular-nums">
+                  Gemini 余量 {Math.round(geminiPct)}% · Claude 余量 {Math.round(claudePct)}% · 包月不扣钱包，窗口冷却时自动由 Tako 接力
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2.5 shrink-0 ml-auto">
+              <span
+                className={`h-[25px] px-2.5 rounded-[7px] text-[11px] font-semibold inline-flex items-center gap-1.5 ${
+                  isAntigravityBoundToSeats
+                    ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                    : "bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
+                }`}
+              >
+                <ClientTargetIcon clientId="antigravity" size="xs" />
+                <span>
+                  {isAntigravityBoundToSeats ? "已设为 Antigravity 默认" : "Antigravity 专属可用"}
+                </span>
+              </span>
+
+              <button
+                type="button"
+                data-testid="plans-open-cloud-seats"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (onOpenCloudSeats) onOpenCloudSeats();
+                  else hostSdk.navigateToRoute("cloud-seats");
+                }}
+                className="text-[12px] font-semibold text-[var(--accent)] inline-flex items-center gap-0.5 shrink-0 cursor-pointer"
+              >
+                <span>席位详情</span>
+                <ChevronRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {!hasPurchasedSeats && thirdPartyPlans.length === 0 ? (
           <div className="px-5 py-5 flex flex-wrap items-center justify-between gap-3 text-[12.5px] text-[var(--text-muted)]">
             <span>
               暂未添加自带第三方密钥 · Tako 官方引擎已默认守护所有客户端，有厂商包月卡或私有 Key 时可按需外挂。

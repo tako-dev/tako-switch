@@ -22,7 +22,6 @@ import type {
 } from "../../lib/api";
 import type { ComputePlan, PlanRegistry } from "../../lib/planLedgerApi";
 import { AppBrandIcon, TakoBrandMark } from "../BrandIcons";
-import { CloudSeatBrandMark } from "../CloudSeatBrandMark";
 import { resolveActiveSeatTag, resolvePurchasedSeats } from "../cloud-seat-format";
 import {
   APP_DISPLAY_NAMES,
@@ -47,6 +46,7 @@ interface DesktopClientCardProps {
   isCancelling: boolean;
   restartRequired: boolean;
   planRegistry?: PlanRegistry | null;
+  agyCloudSeatSelected?: boolean;
   cloudSeats?: CloudSeatsSnapshot | null;
   busyCloudSeatKey?: string | null;
   onOpenCloudSeats?: () => void;
@@ -90,6 +90,7 @@ export function DesktopClientCard({
   isCancelling,
   restartRequired,
   planRegistry = null,
+  agyCloudSeatSelected = false,
   cloudSeats = null,
   busyCloudSeatKey = null,
   onOpenCloudSeats,
@@ -143,7 +144,7 @@ export function DesktopClientCard({
       ? `$${dashboard.account.walletRemainUsd.toFixed(2)}`
       : null;
 
-  // Cloud Seats inline integration on Antigravity row (replaces standalone homepage banner)
+  // Cloud Seats unified into Antigravity's Route Pill + single [打开] button (zero separate [坐席启动] button!)
   const isAntigravity = app.id === "antigravity";
   const cloudSeatsAllowed = Boolean(cloudSeats?.allowed);
   const purchasedSeats = cloudSeats ? resolvePurchasedSeats(cloudSeats) : 0;
@@ -155,6 +156,12 @@ export function DesktopClientCard({
       Boolean(activeLease) ||
       Boolean(cloudSeats?.mySummary?.hasActiveLease));
   const seatReady = cloudSeats?.seatRuntimeReady ?? true;
+  const isCloudSeatRouteActive =
+    isAntigravity &&
+    displayMode !== "official" &&
+    hasSeatAccess &&
+    (agyCloudSeatSelected || activePlan?.kind === "cloud_seats");
+  const seatLaunching = isCloudSeatRouteActive && busyCloudSeatKey !== null;
 
   const statusSubtitle = !app.install.installed
     ? "尚未安装 · 点击右侧一键下载安装"
@@ -162,10 +169,14 @@ export function DesktopClientCard({
       ? "未接管 · 保持软件原本自带账号直连"
       : app.id === "dsh-tako"
         ? "密钥已同步 · 打开即可直接使用"
-        : `已接入 · ${shortPlanLabel(
-            activePlan,
-            app.id === "codex" && displayMode === "fusion",
-          )}${
+        : `已接入 · ${
+            isCloudSeatRouteActive
+              ? "Tako 云端包月坐席"
+              : shortPlanLabel(
+                  activePlan,
+                  app.id === "codex" && displayMode === "fusion",
+                )
+          }${
             preferZh && app.chineseConfigured && (app.id === "claude" || app.id === "antigravity")
               ? " · 中文界面已就绪"
               : ""
@@ -283,25 +294,7 @@ export function DesktopClientCard({
           </div>
         </button>
 
-        {/* Secondary Contextual Pills (placed LEFT of the fixed-width Route Pill column so Route Pill, Action & Gear form 3 laser-straight vertical columns!) */}
-        {isAntigravity && hasSeatAccess && onLaunchCloudSeat && !editingOrder && (
-          <button
-            type="button"
-            data-testid="overview-cloud-seats-launch-hub"
-            disabled={busyCloudSeatKey !== null || !seatReady}
-            onClick={() => onLaunchCloudSeat("hub")}
-            title={
-              activeSeatTag
-                ? `一键启动包月云端坐席 (${activeSeatTag})`
-                : "一键启动包月云端坐席"
-            }
-            className="tako-btn-press h-[30px] px-2.5 rounded-[8px] border border-[var(--accent-border)] bg-[var(--accent-soft)] hover:bg-[var(--accent)] text-[var(--accent)] hover:text-white text-[11.5px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45 shrink-0 whitespace-nowrap"
-          >
-            <CloudSeatBrandMark className="h-3.5 w-3.5 shrink-0" />
-            <span>{busyCloudSeatKey === "hub:auto" ? "启动中" : "坐席启动"}</span>
-          </button>
-        )}
-
+        {/* Secondary Contextual Pill (per-app update only — NO redundant [坐席启动] button!) */}
         {!editingOrder && app.install.installed && update?.hasUpdate && !progress && (
           <button
             type="button"
@@ -348,18 +341,16 @@ export function DesktopClientCard({
               appMode={displayMode}
               isOfficialMode={displayMode === "official"}
               isCodexFusion={app.id === "codex" && displayMode === "fusion"}
+              isCloudSeatSelected={isCloudSeatRouteActive}
               supportsCloudSeats={isAntigravity && cloudSeatsAllowed}
               hasSeatAccess={hasSeatAccess}
               activeSeatTag={activeSeatTag}
               purchasedSeats={purchasedSeats}
               walletBalanceText={walletBalanceText}
-              disabled={isBusy}
+              disabled={isBusy || seatLaunching}
               planRegistry={planRegistry}
               onSelectPlan={(planId) => onBindAppPlan(app, planId)}
               onSelectAppMode={(nextMode) => onSetMode(app, nextMode)}
-              onLaunchCloudSeatHub={
-                onLaunchCloudSeat ? () => onLaunchCloudSeat("hub") : undefined
-              }
               onLaunchCloudSeatTui={
                 onLaunchCloudSeat ? () => onLaunchCloudSeat("tui") : undefined
               }
@@ -474,13 +465,25 @@ export function DesktopClientCard({
             <button
               type="button"
               data-testid={`overview-action-${app.id}`}
-              disabled={isBusy}
-              onClick={() => onLaunchApp(app.id)}
-              title={`一键打开 ${APP_DISPLAY_NAMES[app.id]}`}
+              disabled={isBusy || seatLaunching || (isCloudSeatRouteActive && !seatReady)}
+              onClick={() => {
+                if (isCloudSeatRouteActive && onLaunchCloudSeat) {
+                  onLaunchCloudSeat("hub");
+                } else {
+                  onLaunchApp(app.id);
+                }
+              }}
+              title={
+                isCloudSeatRouteActive
+                  ? activeSeatTag
+                    ? `以云端坐席模式打开 ${APP_DISPLAY_NAMES[app.id]} (${activeSeatTag})`
+                    : `以云端坐席模式打开 ${APP_DISPLAY_NAMES[app.id]}`
+                  : `一键打开 ${APP_DISPLAY_NAMES[app.id]}`
+              }
               className="w-full h-[30px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-subtle)] hover:border-[var(--accent-border)] text-[var(--text-primary)] text-[12px] font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-60"
             >
               <ExternalLink className="h-3 w-3 text-[var(--text-secondary)]" />
-              <span>{isBusy ? "打开中" : "打开"}</span>
+              <span>{isBusy || seatLaunching ? "打开中" : "打开"}</span>
             </button>
           )}
         </div>

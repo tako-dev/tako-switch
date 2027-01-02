@@ -483,14 +483,22 @@ try {
     await page.getByTestId("plans-and-ledger-panel").waitFor({ state: "visible" });
     assert.equal(await page.getByTestId("primary-tab-plans").getAttribute("data-active"), "true");
 
-    // 2. Verify Tako Dual-Engine Crown Hero Stage + crisp vector icons
+    // 2. Verify Single Tako Master Hero Stage + Compact Cloud Seats List Row below
     await page.getByTestId("tako-crown-hero-stage").waitFor({ state: "visible" });
     await page.getByTestId("plan-card-tako-payg").waitFor({ state: "visible" });
     await page.getByTestId("plan-card-cloud-seats").waitFor({ state: "visible" });
     await page.getByTestId("plan-card-official").waitFor({ state: "visible" });
     const heroText = await page.getByTestId("tako-crown-hero-stage").innerText();
-    assert.ok(heroText.includes("Tako 全模型引擎") && heroText.includes("Tako 云端包月坐席"));
-    assert.ok(heroText.includes("席位窗口冷却时自动由 Tako 钱包无感接力"));
+    assert.ok(
+      heroText.includes("Tako 全模型引擎") && !heroText.includes("云端包月坐席"),
+      "Top hero stage must contain ONLY the single Tako Master Engine card",
+    );
+    const walletListText = await page.getByTestId("plans-wallet-section").innerText();
+    assert.ok(
+      walletListText.includes("Antigravity 云端包月坐席") &&
+        walletListText.includes("窗口冷却时自动由 Tako 接力"),
+      "Purchased Cloud Seats must render as a compact subordinate list row",
+    );
     const iconAudit = await page.evaluate(() =>
       ["official", "tako-payg", "cloud-seats"].every((id) =>
         Boolean(

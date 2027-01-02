@@ -122,11 +122,17 @@ export function OverviewPanel({
 
   const [editingOrder, setEditingOrder] = useState(false);
   const [planRegistry, setPlanRegistry] = useState<PlanRegistry | null>(null);
+  const [agyCloudSeatSelected, setAgyCloudSeatSelected] = useState(false);
 
   const refreshPlanRegistry = useCallback(async () => {
     try {
       const reg = await planLedgerApi.getPlanRegistry();
-      if (reg && Array.isArray(reg.plans)) setPlanRegistry(reg);
+      if (reg && Array.isArray(reg.plans)) {
+        setPlanRegistry(reg);
+        const agyBound = reg.clientBindings?.["antigravity"];
+        const boundPlan = reg.plans.find((p) => p.id === agyBound);
+        setAgyCloudSeatSelected(boundPlan?.kind === "cloud_seats");
+      }
     } catch {
       // optional in legacy mocks
     }
@@ -141,24 +147,51 @@ export function OverviewPanel({
 
   const handleBindAppPlan = async (app: AppSnapshot, nextPlanId: string) => {
     if (nextPlanId === "__official__") {
+      if (app.id === "antigravity") setAgyCloudSeatSelected(false);
       onSetMode(app, "official");
       return;
     }
-    if (!planRegistry && nextPlanId === "__default__") {
-      onSetMode(app, app.id === "codex" ? "fusion" : "tako");
+
+    const isCloudSeatsChoice =
+      nextPlanId === "__cloud_seats__" ||
+      planRegistry?.plans.find((p) => p.id === nextPlanId)?.kind === "cloud_seats";
+
+    if (app.id === "antigravity") {
+      setAgyCloudSeatSelected(Boolean(isCloudSeatsChoice));
+    }
+
+    if (!planRegistry) {
+      if (nextPlanId === "__default__" || isCloudSeatsChoice) {
+        if (app.mode === "official") {
+          onSetMode(app, app.id === "codex" ? "fusion" : "tako");
+        } else if (isCloudSeatsChoice) {
+          onNotify?.("已将 Antigravity 切换为云端坐席模式，点「打开」即可走坐席启动");
+        }
+      }
       return;
     }
+
+    const resolvedBindId = isCloudSeatsChoice
+      ? (planRegistry.plans.find((p) => p.kind === "cloud_seats")?.id ?? null)
+      : nextPlanId === "__default__"
+        ? null
+        : nextPlanId;
+
     try {
       const updated = await planLedgerApi.bindClientComputePlan(
         app.id,
         false,
-        nextPlanId === "__default__" ? null : nextPlanId,
+        resolvedBindId,
       );
       if (updated) setPlanRegistry(updated);
       if (app.mode === "official") {
         onSetMode(app, app.id === "codex" ? "fusion" : "tako");
       } else {
-        onNotify?.(`已切换 ${app.name} 的算力路由`);
+        onNotify?.(
+          isCloudSeatsChoice
+            ? "已将 Antigravity 切换为云端坐席模式，点「打开」即可走坐席启动"
+            : `已切换 ${app.name} 的算力路由`,
+        );
       }
       window.dispatchEvent(new CustomEvent("tako:plans-updated"));
     } catch (err) {
@@ -306,6 +339,7 @@ export function OverviewPanel({
           onInstallOrUpgrade={onInstallOrUpgrade}
           onCancelInstall={onCancelInstall}
           planRegistry={planRegistry}
+          agyCloudSeatSelected={agyCloudSeatSelected}
           cloudSeats={cloudSeats}
           busyCloudSeatKey={busyCloudSeatKey}
           onOpenCloudSeats={onOpenCloudSeats}
