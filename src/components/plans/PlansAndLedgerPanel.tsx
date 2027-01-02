@@ -42,9 +42,9 @@ export interface PlansAndLedgerPanelProps {
 }
 
 export function friendlyPlanTitle(plan: ComputePlan): string {
-  if (plan.kind === "tako_payg") return "Tako 全模型引擎";
-  if (plan.kind === "cloud_seats") return "Tako 云端包月坐席";
-  if (plan.kind === "official") return "软件官方原版";
+  if (plan.kind === "tako_payg") return "Tako 账户";
+  if (plan.kind === "cloud_seats") return "Antigravity 云端坐席";
+  if (plan.kind === "official") return "官方原版";
   return plan.name;
 }
 
@@ -305,11 +305,11 @@ export function PlansAndLedgerPanel({
               <div className="min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">
                   <h2 className="text-[15.5px] font-bold tracking-[-0.015em] text-[var(--text-primary)]">
-                    Tako 全模型引擎
+                    Tako 账户
                   </h2>
                   {isTakoDefault ? (
                     <span className="text-[10.5px] font-bold px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--accent-border)] shrink-0">
-                      默认总底座
+                      默认
                     </span>
                   ) : (
                     takoPlan && (
@@ -332,7 +332,7 @@ export function PlansAndLedgerPanel({
             <div className="flex items-center gap-3.5 shrink-0 ml-auto">
               <div className="text-right">
                 <div className="text-[11px] font-medium text-[var(--text-muted)]">
-                  {account?.loggedIn ? "当前可用钱包余额" : "Tako 官方顶配算力"}
+                  {account?.loggedIn ? "账户可用余额" : "Tako 账户"}
                 </div>
                 <div className="text-[23px] leading-tight font-extrabold tracking-[-0.03em] text-[var(--text-primary)] tabular-nums">
                   {walletText}
@@ -403,7 +403,7 @@ export function PlansAndLedgerPanel({
             扩展套餐与自带密钥
           </h3>
           <span className="text-[12px] text-[var(--text-muted)]">
-            默认仅作按需补充，不抢占上方 Tako 全模型主力配置
+            默认仅作按需补充，不抢占上方 Tako 默认配置
           </span>
         </div>
 

@@ -68,10 +68,10 @@ interface DesktopClientCardProps {
 
 function shortPlanLabel(plan?: ComputePlan | null, isCodexFusion = false): string {
   if (!plan || plan.kind === "tako_payg") {
-    return isCodexFusion ? "Tako 融合全模型" : "Tako 全模型引擎";
+    return isCodexFusion ? "Tako（保留 ChatGPT 登录）" : "Tako";
   }
-  if (plan.kind === "cloud_seats") return "Tako 云端包月坐席";
-  if (plan.kind === "official") return "官方直连";
+  if (plan.kind === "cloud_seats") return "云端坐席";
+  if (plan.kind === "official") return "官方原版";
   return `自带 · ${plan.name}`;
 }
 
@@ -171,14 +171,14 @@ export function DesktopClientCard({
         ? "密钥已同步 · 打开即可直接使用"
         : `已接入 · ${
             isCloudSeatRouteActive
-              ? "Tako 云端包月坐席"
+              ? "云端坐席"
               : shortPlanLabel(
                   activePlan,
                   app.id === "codex" && displayMode === "fusion",
                 )
           }${
             preferZh && app.chineseConfigured && (app.id === "claude" || app.id === "antigravity")
-              ? " · 中文界面已就绪"
+              ? " · 中文界面"
               : ""
           }`;
 
@@ -311,7 +311,7 @@ export function DesktopClientCard({
           </button>
         )}
 
-        {/* Fixed-Width Column 1 (152px): Unified Tako-First Route Pill */}
+        {/* Fixed-Width Column 1 (136px): Unified Tako Route Pill */}
         {app.id === "dsh-tako" ? (
           <button
             type="button"
@@ -320,9 +320,9 @@ export function DesktopClientCard({
             title={
               displayMode === "official"
                 ? "点击同步 Tako 密钥"
-                : "已同步 Tako 密钥（点击切换为独立模式）"
+                : "已接入 Tako（点击切换为独立账号）"
             }
-            className={`tako-pro-only inline-flex items-center justify-start gap-1.5 h-[30px] w-[152px] px-2.5 rounded-[8px] border text-[11.5px] font-semibold transition cursor-pointer shrink-0 disabled:opacity-55 ${
+            className={`tako-pro-only inline-flex items-center justify-start gap-1.5 h-[30px] w-[136px] px-2.5 rounded-[8px] border text-[12px] font-semibold transition cursor-pointer shrink-0 disabled:opacity-55 ${
               displayMode === "official"
                 ? "border-[var(--border)] bg-[var(--bg-subtle)]/55 text-[var(--text-secondary)]"
                 : "border-[var(--border)] bg-[var(--bg-subtle)]/75 hover:bg-[var(--bg-hover)] hover:border-[var(--border-strong)] text-[var(--text-primary)]"
@@ -331,7 +331,7 @@ export function DesktopClientCard({
             {displayMode !== "official" && (
               <TakoBrandMark className="h-4 w-4 rounded-[4px] shrink-0" />
             )}
-            <span className="truncate">{displayMode === "official" ? "独立账号" : "Tako 已同步"}</span>
+            <span className="truncate">{displayMode === "official" ? "独立账号" : "Tako"}</span>
           </button>
         ) : (
           onBindAppPlan && (

@@ -1005,7 +1005,7 @@ export function PlanEditorModal({
               <span className="hidden min-[620px]:inline-flex items-center gap-1.5 text-[11.5px] text-[var(--text-muted)] truncate">
                 <TakoBrandMark className="h-3.5 w-3.5 rounded-[3.5px] shrink-0" />
                 <span>
-                  未点亮的客户端继续由 <b className="text-[var(--text-primary)]">Tako 官方算力</b> 守护
+                  未点亮的客户端继续默认使用 <b className="text-[var(--text-primary)]">Tako</b>
                 </span>
               </span>
 

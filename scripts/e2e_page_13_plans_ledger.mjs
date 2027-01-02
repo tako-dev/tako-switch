@@ -490,8 +490,8 @@ try {
     await page.getByTestId("plan-card-official").waitFor({ state: "visible" });
     const heroText = await page.getByTestId("tako-crown-hero-stage").innerText();
     assert.ok(
-      heroText.includes("Tako 全模型引擎") && !heroText.includes("云端包月坐席"),
-      "Top hero stage must contain ONLY the single Tako Master Engine card",
+      heroText.includes("Tako 账户") && !heroText.includes("云端包月坐席"),
+      "Top hero stage must contain ONLY the single Tako Account card",
     );
     const walletListText = await page.getByTestId("plans-wallet-section").innerText();
     assert.ok(
@@ -560,7 +560,7 @@ try {
       const pop = page.getByTestId("launcher-plan-popover-antigravity");
       await pop.waitFor({ state: "visible" });
       const popText = await pop.innerText();
-      assert.ok(popText.includes("TAKO 官方算力（最优先推荐）"));
+      assert.ok(popText.includes("Tako") && !popText.includes("最优先推荐"));
       assert.ok(popText.includes("DeepSeek") && popText.includes("无需切走 Tako"));
       await page.screenshot({
         path: path.join(screenshotDir, `${shotPrefix}-05-launchpad-popover.png`),

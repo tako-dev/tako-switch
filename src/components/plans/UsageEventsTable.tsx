@@ -27,8 +27,8 @@ function fmtEventTime(tsMs: number): string {
 }
 
 function friendlyPlanLabel(p?: ComputePlan, fallback?: string): string {
-  if (!p) return fallback || "Tako 钱包";
-  if (p.kind === "tako_payg") return "Tako 钱包";
+  if (!p) return fallback || "Tako 账户";
+  if (p.kind === "tako_payg") return "Tako 账户";
   if (p.kind === "cloud_seats") return "云端坐席";
   if (p.kind === "official") return "官方原版";
   return p.name;

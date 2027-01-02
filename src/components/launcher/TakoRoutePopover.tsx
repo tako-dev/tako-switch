@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Check, ChevronDown, Plus, Star, Terminal } from "lucide-react";
+import { Check, ChevronDown, Plus, Terminal } from "lucide-react";
 import type { AppMode } from "../../lib/api";
 import type { ComputePlan, PlanRegistry } from "../../lib/planLedgerApi";
 import { TakoBrandMark } from "../BrandIcons";
@@ -180,15 +180,15 @@ export function TakoRoutePopover({
     (isCloudSeatSelected || activePlan?.kind === "cloud_seats");
 
   const pillLabel = (() => {
-    if (isOfficialMode) return "官方原版直连";
+    if (isOfficialMode) return "官方原版";
     if (isCloudSeatActive) {
-      return purchasedSeats > 0 ? `云端坐席 (${purchasedSeats}x)` : "Tako 云端坐席";
+      return purchasedSeats > 0 ? `云端坐席 (${purchasedSeats}x)` : "云端坐席";
     }
     if (!activePlan || activePlan.kind === "tako_payg" || activePlan.kind === "cloud_seats") {
       if (clientKey === "codex") {
-        return isCodexFusion ? "Tako 融合模式" : "Tako 全托管";
+        return isCodexFusion ? "Tako · 混用" : "Tako · 免号";
       }
-      return "Tako 全模型畅用";
+      return "Tako";
     }
     return `自带 · ${activePlan.name}`;
   })();
@@ -224,8 +224,8 @@ export function TakoRoutePopover({
           setOpen((v) => !v);
         }}
         className={`tako-pro-only inline-flex items-center justify-between gap-1.5 h-[30px] ${
-          isCli ? "w-[144px]" : "w-[152px]"
-        } px-2.5 rounded-[8px] border text-[11.5px] font-semibold transition cursor-pointer shrink-0 disabled:opacity-55 ${pillToneCls}`}
+          isCli ? "w-[132px]" : "w-[136px]"
+        } px-2.5 rounded-[8px] border text-[12px] font-semibold transition cursor-pointer shrink-0 disabled:opacity-55 ${pillToneCls}`}
       >
         <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
           {isOfficialMode ? (
@@ -260,20 +260,11 @@ export function TakoRoutePopover({
               top: coords.top,
               left: coords.left,
               transform: coords.placeAbove ? "translateY(-100%)" : undefined,
-              width: "min(344px, calc(100vw - 24px))",
+              width: "min(324px, calc(100vw - 24px))",
               zIndex: 80,
             }}
-            className="rounded-[14px] border border-[var(--border-strong)] bg-[var(--bg-card)] shadow-[var(--shadow-modal)] p-2 flex flex-col gap-1 select-none"
+            className="rounded-[13px] border border-[var(--border-strong)] bg-[var(--bg-card)] shadow-[var(--shadow-modal)] p-1.5 flex flex-col gap-1 select-none"
           >
-            {/* Crown Group Header: TAKO #1 PRIORITY */}
-            <div className="px-2 pt-1 pb-0.5 flex items-center justify-between text-[10.5px] font-bold">
-              <span className="inline-flex items-center gap-1 text-[var(--accent)]">
-                <Star className="h-3 w-3 fill-current" />
-                <span>TAKO 官方算力（最优先推荐）</span>
-              </span>
-              <span className="text-[var(--text-muted)] font-medium">毫秒无感切换</span>
-            </div>
-
             {isCodexDesktop ? (
               <>
                 <button
@@ -286,7 +277,7 @@ export function TakoRoutePopover({
                     }
                     onSelectAppMode?.("fusion");
                   }}
-                  className={`w-full px-2.5 py-2 rounded-[9.5px] border text-left flex items-center justify-between gap-2.5 transition cursor-pointer ${
+                  className={`w-full px-2.5 py-2 rounded-[9px] border text-left flex items-center justify-between gap-2.5 transition cursor-pointer ${
                     isTakoActive && appMode === "fusion"
                       ? "border-[var(--accent-border)] bg-[var(--accent-soft)]/60"
                       : "border-transparent hover:bg-[var(--bg-subtle)]"
@@ -296,10 +287,10 @@ export function TakoRoutePopover({
                     <TakoBrandMark className="h-5 w-5 rounded-[5px] shrink-0" />
                     <div className="min-w-0">
                       <div className="text-[12.5px] font-semibold text-[var(--text-primary)] truncate">
-                        Tako 融合模式（推荐）
+                        Tako · 混用模式（推荐）
                       </div>
                       <div className="text-[11px] text-[var(--text-muted)] truncate">
-                        保留原有 ChatGPT 登录，同时注入 Tako 全模型
+                        保留原有 ChatGPT 登录，同时注入 Tako 模型
                       </div>
                     </div>
                   </div>
@@ -318,7 +309,7 @@ export function TakoRoutePopover({
                     }
                     onSelectAppMode?.("tako");
                   }}
-                  className={`w-full px-2.5 py-2 rounded-[9.5px] border text-left flex items-center justify-between gap-2.5 transition cursor-pointer ${
+                  className={`w-full px-2.5 py-2 rounded-[9px] border text-left flex items-center justify-between gap-2.5 transition cursor-pointer ${
                     isTakoActive && appMode === "tako"
                       ? "border-[var(--accent-border)] bg-[var(--accent-soft)]/60"
                       : "border-transparent hover:bg-[var(--bg-subtle)]"
@@ -328,10 +319,10 @@ export function TakoRoutePopover({
                     <TakoBrandMark className="h-5 w-5 rounded-[5px] shrink-0" />
                     <div className="min-w-0">
                       <div className="text-[12.5px] font-semibold text-[var(--text-primary)] truncate">
-                        Tako 全托管模式
+                        Tako · 免号直连
                       </div>
                       <div className="text-[11px] text-[var(--text-muted)] truncate">
-                        无需官方账号，全部请求走 Tako 钱包
+                        无需 ChatGPT 账号，全部请求走 Tako 余额
                       </div>
                     </div>
                   </div>
@@ -351,7 +342,7 @@ export function TakoRoutePopover({
                       : "__default__",
                   )
                 }
-                className={`w-full px-2.5 py-2 rounded-[9.5px] border text-left flex items-center justify-between gap-2.5 transition cursor-pointer ${
+                className={`w-full px-2.5 py-2 rounded-[9px] border text-left flex items-center justify-between gap-2.5 transition cursor-pointer ${
                   isTakoActive
                     ? "border-[var(--accent-border)] bg-[var(--accent-soft)]/60"
                     : "border-transparent hover:bg-[var(--bg-subtle)]"
@@ -361,11 +352,11 @@ export function TakoRoutePopover({
                   <TakoBrandMark className="h-5 w-5 rounded-[5px] shrink-0" />
                   <div className="min-w-0">
                     <div className="text-[12.5px] font-semibold text-[var(--text-primary)] truncate">
-                      Tako 全模型畅用
+                      Tako
                     </div>
                     <div className="text-[11px] text-[var(--text-muted)] truncate">
-                      {walletBalanceText ? `余额 ${walletBalanceText} · ` : ""}
-                      Claude Opus / GPT / Gemini 顶配
+                      {walletBalanceText ? `当前余额 ${walletBalanceText} · ` : ""}
+                      默认走 Tako 账户
                     </div>
                   </div>
                 </div>
@@ -399,14 +390,14 @@ export function TakoRoutePopover({
                     <CloudSeatBrandMark className="h-5 w-5 rounded-[5px] shrink-0" />
                     <div className="min-w-0">
                       <div className="text-[12.5px] font-semibold text-[var(--text-primary)] truncate">
-                        Tako 云端包月坐席
+                        云端坐席{purchasedSeats > 0 ? ` (${purchasedSeats}x)` : ""}
                       </div>
                       <div className="text-[11px] text-[var(--text-muted)] truncate">
                         {activeSeatTag
-                          ? `在线 ${activeSeatTag} · 点「打开」直接走坐席`
+                          ? `在线 ${activeSeatTag} · 包月不扣余额`
                           : hasSeatAccess
-                            ? `已开通 ${purchasedSeats}x 席位 · 选此项后点「打开」生效`
-                            : "包月不扣钱包 · 点击了解席位"}
+                            ? "包月专属席位 · 不扣 Tako 余额"
+                            : "包月不扣余额 · 点击了解席位"}
                       </div>
                     </div>
                   </button>
@@ -513,15 +504,19 @@ export function TakoRoutePopover({
               </>
             )}
 
-            {/* Footer: Pause Takeover + Manage Keys */}
+            {/* Footer: Official Direct Option + Manage Keys */}
             <div className="mt-0.5 pt-1 border-t border-[var(--border)] flex items-center justify-between gap-2 px-1">
               <button
                 type="button"
                 data-testid={`popover-opt-official-${clientKey}`}
                 onClick={() => pick("__official__")}
-                className="px-1.5 py-1 rounded-[6px] text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition cursor-pointer"
+                className={`px-2 py-1 rounded-[6px] text-[11.5px] transition cursor-pointer ${
+                  isOfficialMode
+                    ? "font-semibold text-[var(--accent)] bg-[var(--accent-soft)]/60"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+                }`}
               >
-                {isOfficialMode ? "✓ 当前为官方原版直连" : "暂停接管（恢复官方原版）"}
+                {isOfficialMode ? "✓ 官方原版直连" : "切回官方原版"}
               </button>
 
               {onOpenPlansPage && (
@@ -531,10 +526,10 @@ export function TakoRoutePopover({
                     setOpen(false);
                     onOpenPlansPage();
                   }}
-                  className="px-1.5 py-1 rounded-[6px] text-[11px] font-semibold text-[var(--accent)] hover:underline inline-flex items-center gap-0.5 cursor-pointer shrink-0"
+                  className="px-2 py-1 rounded-[6px] text-[11.5px] font-semibold text-[var(--accent)] hover:underline inline-flex items-center gap-0.5 cursor-pointer shrink-0"
                 >
                   <Plus className="h-3 w-3" />
-                  <span>管理密钥</span>
+                  <span>添加第三方 Key</span>
                 </button>
               )}
             </div>

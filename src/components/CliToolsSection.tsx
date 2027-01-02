@@ -686,21 +686,27 @@ export function CliToolsSection({
                     )
                   )}
 
-                  {tool.installed && planRegistry && onBindCliPlan && (
-                    <TakoRoutePopover
-                      clientKey={tool.id}
-                      clientLabel={tool.name}
-                      isCli
-                      isOfficialMode={tool.mode === "official"}
-                      supportsCloudSeats={tool.id === "agy-cli" && cloudSeatsAllowed}
-                      purchasedSeats={purchasedSeats}
-                      walletBalanceText={walletBalanceText}
-                      disabled={rowBusy}
-                      planRegistry={planRegistry}
-                      onSelectPlan={(planId) => onBindCliPlan(tool.id, tool.mode, planId)}
-                      onOpenPlansPage={onOpenPlansPage}
-                    />
-                  )}
+                  {/* Show BYOK Route Pill on CLI row ONLY when user has 3rd-party BYOK plans (avoids duplicate [Tako ▾] + [Tako | 官方] side-by-side!) */}
+                  {tool.installed &&
+                    planRegistry &&
+                    onBindCliPlan &&
+                    planRegistry.plans.some(
+                      (p) => p.enabled && p.kind === "third_party_token_plan",
+                    ) && (
+                      <TakoRoutePopover
+                        clientKey={tool.id}
+                        clientLabel={tool.name}
+                        isCli
+                        isOfficialMode={tool.mode === "official"}
+                        supportsCloudSeats={tool.id === "agy-cli" && cloudSeatsAllowed}
+                        purchasedSeats={purchasedSeats}
+                        walletBalanceText={walletBalanceText}
+                        disabled={rowBusy}
+                        planRegistry={planRegistry}
+                        onSelectPlan={(planId) => onBindCliPlan(tool.id, tool.mode, planId)}
+                        onOpenPlansPage={onOpenPlansPage}
+                      />
+                    )}
 
                   {/* Unified L2 Segmented Mode Switcher */}
                   <div className="tako-tab-seg tako-tab-seg-sm">
